@@ -439,8 +439,8 @@ impl PcbApp {
             request.answer(Err(Failure::new(ErrorCode::Cancelled, "Design check request expired")));
             return;
         }
-        if self.remote_check.queue.busy() {
-            request.answer(Err(Failure::new(ErrorCode::Busy, "A design check is already running; retry after it completes")));
+        if self.remote_check.queue.busy() || self.remote_check.ticketed.is_some() {
+            request.answer(Err(pcbcraft_mcp::design_check::busy()));
             return;
         }
         if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(pcbcraft_engine::CHECK_DESIGN) {

@@ -175,18 +175,23 @@ mod tests {
         let mut headless = Headless::with_project(pcbcraft_storage::open(&path).unwrap());
         let headless_before = headless.call("project.inspect", json!({})).unwrap();
         app.live_control = Some(LiveControl::start(&ctx).unwrap());
-        let live = |app: &mut PcbApp, args: Value| {
+        let request = |app: &PcbApp, method: &str, args: Value| {
             let (reply, receive) = mpsc::sync_channel(1);
             let request = Request {
-                body: json!({"method":jobs::METHOD,"params":args}),
+                body: json!({"method":method,"params":args}),
                 deadline: Instant::now() + Duration::from_secs(2),
                 reply,
                 generation: app.live_control.as_ref().unwrap().current(),
                 authority: Arc::new(RequestAuthority::default()),
             };
+            (request, receive)
+        };
+        let live = |app: &mut PcbApp, args: Value| {
+            let (request, receive) = request(app, jobs::METHOD, args);
             assert!(app.handle_check_job(&ctx, request, false).is_none());
             receive.try_recv().unwrap()
         };
+        let blocking_request = |app: &PcbApp| request(app, "engine.execute", json!({"command":pcbcraft_engine::CHECK_DESIGN}));
         let start = json!({"action":"start"});
         let live_start = live(&mut app, start.clone())["result"].clone();
         let headless_start = headless.call(jobs::METHOD, start.clone()).unwrap();
@@ -221,8 +226,19 @@ mod tests {
             app.poll_remote_check(&ctx);
         }
         assert!(!app.remote_check.queue.busy());
+        // The worker is idle, but the uncollected ticket still owns its result slot.
+        let (blocking, reply) = blocking_request(&app);
+        app.start_remote_check(&ctx, blocking, false);
+        assert_eq!(reply.try_recv().unwrap()["code"], "busy");
         app.session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":20000000,"y_nm":0,"expected_revision":revision})).unwrap();
         assert_eq!(live(&mut app, json!({"action":"poll","job":stale["result"]["job"]}))["code"], "stale_revision");
+
+        let (blocking, reply) = blocking_request(&app);
+        app.start_remote_check(&ctx, blocking, false);
+        for _ in 0..32 {
+            app.poll_remote_check(&ctx);
+        }
+        assert_eq!(reply.try_recv().unwrap()["result"]["revision"], app.session.revision());
 
         let revoked = live(&mut app, json!({"action":"start"}));
         app.live_control.as_ref().unwrap().next_generation();
