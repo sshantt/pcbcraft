@@ -165,6 +165,7 @@ mod tests {
         app.session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":revision})).unwrap();
         let revision = app.session.revision();
         let documents = encode_documents(app.session.snapshot().unwrap()).unwrap();
+        let live_before = app.session.inspect();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fixture.pc");
         fs::write(&path, encode_packed(app.session.snapshot().unwrap()).unwrap()).unwrap();
@@ -212,6 +213,21 @@ mod tests {
         assert_eq!(after, before);
         assert_eq!(app.session.revision(), revision);
         assert_eq!(encode_documents(app.session.snapshot().unwrap()).unwrap(), documents);
+        assert_eq!(app.session.inspect(), live_before);
         assert_eq!(headless.call("project.inspect", json!({})).unwrap(), headless_before);
+
+        let stale = live(&mut app, json!({"action":"start"}));
+        for _ in 0..32 {
+            app.poll_remote_check(&ctx);
+        }
+        assert!(!app.remote_check.queue.busy());
+        app.session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":20000000,"y_nm":0,"expected_revision":revision})).unwrap();
+        assert_eq!(live(&mut app, json!({"action":"poll","job":stale["result"]["job"]}))["code"], "stale_revision");
+
+        let revoked = live(&mut app, json!({"action":"start"}));
+        app.live_control.as_ref().unwrap().next_generation();
+        assert_eq!(live(&mut app, json!({"action":"poll","job":revoked["result"]["job"]}))["code"], "not_found");
+        app.poll_remote_check(&ctx);
+        assert!(!app.remote_check.queue.busy());
     }
 }

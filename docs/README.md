@@ -14,7 +14,7 @@ user and developer guides locally.
 | --- | --- |
 | Try the application | [Quickstart](quickstart.md) → [Dual LED editing example](../examples/flasher.md) → [Editor guide](editor-guide.md) |
 | Edit a PCB | [PCB layout workflow](pcb-layout-workflow.md) and [Editor guide](editor-guide.md), with current limits in [Capabilities](capabilities.md) |
-| Connect an AI agent | [Assistant and MCP](mcp.md) ([paged inspection](mcp.md#inspecting-large-projects)) · [Headless MCP](automation/headless-mcp.md) · [UI automation](automation/ui-automation.md) |
+| Connect an AI agent | [Assistant and MCP](mcp.md) ([paged inspection](mcp.md#inspecting-large-projects)) · [Headless MCP](automation/headless-mcp.md) · [Cancellable design checks](mcp.md#design-check-progress-and-cancellation) · [UI automation](automation/ui-automation.md) |
 | Review or export manufacturing files | [Fabrication drill files](manufacturing/drill-files.md) · [Generate files or review a ZIP through MCP](manufacturing/fabrication-mcp.md) |
 | Contribute code or documentation | [Contributing](../CONTRIBUTING.md), [agent instructions](../AGENTS.md) and [Vision](../VISION.md) |
 | Change project data or library formats | [Native project storage](formats/native-project-storage.md), then the applicable [format reference](#reference-and-formats) |

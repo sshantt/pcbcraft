@@ -163,7 +163,10 @@ impl Backend for Headless {
         self.call("engine.commands", json!({})).map(|commands| (commands, api_metadata(self.api_version)))
     }
 
+    /// Run the catalog command directly while reclaiming expired headless checker jobs.
     fn execute(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.check.discard_expired();
         let result = serve_session(&mut self.session, "engine.execute", &request, self.api_version)?;
         Ok((result, execute_warnings(&request, self.deprecations)))
     }
