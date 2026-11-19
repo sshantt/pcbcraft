@@ -205,6 +205,7 @@ pub const BRIDGE_TOOLS: &[&str] = &[
     "list_commands",
     "describe_command",
     "execute",
+    "design_check_job",
     "inspect_project",
     "inspect_project_page",
     "inspect_editor",
@@ -804,7 +805,7 @@ mod tests {
     #[test]
     fn only_the_bridges_exact_tool_names_are_its_tools() {
         let name = bridge_name(NONCE);
-        for tool in ["execute", "inspect_project", "inspect_project_page", "describe_command"] {
+        for tool in ["execute", "inspect_project", "inspect_project_page", "describe_command", "design_check_job"] {
             assert!(is_bridge_tool(&format!("mcp__{name}__{tool}"), None, &name), "{tool}");
             assert!(is_bridge_tool(&format!("mcp__{name}__{tool}"), Some("other"), &name), "{tool}");
         }

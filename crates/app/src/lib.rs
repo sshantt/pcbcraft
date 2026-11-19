@@ -2961,6 +2961,7 @@ impl PcbApp {
             }
             Some(Ok(Some(request))) => request,
         };
+        let Some(request) = self.handle_check_job(ctx, request, false) else { return };
         if self.defer_design_check(ctx, request.body()) {
             self.start_remote_check(ctx, request, false);
             return;

@@ -99,11 +99,19 @@ pub struct Headless {
     session: Session,
     api_version: u32,
     deprecations: &'static [Deprecation],
+    #[cfg(not(target_arch = "wasm32"))]
+    check: crate::design_check::HeadlessJob,
 }
 
 impl Default for Headless {
     fn default() -> Self {
-        Self { session: Session::default(), api_version: COMMAND_API_VERSION, deprecations: DEPRECATIONS }
+        Self {
+            session: Session::default(),
+            api_version: COMMAND_API_VERSION,
+            deprecations: DEPRECATIONS,
+            #[cfg(not(target_arch = "wasm32"))]
+            check: Default::default(),
+        }
     }
 }
 
@@ -138,6 +146,13 @@ impl Headless {
 impl Backend for Headless {
     /// Apply the requested command and return either inspection or the resulting revision.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.check.discard_expired();
+            if method == crate::design_check::METHOD {
+                return self.check.call(&self.session, &params);
+            }
+        }
         if method == "engine.commands" {
             return Ok(Value::Array(describe_engine_commands(self.deprecations)));
         }

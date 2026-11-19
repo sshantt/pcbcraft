@@ -355,6 +355,31 @@ optional `appearance` patch, `add_classes` and `remove_classes`. Omitted fields
 keep their values on each net. Class lists update assignments to existing rule
 definitions. An invalid or repeated electrical target rejects the entire edit.
 
+## Design check progress and cancellation
+
+Call `design_check_job` with `{"action":"start"}` to start the same read-only
+`pcb.check_design` that `execute` runs. Put optional command arguments, such as
+`board`, in `params`. Both headless MCP and the connected desktop editor return
+`state: "running"`, a `job` ticket, and `progress` with `stage`, `completed`,
+and `total`. The counters describe work in that stage, not overall percent or
+time remaining. Keep the ticket private to the client that started the check.
+
+Call with `{"action":"poll","job":"<ticket>"}` for progress or the final
+`state: "completed"` response with `revision` and `design_check`. Each headless
+poll advances one work batch; the desktop runs the check on its checker worker.
+Call with `{"action":"cancel","job":"<ticket>"}` to discard unfinished work
+or an uncollected report. Cancellation returns the tool error `cancelled` and
+no report. It does not edit the design, add an undo entry or write project files.
+
+There is one ticketed check per headless server or desktop editor. A second
+start returns `busy` until the first is collected, canceled or expires, and the
+worker has released its slot. Tickets expire after 60 seconds without polling,
+and a finished report can be collected only once. An edit or reopen invalidates
+the captured check; polling its ticket returns `stale_revision` rather than an
+old report. Revoking the desktop endpoint or stopping the Assistant turn also
+discards its ticket. The blocking `execute` call is unchanged. Copper pours
+and exports do not use this tool.
+
 ## MCP reference
 
 - <a name="command-api-version"></a>[Command API version](automation/command-api.md#command-api-version),

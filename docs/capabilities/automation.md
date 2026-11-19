@@ -4,6 +4,8 @@
 
 ### Available
 
+- [Cancellable design checks](../mcp.md#design-check-progress-and-cancellation) with stage
+  progress in headless and live MCP.
 - [Paged project inspection](../mcp.md#inspecting-large-projects) for schematic terminals, board
   tracks, vias and chunked full project summaries through live and headless MCP.
 - [Read-only headless MCP sessions](../mcp.md) and the headless command catalog with a command API

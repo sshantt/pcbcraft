@@ -29,6 +29,8 @@ use serde_json::{Value, json};
 
 use crate::{Dialog, PcbApp, window_commands};
 
+mod design_check;
+
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EDITOR_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
@@ -267,12 +269,13 @@ impl LiveControl {
     }
 }
 
-/// One deferred read-only MCP check. The existing endpoint bounds additional peers;
-/// another check is refused while this slot is occupied, rather than growing a queue.
+/// One deferred read-only MCP checker queue, shared by the blocking command and the
+/// opt-in ticketed tool. An uncollected report occupies the same ticket slot.
 #[derive(Debug, Default)]
 pub(super) struct RemoteCheck {
     queue: crate::board_drc::jobs::Queue,
     request: Option<(Request, bool, u16)>,
+    ticketed: Option<design_check::TicketedCheck>,
 }
 
 /// One deferred mutation shares the checker worker limit and retains an authenticated lease.
@@ -463,6 +466,9 @@ impl PcbApp {
 
     /// Retire expired/revoked/stale checks without blocking other MCP edits or window input.
     pub(super) fn poll_remote_check(&mut self, ctx: &egui::Context) {
+        if self.poll_check_ticket(ctx) {
+            return;
+        }
         let valid = self.remote_check.request.as_ref().is_some_and(|(request, chat, port)| {
             !request.expired()
                 && if *chat {
@@ -774,9 +780,15 @@ impl PcbApp {
             let what = request.body()["params"]["command"].as_str().map_or_else(|| "the request".to_owned(), |command| format!("`{command}`"));
             request.answer(Err(Failure::new(ErrorCode::Cancelled, stopped(&what))));
         };
-        let method = request.body()["method"].as_str().unwrap_or_default().to_owned();
-        let command = request.body()["params"]["command"].as_str().map(str::to_owned);
-        let verdict = crate::assistant::gate(self.assistant.mode(), &method, command.as_deref(), |command| self.assistant.always_allowed(command));
+        let method = request.body()["method"].as_str().unwrap_or_default();
+        let params = &request.body()["params"];
+        let (method, command) = if method == pcbcraft_mcp::design_check::METHOD && params["action"] == "start" {
+            ("engine.execute", Some(pcbcraft_engine::CHECK_DESIGN))
+        } else {
+            (method, params["command"].as_str())
+        };
+        let command = command.map(str::to_owned);
+        let verdict = crate::assistant::gate(self.assistant.mode(), method, command.as_deref(), |command| self.assistant.always_allowed(command));
         match (verdict, command) {
             (crate::assistant::Verdict::Ask, Some(command)) if !request.expired() => {
                 let params = request.body()["params"]["params"].to_string();
@@ -794,6 +806,7 @@ impl PcbApp {
         if request.expired() {
             return;
         }
+        let Some(request) = self.handle_check_job(ctx, request, true) else { return };
         if self.defer_design_check(ctx, request.body()) {
             self.start_remote_check(ctx, request, true);
             return;

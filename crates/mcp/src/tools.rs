@@ -56,6 +56,15 @@ pub fn tool_definitions() -> Vec<Value> {
             &["command"],
             Effect::Edits,
         ),
+        #[cfg(not(target_arch = "wasm32"))]
+        tool(
+            crate::design_check::METHOD,
+            "Run a cancellable PCB design check",
+            "Start pcb.check_design with optional command params, then poll or cancel with the returned job ticket. Poll reports the current stage or the finished design_check. Nothing is saved or edited.",
+            json!({"action": {"type":"string", "enum":["start", "poll", "cancel"]}, "params":{"type":"object"}, "job":{"type":"string"}}),
+            &["action"],
+            Effect::ReadOnly,
+        ),
         tool(
             "cross_probe",
             "Find the linked schematic pin or board pad",
@@ -240,6 +249,8 @@ pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value) -> Value {
             return describe_command(backend, args["command"].as_str().unwrap_or_default()).unwrap_or_else(|error| failure(&error));
         }
         "execute" => return execute(backend, args),
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::design_check::METHOD => backend.call(crate::design_check::METHOD, args.clone()),
         "cross_probe" => backend.call("project.cross_probe", args.clone()),
         "resolve_counterparts" => backend.call("project.resolve_counterparts", args.clone()),
         "inspect_project" => backend.call("project.inspect", json!({})),
