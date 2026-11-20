@@ -87,9 +87,9 @@ pub fn completed(source: &CheckSource, report: Report) -> Value {
     json!({"state":"completed", "revision":source.revision(), "design_check":report})
 }
 
-/// Refuse to replace another caller's unfinished or uncollected job.
+/// Refuse to replace an unfinished or uncollected job, which may belong to another caller.
 pub fn busy() -> Failure {
-    Failure::new(ErrorCode::Busy, "A design check job is already active; collect or cancel it before starting another")
+    Failure::new(ErrorCode::Busy, "A design check is already running or waiting to be collected; retry later")
 }
 
 /// Do not disclose whether a ticket belongs to another endpoint or was already consumed.

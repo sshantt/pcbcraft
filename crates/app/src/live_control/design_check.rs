@@ -229,12 +229,24 @@ mod tests {
         // The worker is idle, but the uncollected ticket still owns its result slot.
         let (blocking, reply) = blocking_request(&app);
         app.start_remote_check(&ctx, blocking, false);
-        assert_eq!(reply.try_recv().unwrap()["code"], "busy");
+        let held = reply.try_recv().unwrap();
+        assert_eq!(held["code"], "busy");
+        assert_eq!(held["error"], pcbcraft_mcp::design_check::busy().message());
         app.session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":20000000,"y_nm":0,"expected_revision":revision})).unwrap();
         assert_eq!(live(&mut app, json!({"action":"poll","job":stale["result"]["job"]}))["code"], "stale_revision");
 
         let (blocking, reply) = blocking_request(&app);
         app.start_remote_check(&ctx, blocking, false);
+        // Another caller's blocking check holds the queue without a ticket: a second blocking
+        // caller keeps the plain retry message, and a ticketed start is refused neutrally.
+        let (second, second_reply) = blocking_request(&app);
+        app.start_remote_check(&ctx, second, false);
+        let queued = second_reply.try_recv().unwrap();
+        assert_eq!(queued["code"], "busy");
+        assert_eq!(queued["error"], "A design check is already running; retry after it completes");
+        let ticketed = live(&mut app, json!({"action":"start"}));
+        assert_eq!(ticketed["code"], "busy");
+        assert_eq!(ticketed["error"], pcbcraft_mcp::design_check::busy().message());
         for _ in 0..32 {
             app.poll_remote_check(&ctx);
         }
