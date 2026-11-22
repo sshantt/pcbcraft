@@ -223,6 +223,8 @@ enum ParamKind {
     ZoneIds,
     DrawingPoints,
     DrawingId,
+    /// A caller-owned or board-inspection non-nil UUID published with the nil-UUID rejection schema.
+    NonNilUuid,
     TrackPath,
     PreviousRoute,
     TrackWidth,
@@ -230,6 +232,8 @@ enum ParamKind {
     LayerChanges,
     TrackEnds,
     ArcTracks,
+    ArcRadius,
+    ArcDirection,
     TeardropEdits,
     TrackReplacements,
     ViaMoves,
@@ -409,8 +413,11 @@ impl ParamKind {
             }
             Self::DrawingPoints => board::drawing::geometry_schema(board::drawing::MAX_FILLED_POINTS),
             Self::DrawingId => json!({"type":"string","format":"uuid"}),
+            Self::NonNilUuid => non_nil_uuid_schema(),
             Self::TrackPath => board::track::path_schema(),
             Self::ArcTracks => board::arc::schema(),
+            Self::ArcRadius => json!({"type":"integer","minimum":1,"maximum":board::arc::radius::MAX_RADIUS_NM}),
+            Self::ArcDirection => json!({"type":"string","enum":["clockwise","counterclockwise"]}),
             Self::TeardropEdits => board::teardrop::schema(),
             Self::PreviousRoute => {
                 let mut schema = board::track::path_schema();
@@ -741,7 +748,7 @@ impl ParamKind {
             {
                 Ok(())
             }
-            Self::DrawingId if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => Ok(()),
+            Self::DrawingId | Self::NonNilUuid if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => Ok(()),
             Self::Closed | Self::Locked if value.is_boolean() => Ok(()),
             Self::DragMode => {
                 if matches!(value.as_str(), Some("shove" | "shove_vias" | "walkaround" | "highlight")) {
@@ -832,6 +839,10 @@ impl ParamKind {
                     .map_err(|_| "must contain exact circular arc records")
                     .and_then(|arcs| arcs.iter().try_for_each(|arc| arc.validate()).map_err(|_| "invalid circular arc geometry"))
             }
+            Self::ArcRadius if value.as_i64().is_some_and(|n| (1..=board::arc::radius::MAX_RADIUS_NM).contains(&n)) => Ok(()),
+            Self::ArcRadius => Err("must be a whole-nanometer centerline radius from 1 to 1974600000"),
+            Self::ArcDirection if serde_json::from_value::<board::arc::Direction>(value.clone()).is_ok() => Ok(()),
+            Self::ArcDirection => Err("must be clockwise or counterclockwise"),
             Self::TeardropEdits => board::teardrop::Batch::parse(value)
                 .map(|_| ())
                 .map_err(|_| "must contain bounded add and remove lists with valid teardrop dimensions"),
@@ -927,6 +938,7 @@ impl ParamKind {
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
             Self::DrawingPoints => Err("must contain 2–2048 bounded vertices"),
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
+            Self::NonNilUuid => Err("must be a non-nil UUID"),
             Self::Closed | Self::Locked => Err("must be a boolean"),
             Self::RoutePosture => Err("must be diagonal or orthogonal"),
             Self::RouteBudget => Err("must be a probe budget from 1 to 65536"),
@@ -2540,6 +2552,54 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::arc::ROUTE_RADIUS_ARC,
+        title: "Route Radius Arc",
+        summary: "Route one exact circular copper arc between two anchors at a numeric centerline radius in one undo step. Width defaults to board preference and cannot weaken the board minimum; dry_run returns the solved arc and diff without changes.",
+        params: &[
+            Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
+            EXPECTED_REVISION,
+            Param {
+                name: "id",
+                required: true,
+                summary: "Caller-owned stable non-nil UUID unique across arcs, tracks and vias",
+                kind: ParamKind::NonNilUuid,
+            },
+            Param { name: "layer", required: true, summary: "Copper layer UUID from board inspection", kind: ParamKind::NonNilUuid },
+            Param { name: "start", required: true, summary: "Start anchor in integer nanometres", kind: ParamKind::Point },
+            Param { name: "end", required: true, summary: "End anchor in integer nanometres (must differ from start)", kind: ParamKind::Point },
+            Param {
+                name: "radius_nm",
+                required: true,
+                summary: "Requested centerline radius in integer nanometres (at least half the anchor chord)",
+                kind: ParamKind::ArcRadius,
+            },
+            Param {
+                name: "direction",
+                required: true,
+                summary: "Sweep direction from start to end in board coordinates: clockwise or counterclockwise",
+                kind: ParamKind::ArcDirection,
+            },
+            Param {
+                name: "major",
+                required: false,
+                summary: "When true, choose the major arc (>= 180 degrees); defaults to minor arc (<= 180 degrees)",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "width_nm",
+                required: false,
+                summary: "Track width in nanometres; defaults to board preference and cannot weaken board minimum",
+                kind: ParamKind::TrackWidth,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Solve, validate and report the full diff without changing revision or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
         id: board::teardrop::EDIT_TEARDROPS,
         title: "Edit Straight Via Teardrops",
         summary: "Add and remove board-owned straight-via teardrops in one undo step. Blocked sites report the rule and obstacle; dry_run never changes history.",
@@ -4143,6 +4203,7 @@ impl Session {
             | SET_RULES
             | SET_PLACEMENT_ORIGIN
             | board::arc::SET_ARCS
+            | board::arc::ROUTE_RADIUS_ARC
             | board::teardrop::EDIT_TEARDROPS
             | SET_ASSEMBLY_PROFILE
             | SET_OUTPUT_RECIPE
@@ -4310,10 +4371,11 @@ impl Session {
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         self.authorize_command(id)?;
         self.refuse_stale(id, params)?;
-        if matches!(id, board::arc::SET_ARCS | board::teardrop::EDIT_TEARDROPS) {
+        if matches!(id, board::arc::SET_ARCS | board::arc::ROUTE_RADIUS_ARC | board::teardrop::EDIT_TEARDROPS) {
             let before = self.revision;
             let result = match id {
                 board::arc::SET_ARCS => self.set_arc_tracks(params)?,
+                board::arc::ROUTE_RADIUS_ARC => self.route_radius_arc(params)?,
                 _ => self.edit_teardrops(params)?,
             };
             if self.revision != before {
@@ -4591,6 +4653,10 @@ impl Session {
             self.set_arc_tracks(params)?;
             return Ok(self.revision());
         }
+        if id == board::arc::ROUTE_RADIUS_ARC {
+            self.route_radius_arc(params)?;
+            return Ok(self.revision());
+        }
         if id == board::teardrop::EDIT_TEARDROPS {
             self.edit_teardrops(params)?;
             return Ok(self.revision());
@@ -4632,7 +4698,10 @@ impl Session {
         let check_copper_geometry =
             id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
         if check_copper_geometry
-            && !matches!(id, board::arc::SET_ARCS | CHECK_DESIGN | REFILL_ZONES | UNFILL_ZONES | board::fill::INSPECT_FILL)
+            && !matches!(
+                id,
+                board::arc::SET_ARCS | board::arc::ROUTE_RADIUS_ARC | CHECK_DESIGN | REFILL_ZONES | UNFILL_ZONES | board::fill::INSPECT_FILL
+            )
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -4703,7 +4772,7 @@ impl Session {
         ) {
             self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
         }
-        if matches!(id, board::arc::SET_ARCS | board::teardrop::EDIT_TEARDROPS) {
+        if matches!(id, board::arc::SET_ARCS | board::arc::ROUTE_RADIUS_ARC | board::teardrop::EDIT_TEARDROPS) {
             self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
             return Ok(());
         }
@@ -5710,6 +5779,7 @@ impl Session {
         if previous.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board))
             && (!project.board.tracks.is_empty()
                 || !project.board.vias.is_empty()
+                || !project.board.arcs.is_empty()
                 || !project.board.assignments.is_empty()
                 || project.board.footprints().iter().any(|footprint| footprint.mapping.is_some())
                 || project.board.has_test_points())

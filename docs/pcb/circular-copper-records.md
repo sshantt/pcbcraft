@@ -3,7 +3,9 @@
 Part of [#259](https://github.com/tangency-labs/pcbcraft/issues/259). Native
 storage, validation and shared circular arc contact geometry for copper
 connectivity, ratsnest, via inspection, shared clearance queries and DRC
-are available. Curved routing and native Gerber arcs remain follow-up work.
+are available. Numeric-radius arc routing (`pcb.route_radius_arc`) uses that
+exact record; interactive curved routing and native Gerber arcs remain
+follow-up work.
 
 `pcb.set_arc_tracks` replaces the complete arc list of the addressed board.
 Supply `board`, `expected_revision` and `arcs`; `dry_run: true` validates and
@@ -11,8 +13,22 @@ returns the full `before` and `after` lists without changing the project,
 revision or undo history. Apply is one undo step, and an equal list is a no-op.
 Caller-supplied UUIDs make replay and external parametric updates explicit;
 inspect the current revision before retrying a stale request. An empty list
-removes all arcs. The engine command is shared by live and headless MCP; there
-is no interactive curved-route tool yet.
+removes all arcs.
+
+`pcb.route_radius_arc` routes one exact circular copper arc between two bounded
+anchors (`start`, `end`) at a requested integer-nanometre centerline radius
+(`radius_nm`), sweep `direction` (`clockwise` or `counterclockwise`), and
+optional `major` flag (`false` by default for the minor arc `<= 180°`; `true`
+for the major arc `>= 180°`). Track width (`width_nm`) defaults to the board's
+preferred track width and cannot weaken the board's minimum track width. The
+center is solved using pure integer `i128`/`u128` arithmetic (no floats or
+platform trigonometry) and rounded to the nearest valid integer-nanometre
+lattice point within the 1 nm endpoint rule; when an exact integer center
+exists, `stored_radius_squared_nm2` equals `radius_nm^2` exactly
+(`exact_center: true`). `dry_run: true` solves, validates and reports the full
+diff without changing revision or undo history; apply is one undo step. Both
+commands are shared by live and headless MCP; there is no interactive
+curved-route tool yet.
 
 Each record has these fields:
 
@@ -76,7 +92,7 @@ layers can export the other supported outputs. Board inspection exposes the
 exact `arcs` list and `geometry_supported: false` for these editing and output
 operations. Logical schematic inspection remains independent of physical geometry.
 
-Saving, reopening, undo/redo and `pcb.set_arc_tracks` remain available.
+Saving, reopening and undo/redo preserve arcs from either editing command.
 Folder and archive saves preserve authored arcs in the
 [current board format](../formats/native-project-storage.md#current-board-records),
 alongside locks, profiles, setup and via intent. Clearing the last arc

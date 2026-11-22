@@ -223,7 +223,8 @@ share contact and clearance predicates for pads, straight and circular tracks,
 and vias. Queries retain board, snapshot, revision and rule authority, with
 conservative candidates and an exhaustive reference.
 [Exact circular copper records](../pcb/circular-copper-records.md) support
-revision-checked replacement, dry-run diffs, native save and reopen. Their
+revision-checked replacement and numeric-radius arc routing between two anchors
+(`pcb.route_radius_arc`), with dry-run diffs, native save and reopen. Their
 geometry contributes to connectivity, ratsnest, via inspection, clearance and
 DRC. PCB Layout displays arcs for viewing and navigation. Copper preparation,
 route planning, PCB editing, transforms and clipboard still refuse boards
