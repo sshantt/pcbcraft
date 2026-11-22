@@ -32,7 +32,7 @@ before treating an older plan as implemented behavior.
 | Sheet hierarchy and interfaces | [Hierarchical sheets](hierarchical-sheets.md) |
 | Review reference designators | [Schematic annotation preview](annotation.md) |
 | Selection exchange and reuse | [Copy and paste](clipboard.md) |
-| Intentional unused connections | [No-connect markers](no-connect-markers.md) |
+| Intentional unused connections | [No-connect markers](no-connect-markers.md) · [ERC pin-type conflict table](erc-pin-conflict-table.md) |
 | Schematic-to-board review and airwires | [Single-board updates](single-board-update.md) · [Accepted board connections](board-ratsnest.md) |
 | Inspect individual pins and pads | [Per-view inspection selection](pin-pad-selection.md) |
 | Explicit via nets | [Placement, Properties and storage](via-net-assignments.md) |
