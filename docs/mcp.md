@@ -829,11 +829,18 @@ parameters, changes no project data, revision or undo history, and works with
 `inspect:false`. The reply is `{"revision","status":"current","erc_report"}`.
 `erc_report` holds `project`, the `revision` it ran on, `total_findings` and a
 `rules` array; each entry has the rule's stable `rule` id, `title`,
-`total_findings`, `truncated` and a `result` keyed by the result kind. The only
-rule so far is `no_connect`; its result is `{"no_connect_check": ...}`, exactly
-the object `schematic.check_no_connects` returns under that key, with the same
-finding keys. Two runs on one
-revision return identical bytes.
+`total_findings`, `truncated` and a `result` keyed by the result kind. The
+registered rules are:
+
+- `no_connect`: `{"no_connect_check": ...}`, matching the object
+  `schematic.check_no_connects` returns under that key, with the same finding
+  keys.
+- `pin_conflict`: `{"pin_conflict_check": ...}`, evaluating per-net pin-type
+  and hierarchical-interface conflicts from per-net connection-kind counts
+  against the default [pin-type conflict table](erc-pin-conflict-table.md),
+  with exact totals and bounded participating-endpoint lists.
+
+Two runs on one revision return identical bytes.
 
 `schematic.erc_report` reads the kept report without running anything. Before
 any run it returns `status: "not_run"`. After any edit, Undo or Redo the report

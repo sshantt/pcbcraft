@@ -51,10 +51,11 @@ findings, including unmarked dangling wire ends. Marker edits preserve the actua
 netlist and physical DRC findings. Marked targets block new wires and endpoint
 attachments through both GUI and MCP until the mark is removed; automatic wire
 hover/start is suppressed throughout their magnetic target area. The on-demand ERC report
-(**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs a shared rule registry whose
-only rule so far is this no-connect check; the symmetric default [pin-type conflict table](erc-pin-conflict-table.md)
-is defined as engine data, while per-net type-conflict/power-driver evaluation, project storage, GUI grid editing and incremental scheduling remain
-with #47/#245/#243.
+(**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs a shared rule registry with
+the no-connect check (`no_connect`) and per-net [pin-type and interface conflict check](erc-pin-conflict-table.md)
+(`pin_conflict`, evaluated from per-net type counts against the documented default table);
+project-file table storage and editing, unspecified-pin library warnings, GUI grid editing, net-level
+driver/power rules and incremental scheduling remain with #47/#245.
 
 Typed quantities accept and display engineering prefixes from atto (`a`) through
 exa (`E`), including femto (`f`) and peta (`P`), with exact canonical values and
