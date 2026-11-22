@@ -2422,6 +2422,8 @@ const CATALOG: &[Command] = &[
     library::sources::COMMANDS[13],
     library::sources::COMMANDS[14],
     library::sources::COMMANDS[15],
+    library::sources::COMMANDS[16],
+    library::sources::COMMANDS[17],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -4081,6 +4083,8 @@ impl Session {
             | library::sources::PREVIEW_FOOTPRINT_REVISION
             | library::sources::lifecycle::ADOPT
             | library::sources::lifecycle::INSPECT
+            | library::sources::PREVIEW_LOCAL_FOOTPRINT
+            | library::sources::APPLY_LOCAL_FOOTPRINT
             | pin_functions::SET
             | no_connect::SET
             | no_connect::CHECK

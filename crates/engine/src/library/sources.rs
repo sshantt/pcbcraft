@@ -3,6 +3,7 @@ mod deletion;
 mod export;
 pub mod inventory;
 pub mod lifecycle;
+mod local_footprint;
 mod updates;
 pub mod where_used;
 use super::parts::{Category, ManufacturerPart, ModelRecord, PartDefinition, Reference};
@@ -52,6 +53,10 @@ const ADOPTION_INSTANCES: Param =
 pub const WHERE_USED: &str = "library.where_used";
 /// Read-only pad geometry and endpoint preview for one placed part instance.
 pub const PREVIEW_FOOTPRINT_REVISION: &str = "library.preview_footprint_revision";
+/// Validate a forked footprint variant for one part instance without editing the project.
+pub const PREVIEW_LOCAL_FOOTPRINT: &str = "library.preview_local_footprint";
+/// Apply a validated project-local footprint variant to one part instance in one undo step.
+pub const APPLY_LOCAL_FOOTPRINT: &str = "library.apply_local_footprint";
 /// Resolve a part's exact dependencies and validate its typed values and complete package maps.
 pub const RESOLVE_PART: &str = "library.resolve_part";
 /// Normalize typed quantity input into the canonical base-unit representation.
@@ -96,7 +101,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 16] = [
+pub(crate) const COMMANDS: [Command; 18] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -340,6 +345,31 @@ pub(crate) const COMMANDS: [Command; 16] = [
                 required: false,
                 kind: ParamKind::CheckSeverities,
             },
+        ],
+    },
+    Command {
+        id: PREVIEW_LOCAL_FOOTPRINT,
+        title: "Preview project-local footprint variant",
+        summary: "Validate a forked footprint draft against one part instance without editing the project or any external library.",
+        params: &[
+            Param { name: "part_instance", summary: "Target part instance ID", required: true, kind: ParamKind::Text },
+            Param { name: "item", summary: "Captured native footprint authoring envelope", required: true, kind: ParamKind::AuthoringItem },
+            Param {
+                name: "expected_revision",
+                summary: "Optional project revision check before previewing",
+                required: false,
+                kind: ParamKind::Revision,
+            },
+        ],
+    },
+    Command {
+        id: APPLY_LOCAL_FOOTPRINT,
+        title: "Apply project-local footprint variant",
+        summary: "Pin a project-local footprint variant (and derived local part when applicable) to one part instance in one undoable edit.",
+        params: &[
+            Param { name: "part_instance", summary: "Target part instance ID", required: true, kind: ParamKind::Text },
+            Param { name: "item", summary: "Captured native footprint authoring envelope", required: true, kind: ParamKind::AuthoringItem },
+            crate::EXPECTED_REVISION,
         ],
     },
 ];
@@ -1378,6 +1408,7 @@ impl Session {
                 let project = self.project.as_ref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
                 updates::preview_footprint(project, &self.libraries, self.revision(), params)
             }
+            PREVIEW_LOCAL_FOOTPRINT | APPLY_LOCAL_FOOTPRINT => local_footprint::run(self, params, id == APPLY_LOCAL_FOOTPRINT),
             PARSE_QUANTITY => {
                 let quantity: super::parts::Quantity =
                     serde_json::from_value(params["quantity"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;

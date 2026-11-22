@@ -108,6 +108,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::PREVIEW_PIN_REMAP
             | sources::PREVIEW_PIN_TABLE
             | sources::PREVIEW_FOOTPRINT_REVISION
+            | sources::PREVIEW_LOCAL_FOOTPRINT
             | sources::PREPARE_PART_PUBLICATION
             | sources::PREPARE_PUBLICATION
             | check::CHECK
