@@ -15198,6 +15198,27 @@
       },
       "scope": "window"
     },
+    "app.library_apply_local_footprint": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "document": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "document",
+          "expected_revision"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "app.library_browse": {
       "params": {
         "additionalProperties": false,

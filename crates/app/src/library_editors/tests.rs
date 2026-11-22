@@ -2378,3 +2378,104 @@ fn expanded_library_properties_clear_status_only_after_a_successful_apply() {
     assert!(h.query_by_label("Old library error").is_none());
     assert!(h.query_by_label("Old library notice").is_none());
 }
+
+/// Forking a placed footprint from the board layout remembers its part instance, applies the edited
+/// local variant back in one undoable step, returns to the layout, and leaves sibling instances untouched.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fork_and_apply_local_footprint_returns_to_layout_and_preserves_siblings() {
+    let mut app = PcbApp::default();
+    let ctx = Context::default();
+    app.run("project.new", &json!({"name":"Local footprint test","create_board":true}));
+    for x_nm in [0, 10_000_000] {
+        app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":x_nm,"y_nm":0,"expected_revision":app.session.revision()}));
+        let component = app.session.project().unwrap().components().last().unwrap().id();
+        app.run(
+            pcbcraft_engine::ASSIGN_FOOTPRINT,
+            &json!({
+                "component": component,
+                "library": "basic-components",
+                "definition": "resistor-0603",
+                "definition_revision": 4,
+                "mapping": {"1": "1", "2": "2"},
+                "expected_revision": app.session.revision(),
+            }),
+        );
+        app.run(
+            pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,
+            &json!({"component":component,"x_nm":x_nm,"y_nm":0,"expected_revision":app.session.revision()}),
+        );
+    }
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "view.set_workspace", &json!({"view":view.0,"workspace":"board"})).unwrap();
+    let footprints: Vec<_> = {
+        let project = app.session.project().unwrap();
+        let target = project.board_target().unwrap();
+        project.board_view(target).unwrap().footprints().map(|fp| (fp.id, fp.component)).collect()
+    };
+    assert_eq!(footprints.len(), 2);
+    app.run_window_command(&ctx, "view.select_footprints", &json!({"view":view.0,"footprints":[footprints[0].0]})).unwrap();
+
+    let project_rev_before = app.session.revision();
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":view.0})).unwrap();
+    let doc_id = app.library_editors.active.unwrap();
+    assert!(app.library_editors.documents[&doc_id].local_target.is_some());
+
+    // Edit pad "1" width inside the Footprint Editor.
+    let (pad_obj, mut pad) = app.library_editors.documents[&doc_id]
+        .session
+        .snapshot()
+        .objects
+        .iter()
+        .find_map(|(&id, primitive)| match primitive {
+            pcbcraft_engine::authoring::Primitive::Pad { pad } if pad.number == "1" => Some((id, pad.clone())),
+            _ => None,
+        })
+        .unwrap();
+    let original_width = pad.width_nm;
+    pad.width_nm += 350_000;
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    app.run_window_command(
+        &ctx,
+        "app.library_edit",
+        &json!({
+            "document": doc_id,
+            "expected_revision": doc_rev,
+            "action": Action::Replace { object: pad_obj, primitive: pcbcraft_engine::authoring::Primitive::Pad { pad } },
+        }),
+    )
+    .unwrap();
+
+    // Independent Edit copy inside the Footprint Editor clears local_target so external publish stays separate.
+    app.run_window_command(&ctx, "app.library_copy", &json!({"document":doc_id})).unwrap();
+    let copy_id = app.library_editors.active.unwrap();
+    assert_ne!(copy_id, doc_id);
+    assert!(app.library_editors.documents[&copy_id].local_target.is_none());
+    assert!(app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":copy_id,"expected_revision":0})).is_err());
+    app.run_window_command(&ctx, "app.library_close", &json!({"document":copy_id,"discard":true})).unwrap();
+
+    // Apply the layout-forked document to its part instance; returns to the board layout.
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":doc_id,"expected_revision":doc_rev})).unwrap();
+    assert_eq!(app.session.revision(), project_rev_before + 1);
+    assert_eq!(app.views.active.workspace, crate::Workspace::Board);
+    assert!(app.views.active.definition.is_none());
+    assert!(!app.library_editors.documents.contains_key(&doc_id));
+
+    // Target instance received the project-local footprint; sibling retains the original.
+    let project = app.session.project().unwrap();
+    let assignments = project.footprint_assignments();
+    let first_assignment = assignments.iter().find(|a| a["component"] == footprints[0].1).unwrap();
+    let second_assignment = assignments.iter().find(|a| a["component"] == footprints[1].1).unwrap();
+    assert!(first_assignment["library"].as_str().unwrap().starts_with("project-"));
+    assert_eq!(second_assignment["library"], "basic-components");
+    let local_def =
+        project.footprint_catalog().into_iter().find(|d| d.library == first_assignment["library"] && d.id == first_assignment["definition"]).unwrap();
+    assert_eq!(local_def.pads.iter().find(|p| p.number == "1").unwrap().width_nm, original_width + 350_000);
+
+    // One project Undo restores the original footprint assignment.
+    app.run("edit.undo", &json!({}));
+    let assignments = app.session.project().unwrap().footprint_assignments();
+    let restored = assignments.iter().find(|a| a["component"] == footprints[0].1).unwrap();
+    assert_eq!(restored["library"], "basic-components");
+}

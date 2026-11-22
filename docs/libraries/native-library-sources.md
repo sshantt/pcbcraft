@@ -273,6 +273,28 @@ an obsolete request before editing. Run the board design checks after applying;
 this command does not repair routing. One Undo restores the prior package and
 mapping. Neither preview nor Apply writes to a library source.
 
+## Project-local footprint variants
+
+To customize one part instance's physical footprint without changing any external
+library or sibling instances, select the footprint on the board layout and choose
+**Edit copy** to open it in the Footprint Editor. Edit the physical geometry while
+keeping the exact pad identities, then choose **Apply to part instance** in the
+Footprint Editor's Library menu or Library ribbon tab (or run
+`app.library_apply_local_footprint` in live MCP, or `library.preview_local_footprint`
+/ `library.apply_local_footprint` in headless or live MCP).
+
+Applying a variant pins a fresh immutable footprint under `project-<project-uuid>`
+at revision `1` with origin provenance recorded in `source.reference`, updates the
+targeted part instance in one project undo step, and returns to the layout. For
+native part instances, an orderable manufacturer part selection must be cleared
+first; applying then derives a project-local generic part revision that preserves
+the symbol, category, fixed parameters, terminal mappings and unrelated packages
+while pointing the selected package to the local footprint. Both records appear
+under **Project-only** in the Library browser, survive offline folder and archive
+round trips, and cannot be published back to external `project-*` destinations.
+An independent **Edit copy** inside the Footprint Editor clears the local target
+so ordinary external publishing stays separate.
+
 ## Adopt non-geometric revisions
 
 With a project open, choose **Project → Updates** on the Parts Library ribbon, or

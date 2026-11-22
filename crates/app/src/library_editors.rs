@@ -51,10 +51,19 @@ pub(super) struct Editors {
 }
 /// Generated reference strokes in footprint coordinates, shared between frames.
 type ReferencePaths = std::sync::Arc<[Vec<pcbcraft_engine::schematic::Point>]>;
+/// Remembered project part instance when a footprint draft was forked from the layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LocalTarget {
+    project: uuid::Uuid,
+    part_instance: String,
+    reference: String,
+    return_view: crate::ViewId,
+}
 #[derive(Debug)]
 struct Document {
     session: Session,
     publish_source: Option<String>,
+    local_target: Option<LocalTarget>,
     /// The library reference preview is derived once per authoring revision: the unclipped
     /// strokes and whether the default pad clearance trims them (#613).
     reference_preview: Option<(u64, ReferencePaths, bool)>,
@@ -284,7 +293,7 @@ impl Editors {
                         "unit_count": staged.plan.units.len(),
                     })
                 });
-                let mut entry = json!({"document":id,"publish_source":doc.publish_source,"state":doc.session.inspect(),"staged_pin_table":staged_pin_table,"selected":doc.selected,"selection":doc.selection,"pending_fields":doc.pending(),"view":{"ribbon_tab":(["draw","library","view"][doc.ribbon_tab]),"browser":!doc.collapsed[0],"properties":!doc.collapsed[1],"zoom_percent":(doc.camera.zoom()*100.0).round(),"center":doc.camera.center(),"grid_spacing_nm":doc.camera.snap_nm()}});
+                let mut entry = json!({"document":id,"publish_source":doc.publish_source,"state":doc.session.inspect(),"staged_pin_table":staged_pin_table,"local_target":doc.local_target.as_ref().map(|target|json!({"project":target.project,"part_instance":target.part_instance,"reference":target.reference,"return_view":target.return_view.0})),"selected":doc.selected,"selection":doc.selection,"pending_fields":doc.pending(),"view":{"ribbon_tab":(["draw","library","view"][doc.ribbon_tab]),"browser":!doc.collapsed[0],"properties":!doc.collapsed[1],"zoom_percent":(doc.camera.zoom()*100.0).round(),"center":doc.camera.center(),"grid_spacing_nm":doc.camera.snap_nm()}});
                 if let Some(change) = &doc.last_change
                     && let Some(object) = entry.as_object_mut()
                 {
@@ -318,6 +327,7 @@ impl Editors {
                 reference_preview: None,
                 session: Session::new(item, saved)?,
                 publish_source: None,
+                local_target: None,
                 bound_view: None,
                 presentations: BTreeMap::new(),
                 selected: None,
@@ -747,14 +757,15 @@ impl PcbApp {
             return Err("Return to the matching project workspace and select an item before editing a copy.".into());
         }
         let project = self.views.active.snapshot(&self.session).ok_or("Open a project first.")?;
-        let item = match kind {
+        let return_view = self.views.active.id();
+        let (item, local_target) = match kind {
             Kind::Symbol => {
                 let selected = &self.views.active.schematic.selection.symbols;
                 if selected.len() != 1 {
                     return Err("Select one symbol to edit a copy.".into());
                 }
                 let symbol = project.symbols().iter().find(|symbol| selected.contains(&symbol.id())).ok_or("Selected symbol no longer exists.")?;
-                Item::from_symbol(&symbol.definition)?
+                (Item::from_symbol(&symbol.definition)?, None)
             }
             Kind::Footprint => {
                 let selected = &self.views.active.board.selection;
@@ -776,11 +787,78 @@ impl PcbApp {
                         assignment["library"] == d.library && assignment["definition"] == d.id && assignment["definition_revision"] == d.revision
                     })
                     .ok_or("Pinned physical definition is unavailable.")?;
-                Item::from_footprint(&definition)?
+                let target = LocalTarget {
+                    project: project.id(),
+                    part_instance: footprint.component.clone(),
+                    reference: footprint.reference.to_owned(),
+                    return_view,
+                };
+                (Item::from_footprint(&definition)?, Some(target))
             }
         };
         let id = self.library_editors.open(item, false)?;
+        if let Some(target) = local_target
+            && let Some(doc) = self.library_editors.documents.get_mut(&id)
+        {
+            doc.local_target = Some(target);
+        }
         self.place_library_document(&Context::default(), id, pcbcraft_chrome::workspace::Placement::Here)
+    }
+    /// Apply a layout-forked footprint draft to its part instance in one project undo step and return to the layout.
+    pub(super) fn apply_local_footprint_document(&mut self, ctx: &Context, id: u64, expected_revision: Option<u64>) -> Result<(), String> {
+        if !matches!(self.dialog, Dialog::None) {
+            return Err("Finish the active dialog before applying a local footprint variant.".into());
+        }
+        if self.library_editors.busy()
+            || self.files.busy()
+            || self.project_action_pending()
+            || self.library_sources.mutating()
+            || self.library_sources.installing()
+        {
+            return Err("Finish the active file or library operation before applying a local footprint variant.".into());
+        }
+        let doc = self.library_editors.documents.get(&id).ok_or("Unknown library document ID.")?;
+        if doc.pending_any() {
+            return Err("Apply or reset property fields before applying to the part instance.".into());
+        }
+        if let Some(expected) = expected_revision
+            && doc.session.revision() != expected
+        {
+            return Err("Library document changed; inspect its current revision before applying.".into());
+        }
+        if doc.session.snapshot().kind != Kind::Footprint {
+            return Err("Only footprint documents can be applied to a part instance.".into());
+        }
+        let target = doc.local_target.clone().ok_or("Fork a footprint from the layout with Edit copy before applying a local variant.")?;
+        let project = self.session.project().ok_or("Open the original project before applying this local footprint variant.")?;
+        if project.id() != target.project {
+            return Err("Open the original project before applying this local footprint variant.".into());
+        }
+        let item = serde_json::to_value(doc.session.snapshot().as_ref()).map_err(|error| error.to_string())?;
+        let params = json!({
+            "part_instance": target.part_instance,
+            "item": item,
+            "expected_revision": self.session.revision(),
+        });
+        self.session.execute(pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT, &params).map_err(|error| error.to_string())?;
+        let _ = self.library_editors.close(id, true);
+        self.library_editors.notice = None;
+        if let Some(host) = self.views.owner(target.return_view) {
+            self.bind_editor_host(host);
+            self.activate_editor(ctx, target.return_view);
+        }
+        if self.views.active.id() == target.return_view {
+            self.views.active.definition = None;
+            self.views.active.library = None;
+            self.views.active.workspace = crate::Workspace::Board;
+            self.views.active.release_input();
+        }
+        self.views.sync(&self.session);
+        self.sync_library_focus();
+        self.sync_library_bindings();
+        self.message = Some(format!("Applied project-local footprint variant to {}.", target.reference));
+        ctx.request_repaint();
+        Ok(())
     }
     /// Draw authoring chrome for the focused definition and share the host's mixed pane layout.
     /// Show a modal here when this window owns it.
@@ -801,6 +879,11 @@ impl PcbApp {
         let active = self.library_editors.active;
         let available = active.and_then(|id| self.library_editors.documents.get(&id));
         let can_save = available.is_some_and(|doc| !doc.pending_any()) && !self.library_editors.busy();
+        let can_apply_local = can_save
+            && available.is_some_and(|doc| {
+                doc.session.snapshot().kind == Kind::Footprint
+                    && doc.local_target.as_ref().is_some_and(|target| self.session.project().is_some_and(|project| project.id() == target.project))
+            });
         let can_undo = available.is_some_and(|doc| !doc.pending() && doc.session.can_undo());
         let can_redo = available.is_some_and(|doc| !doc.pending() && doc.session.can_redo());
         let title = active.and_then(|id| {
@@ -818,6 +901,7 @@ impl PcbApp {
             Open,
             Save(bool),
             Publish,
+            ApplyLocal,
             Copy,
             Remap,
             PinTable,
@@ -876,6 +960,13 @@ impl PcbApp {
                         if pcbcraft_chrome::MenuItem::new("Remap pins…").named("definition_library:remap").enabled(can_save).show(ui) {
                             intents.borrow_mut().push(Intent::Remap);
                         }
+                    }
+                    if pcbcraft_chrome::MenuItem::new("Apply to part instance")
+                        .named("definition_library:apply_local_footprint")
+                        .enabled(can_apply_local)
+                        .show(ui)
+                    {
+                        intents.borrow_mut().push(Intent::ApplyLocal);
                     }
                     if pcbcraft_chrome::MenuItem::new("Publish…").named("definition_library:publish").enabled(can_save && !IN_BROWSER).show(ui) {
                         intents.borrow_mut().push(Intent::Publish);
@@ -948,6 +1039,9 @@ impl PcbApp {
                 }
                 Intent::Open => self.open_library_picker(&ctx),
                 Intent::Publish => active.ok_or("No active library item.".into()).and_then(|id| self.begin_library_publish(id)),
+                Intent::ApplyLocal => {
+                    active.ok_or("No active library item.".into()).and_then(|id| self.apply_local_footprint_document(&ctx, id, None))
+                }
                 Intent::Copy => active.ok_or("No active library item.".into()).and_then(|id| self.copy_library_document(&ctx, id)),
                 Intent::Remap => active.ok_or("No active library item.".into()).and_then(|id| self.begin_library_pin_remap(id)),
                 Intent::PinTable => active.ok_or("No active library item.".into()).and_then(|id| self.begin_library_pin_table(id)),
@@ -1054,8 +1148,11 @@ impl PcbApp {
         });
         let mut layout_action = None;
         let id = self.library_editors.active?;
+        let open_project = self.session.project().map(|project| project.id());
         let doc = self.library_editors.documents.get_mut(&id)?;
         let kind = doc.session.snapshot().kind;
+        let can_apply_local =
+            can_save && kind == Kind::Footprint && doc.local_target.as_ref().is_some_and(|target| open_project == Some(target.project));
         let title = if kind == Kind::Symbol { "Symbol Editor" } else { "Footprint Editor" };
         let mut tab = doc.ribbon_tab;
         let mut file_action = None;
@@ -1071,7 +1168,7 @@ impl PcbApp {
             |ui, shown| match shown {
                 0 => doc.tools(ui),
                 1 => {
-                    let tools = [
+                    let mut tools = vec![
                         (ToolIcon::Sheet, "New", "New definition", true),
                         (ToolIcon::Browser, "Open", "Open library item", !self.library_editors.files.busy()),
                         (ToolIcon::Shared("save"), "Publish", "Publish item to a native library", can_save && !IN_BROWSER),
@@ -1079,16 +1176,27 @@ impl PcbApp {
                         (ToolIcon::Sheet, "Save copy", "Save unfinished draft; does not publish to the catalog", can_save),
                         (ToolIcon::Sheet, "Export", "Export native definition", can_save),
                         (ToolIcon::Sheet, "Pin table", "Preview and validate a CSV or TSV pin table", can_save && kind == Kind::Symbol),
-                    ]
-                    .map(|(icon, label, description, enabled)| RibbonTool {
-                        icon,
-                        label,
-                        description,
-                        shortcut: "",
-                        enabled,
-                        active: false,
-                        menu_check: None,
-                    });
+                    ];
+                    if kind == Kind::Footprint {
+                        tools.push((
+                            ToolIcon::Shared("save"),
+                            "Apply to part instance",
+                            "Apply this project-local footprint variant to its part instance and return to the layout",
+                            can_apply_local,
+                        ));
+                    }
+                    let tools: Vec<_> = tools
+                        .into_iter()
+                        .map(|(icon, label, description, enabled)| RibbonTool {
+                            icon,
+                            label,
+                            description,
+                            shortcut: "",
+                            enabled,
+                            active: false,
+                            menu_check: None,
+                        })
+                        .collect();
                     file_action = workspace::ribbon_group(ui, "Definition", &tools);
                 }
                 _ => {
@@ -1124,6 +1232,7 @@ impl PcbApp {
                 2 => self.begin_library_publish(id).err(),
                 3 => self.copy_library_document(ui.ctx(), id).err(),
                 6 => self.begin_library_pin_table(id).err(),
+                7 => self.apply_local_footprint_document(ui.ctx(), id, None).err(),
                 _ => self.library_editors.save(ui.ctx(), id, action == 5).err(),
             };
         }
@@ -1334,6 +1443,10 @@ impl PcbApp {
                 )?;
             }
             "app.library_copy" => self.copy_library_document(ctx, document()?)?,
+            "app.library_apply_local_footprint" => {
+                let revision = params.get("expected_revision").and_then(Value::as_u64).ok_or("A library document revision is required.")?;
+                self.apply_local_footprint_document(ctx, document()?, Some(revision))?;
+            }
             _ => return Err("Unknown library command.".into()),
         }
         self.sync_library_bindings();
