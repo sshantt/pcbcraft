@@ -521,3 +521,84 @@ fn projects_and_editor_refuse_pad_stacks() {
     assert!(error.to_string().contains("cannot be used in projects or boards yet"), "{error}");
     assert_eq!(s.revision(), revision);
 }
+
+/// The first three fixtures: a surface pad, a plated through-hole pad whose lands differ by
+/// layer purpose and on one inner layer, and a non-plated mechanical hole.
+fn first_fixtures() -> Value {
+    let mut value: Value = serde_json::from_str(HEADER).unwrap();
+    value["format"] = json!(PAD_STACK_FORMAT);
+    value["library"] = json!("stack-fixture");
+    value["pads"] = json!([]);
+    value["pad_stacks"] = json!([
+        {"number":"1","center":{"x_nm":-2_540_000,"y_nm":0},"stack":{
+            "lands":{"component_side":{"shape":"rect","size_x_nm":600_000,"size_y_nm":500_000},"inner":"none","opposite_side":"none"},
+            "mask":{"component_side":{"mode":"expansion","expansion_nm":50_000,"from":"pad"}},
+            "paste":{"component_side":{"mode":"expansion","expansion_nm":-25_000,"from":"pad"}}}},
+        {"number":"2","center":{"x_nm":0,"y_nm":0},"stack":{
+            "hole":{"shape":"circle","width_nm":1_000_000,"plating":"plated"},
+            "lands":{"component_side":{"shape":"rect","size_x_nm":1_800_000,"size_y_nm":1_800_000},
+                "inner":{"shape":"circle","size_x_nm":1_400_000,"size_y_nm":1_400_000},
+                "opposite_side":{"shape":"oval","size_x_nm":1_800_000,"size_y_nm":2_400_000},
+                "inner_by_index":[{"index":2,"land":"none"}]}}},
+        {"center":{"x_nm":3_810_000,"y_nm":0},"stack":{
+            "hole":{"shape":"circle","width_nm":3_200_000,"plating":"non_plated"},
+            "lands":{"component_side":"none","inner":"none","opposite_side":"none"}}}
+    ]);
+    value
+}
+
+/// The land shape and its size, or None for a rule.
+fn land_size(land: &Land) -> Option<(LandKind, Option<i64>, Option<i64>)> {
+    match land {
+        Land::Shape(shape) => Some((shape.shape, shape.size_x_nm, shape.size_y_nm)),
+        Land::Rule(_) => None,
+    }
+}
+
+/// Each first fixture round-trips through the saved file and reads back as the same record.
+#[test]
+fn first_fixtures_round_trip_as_records() {
+    let definition = read(&first_fixtures()).unwrap();
+    let bytes = write_saved(&definition).unwrap();
+    assert_eq!(read(&serde_json::from_slice(&bytes).unwrap()).unwrap(), definition);
+    assert_eq!(write_saved(&read_saved(&bytes).unwrap()).unwrap(), bytes);
+    assert!(std::str::from_utf8(&bytes).unwrap().contains(PAD_STACK_FORMAT));
+    assert!(definition.hole_findings().is_empty(), "{:?}", definition.hole_findings());
+    let stacks = definition.pad_stacks();
+    assert_eq!(stacks.len(), 3);
+
+    let smd = &stacks[0];
+    assert_eq!(smd.number.as_deref(), Some("1"));
+    assert_eq!(smd.center, Point { x_nm: -2_540_000, y_nm: 0 });
+    assert!(smd.stack.hole.is_none());
+    assert_eq!(land_size(&smd.stack.lands.component_side), Some((LandKind::Rect, Some(600_000), Some(500_000))));
+    assert_eq!(smd.stack.lands.inner, Land::Rule(LandRule::None));
+    assert_eq!(smd.stack.lands.opposite_side, Land::Rule(LandRule::None));
+    assert_ne!(smd.stack.mask, Openings::default());
+    assert_ne!(smd.stack.paste, Openings::default());
+
+    let through = &stacks[1];
+    assert_eq!(through.number.as_deref(), Some("2"));
+    let hole = through.stack.hole.as_ref().unwrap();
+    assert_eq!((hole.shape, hole.width_nm, hole.plating), (HoleShape::Circle, 1_000_000, Plating::Plated));
+    assert_eq!(land_size(&through.stack.lands.component_side), Some((LandKind::Rect, Some(1_800_000), Some(1_800_000))));
+    assert_eq!(land_size(&through.stack.lands.inner), Some((LandKind::Circle, Some(1_400_000), Some(1_400_000))));
+    assert_eq!(land_size(&through.stack.lands.opposite_side), Some((LandKind::Oval, Some(1_800_000), Some(2_400_000))));
+    assert_eq!(through.stack.lands.inner_by_index, [IndexedLand { index: 2, land: Land::Rule(LandRule::None) }]);
+
+    let mechanical = &stacks[2];
+    assert_eq!(mechanical.number, None);
+    let hole = mechanical.stack.hole.as_ref().unwrap();
+    assert_eq!((hole.shape, hole.width_nm, hole.plating), (HoleShape::Circle, 3_200_000, Plating::NonPlated));
+    assert_eq!(mechanical.stack.lands, Lands::none());
+
+    // Each fixture is also a valid record on its own, and a changed land is a different record.
+    for stacked in &stacks {
+        stacked.stack.validate(stacked.number.is_some()).unwrap();
+        let text = serde_json::to_string(&stacked.stack).unwrap();
+        assert_eq!(serde_json::from_str::<PadStack>(&text).unwrap(), stacked.stack);
+    }
+    let mut changed = first_fixtures();
+    changed["pad_stacks"][1]["stack"]["lands"]["inner"] = json!("same");
+    assert_ne!(read(&changed).unwrap(), definition);
+}

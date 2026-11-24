@@ -98,6 +98,26 @@ class FootprintSchemaTests(unittest.TestCase):
         for invalid in invalid_stacks:
             self.assertFalse(stacks.is_valid(dict(value, pad_stacks=invalid)), invalid)
 
+    def test_first_pad_stack_fixtures_validate(self):
+        """Accept a surface pad, a plated pad with lands that differ by layer, and a mechanical hole."""
+        schemas = [json.loads((ROOT / "docs/schemas" / f"footprint-v{n}.schema.json").read_text()) for n in ("1", "5", "12")]
+        registry = Registry().with_resources((schema["$id"], Resource.from_contents(schema)) for schema in schemas)
+        stacks = Draft202012Validator(schemas[2], registry=registry)
+        surface = {"number": "1", "center": {"x_nm": -2540000, "y_nm": 0}, "stack": {
+            "lands": {"component_side": {"shape": "rect", "size_x_nm": 600000, "size_y_nm": 500000}, "inner": "none", "opposite_side": "none"},
+            "mask": {"component_side": {"mode": "expansion", "expansion_nm": 50000, "from": "pad"}},
+            "paste": {"component_side": {"mode": "expansion", "expansion_nm": -25000, "from": "pad"}}}}
+        through = {"number": "2", "center": {"x_nm": 0, "y_nm": 0}, "stack": {
+            "hole": {"shape": "circle", "width_nm": 1000000, "plating": "plated"},
+            "lands": {"component_side": {"shape": "rect", "size_x_nm": 1800000, "size_y_nm": 1800000},
+                      "inner": {"shape": "circle", "size_x_nm": 1400000, "size_y_nm": 1400000},
+                      "opposite_side": {"shape": "oval", "size_x_nm": 1800000, "size_y_nm": 2400000},
+                      "inner_by_index": [{"index": 2, "land": "none"}]}}}
+        mechanical = {"center": {"x_nm": 3810000, "y_nm": 0}, "stack": {
+            "hole": {"shape": "circle", "width_nm": 3200000, "plating": "non_plated"},
+            "lands": {"component_side": "none", "inner": "none", "opposite_side": "none"}}}
+        stacks.validate(dict(self.definition, format="pcbcraft-footprint/12", pads=[], pad_stacks=[surface, through, mechanical]))
+
     def test_reference_metadata_and_pad_identifiers_reject_control_characters(self):
         """Catch newline suffixes that Python's dollar anchor previously accepted."""
         paths = [
