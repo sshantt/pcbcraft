@@ -151,7 +151,11 @@ an electrical pad, and its number shares one namespace with `pads`; without one
 it is a free mechanical hole. `pads` and `pad_stacks` together hold at most
 1,024 entries, and `pads` may be empty when stacks are present. Lengths are
 integer nanometres, angles integer millidegrees counterclockwise in
-0…359,999, and ratios parts per million.
+0…359,999, and ratios parts per million. An empty list inside a stack, such as
+`thermal`, `inner_by_index`, `counterbore`, `countersink`, `vertices`,
+`chamfered_corners` or `shapes`, is written by omitting the field; `[]` is
+refused. Back-drilling, via protection and other via construction are not part
+of the footprint record; they follow with board vias.
 
 A stack has at most one `hole`. Its fields are:
 
@@ -165,12 +169,10 @@ A stack has at most one `hole`. Its fields are:
 | `plating` | `plated` or `non_plated`. A non-plated hole never joins a net |
 | `span` | `through`, the default and the only value for footprint holes |
 | `tolerance`, `length_tolerance` | Optional `plus_nm` and `minus_nm` of the finished width and length |
-| `press_fit`, `keep_open`, `castellated` | Flags. Press-fit and castellated holes are plated; a hole kept open cannot be plugged or filled |
+| `press_fit`, `keep_open`, `castellated` | Flags. Press-fit and castellated holes are plated; `keep_open` asks that the hole is not filled or plugged |
 | `counterbore`, `countersink` | On circular holes only, at most one of either per `side`, wider than the hole, with a `depth_nm` or an `angle_mdeg` below 180,000 |
 | `drilled` | Optional informational size before plating: `width_nm`, `length_nm`, `tolerance` |
 | `tool` | Optional requested cutting tool `size_nm` |
-| `backdrill` | Reserved: at most one per `side`, with the `keep_layer` UUID of the stack layer whose plating is kept |
-| `protection` | Reserved: an IPC-4761 `type` (`i_a` … `vii`) and, for plugged or filled types, a `fill` of `non_conductive` or `conductive` |
 
 The finished size is what every consumer measures against; `drilled` and `tool`
 never replace it. Their consistency is reported as named findings, and a
@@ -218,8 +220,9 @@ Every reader sees older pads and holes in the same record: a surface pad has no
 inner or opposite-side copper, a through-hole pad repeats its land on every layer
 around a plated circular or obround hole, and a circular non-plated hole is an
 unnumbered stack. Pad stacks are kept in libraries but cannot be used in
-projects, boards or the footprint editor yet. Assigning or adopting such a
-footprint, pinning it in a project and opening it for editing are refused.
+projects, boards or the footprint editor yet. Assigning, adopting or updating
+such a footprint, pinning it in a project, using it in a part's package and
+opening it for editing are refused.
 
 ## Coordinates and generated reference
 

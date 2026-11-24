@@ -11,7 +11,6 @@ const MAX: i64 = MAX_OFFSET_NM;
 /// A through-hole pad, a surface pad, a slotted pad and a mechanical hole that together use
 /// every field of the record.
 fn full_stacks() -> Value {
-    let uuid = "0b9f2c55-3d4e-4f61-8a7b-9c0d1e2f3a4b";
     json!([
         {"number":"2","center":{"x_nm":1_270_000,"y_nm":0},"stack":{
             "hole":{"shape":"circle","width_nm":1_000_000,"method":"laser","plating":"plated","span":"through",
@@ -19,9 +18,7 @@ fn full_stacks() -> Value {
                 "counterbore":[{"side":"opposite_side","diameter_nm":1_400_000,"depth_nm":300_000}],
                 "countersink":[{"side":"component_side","diameter_nm":1_500_000,"angle_mdeg":90_000}],
                 "drilled":{"width_nm":1_100_000,"tolerance":{"plus_nm":10_000,"minus_nm":10_000}},
-                "tool":{"size_nm":1_100_000},
-                "backdrill":[{"side":"opposite_side","keep_layer":uuid}],
-                "protection":{"type":"i_a"}},
+                "tool":{"size_nm":1_100_000}},
             "lands":{"component_side":{"shape":"roundrect","size_x_nm":1_700_000,"size_y_nm":1_700_000,"radius_ratio_ppm":250_000},
                 "inner":"same",
                 "opposite_side":{"shape":"chamfered_rect","size_x_nm":1_700_000,"size_y_nm":1_700_000,"chamfer_ratio_ppm":100_000,
@@ -44,8 +41,7 @@ fn full_stacks() -> Value {
             "lands":{"component_side":{"shape":"chamfered_rect","size_x_nm":1_400_000,"size_y_nm":2_600_000,"chamfer_nm":200_000,
                 "chamfered_corners":["top_right"]},"inner":"same","opposite_side":{"shape":"oval","size_x_nm":1_400_000,"size_y_nm":2_600_000}}}},
         {"center":{"x_nm":5_000_000,"y_nm":0},"stack":{
-            "hole":{"shape":"circle","width_nm":3_200_000,"method":"punched","plating":"non_plated",
-                "protection":{"type":"iii_a","fill":"non_conductive"}},
+            "hole":{"shape":"circle","width_nm":3_200_000,"method":"punched","plating":"non_plated"},
             "lands":{"component_side":"none","inner":"none","opposite_side":"none"},
             "mask":{"opposite_side":{"mode":"expansion","expansion_nm":-20_000,"from":"hole"}}}}
     ])
@@ -171,11 +167,6 @@ fn full_pad_stack_definition_round_trips() {
         "drilled",
         "tool",
         "size_nm",
-        "backdrill",
-        "keep_layer",
-        "protection",
-        "type",
-        "fill",
         "lands",
         "component_side",
         "inner",
@@ -361,14 +352,8 @@ fn pad_stack_structure_refusals() {
             false,
         ),
         (&|s| s["hole"]["tolerance"] = json!({"plus_nm":0,"minus_nm":1_000_000}), true),
-        (&|s| s["hole"]["protection"] = json!({"type":"i_a","fill":"conductive"}), true),
-        (
-            &|s| {
-                s["hole"]["keep_open"] = json!(true);
-                s["hole"]["protection"] = json!({"type":"v"})
-            },
-            true,
-        ),
+        (&|s| s["hole"]["protection"] = json!({"type":"i_a"}), true),
+        (&|s| s["hole"]["backdrill"] = json!([{"side":"opposite_side","keep_layer":"0b9f2c55-3d4e-4f61-8a7b-9c0d1e2f3a4b"}]), true),
         (&|s| s["thermal"] = json!([{"purpose":"inner","connect":"relief","spokes":4}]), true),
         (
             &|s| {
@@ -392,8 +377,8 @@ fn pad_stack_structure_refusals() {
         counterholes,
         "must be plated",
         "a hole tolerance",
-        "only plugged or filled",
-        "kept open",
+        "unknown field `protection`",
+        "unknown field `backdrill`",
         "plane connection",
         "a mask or paste opening",
     ];
@@ -601,4 +586,28 @@ fn first_fixtures_round_trip_as_records() {
     let mut changed = first_fixtures();
     changed["pad_stacks"][1]["stack"]["lands"]["inner"] = json!("same");
     assert_ne!(read(&changed).unwrap(), definition);
+}
+
+/// An empty nested list is refused, as in the schema: omitting the field is its only encoding.
+#[test]
+fn empty_nested_lists_are_refused() {
+    let omit = "an empty list is written by omitting the field";
+    let untagged = "did not match any variant of untagged enum Land";
+    let cases: [(&dyn Fn(&mut Value), &str); 7] = [
+        (&|s| s["thermal"] = json!([]), omit),
+        (&|s| s["lands"]["inner_by_index"] = json!([]), omit),
+        (&|s| s["hole"]["counterbore"] = json!([]), omit),
+        (&|s| s["hole"]["countersink"] = json!([]), omit),
+        (&|s| s["mask"] = json!({"component_side":{"mode":"rule","shapes":[]}}), omit),
+        (&|s| s["lands"]["inner"] = json!({"shape":"rect","size_x_nm":1_400_000,"size_y_nm":1_400_000,"vertices":[]}), untagged),
+        (&|s| s["lands"]["inner"] = json!({"shape":"rect","size_x_nm":1_400_000,"size_y_nm":1_400_000,"chamfered_corners":[]}), untagged),
+    ];
+    for (index, (change, expected)) in cases.iter().enumerate() {
+        let error = with(change, true).err().unwrap_or_default();
+        assert!(error.contains(*expected), "case {index}: expected {expected}, got {error:?}");
+    }
+    // The saved file refuses them too, rather than dropping the list on the next save.
+    let mut value = first_fixtures();
+    value["pad_stacks"][1]["stack"]["thermal"] = json!([]);
+    assert!(read(&value).unwrap_err().contains(omit));
 }

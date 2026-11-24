@@ -274,64 +274,6 @@
               "maximum": 100000000
             }
           }
-        },
-        "backdrill": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 2,
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "side",
-              "keep_layer"
-            ],
-            "properties": {
-              "side": {
-                "enum": [
-                  "component_side",
-                  "opposite_side"
-                ]
-              },
-              "keep_layer": {
-                "type": "string",
-                "format": "uuid"
-              }
-            }
-          },
-          "description": "Reserved."
-        },
-        "protection": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "type"
-          ],
-          "properties": {
-            "type": {
-              "enum": [
-                "i_a",
-                "i_b",
-                "ii_a",
-                "ii_b",
-                "iii_a",
-                "iii_b",
-                "iv_a",
-                "iv_b",
-                "v",
-                "vi_a",
-                "vi_b",
-                "vii"
-              ]
-            },
-            "fill": {
-              "enum": [
-                "non_conductive",
-                "conductive"
-              ]
-            }
-          },
-          "description": "Reserved; IPC-4761 type."
         }
       },
       "allOf": [

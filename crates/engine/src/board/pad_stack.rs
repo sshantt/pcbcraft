@@ -15,8 +15,7 @@
 //! inconsistent value still opens and keeps its bytes.
 use super::definition::{MAX_OFFSET_NM, valid_id};
 use crate::schematic::Point;
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
+use serde::{Deserialize, Deserializer, Serialize};
 
 const FULL_TURN_MDEG: u32 = 360_000;
 const HALF_TURN_MDEG: u32 = FULL_TURN_MDEG / 2;
@@ -60,7 +59,7 @@ pub enum HoleShape {
     Rect,
 }
 
-/// How a hole is made. Pads store it directly; a via copies it from its via type.
+/// How a hole is made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HoleMethod {
@@ -148,60 +147,6 @@ pub struct ToolSize {
     pub size_nm: i64,
 }
 
-/// Reserved for back-drilling: the side drilled from and the stack layer whose plating is
-/// kept. The depth comes from the board stack and is never typed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Backdrill {
-    pub side: Side,
-    pub keep_layer: Uuid,
-}
-
-/// Via protection types of IPC-4761: tented (I), tented and covered (II), plugged (III),
-/// plugged and covered (IV), filled (V), filled and covered (VI), filled and capped (VII).
-/// The `a` and `b` forms treat one side or both sides.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProtectionType {
-    IA,
-    IB,
-    IiA,
-    IiB,
-    IiiA,
-    IiiB,
-    IvA,
-    IvB,
-    V,
-    ViA,
-    ViB,
-    Vii,
-}
-
-impl ProtectionType {
-    /// Tented types only cover the hole; the other types put material into it.
-    fn fills_hole(self) -> bool {
-        !matches!(self, Self::IA | Self::IB | Self::IiA | Self::IiB)
-    }
-}
-
-/// Material used to plug or fill a hole.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FillMaterial {
-    NonConductive,
-    Conductive,
-}
-
-/// Reserved for hole protection: an IPC-4761 type and, for plugged or filled types, its material.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Protection {
-    #[serde(rename = "type")]
-    pub kind: ProtectionType,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fill: Option<FillMaterial>,
-}
-
 /// A finished hole about the stack centre. `width_nm` and `length_nm` are the finished
 /// size every consumer measures against; `drilled` and `tool` never replace them.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -238,20 +183,14 @@ pub struct Hole {
     /// A plated hole that may straddle the board outline.
     #[serde(default, skip_serializing_if = "is_false")]
     pub castellated: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nonempty")]
     pub counterbore: Vec<Counterbore>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nonempty")]
     pub countersink: Vec<Countersink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drilled: Option<DrilledSize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<ToolSize>,
-    /// Reserved: at most one per side.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub backdrill: Vec<Backdrill>,
-    /// Reserved.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub protection: Option<Protection>,
 }
 
 /// Whether a finding blocks use of the hole or only informs the designer.
@@ -295,8 +234,6 @@ impl Hole {
             countersink: Vec::new(),
             drilled: None,
             tool: None,
-            backdrill: Vec::new(),
-            protection: None,
         }
     }
 
@@ -304,7 +241,7 @@ impl Hole {
     /// here; their relation to the finished size is reported by [`Self::findings`].
     ///
     /// Counterholes are allowed only on circular holes, at most one (bore or sink) per side,
-    /// wider than the hole. Press-fit, castellated and back-drilled holes must be plated.
+    /// wider than the hole. Press-fit and castellated holes must be plated.
     pub fn validate(&self) -> Result<(), String> {
         let size = |value: i64| (1..=MAX_OFFSET_NM).contains(&value);
         if !size(self.width_nm) || self.rotation_mdeg >= FULL_TURN_MDEG {
@@ -326,8 +263,8 @@ impl Hole {
             return Err("a hole tolerance is non-negative, smaller than the size it applies to, and needs a length".into());
         }
         let plated = self.plating == Plating::Plated;
-        if !plated && (self.press_fit || self.castellated || !self.backdrill.is_empty()) {
-            return Err("press-fit, castellated and back-drilled holes must be plated".into());
+        if !plated && (self.press_fit || self.castellated) {
+            return Err("press-fit and castellated holes must be plated".into());
         }
         let mut sides: Vec<Side> = self.counterbore.iter().map(|c| c.side).chain(self.countersink.iter().map(|c| c.side)).collect();
         sides.sort();
@@ -349,17 +286,6 @@ impl Hole {
         });
         if !drilled_bounded || self.tool.is_some_and(|t| !bounded(t.size_nm)) {
             return Err("a drilled or tool size is at most 100 mm".into());
-        }
-        let mut backdrill_sides: Vec<Side> = self.backdrill.iter().map(|b| b.side).collect();
-        backdrill_sides.sort();
-        if backdrill_sides.windows(2).any(|pair| pair[0] == pair[1]) || self.backdrill.iter().any(|b| b.keep_layer.is_nil()) {
-            return Err("a hole has at most one back-drill per side, each naming the stack layer it keeps".into());
-        }
-        if self.protection.is_some_and(|p| p.fill.is_some() && !p.kind.fills_hole()) {
-            return Err("only plugged or filled protection types take a fill material".into());
-        }
-        if self.keep_open && self.protection.is_some_and(|p| p.kind.fills_hole()) {
-            return Err("a hole kept open cannot be plugged or filled".into());
         }
         Ok(())
     }
@@ -505,10 +431,10 @@ pub struct LandShape {
     pub chamfer_nm: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chamfer_ratio_ppm: Option<u32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nonempty")]
     pub chamfered_corners: Vec<Corner>,
     /// Polygon outline, 3 to 256 vertices.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nonempty")]
     pub vertices: Vec<Vertex>,
 }
 
@@ -641,7 +567,7 @@ pub struct Lands {
     pub component_side: Land,
     pub inner: Land,
     pub opposite_side: Land,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nonempty")]
     pub inner_by_index: Vec<IndexedLand>,
 }
 
@@ -745,7 +671,7 @@ pub struct Opening {
     pub expansion_nm: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<Edge>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nonempty")]
     pub shapes: Vec<LandShape>,
 }
 
@@ -798,7 +724,7 @@ pub struct PadStack {
     /// The default land of an inner layer where nothing connects.
     #[serde(default, skip_serializing_if = "is_default")]
     pub unconnected_inner: Land,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nonempty")]
     pub thermal: Vec<PlaneConnection>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub mask: Openings,
@@ -870,6 +796,16 @@ pub struct StackedPad {
     pub number: Option<String>,
     pub center: Point,
     pub stack: PadStack,
+}
+
+/// Read a list that is present only when it has entries. An absent field is the only encoding
+/// of an empty list, so a saved record keeps its bytes and matches the schema's `minItems: 1`.
+fn nonempty<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Vec<T>, D::Error> {
+    let items = Vec::<T>::deserialize(deserializer)?;
+    if items.is_empty() {
+        return Err(serde::de::Error::custom("an empty list is written by omitting the field"));
+    }
+    Ok(items)
 }
 
 /// Omit a default-valued field so ordinary stacks stay small.

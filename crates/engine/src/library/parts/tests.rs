@@ -149,6 +149,30 @@ fn package_maps_cover_every_terminal_and_pad_once() {
     assert!(package.validate_definitions(&symbol, &footprint).is_err());
 }
 
+/// A package refuses a footprint saved with pad stacks, which projects cannot use yet.
+#[test]
+fn package_refuses_a_pad_stack_footprint() {
+    let docs = documents();
+    let symbol = crate::library::parse_symbol(&docs["symbols/resistor.json"]).unwrap();
+    let mut native: serde_json::Value = serde_json::from_str(&docs["footprints/resistor-0603.json"]).unwrap();
+    let stacks: Vec<serde_json::Value> = native["pads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pad| {
+            json!({"number":pad["number"],"center":pad["center"],"stack":{"lands":{
+                "component_side":{"shape":"rect","size_x_nm":pad["width_nm"],"size_y_nm":pad["height_nm"]},"inner":"none","opposite_side":"none"}}})
+        })
+        .collect();
+    native["format"] = json!(crate::board::definition::PAD_STACK_FORMAT);
+    native["pads"] = json!([]);
+    native["pad_stacks"] = json!(stacks);
+    let footprint = crate::board::definition::read_saved(native.to_string().as_bytes()).unwrap();
+    let package = PartDefinition::read(&docs["parts/resistor.json"]).unwrap().packages["0603"].clone();
+    let error = package.validate_definitions(&symbol, &footprint).unwrap_err();
+    assert!(error.contains("cannot be used in projects or boards yet"), "{error}");
+}
+
 /// A package's independent unconnected-pad vector accepts 1,024 unique pads and names the next count.
 #[test]
 fn package_unconnected_pad_vector_stops_at_the_footprint_limit() {
