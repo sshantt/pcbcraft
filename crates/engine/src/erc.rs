@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 pub mod conflict_table;
 pub mod pin_conflict;
+pub mod power_nets;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
@@ -43,8 +44,11 @@ pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unc
 /// The per-net pin-type and hierarchical-interface conflict rule.
 pub const PIN_CONFLICT: Rule = Rule { id: pin_conflict::RULE_ID, title: "Pin-type and interface conflicts", evaluate: pin_conflict_rule };
 
+/// The power and ground net checks, starting with power inputs that nothing drives.
+pub const POWER_NETS: Rule = Rule { id: power_nets::RULE_ID, title: "Power and ground nets", evaluate: power_nets_rule };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, PIN_CONFLICT];
+static RULES: &[Rule] = &[NO_CONNECT, PIN_CONFLICT, POWER_NETS];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -61,6 +65,11 @@ fn pin_conflict_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::PinConflictCheck(project.check_pin_conflicts(revision))
 }
 
+/// Evaluate the power and ground net checks.
+fn power_nets_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::PowerNetsCheck(project.check_power_nets(revision))
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,6 +78,8 @@ pub enum RuleResult {
     NoConnectCheck(no_connect::Report),
     /// The per-net pin-type and hierarchical-interface conflict report.
     PinConflictCheck(pin_conflict::Report),
+    /// The power and ground net report.
+    PowerNetsCheck(power_nets::Report),
 }
 
 impl RuleResult {
@@ -77,6 +88,7 @@ impl RuleResult {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
             Self::PinConflictCheck(report) => report.total_findings,
+            Self::PowerNetsCheck(report) => report.total_findings,
         }
     }
 
@@ -85,6 +97,7 @@ impl RuleResult {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
             Self::PinConflictCheck(report) => report.truncated,
+            Self::PowerNetsCheck(report) => report.truncated,
         }
     }
 
@@ -92,7 +105,7 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::PinConflictCheck(_) => None,
+            Self::PinConflictCheck(_) | Self::PowerNetsCheck(_) => None,
         }
     }
 
@@ -100,7 +113,15 @@ impl RuleResult {
     pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
         match self {
             Self::PinConflictCheck(report) => Some(report),
-            Self::NoConnectCheck(_) => None,
+            Self::NoConnectCheck(_) | Self::PowerNetsCheck(_) => None,
+        }
+    }
+
+    /// This result as the power-net report, when it is the power-net rule's result.
+    pub fn power_nets(&self) -> Option<&power_nets::Report> {
+        match self {
+            Self::PowerNetsCheck(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::PinConflictCheck(_) => None,
         }
     }
 }
@@ -150,6 +171,11 @@ impl Report {
     /// The pin-conflict rule's report.
     pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
         self.rules.iter().find_map(|run| run.result.pin_conflict())
+    }
+
+    /// The power-net rule's report.
+    pub fn power_nets(&self) -> Option<&power_nets::Report> {
+        self.rules.iter().find_map(|run| run.result.power_nets())
     }
 }
 

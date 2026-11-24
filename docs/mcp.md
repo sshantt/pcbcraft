@@ -910,6 +910,10 @@ registered rules are:
   and hierarchical-interface conflicts from per-net connection-kind counts
   against the default [pin-type conflict table](erc-pin-conflict-table.md),
   with exact totals and bounded participating-endpoint lists.
+- `power_nets`: `{"power_nets_check": ...}`, the
+  [power and ground net checks](erc-power-nets.md). Each finding has a `kind`;
+  `power_input_not_driven` is an error for a net that carries `power_in` pins
+  but no `power_out` pin and no power symbol, naming the net and those pins.
 
 Two runs on one revision return identical bytes.
 
