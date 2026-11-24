@@ -64,6 +64,18 @@ pub struct Layer {
     /// What a non-copper drawing layer is for; copper and outline layers have none.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub role: Option<LayerRole>,
+    /// The other layer of this layer's top/bottom pair. Both layers name each other and carry
+    /// the same role; a part moved to the other side moves its drawings to the partner.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub partner: Option<Uuid>,
+}
+
+/// A declared top/bottom pair of drawing layers that share a role.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LayerPair {
+    pub role: LayerRole,
+    pub front: Uuid,
+    pub back: Uuid,
 }
 
 /// How a copper layer is used: routed signals, a plane, or both.
@@ -321,6 +333,7 @@ impl TryFrom<SetupRecords> for BoardSetup {
             }
             valid_role(layer)?;
         }
+        valid_pairs(&records.layers)?;
         let mut copper = BTreeSet::new();
         let mut ply_count = 0;
         let mut known_thickness = 0_i64;
@@ -439,7 +452,7 @@ impl BoardSetup {
             return Err(CommandError::InvalidParams(format!("duplicate layer name: {name}")));
         }
         let mut layers = self.layers.clone();
-        layers.push(Layer { id: fresh_id()?, name, purpose, side, role: None });
+        layers.push(Layer { id: fresh_id()?, name, purpose, side, role: None, partner: None });
         Self::try_from(SetupRecords { materials: self.materials.clone(), layers, stackup: self.stackup.clone() }).map_err(CommandError::InvalidParams)
     }
 
@@ -578,6 +591,24 @@ impl BoardSetup {
         self.layers.iter().any(|layer| layer.role.is_some())
     }
 
+    /// Every declared top/bottom pair, each once, ordered by role: its front layer and its back layer.
+    pub fn layer_pairs(&self) -> Vec<LayerPair> {
+        let mut pairs = Vec::new();
+        for layer in self.layers.iter().filter(|layer| layer.side == Some(Side::Front)) {
+            let (Some(role), Some(partner)) = (&layer.role, layer.partner.and_then(|id| self.layers.iter().find(|other| other.id == id))) else {
+                continue;
+            };
+            pairs.push(LayerPair { role: role.clone(), front: layer.id, back: partner.id });
+        }
+        pairs.sort_by(|a, b| a.role.cmp(&b.role));
+        pairs
+    }
+
+    /// The other layer of `layer`'s top/bottom pair, if it has one.
+    pub fn layer_partner(&self, layer: Uuid) -> Option<Uuid> {
+        self.layers.iter().find(|record| record.id == layer)?.partner
+    }
+
     /// The distinct roles on this setup's layers that this build does not know, sorted.
     pub fn unknown_layer_roles(&self) -> Vec<String> {
         super::layer_role::unknown(self.layers.iter().map(|layer| layer.role.as_ref()))
@@ -669,7 +700,7 @@ impl BoardSetup {
                 (format!("Inner {index}"), None)
             };
             let id = fresh_id()?;
-            layers.push(Layer { id, name, purpose: LayerPurpose::Copper, side, role: None });
+            layers.push(Layer { id, name, purpose: LayerPurpose::Copper, side, role: None, partner: None });
             strata.push(Stratum::Copper {
                 layer: id,
                 thickness_nm: None,
@@ -696,10 +727,17 @@ impl BoardSetup {
                 (LayerPurpose::Fabrication, "fabrication"),
                 (LayerPurpose::Courtyard, "courtyard"),
             ] {
-                layers.push(Layer { id: fresh_id()?, name: format!("{prefix} {name}"), purpose, side: Some(side), role: None });
+                layers.push(Layer { id: fresh_id()?, name: format!("{prefix} {name}"), purpose, side: Some(side), role: None, partner: None });
             }
         }
-        layers.push(Layer { id: fresh_id()?, name: "Board Outline".to_owned(), purpose: LayerPurpose::Outline, side: None, role: None });
+        layers.push(Layer {
+            id: fresh_id()?,
+            name: "Board Outline".to_owned(),
+            purpose: LayerPurpose::Outline,
+            side: None,
+            role: None,
+            partner: None,
+        });
         Self::try_from(SetupRecords { materials: Vec::new(), layers, stackup: Stackup::new(fresh_id()?, strata) })
             .map_err(CommandError::InvalidParams)
     }
@@ -737,7 +775,8 @@ impl BoardSetup {
                 "type":"object", "additionalProperties":false, "required":["id","name","purpose"], "properties":{
                     "id":id, "name":name, "purpose":{"type":"string", "enum":["copper","mask","paste","silkscreen","adhesive","fabrication","courtyard","outline","mechanical","user"]},
                     "side":{"type":"string", "enum":["front","back"]},
-                    "role":LayerRole::schema()
+                    "role":LayerRole::schema(),
+                    "partner":id
                 }
             }},
             "stackup":{"type":"object", "additionalProperties":false, "required":["id","strata"], "properties":{
@@ -884,6 +923,42 @@ pub(crate) fn valid_role(layer: &Layer) -> Result<(), String> {
         LayerPurpose::Courtyard if *role != LayerRole::Courtyard => Err(format!("courtyard layer {} can only have the courtyard role", layer.name)),
         _ => Ok(()),
     }
+}
+
+/// A top/bottom pair joins two distinct layers that name each other and carry the same part
+/// role, one on the front and one on the back. Board roles are never paired, and each role has
+/// at most one pair.
+fn valid_pairs(layers: &[Layer]) -> Result<(), String> {
+    let mut paired_roles = BTreeSet::new();
+    for layer in layers {
+        let Some(partner_id) = layer.partner else { continue };
+        let Some(role) = &layer.role else {
+            return Err(format!("layer {} needs a role to be paired", layer.name));
+        };
+        if role.is_board_role() {
+            return Err(format!("layer {} has the board role {role}, which is never paired", layer.name));
+        }
+        let partner = layers
+            .iter()
+            .find(|other| other.id == partner_id && other.id != layer.id)
+            .ok_or_else(|| format!("layer {} is paired with a layer that is not in the setup or is itself", layer.name))?;
+        if partner.partner != Some(layer.id) {
+            return Err(format!("layers {} and {} must name each other as partners", layer.name, partner.name));
+        }
+        if partner.role.as_ref() != Some(role) {
+            return Err(format!("paired layers {} and {} must have the same role", layer.name, partner.name));
+        }
+        if layer.side.is_none() || partner.side.is_none() {
+            return Err(format!("paired layers {} and {} must each have a side: one front and one back", layer.name, partner.name));
+        }
+        if layer.side == partner.side {
+            return Err(format!("paired layers {} and {} must be on opposite sides", layer.name, partner.name));
+        }
+        if layer.id < partner.id && !paired_roles.insert(role.clone()) {
+            return Err(format!("role {role} already has a top/bottom pair"));
+        }
+    }
+    Ok(())
 }
 
 /// Keep IDs unique across layers, dielectrics, prepreg plies and the profile; nil is never authored.

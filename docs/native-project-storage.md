@@ -309,6 +309,18 @@ one layer has a role and requires one; earlier headers refuse the field, and boa
 without roles keep their existing format and bytes. Setup profiles with roles use
 `pcbcraft-setup-profile/6` on the same terms.
 
+Two layers with the same part role can form a top/bottom pair: each names the other's ID
+in an optional `partner` field. A partner must be another layer of the same setup that
+names this layer back and has the same role, so a pair needs a role and is carried by
+the same formats. One layer of a pair is on the front and the other on the back; a
+layer without a side is never paired. The board roles `fabrication_notes`,
+`dimensions` and `assembly_notes` are never paired, and a role this release does not
+know is treated as a part role. Each role has at most one pair; a layer is in at most
+one pair. Project inspection lists the pairs in the board's `layer_pairs` as
+`{role, front, back}`. A setup profile applied to another board moves its pairs to the
+layers it rebases, and a board layer the profile does not define keeps its pair only
+when its partner is also kept. See [technical layers](technical-layers.md#frontback-pairs).
+
 ### Named layer groups
 
 Board format `pcbcraft-board/41` is written only when `setup.stackup.layer_groups`

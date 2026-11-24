@@ -59,6 +59,13 @@ impl LayerRole {
         !matches!(self, Self::Unknown(_))
     }
 
+    /// Whether the role documents the board as a whole (fabrication notes, dimensions and
+    /// assembly notes) rather than describing a part. Board roles never follow a part to the
+    /// other side and are never paired. A role this build does not know is treated as a part role.
+    pub fn is_board_role(&self) -> bool {
+        matches!(self, Self::FabricationNotes | Self::Dimensions | Self::AssemblyNotes)
+    }
+
     /// The saved tokens of every role this build knows, in list order.
     pub fn known_tokens() -> impl Iterator<Item = &'static str> {
         KNOWN.iter().map(|(_, token)| *token)

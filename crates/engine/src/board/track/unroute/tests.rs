@@ -379,7 +379,14 @@ fn large_board_candidate_and_delta_work_is_bounded_per_step() {
     let drawing_count = drawing_items.len();
     let drawing_points: usize = drawing_items.iter().map(|drawing| drawing.points.len()).sum();
     board.drawings = Some(Drawings {
-        layers: vec![Layer { id: drawing_layer, name: "Board Outline 2".into(), purpose: LayerPurpose::Outline, side: None, role: None }],
+        layers: vec![Layer {
+            id: drawing_layer,
+            name: "Board Outline 2".into(),
+            purpose: LayerPurpose::Outline,
+            side: None,
+            role: None,
+            partner: None,
+        }],
         items: drawing_items,
     });
     let baseline = Arc::make_mut(board.baseline.as_mut().unwrap());

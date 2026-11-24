@@ -82,6 +82,7 @@ impl BoardView<'_> {
                 purpose: LayerPurpose::Outline,
                 side: None,
                 role: None,
+                partner: None,
             });
         }
         layers
@@ -188,6 +189,7 @@ impl Drawings {
                 || layer.purpose != LayerPurpose::Outline
                 || layer.side.is_some()
                 || layer.role.is_some()
+                || layer.partner.is_some()
                 || layer.name.trim() != layer.name
                 || layer.name.is_empty()
                 || layer.name.chars().count() > 80

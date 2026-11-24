@@ -2,7 +2,7 @@
 use super::{BoardSetup, LayerPurpose, SetupRecords, Stackup, Stratum};
 use crate::{CommandError, board::silkscreen::Settings};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// Maximum portable profile payload, bounded before parsing or writing.
@@ -145,10 +145,20 @@ impl BoardSetup {
         let mut layers = incoming.layers.clone();
         for layer in &mut layers {
             layer.id = ids.get(&layer.id).copied().unwrap_or(layer.id);
+            layer.partner = layer.partner.map(|partner| ids.get(&partner).copied().unwrap_or(partner));
         }
+        let profiled = layers.len();
         for layer in &target.layers {
             if !layers.iter().any(|other| other.id == layer.id) {
                 layers.push(layer.clone());
+            }
+        }
+        // A kept board layer stays paired only with another kept board layer; the profile's own
+        // pairs replace any pair that involved a layer the profile now defines.
+        let kept: BTreeSet<Uuid> = layers[profiled..].iter().map(|layer| layer.id).collect();
+        for layer in &mut layers[profiled..] {
+            if layer.partner.is_some_and(|partner| !kept.contains(&partner)) {
+                layer.partner = None;
             }
         }
         let mut strata = incoming.stackup.strata.clone();

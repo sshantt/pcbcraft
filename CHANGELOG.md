@@ -9,6 +9,12 @@ this release does not know is kept, saved again unchanged and reported in
 `unknown_layer_roles`. Files without roles keep their existing formats. See
 [drawing-layer roles](docs/native-project-storage.md#drawing-layer-roles).
 
+A front and a back board layer with the same part role, such as the front and back
+assembly layers, can be declared a top/bottom pair through each layer's `partner`.
+Board roles (fabrication notes, dimensions, assembly notes) are never paired. Pairs save and
+reopen unchanged with the roles, travel with setup profiles, and are listed in
+`layer_pairs` in project inspection.
+
 Pane headers support explicit up/down and left/right splits, with previews and
 saved orientation. Dragging between panes moves the existing view and collapses
 its old slot. Splitting a pane itself opens another view. Separate Split window
