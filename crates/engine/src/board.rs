@@ -38,6 +38,7 @@ pub mod orientation;
 pub mod origin;
 pub mod outline;
 pub mod output_recipe;
+pub mod pad_stack;
 mod pair_index;
 pub mod ratsnest;
 pub mod reference;

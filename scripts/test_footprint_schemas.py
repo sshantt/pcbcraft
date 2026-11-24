@@ -65,6 +65,39 @@ class FootprintSchemaTests(unittest.TestCase):
         historical.validate(dict(mixed, format="pcbcraft-footprint/5"))
         self.assertFalse(historical.is_valid(dict(plain, format="pcbcraft-footprint/5")))
 
+    def test_pad_stacks_require_their_format_and_a_closed_record(self):
+        """Accept stacked pads and holes only in the pad-stack format, with every record closed."""
+        schemas = [json.loads((ROOT / "docs/schemas" / f"footprint-v{n}.schema.json").read_text()) for n in ("1", "4", "5", "12")]
+        registry = Registry().with_resources((schema["$id"], Resource.from_contents(schema)) for schema in schemas)
+        slots, stacks = (Draft202012Validator(schema, registry=registry) for schema in schemas[2:])
+        through = {"number": "3", "center": {"x_nm": 0, "y_nm": 2540000}, "stack": {
+            "hole": {"shape": "obround", "width_nm": 800000, "length_nm": 1600000, "rotation_mdeg": 90000, "plating": "plated",
+                     "drilled": {"width_nm": 900000, "length_nm": 1700000}, "tool": {"size_nm": 900000}},
+            "lands": {"component_side": {"shape": "roundrect", "size_x_nm": 1400000, "size_y_nm": 2200000, "radius_ratio_ppm": 250000},
+                      "inner": "same", "opposite_side": "same", "inner_by_index": [{"index": 1, "land": "none"}]},
+            "thermal": [{"purpose": "inner", "connect": "relief", "spokes": 4, "spoke_width_nm": 250000, "gap_nm": 250000, "angle_mdeg": 45000}],
+            "mask": {"component_side": {"mode": "expansion", "expansion_nm": 50000, "from": "pad"}}}}
+        mechanical = {"center": {"x_nm": 5000000, "y_nm": 0}, "stack": {
+            "hole": {"shape": "circle", "width_nm": 3200000, "plating": "non_plated",
+                     "countersink": [{"side": "component_side", "diameter_nm": 6000000, "angle_mdeg": 90000}]},
+            "lands": {"component_side": "none", "inner": "none", "opposite_side": "none"}}}
+        value = dict(self.definition, format="pcbcraft-footprint/12", pad_stacks=[through, mechanical])
+        stacks.validate(value)
+        stacks.validate(dict(value, pads=[]))
+        self.assertFalse(slots.is_valid(value))
+        self.assertFalse(self.validator.is_valid(value))
+        self.assertFalse(stacks.is_valid(self.definition))
+        hole = through["stack"]["hole"]
+        invalid_stacks = (
+            [], None, [dict(through, colour="red")],
+            [dict(through, stack=dict(through["stack"], hole=dict(hole, drill_nm=1)))],
+            [dict(through, stack=dict(through["stack"], hole=dict(hole, shape="circle")))],
+            [dict(through, stack=dict(through["stack"], lands=dict(through["stack"]["lands"], inner="half")))],
+            [dict(mechanical, number="1\n")],
+        )
+        for invalid in invalid_stacks:
+            self.assertFalse(stacks.is_valid(dict(value, pad_stacks=invalid)), invalid)
+
     def test_reference_metadata_and_pad_identifiers_reject_control_characters(self):
         """Catch newline suffixes that Python's dollar anchor previously accepted."""
         paths = [

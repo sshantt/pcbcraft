@@ -1,0 +1,523 @@
+use super::*;
+use crate::board::definition::{CircularNpth, FootprintDefinition, PAD_STACK_FORMAT, read_saved, write_saved};
+use crate::board::slot::PlatedSlot;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+const RESISTOR: &str = include_str!("../../../../../libraries/basic-components/footprints/resistor-0402.json");
+const HEADER: &str = include_str!("../../../../../libraries/basic-components/footprints/header-1x02-254.json");
+const MAX: i64 = MAX_OFFSET_NM;
+
+/// A through-hole pad, a surface pad, a slotted pad and a mechanical hole that together use
+/// every field of the record.
+fn full_stacks() -> Value {
+    let uuid = "0b9f2c55-3d4e-4f61-8a7b-9c0d1e2f3a4b";
+    json!([
+        {"number":"2","center":{"x_nm":1_270_000,"y_nm":0},"stack":{
+            "hole":{"shape":"circle","width_nm":1_000_000,"method":"laser","plating":"plated","span":"through",
+                "tolerance":{"plus_nm":50_000,"minus_nm":50_000},"press_fit":true,"keep_open":true,
+                "counterbore":[{"side":"opposite_side","diameter_nm":1_400_000,"depth_nm":300_000}],
+                "countersink":[{"side":"component_side","diameter_nm":1_500_000,"angle_mdeg":90_000}],
+                "drilled":{"width_nm":1_100_000,"tolerance":{"plus_nm":10_000,"minus_nm":10_000}},
+                "tool":{"size_nm":1_100_000},
+                "backdrill":[{"side":"opposite_side","keep_layer":uuid}],
+                "protection":{"type":"i_a"}},
+            "lands":{"component_side":{"shape":"roundrect","size_x_nm":1_700_000,"size_y_nm":1_700_000,"radius_ratio_ppm":250_000},
+                "inner":"same",
+                "opposite_side":{"shape":"chamfered_rect","size_x_nm":1_700_000,"size_y_nm":1_700_000,"chamfer_ratio_ppm":100_000,
+                    "chamfered_corners":["top_left","bottom_right"]},
+                "inner_by_index":[{"index":1,"land":{"shape":"roundrect","size_x_nm":1_600_000,"size_y_nm":1_600_000,"radius_nm":200_000}}]},
+            "unconnected_inner":"none",
+            "thermal":[{"purpose":"inner","connect":"relief","spokes":4,"spoke_width_nm":250_000,"gap_nm":250_000,"angle_mdeg":45_000,
+                "antipad_clearance_nm":300_000}],
+            "mask":{"component_side":{"mode":"expansion","expansion_nm":50_000,"from":"pad"},"opposite_side":{"mode":"none"}},
+            "paste":{"component_side":{"mode":"shapes","shapes":[{"shape":"circle","size_x_nm":800_000,"size_y_nm":800_000}]}},
+            "template":{"library":"stack-templates","id":"th-1000","revision":2}}},
+        {"number":"3","center":{"x_nm":0,"y_nm":2_540_000},"stack":{
+            "lands":{"component_side":{"shape":"polygon","rotation_mdeg":15_000,"offset_x_nm":100_000,"offset_y_nm":-100_000,
+                "vertices":[{"x_nm":0,"y_nm":0},{"x_nm":1_000_000,"y_nm":0,"arc_mdeg":90_000},{"x_nm":0,"y_nm":1_000_000}]},
+                "inner":"none","opposite_side":"none"}}},
+        {"number":"4","center":{"x_nm":0,"y_nm":-2_540_000},"stack":{
+            "hole":{"shape":"rect","width_nm":800_000,"length_nm":2_000_000,"corner_radius_nm":100_000,"rotation_mdeg":90_000,
+                "plating":"plated","length_tolerance":{"plus_nm":20_000,"minus_nm":20_000},"castellated":true,
+                "drilled":{"width_nm":900_000,"length_nm":2_100_000},"tool":{"size_nm":900_000}},
+            "lands":{"component_side":{"shape":"chamfered_rect","size_x_nm":1_400_000,"size_y_nm":2_600_000,"chamfer_nm":200_000,
+                "chamfered_corners":["top_right"]},"inner":"same","opposite_side":{"shape":"oval","size_x_nm":1_400_000,"size_y_nm":2_600_000}}}},
+        {"center":{"x_nm":5_000_000,"y_nm":0},"stack":{
+            "hole":{"shape":"circle","width_nm":3_200_000,"method":"punched","plating":"non_plated",
+                "protection":{"type":"iii_a","fill":"non_conductive"}},
+            "lands":{"component_side":"none","inner":"none","opposite_side":"none"},
+            "mask":{"opposite_side":{"mode":"expansion","expansion_nm":-20_000,"from":"hole"}}}}
+    ])
+}
+
+/// The bundled header with its second pad and every new field moved into pad stacks.
+fn full_definition() -> Value {
+    let mut value: Value = serde_json::from_str(HEADER).unwrap();
+    value["format"] = json!(PAD_STACK_FORMAT);
+    value["library"] = json!("stack-fixture");
+    value["pads"].as_array_mut().unwrap().truncate(1);
+    value["pad_stacks"] = full_stacks();
+    value
+}
+
+/// Read a definition from JSON through the saved-file codec.
+fn read(value: &Value) -> Result<FootprintDefinition, String> {
+    read_saved(&serde_json::to_vec(value).unwrap()).map(|definition| (*definition).clone())
+}
+
+/// Read and check one stack, returning decoding and validation errors alike.
+fn check(stack: &Value, numbered: bool) -> Result<(), String> {
+    serde_json::from_value::<PadStack>(stack.clone()).map_err(|error| error.to_string())?.validate(numbered)
+}
+
+/// Every object key anywhere in the value.
+fn keys(value: &Value, found: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(map) => map.iter().for_each(|(key, child)| {
+            found.insert(key.clone());
+            keys(child, found);
+        }),
+        Value::Array(items) => items.iter().for_each(|child| keys(child, found)),
+        _ => {}
+    }
+}
+
+/// Bundled legacy footprints keep their exact bytes and read as stacks with the old meaning.
+#[test]
+fn legacy_footprints_keep_bytes_and_read_as_stacks() {
+    for text in [RESISTOR, HEADER] {
+        let definition = read_saved(text.as_bytes()).unwrap();
+        assert_eq!(write_saved(&definition).unwrap(), text.as_bytes());
+        assert!(definition.pad_stacks.is_empty());
+        assert!(definition.hole_findings().is_empty());
+        definition.check_project_use().unwrap();
+        let stacks = definition.pad_stacks();
+        assert_eq!(stacks.len(), definition.pads.len());
+        for (stacked, pad) in stacks.iter().zip(&definition.pads) {
+            assert_eq!(stacked.number.as_deref(), Some(pad.number.as_str()));
+            assert_eq!(stacked.center, pad.center);
+            stacked.stack.validate(true).unwrap();
+        }
+    }
+    let resistor = read_saved(RESISTOR.as_bytes()).unwrap().pad_stacks();
+    assert!(resistor.iter().all(|s| s.stack.hole.is_none() && s.stack.lands.inner == Land::Rule(LandRule::None)));
+    let header = read_saved(HEADER.as_bytes()).unwrap().pad_stacks();
+    assert_eq!(header[0].stack.hole, Some(Hole::circle(1_000_000, Plating::Plated)));
+    assert_eq!(header[0].stack.lands.component_side, Land::Shape(Box::new(LandShape::rect(1_700_000, 1_700_000))));
+    assert_eq!(header[1].stack.lands.inner, Land::Rule(LandRule::Same));
+    let Land::Shape(round) = &header[1].stack.lands.component_side else { panic!("a legacy pad has a land shape") };
+    assert_eq!(round.shape, LandKind::Circle);
+}
+
+/// Slotted pads and circular non-plated holes keep their geometry in the stack view.
+#[test]
+fn slots_and_mechanical_holes_read_as_stacks() {
+    let mut definition = (*read_saved(HEADER.as_bytes()).unwrap()).clone();
+    definition.pads[0].drill_nm = None;
+    definition.pads[0].plated_slot = Some(PlatedSlot::new(600_000, 1_200_000, 90_000).unwrap());
+    definition.pads[0].rotation = 45;
+    definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 4_000_000 }, diameter_nm: 2_000_000 });
+    let stacks = definition.pad_stacks();
+    let slot = stacks[0].stack.hole.as_ref().unwrap();
+    assert_eq!((slot.shape, slot.width_nm, slot.length_nm, slot.rotation_mdeg), (HoleShape::Obround, 600_000, Some(1_200_000), 90_000));
+    let Land::Shape(land) = &stacks[0].stack.lands.component_side else { panic!("a legacy pad has a land shape") };
+    assert_eq!(land.rotation_mdeg, 45_000);
+    assert_eq!(stacks[2].number, None);
+    assert_eq!(stacks[2].stack.hole, Some(Hole::circle(2_000_000, Plating::NonPlated)));
+    assert_eq!(stacks[2].stack.lands, Lands::none());
+    for stacked in &stacks {
+        stacked.stack.validate(stacked.number.is_some()).unwrap();
+    }
+    assert!(definition.has_plated_slots());
+}
+
+/// A footprint using every field round-trips exactly and lists its stacks after legacy pads.
+#[test]
+fn full_pad_stack_definition_round_trips() {
+    let value = full_definition();
+    let definition = read(&value).unwrap();
+    let bytes = write_saved(&definition).unwrap();
+    assert_eq!(read(&serde_json::from_slice(&bytes).unwrap()).unwrap(), definition);
+    assert_eq!(write_saved(&read_saved(&bytes).unwrap()).unwrap(), bytes);
+    let mut found = BTreeSet::new();
+    keys(&serde_json::from_slice(&bytes).unwrap(), &mut found);
+    for name in [
+        "pad_stacks",
+        "number",
+        "center",
+        "stack",
+        "hole",
+        "shape",
+        "width_nm",
+        "length_nm",
+        "corner_radius_nm",
+        "rotation_mdeg",
+        "method",
+        "plating",
+        "tolerance",
+        "length_tolerance",
+        "plus_nm",
+        "minus_nm",
+        "press_fit",
+        "keep_open",
+        "castellated",
+        "counterbore",
+        "countersink",
+        "side",
+        "diameter_nm",
+        "depth_nm",
+        "angle_mdeg",
+        "drilled",
+        "tool",
+        "size_nm",
+        "backdrill",
+        "keep_layer",
+        "protection",
+        "type",
+        "fill",
+        "lands",
+        "component_side",
+        "inner",
+        "opposite_side",
+        "inner_by_index",
+        "index",
+        "land",
+        "size_x_nm",
+        "size_y_nm",
+        "offset_x_nm",
+        "offset_y_nm",
+        "radius_nm",
+        "radius_ratio_ppm",
+        "chamfer_nm",
+        "chamfer_ratio_ppm",
+        "chamfered_corners",
+        "vertices",
+        "x_nm",
+        "y_nm",
+        "arc_mdeg",
+        "unconnected_inner",
+        "thermal",
+        "purpose",
+        "connect",
+        "spokes",
+        "spoke_width_nm",
+        "gap_nm",
+        "antipad_clearance_nm",
+        "mask",
+        "paste",
+        "mode",
+        "expansion_nm",
+        "from",
+        "shapes",
+        "template",
+        "library",
+        "id",
+        "revision",
+    ] {
+        assert!(found.contains(name), "the saved record lacks {name}");
+    }
+    let numbers: Vec<_> = definition.pad_stacks().into_iter().map(|stacked| stacked.number).collect();
+    assert_eq!(numbers, [Some("1".to_string()), Some("2".to_string()), Some("3".to_string()), Some("4".to_string()), None]);
+    assert!(definition.hole_findings().is_empty(), "{:?}", definition.hole_findings());
+    assert!(definition.check_project_use().unwrap_err().contains("cannot be used in projects or boards yet"));
+}
+
+/// Definition-level refusals: an empty list, shared numbers, unknown fields and format pairs.
+#[test]
+fn pad_stack_definition_refusals() {
+    let value = full_definition();
+    let refused = |change: &dyn Fn(&mut Value), expected: &str| {
+        let mut changed = value.clone();
+        change(&mut changed);
+        let error = read(&changed).unwrap_err();
+        assert!(error.contains(expected), "expected {expected}, got {error}");
+    };
+    refused(&|v| v["pad_stacks"] = json!([]), "expected 1–1024 pad stacks");
+    refused(&|v| v["pad_stacks"][0]["number"] = json!("1"), "pad identities");
+    refused(&|v| v["pad_stacks"][1]["number"] = json!(""), "valid pad number");
+    refused(&|v| v["pad_stacks"][1]["center"]["x_nm"] = json!(MAX + 1), "bounded centre");
+    refused(&|v| v["pad_stacks"][1]["stack"]["colour"] = json!("red"), "unknown field `colour`");
+    refused(&|v| v["pad_stacks"][0]["stack"]["hole"]["drill_nm"] = json!(1), "unknown field `drill_nm`");
+    refused(&|v| v["format"] = json!("pcbcraft-footprint/5"), "pad stacks need the pad-stack footprint format");
+    refused(&|v| v["format"] = json!("pcbcraft-footprint/1"), "pad stacks need the pad-stack footprint format");
+    let mut legacy: Value = serde_json::from_str(HEADER).unwrap();
+    legacy["format"] = json!(PAD_STACK_FORMAT);
+    assert_eq!(read(&legacy).unwrap_err(), "footprint format does not match its authored hole content");
+    let mut stacks_only = value.clone();
+    stacks_only["pads"] = json!([]);
+    read(&stacks_only).unwrap();
+    let mut too_many = value.clone();
+    let pad = too_many["pads"][0].clone();
+    let numbered = |i: usize| {
+        let mut p = pad.clone();
+        p["number"] = json!(format!("P{i}"));
+        p
+    };
+    too_many["pads"] = json!((0..1020).map(numbered).collect::<Vec<_>>());
+    read(&too_many).unwrap();
+    let mut over = too_many.clone();
+    over["pads"].as_array_mut().unwrap().push(numbered(1020));
+    assert_eq!(read(&over).unwrap_err(), "a footprint has at most 1024 pads, not 1025");
+}
+
+/// A minimal plated through-hole stack for single-field boundary checks.
+fn plated() -> Value {
+    json!({"hole":{"shape":"circle","width_nm":1_000_000,"plating":"plated"},
+        "lands":{"component_side":{"shape":"circle","size_x_nm":1_800_000,"size_y_nm":1_800_000},"inner":"same","opposite_side":"same"}})
+}
+
+/// Apply one change to the minimal stack and check it.
+fn with(change: impl Fn(&mut Value), numbered: bool) -> Result<(), String> {
+    let mut stack = plated();
+    change(&mut stack);
+    check(&stack, numbered)
+}
+
+/// Each bound is accepted at its limit and refused one step past it.
+#[test]
+fn pad_stack_boundaries() {
+    let pairs: [(&dyn Fn(&mut Value), &dyn Fn(&mut Value)); 9] = [
+        (&|s| s["hole"]["width_nm"] = json!(MAX), &|s| s["hole"]["width_nm"] = json!(MAX + 1)),
+        (&|s| s["hole"]["width_nm"] = json!(1), &|s| s["hole"]["width_nm"] = json!(0)),
+        (&|s| s["hole"]["rotation_mdeg"] = json!(359_999), &|s| s["hole"]["rotation_mdeg"] = json!(360_000)),
+        (&|s| s["lands"]["component_side"] = json!({"shape":"roundrect","size_x_nm":2,"size_y_nm":2,"radius_ratio_ppm":500_000}), &|s| {
+            s["lands"]["component_side"] = json!({"shape":"roundrect","size_x_nm":2,"size_y_nm":2,"radius_ratio_ppm":500_001})
+        }),
+        (&|s| s["lands"]["component_side"] = json!({"shape":"roundrect","size_x_nm":2_000,"size_y_nm":1_000,"radius_nm":500}), &|s| {
+            s["lands"]["component_side"] = json!({"shape":"roundrect","size_x_nm":2_000,"size_y_nm":1_000,"radius_nm":501})
+        }),
+        (&|s| s["lands"]["component_side"] = polygon(256), &|s| s["lands"]["component_side"] = polygon(257)),
+        (&|s| s["lands"]["component_side"] = polygon(3), &|s| s["lands"]["component_side"] = polygon(2)),
+        (&|s| s["lands"]["inner_by_index"] = json!([{"index":62,"land":"none"}]), &|s| {
+            s["lands"]["inner_by_index"] = json!([{"index":63,"land":"none"}])
+        }),
+        (&|s| s["lands"]["inner_by_index"] = json!([{"index":1,"land":"none"}]), &|s| {
+            s["lands"]["inner_by_index"] = json!([{"index":0,"land":"none"}])
+        }),
+    ];
+    let hole = "a hole needs a finished width";
+    let land = |kind: &str| format!("invalid {kind} land");
+    let index_error = "inner layer indices are distinct";
+    let expected = [
+        hole.into(),
+        hole.into(),
+        hole.into(),
+        land("Roundrect"),
+        land("Roundrect"),
+        land("Polygon"),
+        land("Polygon"),
+        index_error.into(),
+        index_error.into(),
+    ];
+    for (index, ((accepted, refused), expected)) in pairs.iter().zip(expected).enumerate() {
+        with(accepted, true).unwrap_or_else(|error| panic!("pair {index} refused its limit: {error}"));
+        let error: String = with(refused, true).err().unwrap_or_default();
+        assert!(error.contains(&expected), "pair {index}: expected {expected}, got {error:?}");
+    }
+}
+
+/// A polygon land with `n` vertices on a circle.
+fn polygon(n: usize) -> Value {
+    let vertices: Vec<Value> = (0..n)
+        .map(|i| {
+            let angle = std::f64::consts::TAU * i as f64 / n as f64;
+            json!({"x_nm":(angle.cos() * 1_000_000.).round() as i64,"y_nm":(angle.sin() * 1_000_000.).round() as i64})
+        })
+        .collect();
+    json!({"shape":"polygon","vertices":vertices})
+}
+
+/// Structural refusals of the hole, counterholes, plating and openings.
+#[test]
+fn pad_stack_structure_refusals() {
+    let refused: [(&dyn Fn(&mut Value), bool); 14] = [
+        (&|s| s["hole"]["plating"] = json!("non_plated"), true),
+        (&|_| {}, false),
+        (&|s| s["hole"] = json!({"shape":"obround","width_nm":1_000_000,"length_nm":999_999,"plating":"plated"}), true),
+        (&|s| s["hole"] = json!({"shape":"circle","width_nm":1_000_000,"length_nm":1_000_000,"plating":"plated"}), true),
+        (
+            &|s| {
+                s["hole"] = json!({"shape":"obround","width_nm":1_000_000,"length_nm":2_000_000,"plating":"plated",
+                    "counterbore":[{"side":"component_side","diameter_nm":2_000_000,"depth_nm":100_000}]})
+            },
+            true,
+        ),
+        (
+            &|s| {
+                s["hole"]["counterbore"] = json!([{"side":"component_side","diameter_nm":2_000_000,"depth_nm":100_000}]);
+                s["hole"]["countersink"] = json!([{"side":"component_side","diameter_nm":2_000_000,"angle_mdeg":90_000}]);
+            },
+            true,
+        ),
+        (&|s| s["hole"]["counterbore"] = json!([{"side":"component_side","diameter_nm":1_000_000,"depth_nm":100_000}]), true),
+        (&|s| s["hole"]["countersink"] = json!([{"side":"component_side","diameter_nm":2_000_000,"angle_mdeg":180_000}]), true),
+        (
+            &|s| {
+                s["hole"]["plating"] = json!("non_plated");
+                s["hole"]["castellated"] = json!(true);
+                s["lands"] = json!({"component_side":"none","inner":"none","opposite_side":"none"})
+            },
+            false,
+        ),
+        (&|s| s["hole"]["tolerance"] = json!({"plus_nm":0,"minus_nm":1_000_000}), true),
+        (&|s| s["hole"]["protection"] = json!({"type":"i_a","fill":"conductive"}), true),
+        (
+            &|s| {
+                s["hole"]["keep_open"] = json!(true);
+                s["hole"]["protection"] = json!({"type":"v"})
+            },
+            true,
+        ),
+        (&|s| s["thermal"] = json!([{"purpose":"inner","connect":"relief","spokes":4}]), true),
+        (
+            &|s| {
+                s.as_object_mut().unwrap().remove("hole");
+                s["lands"]["inner"] = json!("none");
+                s["lands"]["opposite_side"] = json!("none");
+                s["mask"] = json!({"component_side":{"mode":"expansion","expansion_nm":0,"from":"hole"}})
+            },
+            true,
+        ),
+    ];
+    let counterholes = "counterbores and countersinks";
+    let expected = [
+        "a pad's hole is plated",
+        "a mechanical hole without a pad number",
+        "an obround hole is at least as long",
+        "a circular hole has no length",
+        counterholes,
+        counterholes,
+        counterholes,
+        counterholes,
+        "must be plated",
+        "a hole tolerance",
+        "only plugged or filled",
+        "kept open",
+        "plane connection",
+        "a mask or paste opening",
+    ];
+    for (index, ((change, numbered), expected)) in refused.iter().zip(expected).enumerate() {
+        let error = with(change, *numbered).err().unwrap_or_default();
+        assert!(error.contains(expected), "change {index}: expected {expected}, got {error:?}");
+    }
+    // A surface pad has copper on its component side only.
+    assert!(
+        with(
+            |s| {
+                s.as_object_mut().unwrap().remove("hole");
+            },
+            true,
+        )
+        .err()
+        .unwrap_or_default()
+        .contains("a surface pad has no other copper")
+    );
+    with(
+        |s| {
+            s.as_object_mut().unwrap().remove("hole");
+            s["lands"]["inner"] = json!("none");
+            s["lands"]["opposite_side"] = json!("none");
+        },
+        true,
+    )
+    .unwrap();
+}
+
+/// A hole with the given drilled and tool sizes.
+fn drilled(shape: HoleShape, plating: Plating, drilled: Option<DrilledSize>, tool: Option<i64>) -> Hole {
+    let length_nm = (shape != HoleShape::Circle).then_some(2_000_000);
+    Hole { shape, length_nm, drilled, tool: tool.map(|size_nm| ToolSize { size_nm }), ..Hole::circle(1_000_000, plating) }
+}
+
+/// Every finding has its name; equal sizes and absent extras report nothing.
+#[test]
+fn hole_findings_name_every_case() {
+    let size = |width_nm, length_nm| Some(DrilledSize { width_nm, length_nm, tolerance: None });
+    let cases = [
+        (drilled(HoleShape::Circle, Plating::Plated, None, Some(0)), finding::EXTRA_SIZE_NOT_POSITIVE),
+        (drilled(HoleShape::Circle, Plating::Plated, size(-1, None), None), finding::EXTRA_SIZE_NOT_POSITIVE),
+        (
+            drilled(
+                HoleShape::Circle,
+                Plating::Plated,
+                Some(DrilledSize { width_nm: 1_000_000, length_nm: None, tolerance: Some(Tolerance { plus_nm: -1, minus_nm: 0 }) }),
+                None,
+            ),
+            finding::TOLERANCE_NEGATIVE,
+        ),
+        (drilled(HoleShape::Obround, Plating::Plated, size(1_000_000, None), None), finding::DRILLED_LENGTH_MISSING),
+        (drilled(HoleShape::Rect, Plating::Plated, size(1_000_000, None), None), finding::DRILLED_LENGTH_MISSING),
+        (drilled(HoleShape::Circle, Plating::Plated, size(1_000_000, Some(1_000_000)), None), finding::DRILLED_LENGTH_NOT_ALLOWED),
+        (drilled(HoleShape::Obround, Plating::Plated, size(2_100_000, Some(2_050_000)), None), finding::DRILLED_LENGTH_BELOW_WIDTH),
+        (drilled(HoleShape::Circle, Plating::Plated, size(999_999, None), None), finding::DRILLED_BELOW_FINISHED),
+        (drilled(HoleShape::Obround, Plating::Plated, size(1_000_000, Some(1_999_999)), None), finding::DRILLED_BELOW_FINISHED),
+        (drilled(HoleShape::Circle, Plating::NonPlated, size(1_000_001, None), None), finding::DRILLED_NOT_EQUAL_FINISHED),
+        (drilled(HoleShape::Obround, Plating::NonPlated, size(1_000_000, Some(2_000_001)), None), finding::DRILLED_NOT_EQUAL_FINISHED),
+        (drilled(HoleShape::Obround, Plating::Plated, None, Some(1_000_001)), finding::SLOT_TOOL_WIDER_THAN_CUT),
+    ];
+    for (hole, code) in cases {
+        hole.validate().unwrap();
+        let found = hole.findings("pad 7");
+        assert!(found.iter().any(|f| f.code == code && f.hole == "pad 7"), "{code} missing from {found:?}");
+        let severity = if code == finding::SLOT_TOOL_WIDER_THAN_CUT { Severity::Warning } else { Severity::Blocking };
+        assert!(found.iter().filter(|f| f.code == code).all(|f| f.severity == severity));
+    }
+    for hole in [
+        drilled(HoleShape::Circle, Plating::Plated, None, None),
+        drilled(HoleShape::Circle, Plating::Plated, size(1_000_000, None), Some(1_000_000)),
+        drilled(HoleShape::Obround, Plating::Plated, size(1_000_000, Some(2_000_000)), Some(1_000_000)),
+        drilled(HoleShape::Rect, Plating::Plated, size(1_100_000, Some(2_100_000)), Some(1_100_000)),
+        drilled(HoleShape::Circle, Plating::NonPlated, size(1_000_000, None), None),
+        drilled(HoleShape::Obround, Plating::NonPlated, size(1_000_000, Some(2_000_000)), Some(900_000)),
+    ] {
+        assert!(hole.findings("pad 7").is_empty());
+    }
+}
+
+/// A finding never stops a library from opening or keeping its bytes.
+#[test]
+fn failing_drilled_size_still_loads_and_keeps_bytes() {
+    let mut value = full_definition();
+    value["pad_stacks"][0]["stack"]["hole"]["drilled"] = json!({"width_nm":900_000});
+    value["pad_stacks"][3]["stack"]["hole"]["drilled"] = json!({"width_nm":3_000_000});
+    let definition = read(&value).unwrap();
+    let bytes = write_saved(&definition).unwrap();
+    assert_eq!(write_saved(&read_saved(&bytes).unwrap()).unwrap(), bytes);
+    let found: Vec<_> = definition.hole_findings().into_iter().map(|f| (f.code, f.hole)).collect();
+    assert_eq!(
+        found,
+        [(finding::DRILLED_BELOW_FINISHED, String::from("pad 2")), (finding::DRILLED_NOT_EQUAL_FINISHED, String::from("mechanical hole 1"))]
+    );
+}
+
+/// Projects, boards and the footprint editor refuse pad stacks until they can use them.
+#[test]
+fn projects_and_editor_refuse_pad_stacks() {
+    use crate::{ASSIGN_FOOTPRINT, PLACE_SYMBOL, Session};
+    let value = full_definition();
+    let definition = read(&value).unwrap();
+    let error = crate::authoring::Item::from_footprint(&definition).unwrap_err();
+    assert!(error.contains("cannot be used in projects or boards yet"), "{error}");
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let manifest = json!({"format":crate::library::LIBRARY_FORMAT,"id":"stack-fixture","name":"Pad stack fixture","license":definition.license});
+    s.execute(
+        "library.load_source",
+        &json!({"source":"stack-fixture","documents":{"library.json":manifest.to_string(),"footprints/header-1x02-254.json":value.to_string()}}),
+    )
+    .unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let component = s.project().unwrap().components().next().unwrap().id();
+    let revision = s.revision();
+    let error = s
+        .apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":component,"library":"stack-fixture","definition":definition.id,"definition_revision":definition.revision,
+                "mapping":{"1":"1","2":"2"},"expected_revision":revision}),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("cannot be used in projects or boards yet"), "{error}");
+    assert_eq!(s.revision(), revision);
+}

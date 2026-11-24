@@ -172,6 +172,7 @@ pub(crate) fn compare<'a>(
     candidate: &'a FootprintDefinition,
     pad_filter: Option<&str>,
 ) -> Result<Delta<'a>, CommandError> {
+    candidate.check_project_use().map_err(CommandError::InvalidParams)?;
     let old: BTreeMap<_, _> = pinned.pads.iter().map(|pad| (pad.number.as_str(), pad)).collect();
     let new: BTreeMap<_, _> = candidate.pads.iter().map(|pad| (pad.number.as_str(), pad)).collect();
     let pad_numbers_changed = old.keys().ne(new.keys());

@@ -28,6 +28,7 @@ original formats and addresses.
 | Historical footprint with plated slots | `pcbcraft-footprint/5` | [Format 5 schema](../schemas/footprint-v5.schema.json) |
 | Historical footprint with any supported mix of pads and holes and no orientation statement | `pcbcraft-footprint/6` | [Format 6 schema](../schemas/footprint-v6.schema.json) |
 | Current footprint definition, with an optional assembly orientation statement | `pcbcraft-footprint/7` | [Format 7 schema](../schemas/footprint-v7.schema.json) |
+| Published footprint with explicit pad stacks | `pcbcraft-footprint/12` | [Format 12 schema](../schemas/footprint-v12.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
 The schemas use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core).
@@ -98,6 +99,7 @@ also accept `null` for some optional Rust fields as a compatibility input.
 | `source` | Required `kind`, `reference`, `locator` strings | Provenance, preserved when pinned |
 | `pads` | Up to 1,024 distinct numbered pads. An empty array requires at least one non-plated hole and format 4, 6 or 7 | Physical lands with optional plated circular or obround holes |
 | `non_plated_holes` | 1…128 entries when present. Required in format 4, optional in formats 5, 6 and 7, forbidden in format 1 | Circular mechanical holes with a local `center` and positive finished `diameter_nm` |
+| `pad_stacks` | 1…1,024 entries when present; required in the pad-stack format, forbidden in the others | Pads and mechanical holes in the shared hole and pad-stack record; see [Pad stacks and the hole record](#pad-stacks-and-the-hole-record) |
 | `graphics` | 0…64 rectangles | Fabrication, silkscreen or courtyard geometry |
 | `artwork` | Optional 1…256 parameterized objects | Lines, rectangles, circles, arcs, polylines or stroke text |
 | `silkscreen` | Optional 1…64 centerline paths | Physical paths clipped against pad clearance |
@@ -141,6 +143,83 @@ The array implies a non-plated through hole with no copper land. It has no pad
 number and does not participate in terminal mappings or connectivity. Footprint
 rotation and side changes transform its center. Removing the last non-plated
 hole omits the array from the next export, which stays at format 7.
+
+## Pad stacks and the hole record
+
+A `pad_stacks` entry places one stack at a local `center`. With a `number` it is
+an electrical pad, and its number shares one namespace with `pads`; without one
+it is a free mechanical hole. `pads` and `pad_stacks` together hold at most
+1,024 entries, and `pads` may be empty when stacks are present. Lengths are
+integer nanometres, angles integer millidegrees counterclockwise in
+0…359,999, and ratios parts per million.
+
+A stack has at most one `hole`. Its fields are:
+
+| Field | Meaning |
+| --- | --- |
+| `shape` | `circle`, `obround` or `rect` |
+| `width_nm`, `length_nm` | Finished size. A circle has no length; `length_nm` is the overall length including both ends, at least the width for an obround hole |
+| `corner_radius_nm` | Optional corner radius of a rectangular hole, at most half its shorter side |
+| `rotation_mdeg` | Rotation of the hole's length axis, independent of the lands |
+| `method` | `mechanical` (default), `laser`, `punched` or `plasma` |
+| `plating` | `plated` or `non_plated`. A non-plated hole never joins a net |
+| `span` | `through`, the default and the only value for footprint holes |
+| `tolerance`, `length_tolerance` | Optional `plus_nm` and `minus_nm` of the finished width and length |
+| `press_fit`, `keep_open`, `castellated` | Flags. Press-fit and castellated holes are plated; a hole kept open cannot be plugged or filled |
+| `counterbore`, `countersink` | On circular holes only, at most one of either per `side`, wider than the hole, with a `depth_nm` or an `angle_mdeg` below 180,000 |
+| `drilled` | Optional informational size before plating: `width_nm`, `length_nm`, `tolerance` |
+| `tool` | Optional requested cutting tool `size_nm` |
+| `backdrill` | Reserved: at most one per `side`, with the `keep_layer` UUID of the stack layer whose plating is kept |
+| `protection` | Reserved: an IPC-4761 `type` (`i_a` … `vii`) and, for plugged or filled types, a `fill` of `non_conductive` or `conductive` |
+
+The finished size is what every consumer measures against; `drilled` and `tool`
+never replace it. Their consistency is reported as named findings, and a
+definition holding an inconsistent value still opens and keeps its bytes:
+
+| Finding | Severity | When |
+| --- | --- | --- |
+| `hole.extra_size_not_positive` | Blocking | A `drilled` or `tool` size is zero or negative |
+| `hole.tolerance_negative` | Blocking | A `drilled.tolerance` value is negative |
+| `hole.drilled_length_missing` | Blocking | `drilled` on an obround or rectangular hole has no length |
+| `hole.drilled_length_not_allowed` | Blocking | `drilled` on a circular hole has a length |
+| `hole.drilled_length_below_width` | Blocking | An obround hole's drilled length is below its drilled width |
+| `hole.drilled_below_finished` | Blocking | A plated hole is drilled smaller than its finished size; equal is allowed |
+| `hole.drilled_not_equal_finished` | Blocking | A non-plated hole states a drilled size other than its finished size |
+| `hole.slot_tool_wider_than_cut` | Warning | A slot's tool is wider than the drilled width, or the finished width without one |
+
+`lands` gives the copper of each layer purpose: `component_side`, `inner` and
+`opposite_side`, each `"same"` (repeat the component-side land), `"none"` or a
+shape. `inner_by_index` overrides single inner layers, counted 1…62 from the
+component side, and is used only when inner lands differ. `unconnected_inner`
+is the land of an inner layer where nothing connects, `"same"` by default.
+
+A land shape is `circle`, `rect`, `roundrect`, `chamfered_rect`, `oval` or
+`polygon`. All but a polygon have `size_x_nm` and `size_y_nm`; a circle has equal
+sides. A rounded rectangle has either `radius_nm` or `radius_ratio_ppm` of the
+shorter side, at most a half; a chamfered rectangle has either `chamfer_nm` or
+`chamfer_ratio_ppm` and distinct `chamfered_corners`. A polygon has 3…256
+`vertices`, each with an optional `arc_mdeg` that bends the edge to the next
+vertex. `rotation_mdeg`, `offset_x_nm` and `offset_y_nm` turn and move the land
+away from the hole, which stays the pad anchor.
+
+`thermal` overrides at most one plane connection per purpose: `connect`
+(`relief`, `direct` or `none`), the relief's `spokes` (1…8), `spoke_width_nm`,
+`gap_nm` and `angle_mdeg`, and an `antipad_clearance_nm`. `mask` and `paste`
+give each side a `mode`: `rule` (the default), `expansion` with a signed
+`expansion_nm` measured `from` the `pad` or `hole` edge, `none`, or `shapes` with
+1…64 explicit shapes. `template` records the `library`, `id` and `revision` of
+the stack it was copied from; the stack is always stored in full.
+
+A numbered stack has a component-side land shape. Without a hole it is a surface
+pad with no other copper; its hole, if any, is plated. An unnumbered stack has a
+non-plated hole and no lands or plane connections.
+
+Every reader sees older pads and holes in the same record: a surface pad has no
+inner or opposite-side copper, a through-hole pad repeats its land on every layer
+around a plated circular or obround hole, and a circular non-plated hole is an
+unnumbered stack. Pad stacks are kept in libraries but cannot be used in
+projects, boards or the footprint editor yet. Assigning or adopting such a
+footprint, pinning it in a project and opening it for editing are refused.
 
 ## Coordinates and generated reference
 
@@ -365,6 +444,12 @@ other fields or project state.
   than both land dimensions. A plated slot must have copper around its entire
   outline, including both ends; the board annular-ring rule checks the minimum
   remaining margin.
+- Pad-stack numbers are distinct from each other and from `pads`. A hole's
+  length, corner radius, tolerances, counterholes, plating flags and reserved
+  fields agree with its shape and plating. Land shapes carry exactly the values
+  of their kind, inner layer indices are distinct, reliefs are complete, mask
+  and paste openings carry only the values of their mode, and a hole-edge
+  expansion needs a hole.
 - Drawing extents after tessellation stay within definition bounds. Lines have
   distinct endpoints, rectangles have ordered corners, and polyline segments
   have distinct consecutive points. Text is nonblank and control-free.
@@ -417,6 +502,12 @@ and `/11`. These checks follow the actual slot geometry in the pinned definition
 The board-local appearance fields above extend the first format-15 implementation
 before its release. Later changes to the released board contract require their
 own version and compatibility review.
+
+Definitions with explicit pad stacks use format 12,
+`pcbcraft-footprint/12`. That format also accepts every older pad, slot and
+hole field. A definition without pad stacks keeps its existing format and bytes,
+and the pad-stack format is refused when no stacks are present. Earlier readers
+refuse the new format rather than dropping stacked pads.
 
 Offsets are additive. Adopting a definition revision with a changed default
 preserves the placement's displacement and recomputes its position. A definition

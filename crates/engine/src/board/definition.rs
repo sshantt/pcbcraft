@@ -1,4 +1,5 @@
 //! Original native footprint definitions, pinned independently from symbol graphics and placements.
+use super::pad_stack::{self, HoleFinding, StackedPad};
 use crate::schematic::{Point, TextAlign};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc};
@@ -17,6 +18,8 @@ const SLOT_FORMAT: &str = "pcbcraft-footprint/5";
 pub(crate) const MIXED_HOLES_FORMAT: &str = "pcbcraft-footprint/6";
 /// Native format for all newly authored footprints: format 6 plus an optional orientation statement.
 pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/7";
+/// Footprints with explicit pad stacks.
+pub(crate) const PAD_STACK_FORMAT: &str = "pcbcraft-footprint/12";
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "resistor-0402",
@@ -181,6 +184,15 @@ fn nonempty_mechanical_holes<'de, D: serde::Deserializer<'de>>(deserializer: D) 
     Ok(holes)
 }
 
+/// As for mechanical holes, an absent field is the only encoding of no pad stacks.
+fn nonempty_pad_stacks<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<StackedPad>, D::Error> {
+    let stacks = Vec::<StackedPad>::deserialize(deserializer)?;
+    if !(1..=MAX_PADS).contains(&stacks.len()) {
+        return Err(serde::de::Error::custom("expected 1–1024 pad stacks"));
+    }
+    Ok(stacks)
+}
+
 /// A bounded physical footprint definition independent of any schematic component.
 /// It is pinned in the project at an exact library/item/revision and opens offline.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -197,6 +209,10 @@ pub struct FootprintDefinition {
     /// Authored mechanical openings, separate from the electrical pad namespace.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nonempty_mechanical_holes")]
     pub non_plated_holes: Vec<CircularNpth>,
+    /// Pads and mechanical holes in the shared hole and pad-stack record. Numbered stacks share
+    /// the pad number namespace with `pads`; read every hole through [`Self::pad_stacks`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nonempty_pad_stacks")]
+    pub pad_stacks: Vec<StackedPad>,
     pub graphics: Vec<GraphicRect>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artwork: Vec<Artwork>,
@@ -309,6 +325,46 @@ impl RectPad {
         slot.resolve(self.center, 0, false).is_some_and(|hole| hole.annular_ring_nm(&land) > 0.)
     }
 
+    /// The same pad in the shared record. A rotation in degrees becomes millidegrees; a
+    /// drill becomes a plated circular hole and a slot a plated obround one.
+    fn stacked(&self) -> StackedPad {
+        use pad_stack::{Hole, HoleShape, Land, LandKind, LandRule, LandShape, Lands, Plating};
+        let kind = match self.shape {
+            PadShape::Rectangle => LandKind::Rect,
+            PadShape::RoundedRectangle => LandKind::Roundrect,
+            PadShape::Circle => LandKind::Circle,
+            PadShape::Oval => LandKind::Oval,
+        };
+        let land = LandShape {
+            shape: kind,
+            rotation_mdeg: u32::from(self.rotation) * 1000,
+            radius_nm: (self.shape == PadShape::RoundedRectangle).then_some(self.corner_radius_nm),
+            ..LandShape::rect(self.width_nm, self.height_nm)
+        };
+        let hole = match (self.drill_nm, self.plated_slot) {
+            (Some(diameter), _) => Some(Hole::circle(diameter, Plating::Plated)),
+            (None, Some(slot)) => {
+                let (width_nm, length_nm, rotation_mdeg) = slot.dimensions();
+                Some(Hole { shape: HoleShape::Obround, length_nm: Some(length_nm), rotation_mdeg, ..Hole::circle(width_nm, Plating::Plated) })
+            }
+            (None, None) => None,
+        };
+        let other = Land::Rule(if self.copper == CopperBinding::AllCopper { LandRule::Same } else { LandRule::None });
+        StackedPad {
+            number: Some(self.number.clone()),
+            center: self.center,
+            stack: pad_stack::PadStack {
+                hole,
+                lands: Lands { component_side: Land::Shape(Box::new(land)), inner: other.clone(), opposite_side: other, inner_by_index: Vec::new() },
+                unconnected_inner: Land::default(),
+                thermal: Vec::new(),
+                mask: pad_stack::Openings::default(),
+                paste: pad_stack::Openings::default(),
+                template: None,
+            },
+        }
+    }
+
     /// Resolve the land's bounding corners in footprint coordinates. Use on validated pads.
     pub fn local_corners(&self) -> [Point; 4] {
         let (left, top) = (-self.width_nm / 2, -self.height_nm / 2);
@@ -379,11 +435,65 @@ impl FootprintDefinition {
         self.pads.iter().any(|pad| pad.plated_slot.is_some())
     }
 
+    /// Every pad and mechanical hole as a pad stack: legacy pads first, then circular
+    /// non-plated holes, then explicit stacks, each in stored order. Legacy pads keep their
+    /// meaning: a surface land has no other copper, and a through-hole land repeats on every
+    /// copper layer around its plated circular or obround hole.
+    pub fn pad_stacks(&self) -> Vec<StackedPad> {
+        let pads = self.pads.iter().map(RectPad::stacked);
+        let holes = self.non_plated_holes.iter().map(|hole| StackedPad {
+            number: None,
+            center: hole.center,
+            stack: pad_stack::PadStack {
+                hole: Some(pad_stack::Hole::circle(hole.diameter_nm, pad_stack::Plating::NonPlated)),
+                lands: pad_stack::Lands::none(),
+                unconnected_inner: pad_stack::Land::default(),
+                thermal: Vec::new(),
+                mask: pad_stack::Openings::default(),
+                paste: pad_stack::Openings::default(),
+                template: None,
+            },
+        });
+        pads.chain(holes).chain(self.pad_stacks.iter().cloned()).collect()
+    }
+
+    /// The drilled and tool size findings of every hole, named `pad N` or `mechanical hole N`
+    /// (counted from 1 in [`Self::pad_stacks`] order among unnumbered stacks).
+    pub fn hole_findings(&self) -> Vec<HoleFinding> {
+        let mut mechanical = 0;
+        let mut found = Vec::new();
+        for pad in self.pad_stacks() {
+            let name = match &pad.number {
+                Some(number) => format!("pad {number}"),
+                None => {
+                    mechanical += 1;
+                    format!("mechanical hole {mechanical}")
+                }
+            };
+            if let Some(hole) = &pad.stack.hole {
+                found.extend(hole.findings(&name));
+            }
+        }
+        found
+    }
+
+    /// Refuse a definition that boards cannot place yet. Explicit pad stacks are kept in
+    /// libraries and editors, but board geometry, rules and outputs still read legacy pads.
+    pub(crate) fn check_project_use(&self) -> Result<(), String> {
+        if self.pad_stacks.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("footprint {} uses pad stacks, which cannot be used in projects or boards yet", self.id))
+        }
+    }
+
     /// Keep the historical feature requirements while allowing any supported mix in formats 6
     /// and 7. Only the current format 7 can carry an orientation statement, which stays
     /// optional there. Pad and hole dimensions are validated separately.
     fn validate_format(&self) -> Result<(), String> {
         let matches_content = match self.format.as_str() {
+            PAD_STACK_FORMAT => !self.pad_stacks.is_empty(),
+            _ if !self.pad_stacks.is_empty() => return Err("pad stacks need the pad-stack footprint format".into()),
             CURRENT_FORMAT => true,
             LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT if self.orientation.is_some() => {
                 return Err(format!("footprint format must be {CURRENT_FORMAT} for a definition with an orientation statement"));
@@ -413,9 +523,11 @@ impl FootprintDefinition {
     /// Exceeding the pad or artwork limit is refused with a message that names the limit and the count.
     /// A format that does not match the authored features and a `pin_1` naming no pad are
     /// also refused with their own reasons.
+    /// Pads and pad stacks count together, and their numbers are distinct across both.
     fn validate_mode(&self, draft: bool) -> Result<(), String> {
-        if self.pads.len() > MAX_PADS {
-            return Err(format!("a footprint has at most {MAX_PADS} pads, not {}", self.pads.len()));
+        let pad_count = self.pads.len() + self.pad_stacks.len();
+        if pad_count > MAX_PADS {
+            return Err(format!("a footprint has at most {MAX_PADS} pads, not {pad_count}"));
         }
         if self.artwork.len() > MAX_ARTWORK {
             return Err(format!("a footprint has at most {MAX_ARTWORK} artwork objects, not {}", self.artwork.len()));
@@ -424,7 +536,16 @@ impl FootprintDefinition {
         if self.non_plated_holes.len() > MAX_MECHANICAL_HOLES || self.non_plated_holes.iter().any(|hole| !hole.valid()) {
             return Err("invalid circular non-plated hole count, centre or finished diameter".into());
         }
-        let numbers: BTreeSet<_> = self.pads.iter().map(|pad| pad.number.as_str()).collect();
+        for stacked in &self.pad_stacks {
+            if stacked.number.as_deref().is_some_and(|number| crate::schematic::PinNumber::new(number).is_none())
+                || !rectangle(stacked.center, 1, 1, 0)
+            {
+                return Err("a pad stack needs a valid pad number, if any, and a bounded centre".into());
+            }
+            stacked.stack.validate(stacked.number.is_some())?;
+        }
+        let stack_numbers: Vec<&str> = self.pad_stacks.iter().filter_map(|stacked| stacked.number.as_deref()).collect();
+        let numbers: BTreeSet<_> = self.pads.iter().map(|pad| pad.number.as_str()).chain(stack_numbers.iter().copied()).collect();
         if self.orientation.as_ref().and_then(|o| o.pin_1.as_deref()).is_some_and(|pin| !numbers.contains(pin)) {
             return Err("orientation pin_1 names no pad of this footprint".into());
         }
@@ -436,8 +557,8 @@ impl FootprintDefinition {
             || !text(&self.source.kind, 64)
             || !text(&self.source.reference, 2048)
             || !text(&self.source.locator, 1024)
-            || (!draft && self.pads.is_empty() && self.non_plated_holes.is_empty())
-            || numbers.len() != self.pads.len()
+            || (!draft && self.pads.is_empty() && self.non_plated_holes.is_empty() && self.pad_stacks.is_empty())
+            || numbers.len() != self.pads.len() + stack_numbers.len()
             || self.pads.iter().any(|p| crate::schematic::PinNumber::new(&p.number).is_none())
             || self.artwork.iter().any(|a| a.graphic.fill != crate::library_graphics::Fill::None || a.graphic.validate(MAX_OFFSET_NM).is_err())
             || self.graphics.len() > 64
