@@ -4,6 +4,9 @@ use crate::board::slot::PlatedSlot;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+/// An edit a test applies to a saved record before reading it back.
+type Edit<'a> = &'a dyn Fn(&mut Value);
+
 const RESISTOR: &str = include_str!("../../../../../libraries/basic-components/footprints/resistor-0402.json");
 const HEADER: &str = include_str!("../../../../../libraries/basic-components/footprints/header-1x02-254.json");
 const MAX: i64 = MAX_OFFSET_NM;
@@ -268,7 +271,7 @@ fn with(change: impl Fn(&mut Value), numbered: bool) -> Result<(), String> {
 /// Each bound is accepted at its limit and refused one step past it.
 #[test]
 fn pad_stack_boundaries() {
-    let pairs: [(&dyn Fn(&mut Value), &dyn Fn(&mut Value)); 9] = [
+    let pairs: [(Edit<'_>, Edit<'_>); 9] = [
         (&|s| s["hole"]["width_nm"] = json!(MAX), &|s| s["hole"]["width_nm"] = json!(MAX + 1)),
         (&|s| s["hole"]["width_nm"] = json!(1), &|s| s["hole"]["width_nm"] = json!(0)),
         (&|s| s["hole"]["rotation_mdeg"] = json!(359_999), &|s| s["hole"]["rotation_mdeg"] = json!(360_000)),
@@ -322,7 +325,7 @@ fn polygon(n: usize) -> Value {
 /// Structural refusals of the hole, counterholes, plating and openings.
 #[test]
 fn pad_stack_structure_refusals() {
-    let refused: [(&dyn Fn(&mut Value), bool); 14] = [
+    let refused: [(Edit<'_>, bool); 14] = [
         (&|s| s["hole"]["plating"] = json!("non_plated"), true),
         (&|_| {}, false),
         (&|s| s["hole"] = json!({"shape":"obround","width_nm":1_000_000,"length_nm":999_999,"plating":"plated"}), true),
@@ -593,7 +596,7 @@ fn first_fixtures_round_trip_as_records() {
 fn empty_nested_lists_are_refused() {
     let omit = "an empty list is written by omitting the field";
     let untagged = "did not match any variant of untagged enum Land";
-    let cases: [(&dyn Fn(&mut Value), &str); 7] = [
+    let cases: [(Edit<'_>, &str); 7] = [
         (&|s| s["thermal"] = json!([]), omit),
         (&|s| s["lands"]["inner_by_index"] = json!([]), omit),
         (&|s| s["hole"]["counterbore"] = json!([]), omit),
