@@ -5,7 +5,12 @@
 use std::collections::BTreeSet;
 
 use pcbcraft_engine::{DRAW_WIRE, PLACE_SYMBOL, Session};
-use pcbcraft_mcp::{Backend, Editor, Failure, Headless, Server, call_editor};
+#[cfg(not(target_arch = "wasm32"))]
+use pcbcraft_mcp::{
+    Backend, Failure,
+    live::{Editor, call_editor},
+};
+use pcbcraft_mcp::{Headless, Server};
 use serde_json::{Value, json};
 
 /// Create a fresh synthetic drawing with eight terminal objects per placed header.
@@ -203,6 +208,7 @@ fn inspection_filters_and_rejects_invalid_or_stale_continuations() {
 }
 
 /// Paged reads and continuation use the same snapshot across live and headless dispatchers.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn paged_inspection_live_and_headless_parity() {
     struct OpenEditor(Session);
