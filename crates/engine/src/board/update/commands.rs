@@ -146,6 +146,11 @@ impl Session {
         serde_json::to_value(self.cached_board_update()?).ok()
     }
 
+    /// Identity of the currently active board-update preview, for summary cache invalidation.
+    pub(crate) fn board_update_plan_token(&self) -> Option<Uuid> {
+        self.update_plan.as_ref().filter(|plan| plan.matches(self)).map(|plan| plan.token)
+    }
+
     /// Publish a small preview summary in ordinary inspection, avoiding repeated
     /// full net membership responses after unrelated inspect operations.
     pub fn board_update_summary(&self) -> Option<Value> {

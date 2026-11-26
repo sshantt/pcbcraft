@@ -18,6 +18,7 @@ pub mod error_codes;
 pub mod hierarchy;
 #[cfg(test)]
 mod identity_tests;
+pub mod inspection_page;
 pub mod instances;
 pub mod kicad_import;
 pub mod library;
@@ -3828,6 +3829,10 @@ pub struct Session {
     /// Revision at the latest file adoption. View bindings use it to distinguish reopening the
     /// same persistent project from an edit or undo within the current history.
     history_root_revision: u64,
+    /// Lazily allocated cursor authority, renewed at file opens, closes and save metadata adoption.
+    inspection_opening: OnceLock<Result<uuid::Uuid, CommandError>>,
+    /// One disposable serialized project summary for paged `kind: "summary"` reads; never retained by history snapshots.
+    inspection_summary_cache: std::sync::Mutex<Option<inspection_page::CachedSummary>>,
     /// One runtime-only review capability; never serialized or counted as an authored edit.
     update_plan: Option<board::update::CachedPlan>,
     /// One runtime-only setup review, never retained by authored history snapshots.
@@ -3854,6 +3859,8 @@ impl Default for Session {
             local_history_step: None,
             revision: 0,
             history_root_revision: 0,
+            inspection_opening: OnceLock::new(),
+            inspection_summary_cache: std::sync::Mutex::new(None),
             update_plan: None,
             setup_preview: None,
             annotation_preview: None,
@@ -3900,6 +3907,8 @@ impl Session {
         let highest = project.highest_id();
         self.revision = self.revision.max(highest) + 1;
         self.history_root_revision = self.revision;
+        self.inspection_opening = OnceLock::new();
+        self.inspection_summary_cache = std::sync::Mutex::new(None);
         self.project = Some(if project.sheet_index == 0 { project } else { Arc::new(Project { sheet_index: 0, ..Project::clone(&project) }) });
         self.undo.clear();
         self.redo.clear();
@@ -3925,6 +3934,8 @@ impl Session {
         self.redo.clear();
         self.local_history_step = None;
         self.clearance_cache = std::sync::Mutex::new(None);
+        self.inspection_opening = OnceLock::new();
+        self.inspection_summary_cache = std::sync::Mutex::new(None);
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
@@ -3989,6 +4000,8 @@ impl Session {
             }
         }
         if changed {
+            self.inspection_opening = OnceLock::new();
+            self.inspection_summary_cache = std::sync::Mutex::new(None);
             self.update_plan = None;
             if self.board_setup_preview().is_none() {
                 self.setup_preview = None;
@@ -5743,6 +5756,7 @@ impl Session {
     fn publish_change(&mut self, project: Arc<Project>, highest: u64) {
         self.update_plan = None;
         self.setup_preview = None;
+        self.inspection_summary_cache = std::sync::Mutex::new(None);
         let previous = self.project.replace(project);
         self.new_history_entry(HistoryEntry::Project(previous));
         self.revision = (self.revision + 1).max(highest);
@@ -5783,6 +5797,7 @@ impl Session {
             Some(HistoryEntry::Project(state)) => {
                 self.update_plan = None;
                 self.setup_preview = None;
+                self.inspection_summary_cache = std::sync::Mutex::new(None);
                 let prior = std::mem::replace(&mut self.project, state);
                 if let (Some(project), Some(previous)) = (&self.project, &prior)
                     && previous.same_document(project)

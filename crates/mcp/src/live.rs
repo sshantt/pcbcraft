@@ -310,6 +310,7 @@ pub fn call_editor_with_package_commit(
     call_editor_with_commit_limit(editor, request, MAX_REPLY_BYTES, authorize)
 }
 
+/// Dispatch one live editor control request with an explicit reply size limit.
 fn call_editor_with_commit_limit(
     editor: &mut dyn Editor,
     request: &Value,
@@ -328,7 +329,9 @@ fn call_editor_with_commit_limit(
             }));
             Ok(Value::Array(commands))
         }
-        "project.inspect" | "project.cross_probe" | "project.resolve_counterparts" => call_session(editor.session(), method, params),
+        "project.inspect" | "project.inspect_page" | "project.cross_probe" | "project.resolve_counterparts" => {
+            call_session(editor.session(), method, params)
+        }
         "editor.inspect" => Ok(editor.inspect()),
         "engine.execute" => {
             let id = command_id(params)?;

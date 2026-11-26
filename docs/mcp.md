@@ -289,6 +289,47 @@ during the call. Enabling `save_to_project_minutes` lets the editor later save
 an eligible dirty project to its existing location on that schedule without
 another command.
 
+### Inspecting large projects
+
+Use `inspect_project_page` in a live connection or in headless MCP. It
+requires `kind`. For example, `{"kind":"terminal","page_size":5000}` returns up to 5,000
+schematic terminal addresses across the project sheets. Each item has a sheet
+UUID and an `endpoint` object containing `symbol` and `terminal`. For
+`cross_probe`, pass `item.endpoint` as `terminal`; do not include the sheet
+in that object. For a schematic edit, use the endpoint in the command's
+terminal field and pass the sheet UUID separately when required. For
+`resolve_counterparts`, use `source: {"kind":"terminal", "project":..., "sheet":...,
+"symbol":..., "terminal":...}` with the page's `project`, the item's `sheet`,
+and the two endpoint fields. Pass the page's `revision` as `expected_revision`.
+
+`kind: "track"` returns board track records; `kind: "via"` returns authored via
+records without resolving physical connectivity. These are collection filters,
+not general query expressions.
+
+`page_size` defaults to 1,000 and accepts 1 through 5,000. The byte limit can
+make a page shorter. Continue with the same `kind` and the reply's `next_cursor`
+as `cursor`; only a null `next_cursor` means the collection is exhausted. Treat
+the cursor as opaque and reuse it only in the session that issued it. If an
+edit, undo, redo, project reopen, close or save metadata change invalidates it,
+restart without a cursor. Reads do not change the revision or undo history.
+
+The existing `inspect_project` snapshot tool and `pcbcraft://project` resource
+keep their prior behavior and limits (unlimited in headless MCP, 16 MiB live
+reply limit in the desktop editor). Call `inspect_project_page` with
+`{"kind":"summary"}` to retrieve that same JSON in bounded 256 KiB binary
+(512 KiB hex) chunks, including wire and junction IDs, without hitting large
+reply limits. Omit `page_size` for summary chunks. Decode each `chunk_hex`
+string into bytes, append them in order, and parse the combined bytes as UTF-8
+JSON only after `next_cursor` is null. A chunk can end inside a UTF-8 character
+or JSON string. The session caches the serialized summary and SHA-256 once per
+opening, revision, and board-update preview, so continuation chunks slice the
+cached bytes instead of rebuilding and re-hashing the summary on every call. If
+the summary itself changes between chunks, such as after a new board update
+preview, discard what you collected and start again.
+The 1 MiB limit covers each `inspect_project_page` reply, not `inspect_project`,
+`pcbcraft://project`, a JSON-RPC batch containing many calls, or an arbitrarily
+large caller-provided request ID. Other command results are unchanged.
+
 ## Net wire appearance
 
 `nets.inspect_appearance` reports a logical net’s effective schematic wire

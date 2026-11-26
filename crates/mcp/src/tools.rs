@@ -59,7 +59,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "cross_probe",
             "Find the linked schematic pin or board pad",
-            "Provide either terminal or pad using the address shown by inspect_project.",
+            "Provide either terminal or pad using the address shown by inspect_project. From a paged terminal row pass its endpoint as terminal, without the sheet.",
             json!({"terminal": {"type":"object"}, "pad": {"type":"object"}}),
             &[],
             Effect::ReadOnly,
@@ -72,7 +72,26 @@ pub fn tool_definitions() -> Vec<Value> {
             &["source", "expected_revision"],
             Effect::ReadOnly,
         ),
-        tool("inspect_project", "Inspect the project", "The open project and whether undo and redo can run.", json!({}), &[], Effect::ReadOnly),
+        tool(
+            "inspect_project",
+            "Inspect the project",
+            "The open project and whether undo and redo can run. For large projects, prefer inspect_project_page.",
+            json!({}),
+            &[],
+            Effect::ReadOnly,
+        ),
+        tool(
+            "inspect_project_page",
+            "Read one project inspection page",
+            "Select a collection with kind, or use summary for fixed-size hex chunks without page_size. Pass next_cursor unchanged to continue.",
+            json!({
+                "kind": {"type": "string", "enum": ["summary", "terminal", "track", "via"]},
+                "page_size": {"type": "integer", "minimum": 1, "maximum": pcbcraft_engine::inspection_page::MAX_PAGE_SIZE},
+                "cursor": {"type": "object"}
+            }),
+            &["kind"],
+            Effect::ReadOnly,
+        ),
         tool(
             "inspect_editor",
             "Inspect the editor",
@@ -224,6 +243,7 @@ pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value) -> Value {
         "cross_probe" => backend.call("project.cross_probe", args.clone()),
         "resolve_counterparts" => backend.call("project.resolve_counterparts", args.clone()),
         "inspect_project" => backend.call("project.inspect", json!({})),
+        "inspect_project_page" => backend.call("project.inspect_page", args.clone()),
         "inspect_editor" => backend.call("editor.inspect", json!({})),
         _ => Err(Failure::new(ErrorCode::InvalidRequest, format!("unknown tool `{name}`"))),
     };

@@ -201,8 +201,16 @@ pub fn is_bridge_tool(title: &str, kind: Option<&str>, server: &str) -> bool {
 
 /// The tools the bridge serves (`pcbcraft-cli mcp`); only these count as its tools. The desktop
 /// app checks this list against the MCP server's own.
-pub const BRIDGE_TOOLS: &[&str] =
-    &["list_commands", "describe_command", "execute", "inspect_project", "inspect_editor", "cross_probe", "resolve_counterparts"];
+pub const BRIDGE_TOOLS: &[&str] = &[
+    "list_commands",
+    "describe_command",
+    "execute",
+    "inspect_project",
+    "inspect_project_page",
+    "inspect_editor",
+    "cross_probe",
+    "resolve_counterparts",
+];
 
 /// The MCP server the agent starts to reach the project:
 /// `pcbcraft-cli mcp --connect PORT --token-file FILE --wait SECONDS`, bridged to the chat's own
@@ -796,7 +804,7 @@ mod tests {
     #[test]
     fn only_the_bridges_exact_tool_names_are_its_tools() {
         let name = bridge_name(NONCE);
-        for tool in ["execute", "inspect_project", "describe_command"] {
+        for tool in ["execute", "inspect_project", "inspect_project_page", "describe_command"] {
             assert!(is_bridge_tool(&format!("mcp__{name}__{tool}"), None, &name), "{tool}");
             assert!(is_bridge_tool(&format!("mcp__{name}__{tool}"), Some("other"), &name), "{tool}");
         }

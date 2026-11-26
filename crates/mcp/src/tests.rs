@@ -1810,7 +1810,7 @@ fn queries_keep_their_results_when_inspection_is_suppressed() {
     assert_eq!(cancelled, json!({"revision":1}));
 }
 
-/// Cross-probing follows the saved pin mapping in either direction.
+/// Cross-probing follows the saved pin mapping, including an endpoint read from a terminal page.
 #[test]
 fn cross_probe_follows_the_explicit_pin_to_pad_mapping() {
     let mut server = server();
@@ -1832,6 +1832,11 @@ fn cross_probe_follows_the_explicit_pin_to_pad_mapping() {
     let board = inspected["project"]["boards"][0]["id"].clone();
     let pad = json!({"board":board,"footprint":"footprint-3", "pad":"2"});
     assert_eq!(body(&call(&mut server, "cross_probe", json!({"terminal":terminal}))), json!({"pad":pad}));
+    let page = body(&call(&mut server, "inspect_project_page", json!({"kind":"terminal","page_size":1})));
+    let row = &page["items"][0];
+    assert_eq!(row["sheet"], inspected["project"]["sheets"][0]["id"]);
+    assert_eq!(row["endpoint"], terminal);
+    assert_eq!(body(&call(&mut server, "cross_probe", json!({"terminal":row["endpoint"]}))), json!({"pad":pad}));
     assert_eq!(body(&call(&mut server, "cross_probe", json!({"pad":pad}))), json!({"terminal":terminal}));
     assert_eq!(body(&call(&mut server, "cross_probe", json!({"pad":{"footprint":"footprint-3","pad":"2"}}))), json!({"terminal":terminal}));
     let bad = call(&mut server, "cross_probe", json!({"pad":{"board":"00000000-0000-0000-0000-000000000001","footprint":"footprint-3","pad":"2"}}));

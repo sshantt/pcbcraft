@@ -266,6 +266,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
             }
         }
         "project.inspect" => Ok(session.inspect()),
+        "project.inspect_page" => session.inspect_page(params).map_err(Failure::from),
         "project.cross_probe" => cross_probe(session, params),
         "project.resolve_counterparts" => {
             let source = pcbcraft_engine::board::correspondence::Source::parse(&params["source"])
