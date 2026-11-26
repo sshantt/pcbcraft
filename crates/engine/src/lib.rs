@@ -55,7 +55,7 @@ pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE,
+    ADD_TRACKS, ADD_VIA, DELETE_TRACKS, GLOSS_TRACKS, MERGE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE,
     UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
@@ -223,6 +223,8 @@ enum ParamKind {
     ZoneIds,
     DrawingPoints,
     DrawingId,
+    GlossScope,
+    GlossStrength,
     TrackPath,
     PreviousRoute,
     TrackWidth,
@@ -463,6 +465,8 @@ impl ParamKind {
             Self::RouteMode => json!({"type":"string","enum":["walkaround","shove","shove_vias","highlight"]}),
             Self::RouteFixed => board::route::fixed_schema(),
             Self::RouteBudget => board::route::budget_schema(),
+            Self::GlossScope => json!({"type":"string","enum":board::track::gloss::SCOPE_NAMES}),
+            Self::GlossStrength => json!({"type":"string","enum":board::track::gloss::Strength::NAMES}),
             Self::SheetExtent => json!({"type":"integer","minimum":1,"maximum":2*MAX_CENTER_NM}),
             Self::HierarchyId => json!({"type":"string", "pattern":"^(sheet-symbol|label)-[1-9][0-9]*$"}),
             Self::Direction => json!({"type":"string", "enum":hierarchy::Direction::ALL.map(hierarchy::Direction::as_str)}),
@@ -766,6 +770,8 @@ impl ParamKind {
             }
             Self::RoutePosture if value.as_str().is_some_and(|name| board::route::Posture::NAMES.contains(&name)) => Ok(()),
             Self::RouteBudget if value.as_u64().is_some_and(|n| (1..=board::route::MAX_BUDGET as u64).contains(&n)) => Ok(()),
+            Self::GlossScope if value.as_str().is_some_and(|name| board::track::gloss::SCOPE_NAMES.contains(&name)) => Ok(()),
+            Self::GlossStrength if value.as_str().is_some_and(|name| board::track::gloss::Strength::NAMES.contains(&name)) => Ok(()),
             Self::TrackPath
                 if value
                     .as_array()
@@ -930,6 +936,8 @@ impl ParamKind {
             Self::Closed | Self::Locked => Err("must be a boolean"),
             Self::RoutePosture => Err("must be diagonal or orthogonal"),
             Self::RouteBudget => Err("must be a probe budget from 1 to 65536"),
+            Self::GlossScope => Err("must be selected"),
+            Self::GlossStrength => Err("must be off, weak, or strong"),
             Self::HierarchyId
                 if value.as_str().is_some_and(|s| {
                     schematic::wiring::parse_id(s, "label-").is_some() || schematic::wiring::parse_id(s, "sheet-symbol-").is_some()
@@ -2689,6 +2697,24 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: GLOSS_TRACKS,
+        title: "Gloss Tracks",
+        summary: "Pull-tight gloss addressed track segments in the same homotopy class, keeping 45° postures and clearance, in one undo step. Locked segments and ends at a junction, via or pad stay unchanged. Returns the full diff; dry_run changes nothing.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "tracks", required: true, summary: "Unique track segment UUIDs from board inspection", kind: ParamKind::TrackIds },
+            Param { name: "scope", required: false, summary: "Gloss scope: selected tracks only (default: selected)", kind: ParamKind::GlossScope },
+            Param {
+                name: "strength",
+                required: false,
+                summary: "Gloss strength: off (merge only), weak, or strong (default: strong)",
+                kind: ParamKind::GlossStrength,
+            },
+            Param { name: "dry_run", required: false, summary: "Report the full diff without changing revision or history", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
         id: SET_TRACK_WIDTH,
         title: "Set Track Width",
         summary: "Give addressed track segments one width, in one undo step. Refused if wider copper would join two different nets.",
@@ -4182,6 +4208,7 @@ impl Session {
             | MOVE_TRACKS
             | RESHAPE_TRACKS
             | MERGE_TRACKS
+            | GLOSS_TRACKS
             | SET_TRACK_WIDTH
             | SET_VIA_NET
             | SET_VIA_SIZE
@@ -4310,15 +4337,14 @@ impl Session {
     }
 
     /// Run a shared command. Document edits normally answer [`Self::inspect`]; circular
-    /// record replacement, track merging, and `pcb.add_tracks` with `remove_loops` or
-    /// `dry_run` return their full authored diff. Library
+    /// record replacement, track merging, track glossing, and `pcb.add_tracks` with
+    /// `remove_loops` or `dry_run` return their full authored diff. Library
     /// queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.
     /// Fabrication queries generate their file data once, after shared command validation.
     /// Board copy and cut return clipboard text bounded by the shared clipboard limit.
-    /// Authorized symbol-field dry runs, annotation and split previews, and `pcb.add_tracks`
-    /// dry runs return proposals or diffs without
-    /// publishing edits. Failed commands leave the project intact. Scope refusals precede
+    /// Authorized symbol-field, gloss and `pcb.add_tracks` dry runs, and annotation and split previews,
+    /// return proposals or diffs without publishing edits. Failed commands leave the project intact. Scope refusals precede
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
     /// returns a stale query outcome, as `pcb.plan_route` does.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
@@ -4506,6 +4532,9 @@ impl Session {
         }
         if id == MERGE_TRACKS {
             return self.merge_tracks(params);
+        }
+        if id == GLOSS_TRACKS {
+            return self.gloss_tracks(params);
         }
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
@@ -4712,6 +4741,7 @@ impl Session {
                 | MOVE_TRACKS
                 | RESHAPE_TRACKS
                 | MERGE_TRACKS
+                | GLOSS_TRACKS
                 | SET_TRACK_WIDTH
                 | SET_VIA_NET
                 | SET_VIA_SIZE
@@ -5112,6 +5142,9 @@ impl Session {
             }
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;
+            }
+            GLOSS_TRACKS => {
+                self.gloss_tracks(params)?;
             }
             ADD_TRACKS | ADD_VIA | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS => {
                 self.edit_tracks(id, params)?

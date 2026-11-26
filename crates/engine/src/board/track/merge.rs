@@ -121,7 +121,7 @@ impl Span {
 
 /// Copper that is not a track: vias on every layer and pads on their own layers. Each list is
 /// sorted by left edge and keeps its widest item, so a point query visits only nearby copper.
-struct Obstacles {
+pub(super) struct Obstacles {
     vias: Vec<([f64; 4], PadContour)>,
     via_width: f64,
     pads: Vec<([f64; 4], PadContour, Vec<Uuid>)>,
@@ -129,6 +129,21 @@ struct Obstacles {
 }
 
 impl Obstacles {
+    /// Drain the shared capture for synchronous gloss. The normal merge job keeps its yields.
+    pub(super) fn new(project: &Project, view: BoardView<'_>) -> Self {
+        use std::{
+            future::Future,
+            task::{Context, Poll, Waker},
+        };
+        let mut task = std::pin::pin!(Self::new_async(project, view));
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(obstacles) = task.as_mut().poll(&mut cx) {
+                return obstacles;
+            }
+        }
+    }
+
     /// Capture the board's via and pad copper once per plan in bounded batches.
     async fn new_async(project: &Project, view: BoardView<'_>) -> Self {
         let mut vias = Vec::with_capacity(view.vias().len());
@@ -156,7 +171,7 @@ impl Obstacles {
     }
 
     /// Whether a via, or a pad on `layer`, touches the round end of a `width_nm` track at `at`.
-    fn touch(&self, at: Point, layer: Uuid, width_nm: i64) -> bool {
+    pub(super) fn touch(&self, at: Point, layer: Uuid, width_nm: i64) -> bool {
         let radius = width_nm as f64 / 2.;
         let (x, y) = (at.x_nm as f64, at.y_nm as f64);
         // Only items whose left edge lies within [x - radius - widest, x + radius] can reach.

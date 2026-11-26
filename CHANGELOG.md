@@ -96,6 +96,13 @@ The whole merge is one undo step, and a dry run returns the same diff without
 changing the project. In the PCB editor, **Layout → Modify → Merge Tracks** runs
 it on the selected tracks.
 
+`pcb.gloss_tracks` pull-tight glosses selected unlocked track chains in the same
+homotopy class (`scope: "selected"`, `strength`: `"off"`, `"weak"`, or `"strong"`,
+optional `dry_run`), shortening detours and smoothing corners to 45° postures
+while keeping clearance, board-edge clearance, locked segments, junctions, pads
+and vias intact. An applied gloss is one undo step; `dry_run` returns the same
+diff without changing the project.
+
 `pcb.add_tracks` accepts optional `remove_loops` and `dry_run` flags: when
 `remove_loops` is true, routing a new path that closes a cycle with existing
 copper on the same island removes the redundant old segments (and redundant

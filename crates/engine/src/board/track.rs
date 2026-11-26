@@ -43,11 +43,17 @@ pub(crate) use unroute::{pad_address, pad_address_schema};
 pub const SET_COPPER_LOCKED: &str = "pcb.set_copper_locked";
 /// Merge addressed collinear and stacked duplicate track segments in one undo step.
 pub const MERGE_TRACKS: &str = "pcb.merge_tracks";
+/// Pull-tight gloss addressed track segments in the same homotopy class in one undo step.
+pub const GLOSS_TRACKS: &str = "pcb.gloss_tracks";
 /// Largest encoded `merge_tracks` report, checked before anything is published. It leaves
 /// 1 MiB of the 16 MiB live editor reply limit for the reply wrapper and the revision.
 pub const MERGE_REPORT_MAX_BYTES: usize = 15 << 20;
+/// Largest encoded `gloss_tracks` report, checked before anything is published. It leaves
+/// 1 MiB of the 16 MiB live editor reply limit for the reply wrapper and the revision.
+pub const GLOSS_REPORT_MAX_BYTES: usize = 15 << 20;
 
 pub(crate) mod chains;
+pub(crate) mod gloss;
 mod locks;
 mod loops;
 mod merge;
@@ -66,6 +72,8 @@ pub(crate) use locks::protect_locked;
 pub use loops::LoopRemovalReport;
 #[cfg(test)]
 mod capacity_tests;
+#[cfg(test)]
+mod gloss_tests;
 #[cfg(test)]
 mod lock_tests;
 #[cfg(test)]

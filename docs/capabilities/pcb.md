@@ -71,6 +71,8 @@
   rotations, flips and alignments carry attached track ends and refuse new shorts.
 - Modify › Merge Tracks and `pcb.merge_tracks` merge collinear and stacked duplicate segments with
   free shared ends in one undo step.
+- [`pcb.gloss_tracks`](../automation/headless-mcp.md) shortens selected unlocked track chains
+  without crossing obstacles or detaching copper. It supports a dry run and applies in one undo step.
 - Loop removal after re-route in the same undo step: `pcb.add_tracks` with `remove_loops` and
   optional `dry_run` keeps and reports wider old paths, paths with locked copper, and paths
   with internal vias that have an explicit net assignment or a test-point mark. The flags
