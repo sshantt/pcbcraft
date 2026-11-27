@@ -40,7 +40,7 @@ pub(crate) fn command_id(params: &Value) -> Result<&str, Failure> {
 }
 
 /// Something that answers `engine.commands`, `engine.execute`, `project.inspect`,
-/// `project.cross_probe`, `project.resolve_counterparts` and `editor.inspect`.
+/// `project.inspect_page`, `project.cross_probe`, `project.resolve_counterparts` and `editor.inspect`.
 pub trait Backend {
     /// Run an engine or project operation and return its result or a coded tool error.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure>;

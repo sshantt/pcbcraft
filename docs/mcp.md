@@ -291,8 +291,8 @@ another command.
 
 ### Inspecting large projects
 
-Use `inspect_project_page` in a live connection or in headless MCP. It
-requires `kind`. For example, `{"kind":"terminal","page_size":5000}` returns up to 5,000
+Use `inspect_project_page` in a live connection or in headless MCP. Send an
+object with a `kind` field. For example, `{"kind":"terminal","page_size":5000}` returns up to 5,000
 schematic terminal addresses across the project sheets. Each item has a sheet
 UUID and an `endpoint` object containing `symbol` and `terminal`. For
 `cross_probe`, pass `item.endpoint` as `terminal`; do not include the sheet
@@ -307,8 +307,9 @@ records without resolving physical connectivity. These are collection filters,
 not general query expressions.
 
 `page_size` defaults to 1,000 and accepts 1 through 5,000. The byte limit can
-make a page shorter. Continue with the same `kind` and the reply's `next_cursor`
-as `cursor`; only a null `next_cursor` means the collection is exhausted. Treat
+make a page shorter. For the first page, omit `cursor` or set it to null.
+Continue with the same `kind` and the reply's `next_cursor` object as `cursor`;
+only a null `next_cursor` means the collection is exhausted. Treat
 the cursor as opaque and reuse it only in the session that issued it. If an
 edit, undo, redo, project reopen, close or save metadata change invalidates it,
 restart without a cursor. Reads do not change the revision or undo history.
@@ -322,10 +323,11 @@ reply limits. Omit `page_size` for summary chunks. Decode each `chunk_hex`
 string into bytes, append them in order, and parse the combined bytes as UTF-8
 JSON only after `next_cursor` is null. A chunk can end inside a UTF-8 character
 or JSON string. The session caches the serialized summary and SHA-256 once per
-opening, revision, and board-update preview, so continuation chunks slice the
-cached bytes instead of rebuilding and re-hashing the summary on every call. If
-the summary itself changes between chunks, such as after a new board update
-preview, discard what you collected and start again.
+opening, revision, board-update preview, and undo/redo availability, so
+continuation chunks slice the cached bytes instead of rebuilding and re-hashing
+the summary on every call. If the summary changes between chunks, such as after
+a new board-update preview or a local edit that changes undo availability without
+advancing the revision, discard what you collected and start again.
 The 1 MiB limit covers each `inspect_project_page` reply, not `inspect_project`,
 `pcbcraft://project`, a JSON-RPC batch containing many calls, or an arbitrarily
 large caller-provided request ID. Other command results are unchanged.

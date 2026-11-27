@@ -50,11 +50,13 @@ struct SummaryKey {
     opening: Uuid,
     revision: u64,
     update_plan_token: Option<Uuid>,
+    can_undo: bool,
+    can_redo: bool,
 }
 
 /// One disposable serialized project summary for paged `kind: "summary"` reads.
-/// Never retained by authored history snapshots; invalidated on opening, revision,
-/// or board-update preview changes.
+/// Never retained by authored history snapshots; rebuilt when the opening, revision,
+/// board-update preview or undo/redo availability changes.
 #[derive(Debug)]
 pub(crate) struct CachedSummary {
     key: SummaryKey,
@@ -72,9 +74,16 @@ struct Request {
 
 impl Session {
     /// Read terminal, track or via pages, or retrieve the project summary as bounded byte chunks.
-    /// Continuations reject a different runtime opening, revision or collection. Reads do not
-    /// modify the project or history; the first paged read allocates its opening identity.
+    /// The request and any non-null cursor must be JSON objects. Continuations reject a different
+    /// runtime opening, revision or collection; summary continuations also reject changed summary
+    /// bytes. Reads do not modify the project or history; the first paged read allocates its opening identity.
     pub fn inspect_page(&self, params: &Value) -> Result<Value, CommandError> {
+        let Some(fields) = params.as_object() else {
+            return Err(CommandError::InvalidParams("expected an inspection request object".into()));
+        };
+        if fields.get("cursor").is_some_and(|cursor| !cursor.is_null() && !cursor.is_object()) {
+            return Err(CommandError::InvalidParams("inspection cursor must be an object or null".into()));
+        }
         let request: Request = Request::deserialize(params).map_err(|_| {
             CommandError::InvalidParams("expected a kind of summary, terminal, track or via, an optional page_size, and an optional cursor".into())
         })?;
@@ -132,9 +141,15 @@ impl Session {
     }
 
     /// Return the cached compact JSON bytes and SHA-256 of [`Self::inspect`] for the current
-    /// opening, revision and board-update preview, building once on a miss.
+    /// opening, revision, board-update preview and undo/redo availability, building once on a miss.
     fn cached_summary(&self, opening: Uuid) -> Result<(Arc<[u8]>, [u8; 32]), CommandError> {
-        let key = SummaryKey { opening, revision: self.revision(), update_plan_token: self.board_update_plan_token() };
+        let key = SummaryKey {
+            opening,
+            revision: self.revision(),
+            update_plan_token: self.board_update_plan_token(),
+            can_undo: !self.undo.is_empty(),
+            can_redo: !self.redo.is_empty(),
+        };
         if let Ok(cache) = self.inspection_summary_cache.try_lock()
             && let Some(entry) = cache.as_ref().filter(|entry| entry.key == key)
         {
@@ -296,6 +311,85 @@ mod tests {
         let (bytes_c, sha_c) = session.cached_summary(opening).unwrap();
         assert!(!Arc::ptr_eq(&bytes_a, &bytes_c));
         assert_ne!(sha_a, sha_c);
+    }
+
+    /// Object requests start with an omitted or null cursor and resume with the issued object.
+    #[test]
+    fn inspection_accepts_object_requests_and_issued_object_cursors() -> Result<(), CommandError> {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({}))?;
+        session.apply(crate::PLACE_SYMBOL, &json!({"definition":"header-8", "x_nm":0, "y_nm":0, "expected_revision":session.revision()}))?;
+
+        let all = session.inspect_page(&json!({"kind":"terminal"}))?;
+        let first = session.inspect_page(&json!({"kind":"terminal", "page_size":1, "cursor":null}))?;
+        assert!(first["next_cursor"].is_object());
+        let rest = session.inspect_page(&json!({"kind":"terminal", "cursor":first["next_cursor"]}))?;
+        let items = all["items"].as_array().ok_or_else(|| CommandError::Unavailable("missing test terminals".into()))?;
+        assert_eq!(items.len(), 8);
+        assert_eq!(first["items"], json!(items[..1]));
+        assert_eq!(rest["items"], json!(items[1..]));
+        assert!(rest["next_cursor"].is_null());
+        Ok(())
+    }
+
+    /// Local history refreshes summary bytes and retires the prior continuation without changing revision.
+    #[test]
+    fn summary_cache_and_cursor_follow_local_history() -> Result<(), CommandError> {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Paged local history"}))?;
+        for index in 0..256 {
+            session.apply(
+                crate::PLACE_SYMBOL,
+                &json!({"definition":"header-8", "x_nm":index % 16 * 12_700_000, "y_nm":index / 16 * 12_700_000, "expected_revision":session.revision()}),
+            )?;
+        }
+        let snapshot = session.snapshot().ok_or_else(|| CommandError::Unavailable("missing test snapshot".into()))?;
+        session.open_snapshot(snapshot);
+        let revision = session.revision();
+        let request = json!({"kind":"summary"});
+        let mut page = session.inspect_page(&request)?;
+        let opening = session.inspection_opening.get_or_init(crate::fresh_id).clone()?;
+        let (mut bytes, mut sha) = session.cached_summary(opening)?;
+        assert!(page["next_cursor"].is_object());
+        assert_eq!(page["can_undo"], false);
+        assert_eq!(page["can_redo"], false);
+        assert_eq!(page["next_cursor"]["summary_sha256"], json!(sha));
+        for (index, (command, can_undo, can_redo)) in [
+            (None, true, false),
+            (Some("edit.undo"), true, true),
+            (Some("edit.redo"), true, false),
+            (Some("edit.undo"), true, true),
+            (Some("edit.undo"), false, true),
+            (None, true, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(command) = command {
+                assert_eq!(session.apply(command, &Value::Null)?, revision);
+            } else {
+                session.record_local_edit(42_u64);
+            }
+            assert_eq!(session.revision(), revision);
+            assert!(matches!(
+                session.inspect_page(&json!({"kind":"summary", "cursor":page["next_cursor"]})),
+                Err(CommandError::InvalidParams(message)) if message == "project summary changed; restart without a cursor"
+            ));
+            page = session.inspect_page(&request)?;
+            let (next_bytes, next_sha) = session.cached_summary(opening)?;
+            assert!(!Arc::ptr_eq(&bytes, &next_bytes));
+            assert_ne!(next_sha, sha);
+            assert_eq!(next_bytes.as_ref(), session.inspect().to_string().as_bytes());
+            assert_eq!(page["can_undo"], can_undo);
+            assert_eq!(page["can_redo"], can_redo);
+            assert_eq!(page["next_cursor"]["summary_sha256"], json!(next_sha));
+            (bytes, sha) = (next_bytes, next_sha);
+            if index == 0 {
+                // Keep undo available through the next undo/redo so only the redo flag changes.
+                session.record_local_edit(43_u64);
+            }
+        }
+        Ok(())
     }
 
     /// Escaped byte accounting accepts the exact limit and refuses one byte less.
