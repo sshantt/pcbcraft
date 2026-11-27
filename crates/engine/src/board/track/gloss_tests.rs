@@ -11,22 +11,28 @@ const MM: i64 = 1_000_000;
 /// 31–50 V DC or AC peak): minimum conductor spacing 0.13 mm (130,000 nm).
 const IPC_2221A_B4_50V_SPACING_NM: i64 = 130_000;
 
+/// Board point from nanometre coordinates.
 fn at(x_nm: i64, y_nm: i64) -> Point {
     Point { x_nm, y_nm }
 }
 
+/// The fixture's addressed board identity.
 fn board(session: &Session) -> Uuid {
     session.project().unwrap().board_target().unwrap().board
 }
 
+/// Every track on the board, in stored (UUID) order.
 fn all_tracks(session: &Session) -> Vec<Uuid> {
     tests::view(session).tracks().iter().map(|track| track.id).collect()
 }
 
+/// Add one polyline of tracks through the shared `ADD_TRACKS` command.
 fn add(session: &mut Session, layer: Uuid, width_nm: i64, points: &[Point]) {
     session.apply(ADD_TRACKS, &json!({"layer": layer, "width_nm": width_nm, "points": points, "expected_revision": session.revision()})).unwrap();
 }
 
+/// Run `GLOSS_TRACKS` on the selected tracks and return its `gloss_tracks` report, checking
+/// that the reported revision matches the session.
 fn gloss(session: &mut Session, tracks: &[Uuid], strength: &str, dry_run: bool) -> Value {
     let params = json!({
         "board": board(session),
@@ -41,6 +47,7 @@ fn gloss(session: &mut Session, tracks: &[Uuid], strength: &str, dry_run: bool) 
     result["gloss_tracks"].clone()
 }
 
+/// Per-kind violation counts from a full design check of the board.
 fn drc_counts(session: &mut Session) -> Value {
     let report = session.execute(CHECK_DESIGN, &json!({"board": board(session)})).unwrap();
     report["design_check"]["counts"].clone()
@@ -229,6 +236,8 @@ fn gloss_preserves_midspan_branch_island() {
     assert_one_island(&s);
 }
 
+/// Open `count` disjoint two-segment elbows with fixed UUIDs on the front copper layer:
+/// already-optimal 45° elbows when `already_optimal`, otherwise 90° elbows that gloss shortens.
 fn disjoint_elbow_fixture(count: i64, already_optimal: bool) -> Session {
     let mut s = tests::routed_fixture();
     let front = tests::copper_layers(&s)[0];
@@ -252,6 +261,55 @@ fn disjoint_elbow_fixture(count: i64, already_optimal: bool) -> Session {
     }
     s.open_snapshot(std::sync::Arc::new(project));
     s
+}
+
+/// Open two nested U-detours with fixed UUIDs so the inner chain is glossed first: inner
+/// `(0,10)-(0,14)-(10,14)-(10,10)` mm and outer `(-2,12)-(-2,16)-(12,16)-(12,12)` mm.
+fn nested_detour_fixture() -> Session {
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let mut project = s.project().unwrap().clone();
+    let b = std::sync::Arc::make_mut(&mut project.board);
+    let inner = [at(0, 10 * MM), at(0, 14 * MM), at(10 * MM, 14 * MM), at(10 * MM, 10 * MM)];
+    let outer = [at(-2 * MM, 12 * MM), at(-2 * MM, 16 * MM), at(12 * MM, 16 * MM), at(12 * MM, 12 * MM)];
+    for (base, points) in [(0x6100_0000u128, inner), (0x6200_0000u128, outer)] {
+        for (i, leg) in points.windows(2).enumerate() {
+            b.tracks.push(Track {
+                id: Uuid::from_u128(base + i as u128),
+                layer: front,
+                width_nm: DEFAULT_WIDTH_NM,
+                start: leg[0],
+                end: leg[1],
+                locked: false,
+            });
+        }
+    }
+    s.open_snapshot(std::sync::Arc::new(project));
+    s
+}
+
+/// Regression (8a F1): once the inner detour is glossed, its removed source segments must not
+/// keep blocking the outer detour's homotopy check. Both chains shorten in one call, and a
+/// repeat call is a no-op (idempotent).
+#[test]
+fn gloss_nested_detours_shorten_in_one_call_and_repeat_is_noop() {
+    let mut s = nested_detour_fixture();
+    let selected = all_tracks(&s);
+    assert_eq!(selected.len(), 6);
+    let first = gloss(&mut s, &selected, "strong", false);
+    assert_eq!(first["changed"], true);
+    assert_eq!(first["length_before_nm"], 40 * MM as u64);
+    assert_eq!(first["length_after_nm"], 24 * MM as u64, "both nested detours shorten in the first call: {first}");
+    assert_eq!(first["corners_after"], 0);
+    let remaining = all_tracks(&s);
+    assert_eq!(remaining, vec![Uuid::from_u128(0x6100_0000), Uuid::from_u128(0x6200_0000)]);
+
+    let revision = s.revision();
+    let second = gloss(&mut s, &remaining, "strong", false);
+    assert_eq!(second["changed"], false, "a repeat gloss changes nothing: {second}");
+    assert_eq!(second["length_before_nm"], first["length_after_nm"]);
+    assert_eq!(second["length_after_nm"], first["length_after_nm"]);
+    assert_eq!(s.revision(), revision);
 }
 
 /// The overlay reuses speculative slots after no-op chains rather than accumulating

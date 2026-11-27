@@ -60,6 +60,8 @@ impl Strength {
     /// Stable spellings accepted by command clients.
     pub(crate) const NAMES: [&'static str; 3] = ["off", "weak", "strong"];
 
+    /// Parse the optional `strength` parameter, defaulting to `strong` and rejecting any
+    /// spelling outside [`Self::NAMES`] as invalid params.
     fn parse(value: Option<&str>) -> Result<Self, CommandError> {
         match value.unwrap_or("strong") {
             "off" => Ok(Self::Off),
@@ -69,6 +71,7 @@ impl Strength {
         }
     }
 
+    /// Stable report spelling of this strength (one of [`Self::NAMES`]).
     fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
@@ -334,6 +337,8 @@ fn decompose_chains(view: BoardView<'_>, active: &BTreeSet<Uuid>) -> Vec<Chain> 
 }
 
 impl<'a> GlossContext<'a> {
+    /// Build a gloss context over `query`'s pre-gloss obstacles, mapping each view track to
+    /// its source object index and starting from an empty working overlay.
     fn new(query: &'a ClearanceQuery, view: BoardView<'_>) -> Self {
         let mut track_to_src = BTreeMap::new();
         let tracks = view.tracks();
@@ -358,6 +363,9 @@ impl<'a> GlossContext<'a> {
     }
 
     /// Collect obstacle reference points on `layer` that no shortcut of `chain` may sweep over.
+    /// Source copper already removed from the working overlay by an earlier glossed chain is
+    /// skipped; that chain's replacement vertices come from `glossed_points` instead, so the
+    /// homotopy check matches the live overlay and a repeat gloss changes nothing.
     fn homotopy_obstacles(&self, chain: &Chain, chain_src: &BTreeSet<usize>) -> Vec<Point> {
         let start = chain.vertices[0];
         let end = chain.vertices[chain.vertices.len() - 1];
@@ -365,6 +373,9 @@ impl<'a> GlossContext<'a> {
         let mut points = Vec::new();
         for (idx, object) in self.query.objects().iter().enumerate() {
             if chain_src.contains(&idx) || !object.layers.contains(&chain.layer) {
+                continue;
+            }
+            if self.overlay.object(ObstacleId::Source(idx)).is_none() {
                 continue;
             }
             if object.contour.overlaps_segment(start, start, half) || object.contour.overlaps_segment(end, end, half) {
@@ -417,9 +428,10 @@ impl<'a> GlossContext<'a> {
         Ok(self.outline.allows_copper(&contour, rules.edge_clearance_nm))
     }
 
-    /// Pull-tight gloss one chain in place, updating the shared overlay with its final legs.
-    /// A contact through an unchanged endpoint remains connected. Any external copper that
-    /// touches only elsewhere pins the chain; a shorter clear route alone cannot prove topology.
+    /// Whether any external copper in the current overlay touches `chain` away from both of
+    /// its endpoints (read-only). A contact through an unchanged endpoint remains connected.
+    /// Any external copper that touches only elsewhere pins the chain; a shorter clear route
+    /// alone cannot prove topology.
     fn has_unpinned_attachment(&self, chain: &Chain, src: &BTreeSet<usize>) -> Result<bool, CommandError> {
         let half = chain.width_nm as f64 / 2.;
         let layer = [chain.layer];
@@ -442,6 +454,12 @@ impl<'a> GlossContext<'a> {
         Ok(false)
     }
 
+    /// Pull-tight gloss one chain in place, updating the shared overlay with its final legs.
+    /// The chain's sources are hidden behind a zero-radius net anchor while shortcuts are
+    /// searched. An unchanged chain restores its source slots; a changed chain publishes its
+    /// final legs and vertices for later chains. A clearance-probe error during the search is
+    /// returned after the anchor is released and before any leg is published; overlay errors
+    /// (for example `CapExceeded`) propagate and abort the whole private transaction.
     fn gloss_chain(&mut self, chain: &Chain, strength: Strength) -> Result<Vec<Point>, CommandError> {
         let mut verts = chain.vertices.clone();
         if strength == Strength::Off || verts.len() < 3 {
