@@ -1,0 +1,278 @@
+//! Synthetic board-census tests built strictly through shared engine commands.
+
+use super::*;
+use crate::{
+    ADD_DRAWING, ADD_TRACKS, ADD_VIA, CONNECT_PINS, INITIALIZE_BOARD_SETUP, MOVE_TRACKS, PLACE_RESISTOR, SET_COPPER_LOCKED,
+    board::{
+        assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
+        definition,
+        setup::Side,
+        track::DEFAULT_WIDTH_NM,
+        update::INITIALIZE_BASELINE,
+    },
+};
+use serde_json::json;
+use std::sync::Arc;
+
+struct Fixture {
+    session: Session,
+    board: Uuid,
+    front: Uuid,
+    back: Uuid,
+    outline: Uuid,
+    net_name: String,
+    unlocked_track: Uuid,
+    locked_track: Uuid,
+}
+
+/// Build a two-footprint board with one netted route across two layers, one unconnected track,
+/// one locked track, one locked through via and one board-outline drawing via shared commands.
+fn census_fixture() -> Fixture {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Census fixture","create_board":true})).unwrap();
+    for index in 0..2 {
+        session.apply(PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let definition = definition::basic_components("resistor-0402").unwrap();
+    for (index, (_, component)) in symbols.iter().enumerate() {
+        session
+            .apply(
+                ASSIGN_FOOTPRINT,
+                &json!({
+                    "component": format!("component-{component}"),
+                    "library": definition.library,
+                    "definition": definition.id,
+                    "definition_revision": definition.revision,
+                    "mapping": {"1": "1", "2": "2"},
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        session
+            .apply(
+                PLACE_ASSIGNED_FOOTPRINT,
+                &json!({
+                    "component": format!("component-{component}"),
+                    "x_nm": index as i64 * 8_000_000,
+                    "y_nm": 2_000_000,
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+    }
+    session
+        .apply(
+            CONNECT_PINS,
+            &json!({
+                "from": {"symbol": symbols[0].0, "terminal": "1"},
+                "to": {"symbol": symbols[1].0, "terminal": "1"},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    session.apply(INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+
+    let project = session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let view = project.board_view(target).unwrap();
+    let layers = view.layers();
+    let front = layers.iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(Side::Front)).unwrap().id;
+    let back = layers.iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(Side::Back)).unwrap().id;
+    let outline = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+
+    let pads: Vec<_> = view.footprints().map(|fp| fp.pads.into_iter().find(|pad| pad.number == "1").unwrap()).collect();
+    let net_name = pads[0].net.clone().unwrap();
+    let via_at = Point { x_nm: pads[0].center.x_nm, y_nm: pads[0].center.y_nm + 4_000_000 };
+
+    session
+        .apply(
+            ADD_DRAWING,
+            &json!({
+                "board": target.board,
+                "layer": outline,
+                "points": [
+                    {"x_nm": -10_000_000, "y_nm": -10_000_000},
+                    {"x_nm": 20_000_000, "y_nm": -10_000_000},
+                    {"x_nm": 20_000_000, "y_nm": 20_000_000},
+                    {"x_nm": -10_000_000, "y_nm": 20_000_000}
+                ],
+                "closed": true,
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // One front-layer track starting on pad 1 of footprint 1 and reaching the via.
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "board": target.board,
+                "layer": front,
+                "width_nm": DEFAULT_WIDTH_NM,
+                "points": [pads[0].center, via_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    // One through via connecting front and back on the same net.
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "board": target.board,
+                "at": via_at,
+                "via_diameter_nm": 600_000,
+                "via_drill_nm": 300_000,
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    // One back-layer track leaving the via, inheriting the net through the via.
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "board": target.board,
+                "layer": back,
+                "width_nm": DEFAULT_WIDTH_NM,
+                "points": [via_at, {"x_nm": via_at.x_nm + 4_000_000, "y_nm": via_at.y_nm}],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    // One isolated front-layer track with no net contact.
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "board": target.board,
+                "layer": front,
+                "width_nm": DEFAULT_WIDTH_NM,
+                "points": [
+                    {"x_nm": 0, "y_nm": 14_000_000},
+                    {"x_nm": 5_000_000, "y_nm": 14_000_000}
+                ],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    let tracks = session.project().unwrap().board.tracks.clone();
+    let locked_track = tracks.iter().find(|track| track.layer == back).unwrap().id;
+    let unlocked_track = tracks.iter().find(|track| track.layer == front && track.start.y_nm == 14_000_000).unwrap().id;
+    let via_id = session.project().unwrap().board.vias[0].id;
+    session
+        .apply(
+            SET_COPPER_LOCKED,
+            &json!({
+                "board": target.board,
+                "tracks": [locked_track],
+                "vias": [via_id],
+                "locked": true,
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    Fixture { session, board: target.board, front, back, outline, net_name, unlocked_track, locked_track }
+}
+
+/// Census counts by kind, layer, net and lock state match hand counts and edit nothing.
+#[test]
+fn census_matches_hand_counts_across_kinds_layers_nets_and_locks() {
+    let mut fixture = census_fixture();
+    let before = fixture.session.snapshot().unwrap();
+    let revision = fixture.session.revision();
+
+    let reply = fixture.session.execute(CENSUS, &json!({"board": fixture.board})).unwrap();
+    assert_eq!(fixture.session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &fixture.session.snapshot().unwrap()));
+
+    let census = &reply["census"];
+    assert_eq!(reply["revision"], json!(revision));
+    assert_eq!(census["board"]["board"], json!(fixture.board));
+    assert_eq!(census["revision"], json!(revision));
+    assert_eq!(census["by_kind"], json!({"footprints": 2, "pads": 4, "tracks": 3, "vias": 1, "drawings": 1, "zones": 0}));
+    assert_eq!(census["locked"], json!({"footprints": 0, "tracks": 1, "vias": 1, "total": 2}));
+
+    let front_key = fixture.front.to_string();
+    let back_key = fixture.back.to_string();
+    let outline_key = fixture.outline.to_string();
+    assert_eq!(census["by_layer"][&front_key], json!({"pads": 4, "tracks": 2, "vias": 1, "drawings": 0, "zones": 0}));
+    assert_eq!(census["by_layer"][&back_key], json!({"pads": 0, "tracks": 1, "vias": 1, "drawings": 0, "zones": 0}));
+    assert_eq!(census["by_layer"][&outline_key], json!({"pads": 0, "tracks": 0, "vias": 0, "drawings": 1, "zones": 0}));
+
+    assert_eq!(census["by_net"][&fixture.net_name], json!({"pads": 2, "tracks": 2, "vias": 1, "zones": 0}));
+    assert_eq!(census["by_net"][NO_NET], json!({"pads": 2, "tracks": 1, "vias": 0, "zones": 0}));
+}
+
+/// SHA-256 content digests detect moved or re-locked objects even when every count stays identical.
+#[test]
+fn census_digests_detect_geometry_and_lock_changes_with_equal_counts() {
+    let mut fixture = census_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let before = fixture.session.snapshot_census(target).unwrap();
+    assert!(before.is_current(&fixture.session));
+
+    for digest in [
+        &before.census.digests.footprints,
+        &before.census.digests.tracks,
+        &before.census.digests.vias,
+        &before.census.digests.drawings,
+        &before.census.digests.zones,
+    ] {
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
+    }
+
+    // Move an isolated unlocked track: counts stay identical, but track digest changes.
+    fixture
+        .session
+        .apply(
+            MOVE_TRACKS,
+            &json!({
+                "board": fixture.board,
+                "tracks": [fixture.unlocked_track],
+                "dx_nm": 1_000_000,
+                "dy_nm": 0,
+                "expected_revision": fixture.session.revision(),
+            }),
+        )
+        .unwrap();
+    assert!(!before.is_current(&fixture.session));
+
+    let after_move = fixture.session.snapshot_census(target).unwrap();
+    assert!(after_move.is_current(&fixture.session));
+    assert_eq!(after_move.census.by_kind, before.census.by_kind);
+    assert_eq!(after_move.census.by_layer, before.census.by_layer);
+    assert_eq!(after_move.census.by_net, before.census.by_net);
+    assert_eq!(after_move.census.locked, before.census.locked);
+    assert_ne!(after_move.census.digests.tracks, before.census.digests.tracks);
+    assert_eq!(after_move.census.digests.footprints, before.census.digests.footprints);
+    assert_eq!(after_move.census.digests.vias, before.census.digests.vias);
+    assert_eq!(after_move.census.digests.drawings, before.census.digests.drawings);
+    assert_eq!(after_move.census.digests.zones, before.census.digests.zones);
+
+    // Unlock the locked track: locked counts and track digest both update cleanly.
+    fixture
+        .session
+        .apply(
+            SET_COPPER_LOCKED,
+            &json!({
+                "board": fixture.board,
+                "tracks": [fixture.locked_track],
+                "locked": false,
+                "expected_revision": fixture.session.revision(),
+            }),
+        )
+        .unwrap();
+    let after_unlock = fixture.session.snapshot_census(target).unwrap();
+    assert_eq!(after_unlock.census.locked.tracks, 0);
+    assert_eq!(after_unlock.census.locked.total, 1);
+    assert_ne!(after_unlock.census.digests.tracks, after_move.census.digests.tracks);
+}

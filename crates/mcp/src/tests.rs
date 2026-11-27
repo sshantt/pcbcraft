@@ -3,6 +3,8 @@ mod arcs;
 
 use std::io::Cursor;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod census;
 mod command_api;
 #[cfg(not(target_arch = "wasm32"))]
 mod library_updates;

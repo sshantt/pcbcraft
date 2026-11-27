@@ -3500,6 +3500,19 @@
         "type": "object"
       }
     },
+    "pcb.census": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.check_design": {
       "params": {
         "additionalProperties": false,

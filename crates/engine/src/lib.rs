@@ -2674,6 +2674,12 @@ const CATALOG: &[Command] = &[
         params: &[BOARD],
     },
     Command {
+        id: board::census::CENSUS,
+        title: "Board Census",
+        summary: "Count footprints, pads, tracks, vias, drawings and zones by kind, layer, net and lock state, with canonical SHA-256 digests per kind, without editing.",
+        params: &[BOARD],
+    },
+    Command {
         id: CHECK_DESIGN,
         title: "Check Design Rules",
         summary: "Check the board for clearance, track width, annular ring, unrouted connections, board outline and courtyard problems. Edits nothing; execute returns the report.",
@@ -3828,6 +3834,7 @@ impl Session {
             | REFILL_ZONES
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
+            | board::census::CENSUS
             | board::class_rules::ROUTE_RULES
             | board::route::PLAN_ROUTE
             | EXPORT_FABRICATION
@@ -4087,6 +4094,10 @@ impl Session {
             let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
             return self.zone_fill_status(target);
         }
+        if id == board::census::CENSUS {
+            self.validate_project_command(id, params)?;
+            return Ok(json!({"revision":self.revision,"census":self.board_census(params)?}));
+        }
         if matches!(id, net_classes::INSPECT | net_classes::RESOLVE) {
             self.validate_project_command(id, params)?;
             return self.net_class_query(id, params);
@@ -4270,6 +4281,7 @@ impl Session {
                 | REFILL_ZONES
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
+                | board::census::CENSUS
                 | board::class_rules::ROUTE_RULES
                 | board::route::PLAN_ROUTE
                 | EXPORT_FABRICATION
@@ -4619,6 +4631,9 @@ impl Session {
             board::fill::INSPECT_FILL => {
                 let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
                 self.zone_fill_status(target)?;
+            }
+            board::census::CENSUS => {
+                self.board_census(params)?;
             }
             board::class_rules::ROUTE_RULES => {
                 self.route_rule_query(params)?;
