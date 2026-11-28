@@ -365,8 +365,9 @@ and `total`. The counters describe work in that stage, not overall percent or
 time remaining. Keep the ticket private to the client that started the check.
 
 Call with `{"action":"poll","job":"<ticket>"}` for progress or the final
-`state: "completed"` response with `revision` and `design_check`. Each headless
-poll advances one work batch; the desktop runs the check on its checker worker.
+`state: "completed"` response with `revision` and `design_check`. A headless
+poll keeps checking for up to a quarter of a second, finishing the batch it is
+in, then returns progress; the desktop runs the check on its checker worker.
 Call with `{"action":"cancel","job":"<ticket>"}` to discard unfinished work
 or an uncollected report. Cancellation returns the tool error `cancelled` and
 no report. It does not edit the design, add an undo entry or write project files.

@@ -108,13 +108,28 @@ pub fn stale(session: &Session) -> Failure {
         .with_details(serde_json::Map::from_iter([("current_revision".into(), session.revision().into())]))
 }
 
-#[derive(Default)]
-pub(crate) struct HeadlessJob(Option<(Ticket, CheckJob)>);
+/// How long one headless poll keeps checking before it reports progress. A poll always
+/// finishes the batch it started, so one long stage can exceed this.
+const POLL_SLICE: Duration = Duration::from_millis(250);
+
+/// Engine work units per batch; the poll slice is checked between batches.
+const BATCH: usize = 256;
+
+pub(crate) struct HeadlessJob {
+    slot: Option<(Ticket, CheckJob)>,
+    slice: Duration,
+}
+
+impl Default for HeadlessJob {
+    fn default() -> Self {
+        Self { slot: None, slice: POLL_SLICE }
+    }
+}
 
 impl std::fmt::Debug for HeadlessJob {
     /// Show occupancy without displaying the job's ticket or project.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HeadlessDesignCheck").field("occupied", &self.0.is_some()).finish()
+        f.debug_struct("HeadlessDesignCheck").field("occupied", &self.slot.is_some()).finish()
     }
 }
 
@@ -122,39 +137,44 @@ impl HeadlessJob {
     /// Drop expired work before dispatching another backend request. Between calls, no work runs
     /// and at most one snapshot is retained; closing the server drops that snapshot as well.
     pub fn discard_expired(&mut self) {
-        if self.0.as_ref().is_some_and(|(ticket, _)| ticket.remaining().is_zero()) {
-            self.0 = None;
+        if self.slot.as_ref().is_some_and(|(ticket, _)| ticket.remaining().is_zero()) {
+            self.slot = None;
         }
     }
 
-    /// Hold one immutable check. A headless poll advances one engine batch, so control returns
-    /// between batches without changing the serial stdio server or starting a new worker.
+    /// Hold one immutable check. A headless poll runs engine batches until the check finishes
+    /// or the poll slice has passed, so the number of polls follows the check's running time
+    /// rather than its stage and pair counts. The serial stdio server takes the next request
+    /// (such as cancel) when the poll returns; no worker thread is started.
     pub fn call(&mut self, session: &Session, args: &Value) -> Result<Value, Failure> {
         let (id, cancel) = match Request::parse(args)? {
             Request::Start(params) => {
-                if self.0.is_some() {
+                if self.slot.is_some() {
                     return Err(busy());
                 }
                 let job = session.design_check_job(params)?;
                 let ticket = Ticket::new()?;
                 let response = ticket.progress(job.progress());
-                self.0 = Some((ticket, job));
+                self.slot = Some((ticket, job));
                 return Ok(response);
             }
             Request::Poll(id) => (id, false),
             Request::Cancel(id) => (id, true),
         };
-        let (ticket, job) = self.0.as_mut().filter(|(ticket, _)| ticket.matches(id)).ok_or_else(not_found)?;
+        let (ticket, job) = self.slot.as_mut().filter(|(ticket, _)| ticket.matches(id)).ok_or_else(not_found)?;
         if cancel || !job.source().is_current(session) {
-            self.0 = None;
+            self.slot = None;
             return Err(if cancel { cancelled() } else { stale(session) });
         }
-        if !job.step(256) {
-            ticket.renew();
-            return Ok(ticket.progress(job.progress()));
+        let started = Instant::now();
+        while !job.step(BATCH) {
+            if started.elapsed() >= self.slice {
+                ticket.renew();
+                return Ok(ticket.progress(job.progress()));
+            }
         }
         let result = job.take_report().map(|report| completed(job.source(), report)).ok_or_else(cancelled);
-        self.0 = None;
+        self.slot = None;
         result
     }
 }
@@ -171,9 +191,46 @@ mod tests {
         let mut slot = HeadlessJob::default();
         let start = json!({"action":"start"});
         let first = slot.call(&session, &start).unwrap();
-        slot.0.as_mut().unwrap().0.deadline = Instant::now();
+        slot.slot.as_mut().unwrap().0.deadline = Instant::now();
         slot.discard_expired();
         assert_eq!(slot.call(&session, &json!({"action":"poll","job":first["job"]})).unwrap_err().code(), "not_found");
         assert_ne!(slot.call(&session, &start).unwrap()["job"], first["job"]);
+    }
+
+    /// One poll is no longer one engine batch. Every stage boundary and every 256 courtyard
+    /// pairs used to end a poll: at least 10 polls for any board, and about 2,000 for the
+    /// 499,500 courtyard pairs of 1,000 footprints. A poll now keeps working until the check
+    /// finishes or its slice has passed.
+    #[test]
+    fn design_check_poll_works_for_its_slice_not_one_batch() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        let revision = session.revision();
+        session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":revision})).unwrap();
+        let expected = session.execute(pcbcraft_engine::CHECK_DESIGN, &json!({})).unwrap();
+        let start = json!({"action":"start"});
+        // A zero slice is the old one-batch poll: one running reply per stage at least.
+        let mut slot = HeadlessJob { slice: Duration::ZERO, ..HeadlessJob::default() };
+        let first = slot.call(&session, &start).unwrap();
+        let poll = json!({"action":"poll","job":first["job"]});
+        let mut batches = 0;
+        while slot.call(&session, &poll).unwrap()["state"] == "running" {
+            batches += 1;
+        }
+        assert!(batches >= 9, "{batches} one-batch polls");
+        // A cancel after real progress publishes nothing and frees the slot.
+        let started = slot.call(&session, &start).unwrap();
+        let poll = json!({"action":"poll","job":started["job"]});
+        let progress = slot.call(&session, &poll).unwrap();
+        assert_eq!(progress["state"], "running");
+        assert_ne!(progress["progress"]["stage"], started["progress"]["stage"]);
+        assert_eq!(slot.call(&session, &json!({"action":"cancel","job":started["job"]})).unwrap_err().code(), "cancelled");
+        assert_eq!(slot.call(&session, &poll).unwrap_err().code(), "not_found");
+        assert!(slot.slot.is_none());
+        let mut slot = HeadlessJob { slice: Duration::from_secs(60), ..HeadlessJob::default() };
+        let first = slot.call(&session, &start).unwrap();
+        let done = slot.call(&session, &json!({"action":"poll","job":first["job"]})).unwrap();
+        assert_eq!(done, json!({"state":"completed","revision":expected["revision"],"design_check":expected["design_check"]}));
+        assert!(slot.slot.is_none());
     }
 }
