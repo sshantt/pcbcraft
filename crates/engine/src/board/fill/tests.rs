@@ -1353,6 +1353,79 @@ fn zone_check_does_not_call_a_chamfered_corner_a_sliver() -> Result<(), String> 
     Ok(())
 }
 
+/// Fill a rectangle with real foreign via cuts on the otherwise empty fixture board.
+fn zone_with_via_clearances(vias: &[[i64; 2]]) -> Result<Session, String> {
+    let mut s = necked(None);
+    let zone = view(&s).zones()[0].id;
+    let points = [[44_000_000, 6_000_000], [50_000_000, 6_000_000], [50_000_000, 12_000_000], [44_000_000, 12_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"points":points,"expected_revision":s.revision()})).map_err(|e| e.to_string())?;
+    for &[x_nm, y_nm] in vias {
+        s.apply(crate::ADD_VIA, &json!({"at":Point {x_nm,y_nm},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()}))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(s)
+}
+
+/// The convex corners of a merged pair of circular via clearances are ordinary rounding.
+#[test]
+fn zone_check_does_not_call_overlapping_round_clearances_slivers() -> Result<(), String> {
+    // 500 µm clearance radii at an 800 µm pitch leave two ~74° copper corners.
+    let s = zone_with_via_clearances(&[[46_000_000, 9_000_000], [46_800_000, 9_000_000]])?;
+    let fill = compute(view(&s))?;
+    let [island] = fill.zones[0].islands.as_slice() else { return Err("expected one copper island".into()) };
+    assert_eq!(island.region.hole_count(), 1, "the two clearances must overlap");
+    let report = s.check_design(&json!({"min_track_width_nm":150_000})).map_err(|e| e.to_string())?;
+    for kind in ["zone_sliver", "zone_acute_angle", "zone_shape_check_unavailable", "zone_fill_unavailable"] {
+        assert!(report["counts"][kind].is_null(), "{kind}: {report}");
+    }
+    Ok(())
+}
+
+/// A wide circular notch from a via outside the zone introduces no narrow copper.
+#[test]
+fn zone_check_does_not_call_a_round_clearance_at_an_edge_a_sliver() -> Result<(), String> {
+    // Center 100 µm outside the zone: both line/arc intersections are ~102°.
+    let s = zone_with_via_clearances(&[[43_900_000, 9_000_000]])?;
+    let fill = compute(view(&s))?;
+    let [island] = fill.zones[0].islands.as_slice() else { return Err("expected one copper island".into()) };
+    assert_eq!(island.region.hole_count(), 0);
+    let area = island.region.area().map_err(|e| e.to_string())?.value_nm2;
+    assert!(area < 36e12 - 2e11 && area > 36e12 - 4e11, "the via must cut a notch, area {area}");
+    let report = s.check_design(&json!({"min_track_width_nm":150_000})).map_err(|e| e.to_string())?;
+    for kind in ["zone_sliver", "zone_acute_angle", "zone_shape_check_unavailable", "zone_fill_unavailable"] {
+        assert!(report["counts"][kind].is_null(), "{kind}: {report}");
+    }
+    Ok(())
+}
+
+/// The same clearance shape can leave acute copper tips when the overlap is small.
+#[test]
+fn zone_check_reports_acute_round_clearance_tips_only_before_cleanup() -> Result<(), String> {
+    // At 980 µm pitch the same clearance radii leave two ~23° copper tips,
+    // although the regrowth arc on each tip sweeps well under 150°.
+    let mut s = zone_with_via_clearances(&[[46_000_000, 9_000_000], [46_980_000, 9_000_000]])?;
+    let zone = view(&s).zones()[0].clone();
+    let params = json!({"min_track_width_nm":150_000});
+    let before = s.check_design(&params).map_err(|e| e.to_string())?;
+    for kind in ["zone_acute_angle", "zone_sliver"] {
+        assert_eq!(before["counts"][kind], 2, "{kind}: {before}");
+    }
+    for kind in ["zone_shape_check_unavailable", "zone_fill_unavailable"] {
+        assert!(before["counts"][kind].is_null(), "{kind}: {before}");
+    }
+    let options = Options { min_neck_width_nm: Some(150_000), ..zone.options };
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).map_err(|e| e.to_string())?;
+    let fill = compute(view(&s))?;
+    let [island] = fill.zones[0].islands.as_slice() else { return Err("cleanup must retain one copper island".into()) };
+    assert_eq!(island.region.hole_count(), 1, "cleanup must retain the clearance hole");
+    let after = s.check_design(&params).map_err(|e| e.to_string())?;
+    for kind in ["zone_acute_angle", "zone_sliver", "zone_shape_check_unavailable", "zone_fill_unavailable"] {
+        assert!(after["counts"][kind].is_null(), "{kind}: {after}");
+    }
+    Ok(())
+}
+
 /// The parts left after eroding all of a zone's filled material by `distance_nm`.
 fn parts_after_erosion(zone: &ZoneFill, distance_nm: i64) -> usize {
     let regions: Vec<_> = zone.islands.iter().map(|island| island.region.clone()).collect();

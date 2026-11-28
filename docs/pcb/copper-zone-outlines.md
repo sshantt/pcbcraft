@@ -115,7 +115,9 @@ editor's design check locate convex copper tips below 30° using the actual
 line and arc tangents. They also report thin islands, split necks, narrow webs
 between voids, and extended slivers that would be lost by opening the retained
 material at the zone's minimum neck width (or the check's minimum track width
-if none is set). Rounding a single straight-sided corner is not a sliver.
+if none is set). Ordinary non-acute corner rounding is not a sliver, including
+at chamfers and where rounded clearance boundaries meet each other or a straight
+edge. The corner exemption does not apply to acute tips or narrow webs.
 If a shape check cannot finish, the report marks that check incomplete; it does
 not remove copper or discard the other findings. Display triangles have no
 electrical authority. An explicitly net-assigned via connects wherever its land
