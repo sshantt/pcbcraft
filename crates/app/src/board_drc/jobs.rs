@@ -97,6 +97,9 @@ impl Work for CheckJob {
     fn step(&mut self, budget: usize) -> bool {
         self.step(budget)
     }
+    fn step_reporting(&mut self, budget: usize, report: &mut dyn FnMut(CheckProgress)) -> bool {
+        self.step_reporting(budget, report)
+    }
     fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         Some(self.cancellation())
     }

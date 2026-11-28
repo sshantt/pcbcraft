@@ -165,6 +165,20 @@ impl CheckJob {
     /// kernel call cannot be interrupted, but zone work samples cancellation between calls.
     /// A zero budget does no work. Completion returns no partial findings; take the report once.
     pub fn step(&mut self, budget: usize) -> bool {
+        self.step_reporting(budget, &mut |_| {})
+    }
+
+    /// Advance at most `budget` units while reporting intermediate zone fill and zone
+    /// diagnostic progress during the batch. Canceled work emits no completion report.
+    pub fn step_reporting(&mut self, budget: usize, report: &mut dyn FnMut(CheckProgress)) -> bool {
+        let done = self.step_inner(budget, report);
+        if !self.canceled.load(Ordering::Acquire) {
+            report(self.progress());
+        }
+        done
+    }
+
+    fn step_inner(&mut self, budget: usize, report: &mut dyn FnMut(CheckProgress)) -> bool {
         if self.canceled.load(Ordering::Acquire) {
             self.phase = 10;
             self.report = None;
@@ -246,7 +260,7 @@ impl CheckJob {
                 }
             }
             4 => {
-                if self.zone_problems.is_none() && !self.step_zones(view, budget) {
+                if self.zone_problems.is_none() && !self.step_zones(view, budget, report) {
                     return false;
                 }
                 if self.canceled.load(Ordering::Acquire) {
@@ -360,7 +374,7 @@ impl CheckJob {
         self.work = 0;
         self.phase == 10
     }
-    fn step_zones(&mut self, view: BoardView<'_>, budget: usize) -> bool {
+    fn step_zones(&mut self, view: BoardView<'_>, budget: usize, report: &mut dyn FnMut(CheckProgress)) -> bool {
         if view.zones().is_empty() {
             self.zone_fill = view.filled_zones().and_then(Result::ok);
             return true;
@@ -370,7 +384,7 @@ impl CheckJob {
                 self.zone_problems = Some(fill::unavailable(view, "Copper pours are removed. Use Pour copper to fill zones.".into()));
                 return true;
             };
-            if !worker.step(1) {
+            if !worker.step_reporting(1, report) {
                 self.zone_worker = Some(worker);
                 return false;
             }
@@ -398,17 +412,31 @@ impl CheckJob {
             }
             return self.zone_diagnostics.is_none();
         }
-        if let Some(diagnostics) = &mut self.zone_diagnostics {
-            for _ in 0..budget {
+        if self.zone_diagnostics.is_some() {
+            for step_index in 0..budget {
+                if self.canceled.load(Ordering::Acquire) {
+                    return true;
+                }
+                let Some(diagnostics) = self.zone_diagnostics.as_mut() else {
+                    break;
+                };
                 let step = diagnostics.step(view, Some(&self.canceled));
                 if self.canceled.load(Ordering::Acquire) {
                     return true;
                 }
-                self.zone_problems = match step {
-                    Ok(None) => continue,
-                    Ok(Some(problems)) => Some(problems),
-                    Err(message) => Some(fill::unavailable(view, message)),
-                };
+                match step {
+                    Ok(None) => {
+                        if step_index + 1 < budget {
+                            report(self.progress());
+                            if self.canceled.load(Ordering::Acquire) {
+                                return true;
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(Some(problems)) => self.zone_problems = Some(problems),
+                    Err(message) => self.zone_problems = Some(fill::unavailable(view, message)),
+                }
                 self.zone_diagnostics = None;
                 return true;
             }

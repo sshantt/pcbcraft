@@ -126,7 +126,7 @@ impl Regions {
     /// Encode ephemeral worker transport for this kernel pin. This opaque representation is
     /// private to identically built worker/host modules and must never enter native files.
     pub fn worker_bytes(&self) -> Result<Vec<u8>> {
-        serde_json::to_vec(&(1_u32, WORKER_KERNEL_PIN, &self.regions)).map_err(|e| invalid(&e.to_string()))
+        serde_json::to_vec(&(2_u32, WORKER_KERNEL_PIN, &self.regions, self.assembled)).map_err(|e| invalid(&e.to_string()))
     }
 
     /// Validate ephemeral worker transport before admitting it to the geometry cache. The
@@ -135,11 +135,16 @@ impl Regions {
         if bytes.len() > 8 * 1024 * 1024 {
             return Err(invalid("planar worker payload is too large"));
         }
-        let (version, pin, regions): (u32, String, Vec<Region2>) = serde_json::from_slice(bytes).map_err(|e| invalid(&e.to_string()))?;
-        if version != 1 || pin != WORKER_KERNEL_PIN {
+        let (version, pin, regions, assembled): (u32, String, Vec<Region2>, bool) =
+            serde_json::from_slice(bytes).map_err(|e| invalid(&e.to_string()))?;
+        if version != 2 || pin != WORKER_KERNEL_PIN {
             return Err(invalid("incompatible planar worker payload"));
         }
-        guard("planar worker transport", || checked_assembled(regions))
+        guard("planar worker transport", || {
+            let mut value = if assembled { checked_assembled(regions)? } else { checked(regions)? };
+            value.assembled = assembled;
+            Ok(value)
+        })
     }
     /// Expand an existing physical copper core by its exact represented radius, including
     /// half-nanometre values. Repeated capsule/point vertices are collapsed before choosing
@@ -579,6 +584,7 @@ impl Regions {
             return self.boolean(&window, Operation::Intersection);
         }
         guard("planar window", || {
+            kernel::check_operand_health(self)?;
             let envelope = window.profile_bounds()[0][0];
             let overlaps = |profile| bounds::near(envelope, profile, BOX_RESERVE_MM);
             let regions = self

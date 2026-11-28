@@ -1312,11 +1312,13 @@ fn zone_check_handles_a_dense_assembled_plane() -> Result<(), String> {
     }
     let mut native = s.design_check_job(&json!({})).map_err(|e| e.to_string())?;
     let mut windows = 0;
+    let mut finished = false;
     for _ in 0..100_000 {
         if native.step(1) {
             assert!(windows > 1, "each step must visit at most one fallback window");
             assert_eq!(json!(native.take_report().ok_or("no native report")?), report);
-            return Ok(());
+            finished = true;
+            break;
         }
         assert!(native.take_report().is_none());
         let progress = native.progress();
@@ -1325,7 +1327,24 @@ fn zone_check_handles_a_dense_assembled_plane() -> Result<(), String> {
             windows = progress.completed;
         }
     }
-    Err("fixture did not finish within the step bound".into())
+    if !finished {
+        return Err("fixture did not finish within the step bound".into());
+    }
+    let mut reported = Vec::new();
+    let mut batched = s.design_check_job(&json!({})).map_err(|e| e.to_string())?;
+    for _ in 0..1_000 {
+        let done = batched.step_reporting(256, &mut |progress| {
+            if progress.stage == "Checking zone width windows" {
+                reported.push(progress.completed);
+            }
+        });
+        if done {
+            assert!(reported.len() >= 2 && reported.contains(&1) && reported.contains(&2), "{reported:?}");
+            assert_eq!(json!(batched.take_report().ok_or("no batched report")?), report);
+            return Ok(());
+        }
+    }
+    Err("batched fixture did not finish within the step bound".into())
 }
 
 /// All corners are at least 45°. None is a neck or sliver, including when the

@@ -41,6 +41,7 @@ fn dense_board() -> Session {
 struct GatedCheck {
     job: CheckJob,
     gate: Option<(SyncSender<()>, Receiver<()>)>,
+    windows_seen: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Work for GatedCheck {
@@ -55,29 +56,26 @@ impl Work for GatedCheck {
         Work::cancellation(&self.job)
     }
     fn step(&mut self, budget: usize) -> bool {
-        if self.gate.is_some() {
-            let done = self.job.step(1);
-            let progress = self.job.progress();
+        Work::step(&mut self.job, budget)
+    }
+    fn step_reporting(&mut self, budget: usize, report: &mut dyn FnMut(CheckProgress)) -> bool {
+        assert_eq!(budget, 256);
+        let gate = &mut self.gate;
+        let windows_seen = &self.windows_seen;
+        Work::step_reporting(&mut self.job, budget, &mut |progress| {
+            // Publish progress to native::Running before parking so queue.progress() sees it.
+            report(progress);
+            if progress.stage == "Checking zone width windows" {
+                windows_seen.fetch_max(progress.completed, Ordering::AcqRel);
+            }
             if progress.stage == "Checking zone width windows"
                 && progress.completed == 2
-                && let Some((entered, release)) = self.gate.take()
+                && let Some((entered, release)) = gate.take()
             {
-                // The root split, and we visited its first child without finishing the stage.
-                assert!(!done);
-                assert!(self.job.take_report().is_none());
                 entered.send(()).unwrap();
                 release.recv_timeout(Duration::from_secs(10)).unwrap();
-                assert!(self.job.cancellation().load(Ordering::Acquire));
-                // Still inside the native worker's batch: the engine must abort, rather
-                // than drain the known remaining dense diagnostic work before returning.
-                assert!(self.job.step(budget));
-                assert!(self.job.take_report().is_none());
-                return true;
             }
-            done
-        } else {
-            self.job.step(budget)
-        }
+        })
     }
     fn take_output(&mut self) -> Result<Option<Report>, String> {
         Work::take_output(&mut self.job)
@@ -96,18 +94,20 @@ fn native_zone_width_cancel_releases_queued_replacement() {
     let undo = session.next_undo_is_authored();
     let (entered_tx, entered) = mpsc::sync_channel(1);
     let (release, release_rx) = mpsc::sync_channel(1);
+    let windows_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut queue = Queue::default();
     queue.enable_native_worker();
     // Limit the test to a single available permit, so replacement success proves reuse.
     let _other_slot = native::WorkerSlot::acquire().unwrap();
     let job = session.design_check_job(&json!({"min_track_width_nm":150_000})).unwrap();
     let canceled = job.cancellation();
-    queue.submit(Request { id: 1, job: GatedCheck { job, gate: Some((entered_tx, release_rx)) } });
+    queue.submit(Request { id: 1, job: GatedCheck { job, gate: Some((entered_tx, release_rx)), windows_seen: windows_seen.clone() } });
     entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(queue.progress(), Some(CheckProgress { stage: "Checking zone width windows", completed: 2, total: 0 }));
     let params = json!({"min_track_width_nm":0});
     let replacement = session.design_check_job(&params).unwrap();
     queue.cancel();
-    queue.submit(Request { id: 2, job: GatedCheck { job: replacement, gate: None } });
+    queue.submit(Request { id: 2, job: GatedCheck { job: replacement, gate: None, windows_seen: Arc::default() } });
     assert!(queue.poll().is_none(), "the active worker is still at the gate");
     assert!(canceled.load(Ordering::Acquire));
     release.send(()).unwrap();
@@ -124,6 +124,7 @@ fn native_zone_width_cancel_releases_queued_replacement() {
     assert_eq!(old.id, 1);
     assert!(!old.retryable());
     assert!(matches!(old.report, Ok(None)));
+    assert_eq!(windows_seen.load(Ordering::Acquire), 2, "cancel must stop within the same 256-step batch");
     let new = finish();
     assert_eq!(new.id, 2);
     assert!(!new.retryable());
