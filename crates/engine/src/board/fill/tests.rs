@@ -1399,6 +1399,48 @@ fn zone_check_does_not_call_a_round_clearance_at_an_edge_a_sliver() -> Result<()
     Ok(())
 }
 
+fn check_round_clearance_web(vias: &[[i64; 2]], holes: usize, web_x_nm: i64) -> Result<(), String> {
+    let mut s = zone_with_via_clearances(vias)?;
+    let zone = view(&s).zones()[0].clone();
+    let fill = compute(view(&s))?;
+    let [island] = fill.zones[0].islands.as_slice() else { return Err("expected one connected copper island".into()) };
+    assert_eq!(island.region.hole_count(), holes, "clearances must not touch before cleanup");
+    let params = json!({"min_track_width_nm":150_000});
+    let before = s.check_design(&params).map_err(|e| e.to_string())?;
+    assert_eq!(before["counts"]["zone_sliver"], 1, "{before}");
+    for kind in ["zone_acute_angle", "zone_shape_check_unavailable", "zone_fill_unavailable"] {
+        assert!(before["counts"][kind].is_null(), "{kind}: {before}");
+    }
+    let hit = before["violations"].as_array().and_then(|rows| rows.iter().find(|row| row["kind"] == "zone_sliver")).ok_or("missing web sliver")?;
+    assert_eq!(hit["items"], json!([zone.id]), "{hit}");
+    assert!(hit["at"]["x_nm"].as_i64().is_some_and(|x| (x - web_x_nm).abs() < 75_000), "{hit}");
+    assert!(hit["at"]["y_nm"].as_i64().is_some_and(|y| (y - 9_000_000).abs() <= 1_000), "{hit}");
+
+    let options = Options { min_neck_width_nm: Some(150_000), ..zone.options };
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).map_err(|e| e.to_string())?;
+    let fill = compute(view(&s))?;
+    let [island] = fill.zones[0].islands.as_slice() else { return Err("cleanup must retain one connected copper island".into()) };
+    assert_eq!(island.region.hole_count(), holes - 1, "cleanup must join the clearance to the adjacent void");
+    let after = s.check_design(&params).map_err(|e| e.to_string())?;
+    for kind in ["zone_sliver", "zone_acute_angle", "zone_shape_check_unavailable", "zone_fill_unavailable"] {
+        assert!(after["counts"][kind].is_null(), "{kind}: {after}");
+    }
+    Ok(())
+}
+
+#[test]
+fn zone_check_reports_web_between_round_clearances_only_before_cleanup() -> Result<(), String> {
+    // 1,100 µm pitch minus two ~500 µm clearance radii leaves a ~100 µm web.
+    check_round_clearance_web(&[[46_000_000, 9_000_000], [47_100_000, 9_000_000]], 2, 46_550_000)
+}
+
+#[test]
+fn zone_check_reports_web_between_round_clearance_and_edge_only_before_cleanup() -> Result<(), String> {
+    // Centre 600 µm inside the straight zone edge; the ~500 µm clearance
+    // leaves a ~100 µm web without cutting the edge or splitting the plane.
+    check_round_clearance_web(&[[44_600_000, 9_000_000]], 1, 44_050_000)
+}
+
 /// The same clearance shape can leave acute copper tips when the overlap is small.
 #[test]
 fn zone_check_reports_acute_round_clearance_tips_only_before_cleanup() -> Result<(), String> {

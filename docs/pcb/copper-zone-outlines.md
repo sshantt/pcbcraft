@@ -117,7 +117,10 @@ between voids, and extended slivers that would be lost by opening the retained
 material at the zone's minimum neck width (or the check's minimum track width
 if none is set). Ordinary non-acute corner rounding is not a sliver, including
 at chamfers and where rounded clearance boundaries meet each other or a straight
-edge. The corner exemption does not apply to acute tips or narrow webs.
+edge. The corner exemption requires one tangent regrowth arc and a real
+convex turn in the clearance or outline; tangential joins do not count.
+Acute tips and narrow webs, including webs between a via clearance and a
+straight zone edge, are not exempt.
 If a shape check cannot finish, the report marks that check incomplete; it does
 not remove copper or discard the other findings. Display triangles have no
 electrical authority. An explicitly net-assigned via connects wherever its land
