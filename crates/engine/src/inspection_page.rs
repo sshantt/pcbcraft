@@ -332,6 +332,33 @@ mod tests {
         Ok(())
     }
 
+    /// Inspection params must be an object, even when every value has the right type.
+    #[test]
+    fn inspection_rejects_positional_request_params() -> Result<(), CommandError> {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({}))?;
+        session.inspect_page(&json!({"kind":"terminal", "page_size":1, "cursor":null}))?;
+
+        assert!(matches!(session.inspect_page(&json!(["terminal", 1, null])), Err(CommandError::InvalidParams(_))));
+        Ok(())
+    }
+
+    /// The fields of a valid continuation still cannot be supplied as a positional array.
+    #[test]
+    fn inspection_rejects_positional_cursor() -> Result<(), CommandError> {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({}))?;
+        session.apply(crate::PLACE_SYMBOL, &json!({"definition":"header-8", "x_nm":0, "y_nm":0, "expected_revision":session.revision()}))?;
+        let first = session.inspect_page(&json!({"kind":"terminal", "page_size":1}))?;
+        let cursor = &first["next_cursor"];
+        assert!(cursor.is_object());
+        session.inspect_page(&json!({"kind":"terminal", "cursor":cursor}))?;
+
+        let positional = json!([cursor["project"], cursor["opening"], cursor["revision"], cursor["kind"], cursor["offset"], null]);
+        assert!(matches!(session.inspect_page(&json!({"kind":"terminal", "cursor":positional})), Err(CommandError::InvalidParams(_))));
+        Ok(())
+    }
+
     /// Local history refreshes summary bytes and retires the prior continuation without changing revision.
     #[test]
     fn summary_cache_and_cursor_follow_local_history() -> Result<(), CommandError> {
