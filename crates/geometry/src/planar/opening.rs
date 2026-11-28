@@ -7,11 +7,15 @@ use solidcore_record::{Seg2, Vec2};
 impl Regions {
     /// Measure a discarded component's boundary in nm. Return `None` for a simple
     /// corner cap: a convex chain of straight supports and one tangent regrowth arc.
-    /// Bevels, collinear splits and splits of the same arc do not affect the result.
-    pub fn opening_scrap_perimeter_nm(&self, radius_nm: f64) -> Result<Option<f64>> {
+    /// The untrimmed angle between the outer supports must meet `min_corner_deg`,
+    /// so a bevel cannot disguise an acute wedge as an ordinary corner.
+    pub fn opening_scrap_perimeter_nm(&self, radius_nm: f64, min_corner_deg: f64) -> Result<Option<f64>> {
+        if !(0. ..=180.).contains(&min_corner_deg) {
+            return Err(invalid("the corner angle limit must be 0–180 degrees"));
+        }
         guard("planar opening scrap", || {
             let [region] = self.regions.as_slice() else { return Err(invalid("opening scrap must be one region")) };
-            if region.holes.is_empty() && corner_cap(&region.outer.segs, radius_nm / NM_PER_MM as f64) {
+            if region.holes.is_empty() && corner_cap(&region.outer.segs, radius_nm / NM_PER_MM as f64, min_corner_deg.to_radians()) {
                 return Ok(None);
             }
             let mut length = 0.;
@@ -29,8 +33,10 @@ impl Regions {
 
 /// A corner cap closes against a single regrowth arc, tangent to both outer supports.
 /// Convex bevels can trim the wedge between those supports without cutting into the disk.
-/// A slot, web or stub need not be large, but cannot be such a trimmed convex wedge.
-fn corner_cap(segs: &[Seg2], radius_mm: f64) -> bool {
+/// Exempt only a broad corner: a flat tip can hide a narrow angle between the flanks.
+fn corner_cap(segs: &[Seg2], radius_mm: f64, min_corner_rad: f64) -> bool {
+    use std::f64::consts::PI;
+
     const RESERVE: f64 = 2. * TOLERANCE_MM;
     let Some(first) = segs
         .iter()
@@ -52,7 +58,7 @@ fn corner_cap(segs: &[Seg2], radius_mm: f64) -> bool {
         total += part;
         let _ = ordered.next();
     }
-    if total == 0. || total.abs() >= std::f64::consts::PI {
+    if total == 0. || total.abs() >= PI {
         return false;
     }
     // Measure tangency against the actual line, not the arc endpoint angle: the
@@ -68,7 +74,7 @@ fn corner_cap(segs: &[Seg2], radius_mm: f64) -> bool {
     }
     // A bevel may be farther from the disk than the tangent sides. Every
     // support must still contain the disk on its material side, and the chain
-    // must turn only convexly and less than half a revolution.
+    // must turn only convexly.
     const TURN_EPS: f64 = 1e-12;
     let mut previous = after_arc.1;
     let mut turning = 0.;
@@ -84,7 +90,9 @@ fn corner_cap(segs: &[Seg2], radius_mm: f64) -> bool {
         turning += turn.max(0.);
         previous = normal;
     }
-    (TURN_EPS..std::f64::consts::PI).contains(&turning)
+    // The convex turns telescope to the exterior turn between the two tangent
+    // supports. Use those lines rather than the possibly trimmed arc sweep.
+    (TURN_EPS..PI).contains(&turning) && PI - turning + TURN_EPS >= min_corner_rad
 }
 
 /// A point and unit normal defining a nondegenerate supporting line.

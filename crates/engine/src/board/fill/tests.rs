@@ -1235,6 +1235,49 @@ fn zone_check_locates_a_short_copper_tab_only_before_cleanup() -> Result<(), Str
     Ok(())
 }
 
+/// A flat tip hides the acute angle between the flanks, but opening still loses
+/// the sub-width part of the tapered finger and the width check must locate it.
+#[test]
+fn zone_check_locates_a_tapered_copper_finger_only_before_cleanup() -> Result<(), String> {
+    let mut s = necked(None);
+    let zone = view(&s).zones()[0].clone();
+    let (base_x, center_y) = (47_000_000, 9_000_000);
+    // 180 µm root to 40 µm flat tip over 500 µm: the flanks converge at
+    // about 16°, but no actual convex vertex is sharper than 90°.
+    let points = [
+        [-2_000_000, -1_000_000],
+        [0, -1_000_000],
+        [0, -90_000],
+        [500_000, -20_000],
+        [500_000, 20_000],
+        [0, 90_000],
+        [0, 1_000_000],
+        [-2_000_000, 1_000_000],
+    ]
+    .map(|[dx, dy]| Point { x_nm: base_x + dx, y_nm: center_y + dy });
+    let set_zone = super::super::zones::SET_ZONE;
+    s.apply(set_zone, &json!({"zone":zone.id,"points":points,"expected_revision":s.revision()})).map_err(|e| e.to_string())?;
+    let params = json!({"min_track_width_nm":150_000});
+    let before = s.check_design(&params).map_err(|e| e.to_string())?;
+    for kind in ["zone_acute_angle", "zone_shape_check_unavailable", "zone_fill_unavailable"] {
+        assert!(before["counts"][kind].is_null(), "{kind}: {before}");
+    }
+    assert_eq!(before["counts"]["zone_sliver"], 1, "{before}");
+    let hit = before["violations"].as_array().and_then(|rows| rows.iter().find(|row| row["kind"] == "zone_sliver")).ok_or("missing finger sliver")?;
+    assert_eq!(hit["items"], json!([zone.id]), "{hit}");
+    assert!(hit["at"]["x_nm"].as_i64().is_some_and(|x| (base_x + 175_000..base_x + 500_000).contains(&x)), "{hit}");
+    assert!(hit["at"]["y_nm"].as_i64().is_some_and(|y| (y - center_y).abs() <= 1), "{hit}");
+
+    let options = Options { min_neck_width_nm: Some(150_000), ..zone.options };
+    s.apply(set_zone, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).map_err(|e| e.to_string())?;
+    assert_eq!(compute(view(&s))?.zones[0].islands.len(), 1, "cleanup must retain the main copper");
+    let after = s.check_design(&params).map_err(|e| e.to_string())?;
+    for kind in ["zone_sliver", "zone_acute_angle", "zone_shape_check_unavailable", "zone_fill_unavailable"] {
+        assert!(after["counts"][kind].is_null(), "{kind}: {after}");
+    }
+    Ok(())
+}
+
 /// Keep one real check-design path while supplying retained copper with a large
 /// independent clearance batch, instead of adding a thousand unrelated command edits.
 #[test]

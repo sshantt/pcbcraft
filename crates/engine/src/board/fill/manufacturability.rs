@@ -48,7 +48,7 @@ fn slivers(region: &Regions, width_nm: i64) -> Result<Vec<Point>, String> {
             points.push(at);
             continue;
         }
-        let Some(perimeter) = removed.opening_scrap_perimeter_nm(radius).map_err(|e| e.to_string())? else { continue };
+        let Some(perimeter) = removed.opening_scrap_perimeter_nm(radius, MIN_ANGLE_DEG).map_err(|e| e.to_string())? else { continue };
         let area = removed.area().map_err(|e| e.to_string())?;
         // Opening at the rule radius already tests width. A real non-cap loss
         // can be short and leave connectivity unchanged (for example, a stub).
