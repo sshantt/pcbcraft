@@ -535,8 +535,9 @@ impl<'a> BoardView<'a> {
 
     /// Inspect the same names used by physical pads and copper, with aliases and typed
     /// membership kept separate from presentation. Accepted history never follows pending edits.
+    /// Placed net ties are listed under `net_ties`, with the nets each joins, when there are any.
     pub fn inspect_netlist(self) -> serde_json::Value {
-        if let Some(baseline) = &self.project.board.baseline {
+        let mut netlist = if let Some(baseline) = &self.project.board.baseline {
             serde_json::json!({"basis":"accepted", "source":baseline.source, "names_pending":self.net_names_pending(),
                 "nets":baseline.nets.iter().enumerate().map(|(index,net)|serde_json::json!({
                     "name":baseline.net_name(index),"names":net.names,"terminals":net.terminals
@@ -546,7 +547,12 @@ impl<'a> BoardView<'a> {
             netlist["basis"] = serde_json::json!("schematic");
             netlist["names_pending"] = serde_json::json!(false);
             netlist
+        };
+        let ties = self.net_ties();
+        if !ties.is_empty() {
+            netlist["net_ties"] = serde_json::json!(ties);
         }
+        netlist
     }
 
     /// Whether current schematic membership or its readable names differ from accepted nets.

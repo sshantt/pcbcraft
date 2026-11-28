@@ -574,6 +574,36 @@ fn padstack_footprint_formats_eight_and_nine_are_checked() -> Result<(), Box<dyn
     Ok(())
 }
 
+/// Footprint format 17 (`net_tie`) is accepted when its declaration matches the format, and
+/// refused when mismatched.
+#[test]
+fn net_tie_footprint_format_seventeen_is_checked() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::definition::NET_TIE_FORMAT;
+
+    let mut fixture = fixture();
+    let catalog = Catalog::default();
+
+    let mut v17: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    v17["format"] = json!(NET_TIE_FORMAT);
+    v17["net_tie"] = json!({"pads": ["1", "2"]});
+    let v17_docs = edited(&fixture, |_| v17.to_string());
+    assert_eq!(fixture.session.execute(CHECK, &json!({"documents": v17_docs}))?["findings"], json!([]));
+
+    let mut v17_wrong = v17.clone();
+    v17_wrong["format"] = json!(CURRENT_FORMAT);
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v17_wrong.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: CURRENT_FORMAT.into() })
+    );
+    let mut v17_missing = v17;
+    v17_missing.as_object_mut().ok_or("expected footprint object")?.remove("net_tie");
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v17_missing.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: NET_TIE_FORMAT.into() })
+    );
+    Ok(())
+}
+
 /// The checker rejects invalid exact identities even when every pad is valid and distinct.
 #[test]
 fn rejects_invalid_transported_footprint_identity() -> Result<(), serde_json::Error> {

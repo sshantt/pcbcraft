@@ -39,6 +39,64 @@ class FootprintSchemaTests(unittest.TestCase):
         for invalid in ([], None, [dict(hole, number="1")], [dict(hole, diameter_nm=0)], [hole] * 129):
             self.assertFalse(validator.is_valid(dict(value, non_plated_holes=invalid)))
 
+    def test_format_17_requires_net_tie_and_supports_orientation_and_pad_stacks(self):
+        """Require net_tie in format 17, allow orientation and pad stacks, and refuse net_tie in older formats."""
+        npth, slots, mixed, oriented, padstack, layer_padstack, net_tie_schema = [
+            json.loads((ROOT / f"docs/schemas/footprint-v{version}.schema.json").read_text())
+            for version in (4, 5, 6, 7, 8, 9, 17)
+        ]
+        registry = Registry().with_resources(
+            (schema["$id"], Resource.from_contents(schema))
+            for schema in (self.schema, npth, slots, mixed, oriented, padstack, layer_padstack)
+        )
+        validator = Draft202012Validator(net_tie_schema, registry=registry)
+        plain = dict(self.definition, format="pcbcraft-footprint/17")
+        orientation = {"polarized": True, "pin_1": "1", "zero": "ipc-7351"}
+        tie = {"pads": ["1", "2"]}
+        value = dict(plain, orientation=orientation, net_tie=tie)
+        with_stack = dict(plain, net_tie=tie, pads=[
+            dict(plain["pads"][0], pad_stack={"mounting_mask": {"kind": "omitted"}}),
+            plain["pads"][1],
+        ])
+        for definition in (dict(plain, net_tie=tie), value, with_stack):
+            validator.validate(definition)
+        self.assertFalse(validator.is_valid(plain))
+        mixed_stacks = dict(plain, net_tie=tie, pads=[
+            dict(plain["pads"][0], copper="all_copper", drill_nm=300000, opposite_copper={
+                "width_nm": 700000, "height_nm": 700000, "rotation": 0, "shape": "rectangle"
+            }),
+            dict(plain["pads"][1], pad_stack={"mounting_mask": {"kind": "omitted"}}),
+        ])
+        self.assertFalse(validator.is_valid(mixed_stacks))
+        for version, old_schema in ((1, self.schema), (6, mixed), (7, oriented), (8, padstack), (9, layer_padstack)):
+            old = dict(self.definition, format=f"pcbcraft-footprint/{version}")
+            old_validator = Draft202012Validator(old_schema, registry=registry)
+            self.assertFalse(old_validator.is_valid(dict(old, net_tie=tie)))
+        for invalid in ({"pads": ["1"]}, {"pads": ["1", "1"]}, {"pads": []}, {}, None,
+                        [["1", "2"]], {"pads": ["1", "2"], "nets": []}):
+            self.assertFalse(validator.is_valid(dict(value, net_tie=invalid)))
+        self.assertFalse(validator.is_valid(dict(value, orientation=None)))
+        self.assertFalse(validator.is_valid(dict(value, pads=[], non_plated_holes=[
+            {"center": {"x_nm": 0, "y_nm": 0}, "diameter_nm": 500000}
+        ])))
+
+    def test_public_checkers_refuse_membership_in_a_different_pad_set(self):
+        """Both command-line checkers agree with library.load_source for physical pads 1,2."""
+        import tempfile
+        value = dict(self.definition, format="pcbcraft-footprint/17", net_tie={"pads": ["1", "2"]})
+        checkers = [CHECKER, CHECKER.with_name("check-library-schemas.py")]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "tie.json"
+            for pads, expected in ((["1", "2"], 0), (["1", "3"], 1)):
+                value["net_tie"]["pads"] = pads
+                path.write_text(json.dumps(value))
+                for checker in checkers:
+                    with self.subTest(checker=checker.name, pads=pads):
+                        result = subprocess.run([sys.executable, str(checker), str(path)], capture_output=True, text=True)
+                        self.assertEqual(result.returncode, expected, result.stderr)
+                        if expected:
+                            self.assertIn("net-tie pad 3 is not a pad of this footprint", result.stderr)
+
     def test_format_6_schema_accepts_any_supported_mix(self):
         """Historical format 6 reads any supported pad and hole mix while format 5 keeps its slot rule."""
         npth, slots, current = [

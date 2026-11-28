@@ -155,6 +155,34 @@ actual gap between rounded opposite lands can differ from the reported
 `Gmin` equation value. Tools following the later B or C revisions of IPC-7351
 may give different values.
 
+## Net-tie footprints
+
+A net tie is a small footprint whose copper deliberately joins two or more nets,
+such as a ground star point. The definition declares which pads the tie joins:
+
+```json
+"net_tie": { "pads": ["1", "2"] }
+```
+
+In the Footprint Editor, select **Definition** and set **Net-tie pads** in
+Properties. Enter the physical pad numbers separated by commas and select
+**Apply**. Clear the field and Apply to remove the declaration. Existing ties
+are shown in the same field. Remove a pad from the declaration before deleting
+or renumbering that pad.
+
+The exported declaration needs footprint format `pcbcraft-footprint/17`, at least two
+distinct pads, and only pad numbers of the same footprint. A part is a net tie
+when it is placed with such a footprint; the part and the placement carry no
+extra field. Each tied pad keeps its own net, so the schematic and the board
+still show the nets by their own names.
+
+The board's connectivity record (`netlist` in the inspected board) lists each
+placed tie under `net_ties`, with its footprint, component, reference, every
+tied pad with its net (or `null` if unmapped or unconnected), and the distinct sorted names of
+the nets it joins. A board
+without a tie has no `net_ties` field. Design checks do not yet exempt the
+tie's copper from short-circuit findings, and the tie still appears in the bill
+of materials and pick-and-place output.
 ## Definition and placement contract
 
 The [footprint format specification](footprint-schema.md) defines field ownership,
@@ -162,9 +190,10 @@ reference defaults and overrides, coordinate transforms and compatibility, with
 machine-readable schemas for canonical definitions and physical placements.
 
 New editor exports use `pcbcraft-footprint/7` for ordinary footprints,
-`pcbcraft-footprint/8` for legacy opposite-face lands, and
-`pcbcraft-footprint/9` for per-layer copper or process openings. Use the
-document's `format` field to select its schema. A native footprint document has `library`, `id`, positive `revision`, `name`,
+`pcbcraft-footprint/8` for legacy opposite-face lands,
+`pcbcraft-footprint/9` for per-layer copper or process openings, and
+`pcbcraft-footprint/17` for net-tie footprints (with optional orientation or
+pad stacks). Use the document's `format` field to select its schema. A native footprint document has `library`, `id`, positive `revision`, `name`,
 `license`, `source`, `pads` and `graphics`. `source` records `kind: "original"`,
 `reference` and `locator`; it describes provenance and is never fetched on load.
 Identity is the library/item/revision tuple, independently of the file's location.
@@ -197,8 +226,7 @@ by 100,000,000 nm; unknown fields and invalid geometry fail validation.
 In the Footprint Editor, choose **Draw → Non-plated hole**, place the center,
 then edit its center and finished diameter in Properties. The shared editor
 accepts the same `non_plated_hole` primitive through `app.library_edit`. These
-holes belong to the footprint and carry no schematic terminal mapping. An assembly
-orientation statement is carried only by `pcbcraft-footprint/7`, with any supported mix of holes. When
+holes belong to the footprint and carry no schematic terminal mapping. An assembly orientation statement is supported by formats `pcbcraft-footprint/7`, `/8`, `/9` and `/17`, with any supported mix of holes. When
 placed, holes follow rotation, side changes and movement. Board inspection lists their
 transformed centers and diameters, separately from pads. Routing and design
 checks treat the circle as a mechanical obstacle without adding a net.

@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pcbcraft:schema:footprint:17",
+  "title": "PCBcraft canonical published footprint definition with a net-tie declaration, format 17",
+  "description": "Footprint format carrying a required net-tie declaration, with optional assembly orientation and pad stacks. This schema checks the declaration's shape only; the engine and both offline schema-check commands also check that each net-tie pad is a pad of the same footprint.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "library", "id", "revision", "name", "license", "source", "pads", "graphics", "net_tie"],
+  "dependentRequired": { "reference_offset": ["reference"] },
+  "not": {
+    "allOf": [
+      { "properties": { "pads": { "contains": { "required": ["opposite_copper"] } } } },
+      { "properties": { "pads": { "contains": { "required": ["pad_stack"] } } } }
+    ]
+  },
+  "properties": {
+    "format": { "const": "pcbcraft-footprint/17" },
+    "library": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/library" },
+    "id": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/id" },
+    "revision": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/revision" },
+    "name": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/name" },
+    "license": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/license" },
+    "source": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/source" },
+    "graphics": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/graphics" },
+    "artwork": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/artwork" },
+    "silkscreen": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/silkscreen" },
+    "reference": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/reference" },
+    "reference_offset": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/reference_offset" },
+    "pads": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 1024,
+      "items": {
+        "anyOf": [
+          { "$ref": "urn:pcbcraft:schema:footprint:6#/properties/pads/items" },
+          { "$ref": "urn:pcbcraft:schema:footprint:8#/$defs/asymmetric_pad" },
+          { "$ref": "urn:pcbcraft:schema:footprint:9#/$defs/pad_with_stack" }
+        ]
+      }
+    },
+    "non_plated_holes": { "$ref": "urn:pcbcraft:schema:footprint:4#/properties/non_plated_holes" },
+    "orientation": { "$ref": "urn:pcbcraft:schema:footprint:7#/properties/orientation" },
+    "net_tie": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pads"],
+      "properties": {
+        "pads": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 1024,
+          "uniqueItems": true,
+          "items": { "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/terminal_id" }
+        }
+      }
+    }
+  }
+}

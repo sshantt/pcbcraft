@@ -14,6 +14,7 @@ pub(super) struct Draft {
     value: Value,
     original: Value,
     numbers: BTreeMap<String, (String, String)>,
+    net_tie: Option<(String, String)>,
 }
 impl Draft {
     /// Capture the selected primitive or definition metadata with its document authority.
@@ -32,11 +33,17 @@ impl Draft {
             pad.entry("corner_radius_nm").or_insert(json!(0));
             pad.entry("drill_nm").or_insert(Value::Null);
         }
-        Self { revision, object, kind: item.kind, original: value.clone(), value, numbers: BTreeMap::new() }
+        let net_tie = (object.is_none() && item.kind == Kind::Footprint).then(|| {
+            let pads = item.net_tie_pads().join(", ");
+            (pads.clone(), pads)
+        });
+        Self { revision, object, kind: item.kind, original: value.clone(), value, numbers: BTreeMap::new(), net_tie }
     }
     /// Invalid numeric text is also unsaved input even while the last valid scalar is unchanged.
     pub(super) fn dirty(&self) -> bool {
-        self.value != self.original || self.numbers.values().any(|(old, new)| old != new)
+        self.value != self.original
+            || self.numbers.values().any(|(old, new)| old != new)
+            || self.net_tie.as_ref().is_some_and(|(old, new)| old != new)
     }
     /// Use human-readable fields rather than exposing serialization keys or a JSON text editor.
     /// `reference_clipped` reports that the default pad clearance trims the committed generated
@@ -83,6 +90,11 @@ impl Draft {
                 self.numbers.remove(".footprint_reference.offset.x_nm");
                 self.numbers.remove(".footprint_reference.offset.y_nm");
             }
+        }
+        if let Some((_, pads)) = &mut self.net_tie {
+            let help = "Separate physical pad numbers with commas. Leave blank to remove the declaration.";
+            let tooltip = if pads.is_empty() { help.to_owned() } else { format!("{help}\n{pads}") };
+            properties::named_text(ui, "Net-tie pads", pads, format!("{scope}:field:net_tie_pads")).on_hover_text(tooltip);
         }
         if pad {
             hidden.extend(["copper", "pad_stack", "opposite_copper"]);
@@ -209,6 +221,16 @@ impl Draft {
             }
             Ok(Action::Replace { object, primitive })
         } else {
+            if let Some((old, pads)) = &self.net_tie
+                && old != pads
+            {
+                let pads = pads.trim();
+                let pads: Vec<&str> = if pads.is_empty() { Vec::new() } else { pads.split(',').map(str::trim).collect() };
+                if pads.iter().any(|pad| pad.is_empty()) {
+                    return Err("Enter a pad number between each pair of commas.".into());
+                }
+                value["net_tie_pads"] = json!(pads);
+            }
             serde_json::from_value(value).map_err(|e| e.to_string())
         }
     }

@@ -131,6 +131,66 @@ fn footprint_reference_warns_while_the_pad_clearance_clips_it() {
     assert!(h.query_by_label(warning).is_none(), "moving back out clears the warning");
 }
 
+/// Definition Properties author, inspect, clear, and guard net-tie declarations without silent loss.
+#[test]
+fn footprint_definition_properties_author_and_inspect_net_ties() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let id = h.state().library_editors.active.unwrap();
+    let field = "Net-tie pads";
+    h.get_by_label(field).click();
+    h.run();
+    h.get_by_label(field).type_text("2, 1");
+    h.run();
+    crate::tests::click(&mut h, "Apply");
+    let session = &h.state().library_editors.documents[&id].session;
+    let tie = session.snapshot();
+    let revision = session.revision();
+    assert_eq!(tie.net_tie_pads(), ["2", "1"]);
+    assert_eq!(tie.export_native().unwrap()["net_tie"], json!({"pads":["2","1"]}));
+
+    // Both an unknown pad and malformed comma input refuse visibly without mutating snapshot or history.
+    for (input, message) in [("2, 3", "net-tie pad 3 is not a pad of this footprint"), ("2,,1", "Enter a pad number between each pair of commas.")] {
+        h.get_by_label(field).click();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.get_by_label(field).type_text(input);
+        h.run();
+        crate::tests::click(&mut h, "Apply");
+        let session = &h.state().library_editors.documents[&id].session;
+        assert_eq!(session.snapshot(), tie);
+        assert_eq!(session.revision(), revision);
+        assert!(!session.can_redo());
+        h.get_by_label(message);
+    }
+
+    // Clearing the field removes the declaration and reverts the draft format; Undo restores it.
+    h.get_by_label(field).click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.key_press(egui::Key::Backspace);
+    h.run();
+    crate::tests::click(&mut h, "Apply");
+    let cleared = h.state().library_editors.documents[&id].session.snapshot();
+    assert!(cleared.net_tie_pads().is_empty());
+    let cleared_envelope: serde_json::Value = serde_json::from_slice(&cleared.encode().unwrap()).unwrap();
+    assert_eq!(cleared_envelope["format"], "pcbcraft-library-item/1");
+    crate::tests::click(&mut h, "Undo Library Edit");
+    assert_eq!(h.state().library_editors.documents[&id].session.snapshot().net_tie_pads(), ["2", "1"]);
+    crate::tests::click(&mut h, "Undo Library Edit");
+    assert!(h.state().library_editors.documents[&id].session.snapshot().net_tie_pads().is_empty());
+
+    // Opening an existing net-tie footprint populates the visible property field with its ordered pads.
+    let existing = Item::edit_footprint(&tie.footprint().unwrap()).unwrap();
+    let reopened = h.state_mut().library_editors.open(existing, true).unwrap();
+    h.state_mut().place_library_document(&egui::Context::default(), reopened, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.run();
+    assert_eq!(h.state().library_editors.documents[&reopened].session.snapshot().net_tie_pads(), ["2", "1"]);
+    assert_eq!(h.get_by_label(field).value().as_deref(), Some("2, 1"));
+}
+
 /// Project and definition Browsers share row geometry and disclosure controls. Folding a
 /// definition retains its selected primitive and both document histories at normal/compact widths.
 #[test]

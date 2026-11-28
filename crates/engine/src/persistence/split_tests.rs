@@ -549,7 +549,7 @@ fn newer_document_formats_are_refused_as_newer() {
         path if path.ends_with("/board.json") => super::documents::ZONE_HOLES_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::SHEET_PIN_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V8,
-        path if path.starts_with("library/footprints/") => crate::board::definition::LAYER_PADSTACK_FORMAT,
+        path if path.starts_with("library/footprints/") => crate::board::definition::NET_TIE_FORMAT,
         path => panic!("unexpected versioned document {path}"),
     };
     // Collect every refusal before comparing, so one run reports each document kind.
@@ -1311,6 +1311,7 @@ fn no_pairs_cold_save_step_256_is_linear_and_byte_exact() {
     );
 }
 
+/// Verify shared footprint definitions are scanned once per board pass across validation and save.
 #[test]
 fn shared_definition_padstack_scan_runs_once_per_board_pass() {
     use crate::board::{
@@ -1357,6 +1358,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
         reference: None,
         reference_offset: None,
         orientation: None,
+        net_tie: None,
     });
     ordinary_def.validate().unwrap();
 
@@ -1422,6 +1424,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
         reference: None,
         reference_offset: None,
         orientation: None,
+        net_tie: None,
     });
     padstack_def.validate().unwrap();
 

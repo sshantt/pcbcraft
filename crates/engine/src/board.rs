@@ -35,6 +35,7 @@ std::thread_local! {
 }
 pub mod materials;
 pub mod movement;
+pub mod net_tie;
 pub mod orientation;
 pub mod origin;
 pub mod outline;
@@ -401,6 +402,9 @@ impl Footprint {
             value["reference_text"] = json!(text);
         }
         if let Some(definition) = definition {
+            if let Some(tie) = &definition.net_tie {
+                value["net_tie"] = json!(tie);
+            }
             if !definition.non_plated_holes.is_empty() {
                 value["non_plated_holes"] =
                     json!(self.non_plated_holes(definition).map(|hole| json!({

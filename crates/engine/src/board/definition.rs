@@ -25,15 +25,17 @@ pub(crate) const NPTH_FORMAT: &str = "pcbcraft-footprint/4";
 const SLOT_FORMAT: &str = "pcbcraft-footprint/5";
 /// Historical format for any supported mix of holes, without an orientation statement.
 pub(crate) const MIXED_HOLES_FORMAT: &str = "pcbcraft-footprint/6";
-/// Native format for all newly authored footprints: format 6 plus an optional orientation statement.
+/// Native format for ordinary footprints: format 6 plus an optional orientation statement.
 pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/7";
 /// Format for definitions with at least one distinct opposite-side copper land.
 pub(crate) const PADSTACK_FORMAT: &str = "pcbcraft-footprint/8";
 /// General per-layer copper lands and independent process apertures.
 pub(crate) const LAYER_PADSTACK_FORMAT: &str = "pcbcraft-footprint/9";
+/// Footprint format carrying a net-tie declaration, with optional orientation and pad stacks.
+pub(crate) const NET_TIE_FORMAT: &str = "pcbcraft-footprint/17";
 /// Every native footprint format this build reads, oldest first.
-pub(crate) const FORMATS: [&str; 7] =
-    [LEGACY_FORMAT, NPTH_FORMAT, SLOT_FORMAT, MIXED_HOLES_FORMAT, CURRENT_FORMAT, PADSTACK_FORMAT, LAYER_PADSTACK_FORMAT];
+pub(crate) const FORMATS: [&str; 8] =
+    [LEGACY_FORMAT, NPTH_FORMAT, SLOT_FORMAT, MIXED_HOLES_FORMAT, CURRENT_FORMAT, PADSTACK_FORMAT, LAYER_PADSTACK_FORMAT, NET_TIE_FORMAT];
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "resistor-0402",
@@ -230,10 +232,12 @@ pub struct FootprintDefinition {
     /// Optional local displacement of the default reference from the automatic anchor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_offset: Option<Point>,
-    /// Optional assembly orientation statement. Only format 7 can carry it; historical formats
-    /// read without one keep their format and bytes.
+    /// Optional assembly orientation statement, supported in formats 7 through 9 and 17.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "orientation_object")]
     pub orientation: Option<Orientation>,
+    /// Declares the footprint a net tie: copper joining these pads deliberately joins their nets.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_net_tie")]
+    pub net_tie: Option<NetTie>,
 }
 
 /// How a package is meant to sit on the board for assembly. `polarized` says that turning the
@@ -282,6 +286,32 @@ fn zero_orientation<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
         "ipc-7351" => Ok(Some(ZeroOrientation::Ipc7351)),
         _ => Err(serde::de::Error::unknown_variant(&name, &["ipc-7351"])),
     }
+}
+
+/// The pads a net-tie footprint joins. Each pad keeps its own net; the nets of these pads
+/// are the ones allowed to meet in the footprint's copper.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetTie {
+    /// Two or more distinct pad numbers of this footprint, in authored order.
+    pub pads: Vec<String>,
+}
+
+/// Accept only a named-field object. Ordinary footprints omit this field; null and arrays are invalid.
+pub(crate) fn present_net_tie<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<NetTie>, D::Error> {
+    struct Object;
+    impl<'de> serde::de::Visitor<'de> for Object {
+        type Value = NetTie;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a net-tie object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<NetTie, M::Error> {
+            NetTie::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(Object).map(Some)
 }
 
 /// Validate portable identity segments before using them in a native relative filename.
@@ -497,12 +527,25 @@ impl FootprintDefinition {
     }
 
     /// Keep the historical feature requirements while allowing any supported mix in formats 6
-    /// and later. Versions 7, 8 and 9 allow orientation. Version 8 is used only when a pad
-    /// has distinct opposite copper; version 9 is used only when a pad has a per-layer stack.
-    /// Pad and hole dimensions are validated separately.
+    /// and later. Formats 7, 8, 9 and 17 allow orientation; format 8 is used only when a pad
+    /// has distinct opposite copper; format 9 is used only when a pad has a per-layer stack;
+    /// format 17 carries a net-tie declaration and permits either opposite-face lands or
+    /// per-layer pad stacks (not both). Pad and hole dimensions are validated separately.
     pub(crate) fn validate_format(&self) -> Result<(), String> {
         let has_legacy_stack = self.pads.iter().any(|pad| pad.opposite_copper.is_some());
         let has_layer_stack = self.pads.iter().any(|pad| pad.pad_stack.is_some());
+        if self.format == NET_TIE_FORMAT {
+            if self.net_tie.is_none() {
+                return Err(format!("footprint format {NET_TIE_FORMAT} requires a net-tie declaration"));
+            }
+            if has_legacy_stack && has_layer_stack {
+                return Err("footprint format does not match its authored pad stack".into());
+            }
+            return Ok(());
+        }
+        if self.net_tie.is_some() {
+            return Err(format!("a net-tie declaration requires footprint format {NET_TIE_FORMAT}"));
+        }
         if (self.format == PADSTACK_FORMAT) != has_legacy_stack || (self.format == LAYER_PADSTACK_FORMAT) != has_layer_stack {
             return Err("footprint format does not match its authored pad stack".into());
         }
@@ -548,6 +591,7 @@ impl FootprintDefinition {
             return Err("invalid circular non-plated hole count, centre or finished diameter".into());
         }
         let numbers: BTreeSet<_> = self.pads.iter().map(|pad| pad.number.as_str()).collect();
+        self.validate_net_tie(&numbers)?;
         if self.orientation.as_ref().and_then(|o| o.pin_1.as_deref()).is_some_and(|pin| !numbers.contains(pin)) {
             return Err("orientation pin_1 names no pad of this footprint".into());
         }
@@ -581,6 +625,31 @@ impl FootprintDefinition {
             return Err("invalid footprint identity, metadata, pad identities or rectangle geometry".into());
         }
         Ok(())
+    }
+}
+
+impl FootprintDefinition {
+    /// A net tie joins at least two distinct pads that exist in this footprint.
+    fn validate_net_tie(&self, pad_numbers: &BTreeSet<&str>) -> Result<(), String> {
+        let Some(tie) = &self.net_tie else { return Ok(()) };
+        if tie.pads.len() < 2 {
+            return Err("a net tie joins at least two pads".into());
+        }
+        let mut seen = BTreeSet::new();
+        for number in &tie.pads {
+            if !seen.insert(number.as_str()) {
+                return Err(format!("net-tie pad {number} is listed more than once"));
+            }
+            if !pad_numbers.contains(number.as_str()) {
+                return Err(format!("net-tie pad {number} is not a pad of this footprint"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether placements of this definition are net ties.
+    pub fn is_net_tie(&self) -> bool {
+        self.net_tie.is_some()
     }
 }
 

@@ -392,6 +392,11 @@ fn published_schemas_state_the_pad_and_terminal_limits() {
     assert_eq!(footprints["properties"]["artwork"]["maxItems"], MAX_ARTWORK);
     let slotted = read(include_str!("../../../../../docs/schemas/footprint-v5.schema.json"));
     assert_eq!(slotted["properties"]["pads"]["maxItems"], MAX_PADS);
+    let oriented = read(include_str!("../../../../../docs/schemas/footprint-v7.schema.json"));
+    assert_eq!(oriented["properties"]["pads"]["maxItems"], MAX_PADS);
+    let tied = read(include_str!("../../../../../docs/schemas/footprint-v17.schema.json"));
+    assert_eq!(tied["properties"]["pads"]["maxItems"], MAX_PADS);
+    assert_eq!(tied["properties"]["net_tie"]["properties"]["pads"]["maxItems"], MAX_PADS);
     for symbols in [
         include_str!("../../../../../docs/schemas/symbol-v1.schema.json"),
         include_str!("../../../../../docs/schemas/symbol-v2.schema.json"),

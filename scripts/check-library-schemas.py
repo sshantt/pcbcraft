@@ -2,13 +2,19 @@
 """Validate native symbol, footprint, category, part, model and lifecycle-assertion JSON against the published schemas.
 
 Uses Python 3.10+ and jsonschema 4.18+. References resolve from this repository
-only. Cross-record semantic validation belongs to the engine's library resolver.
+only. Also checks same-record net-tie pad membership; cross-record semantic
+validation belongs to the engine's library resolver.
 """
 import argparse
 import json
 import sys
 from importlib.metadata import version
 from pathlib import Path
+
+SCRIPTS = str(Path(__file__).resolve().parent)
+if SCRIPTS not in sys.path:
+    sys.path.insert(0, SCRIPTS)
+from footprint_semantics import validate_net_tie
 
 if sys.version_info < (3, 10):
     raise SystemExit("Use Python 3.10 or later to run this checker.")
@@ -38,6 +44,7 @@ FORMATS = {
     "pcbcraft-footprint/7": "urn:pcbcraft:schema:footprint:7",
     "pcbcraft-footprint/8": "urn:pcbcraft:schema:footprint:8",
     "pcbcraft-footprint/9": "urn:pcbcraft:schema:footprint:9",
+    "pcbcraft-footprint/17": "urn:pcbcraft:schema:footprint:17",
     "pcbcraft-category/1": "urn:pcbcraft:schema:category:1",
     "pcbcraft-part/1": "urn:pcbcraft:schema:part:1",
     "pcbcraft-part/2": "urn:pcbcraft:schema:part:2",
@@ -113,13 +120,15 @@ def validate(paths, sources):
             if directory is not None and not value["format"].startswith(CHECKED_DIRECTORIES[directory]):
                 raise ValueError(f"Format {value['format']} does not belong in {directory}/")
             checks[FORMATS[value["format"]]].validate(value)
+            if value["format"].startswith("pcbcraft-footprint/"):
+                validate_net_tie(value)
         except (OSError, ValueError, ValidationError) as error:
             raise ValueError(f"{path}: {error}") from error
     print(f"Validated {len(checks)} schemas and {len(inputs)} native library records offline.")
 
 
 def main():
-    """Expose structural validation without modifying library or project data."""
+    """Check record shapes and tie membership without modifying any data."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("records", nargs="*", type=Path)
     parser.add_argument("--source", action="append", default=[], type=Path, help="additional flat native library folder")

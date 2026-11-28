@@ -36,6 +36,7 @@ const EXACT_SYMBOL_FORMAT: &str = "pcbcraft-library-item/6";
 const SHARED_CONTACT_FORMAT: &str = "pcbcraft-library-item/7";
 const WIDE_SYMBOL_FORMAT: &str = "pcbcraft-library-item/8";
 const PADSTACK_ITEM_FORMAT: &str = "pcbcraft-library-item/9";
+const NET_TIE_DRAFT_FORMAT: &str = "pcbcraft-library-item/13";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -260,6 +261,8 @@ pub struct Item {
     pub reference_font: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_offset: Option<Point>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "footprint::present_net_tie")]
+    net_tie: Option<footprint::NetTie>,
     /// Read-only provenance from a forked footprint, independent of its editable source summary.
     pub original_source: Option<footprint::Source>,
     allocation: Allocation,
@@ -424,6 +427,9 @@ pub enum Action {
         symbol_settings: Option<SymbolSettings>,
         #[serde(default)]
         footprint_reference: Option<FootprintReferenceSettings>,
+        /// Omit to keep the declaration, or supply an empty list to clear it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        net_tie_pads: Option<Vec<String>>,
     },
     /// Generate a closed courtyard polygon enclosing pads and optional body graphics.
     GenerateCourtyard {
@@ -457,6 +463,11 @@ impl Item {
         serde_json::from_value(self.native()?).map_err(|e| e.to_string())
     }
 
+    /// Return the declared physical pad numbers in stored order, or an empty slice.
+    pub fn net_tie_pads(&self) -> &[String] {
+        self.net_tie.as_ref().map_or(&[], |tie| tie.pads.as_slice())
+    }
+
     /// Create an original starting definition with a fresh portable identity.
     pub fn new(kind: Kind) -> Result<Self, String> {
         let mut bytes = [0_u8; 16];
@@ -481,6 +492,7 @@ impl Item {
             other_units: BTreeMap::new(),
             reference_font: None,
             reference_offset: None,
+            net_tie: None,
             original_source: None,
             allocation: Allocation { object: 3, revision: 1 },
             objects: BTreeMap::new(),
@@ -667,6 +679,7 @@ impl Item {
         item.license = definition.license.clone();
         item.reference_font = definition.reference.clone();
         item.reference_offset = definition.reference_offset;
+        item.net_tie = definition.net_tie.clone();
         item.original_source = Some(definition.source.clone());
         for primitive in definition
             .pads
@@ -693,8 +706,11 @@ impl Item {
         }
     }
 
-    /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
+    /// Select the lowest editor format preserving the tie, pad stacks and hole primitives.
     fn footprint_format(&self) -> &'static str {
+        if self.net_tie.is_some() {
+            return NET_TIE_DRAFT_FORMAT;
+        }
         if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.pad_stack.is_some() || pad.opposite_copper.is_some())) {
             return PADSTACK_ITEM_FORMAT;
         }
@@ -829,10 +845,15 @@ impl Item {
                     _ => return Err("A footprint cannot contain schematic primitives.".into()),
                 }
             }
-            let format = if pads.iter().any(|pad| pad.pad_stack.is_some()) {
+            let has_layer_stack = pads.iter().any(|pad| pad.pad_stack.is_some());
+            if has_layer_stack {
                 for pad in &mut pads {
                     pad.adopt_legacy_stack();
                 }
+            }
+            let format = if self.net_tie.is_some() {
+                footprint::NET_TIE_FORMAT
+            } else if has_layer_stack {
                 footprint::LAYER_PADSTACK_FORMAT
             } else if pads.iter().any(|pad| pad.opposite_copper.is_some()) {
                 footprint::PADSTACK_FORMAT
@@ -855,6 +876,7 @@ impl Item {
                 reference: self.reference_font.clone(),
                 reference_offset: self.reference_offset,
                 orientation: None,
+                net_tie: self.net_tie.clone(),
             };
             if draft {
                 definition.validate_draft()?;
@@ -891,8 +913,11 @@ impl Item {
                 | SHARED_CONTACT_FORMAT
                 | WIDE_SYMBOL_FORMAT
                 | PADSTACK_ITEM_FORMAT
+                | NET_TIE_DRAFT_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
-            || (self.kind == Kind::Symbol && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT))
+            || (self.kind == Kind::Symbol
+                && (matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT | NET_TIE_DRAFT_FORMAT)
+                    || self.net_tie.is_some()))
             || (!matches!(self.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
                 && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
@@ -1210,7 +1235,16 @@ impl Session {
                             }
                         }
                     }
-                    Action::Metadata { name, license, source, reference_prefix, default_value, symbol_settings, footprint_reference } => {
+                    Action::Metadata {
+                        name,
+                        license,
+                        source,
+                        reference_prefix,
+                        default_value,
+                        symbol_settings,
+                        footprint_reference,
+                        net_tie_pads,
+                    } => {
                         next.name = name;
                         next.license = license;
                         next.source = source;
@@ -1237,6 +1271,12 @@ impl Session {
                                 next.reference_font = None;
                                 next.reference_offset = None;
                             }
+                        }
+                        if let Some(pads) = net_tie_pads {
+                            if next.kind != Kind::Footprint {
+                                return Err("Net ties require a footprint document.".into());
+                            }
+                            next.net_tie = (!pads.is_empty()).then_some(footprint::NetTie { pads });
                         }
                     }
                     Action::GenerateCourtyard { clearance_nm, source, stroke_nm, replace_existing } => {

@@ -69,6 +69,11 @@ obstacles for routing and design checks. They have no copper or net, and
 fabrication exports a [separate non-plated drill file](../manufacturing/drill-files.md#fabrication-drill-files)
 when a board contains them.
 
+[Net-tie footprints](../libraries/footprint-library.md#net-tie-footprints) declare the pads
+whose copper deliberately joins their nets. The board's connectivity record lists
+each placed tie with the nets it joins; the nets stay separate. Design checks,
+the bill of materials and pick-and-place do not yet treat ties differently.
+
 [Plated footprint slots](../libraries/footprint-library.md#definition-and-placement-contract)
 are authored and inspected independently from the copper land. The board shows
 the finished opening on rotated and back-side placements and checks its full

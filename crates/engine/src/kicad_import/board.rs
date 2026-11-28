@@ -110,6 +110,7 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
             reference: None,
             reference_offset: None,
             orientation: None,
+            net_tie: None,
         };
         let mut mapping = BTreeMap::<String, Vec<String>>::new();
         let mut unconnected = Vec::new();

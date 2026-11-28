@@ -1669,6 +1669,55 @@ fn named_definition_properties_edit_a_definition() {
     }
 }
 
+/// Footprint net-tie pads publish a scoped live handle in both the inspector and expanded modal.
+#[test]
+fn named_footprint_definition_properties_edit_net_tie_pads() {
+    for (width, theme) in [(1600., crate::ThemeChoice::Dark), (900., crate::ThemeChoice::Light)] {
+        let mut h = ready();
+        h.set_size(egui::vec2(width, 950.));
+        h.state_mut().preferences.theme = theme;
+        let ctx = h.ctx.clone();
+        h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"footprint"})).unwrap();
+        h.run();
+        let view = h.state().views.active.id().0;
+        let base = format!("definition_properties:{view}:main:definition");
+        let net_tie = format!("{base}:field:net_tie_pads");
+        let apply = format!("{base}:apply");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":apply})).unwrap_err().contains("disabled"));
+        let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":net_tie})).unwrap();
+        assert_eq!(targets["handles"].as_array().unwrap().len(), 1);
+        assert_eq!(targets["handles"][0]["name"], net_tie);
+        assert_eq!(targets["handles"][0]["enabled"], true);
+
+        click_handle(&mut h, &net_tie);
+        command(&mut h, "ui.text", json!({"window":0,"text":"2, 1"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+        click_handle(&mut h, &apply);
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":apply})).unwrap_err().contains("disabled"));
+        assert_eq!(h.state().library_editors.inspect()["documents"][0]["state"]["item"]["net_tie"], json!({"pads":["2","1"]}));
+        assert_eq!(h.get_by_label("Net-tie pads").value().as_deref(), Some("2, 1"));
+
+        click_handle(&mut h, &format!("definition_properties:{view}:more"));
+        let modal_targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":net_tie})).unwrap();
+        assert_eq!(modal_targets["handles"].as_array().unwrap().len(), 1);
+        assert_eq!(modal_targets["handles"][0]["name"], net_tie);
+        click_handle(&mut h, &net_tie);
+        command(&mut h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        command(&mut h, "ui.text", json!({"window":0,"text":"1, 2"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+        click_handle(&mut h, &apply);
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":apply})).unwrap_err().contains("disabled"));
+        assert_eq!(h.state().library_editors.inspect()["documents"][0]["state"]["item"]["net_tie"], json!({"pads":["1","2"]}));
+        click_handle(&mut h, &format!("definition_properties:{view}:close"));
+        let side_targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":net_tie})).unwrap();
+        assert_eq!(side_targets["handles"].as_array().unwrap().len(), 1);
+        assert_eq!(h.get_by_label("Net-tie pads").value().as_deref(), Some("1, 2"));
+    }
+}
+
 /// Pin-table staging and publication can be reached by name without using a native file picker.
 #[test]
 fn named_definition_library_menu_reaches_pin_table_and_publish() {
