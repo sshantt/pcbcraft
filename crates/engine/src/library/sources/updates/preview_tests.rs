@@ -524,7 +524,7 @@ fn footprint_preview_refuses_a_pad_stack_candidate() {
         .values_mut()
         .find(|text| {
             let native: Value = serde_json::from_str(text).unwrap();
-            native["format"] == "pcbcraft-footprint/1" && native["revision"] == 2
+            native["format"] == CURRENT_FORMAT && native["revision"] == 2
         })
         .unwrap();
     let mut native: Value = serde_json::from_str(second).unwrap();

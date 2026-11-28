@@ -25,8 +25,8 @@ fn orientation_marked(definition: &FootprintDefinition) -> bool {
 }
 
 /// A test package copied from a bundled footprint under a new library identity, with an
-/// optional orientation statement. Only the current format 14 can carry a statement; without
-/// one the bundled package's historical format is kept.
+/// optional orientation statement. Both formats 7 and 14 support orientation; this helper
+/// uses the current format 14 when adding a statement and otherwise keeps the bundled format.
 fn package(base: &str, id: &str, orientation: Option<Value>) -> Value {
     let mut definition = serde_json::to_value(basic_components(base).unwrap().as_ref()).unwrap();
     definition["library"] = json!(LIBRARY);
@@ -548,7 +548,7 @@ fn orientation_reader() {
     refused(read_saved(historical.to_string().as_bytes()), "does not support an orientation statement");
 }
 
-/// Format 7 is the current write format with or without a statement: a plain format 14
+/// Format 14 is the current write format with or without a statement: a plain format 14
 /// package reads and writes back exactly, and an editor export of it writes format 14 with
 /// no statement. A historical format 6 copy keeps its format through read, write and a
 /// pinned project save/reopen.
@@ -586,8 +586,8 @@ fn plain_current_and_historical_mixed_hole_formats_round_trip() {
     assert_eq!(exported["non_plated_holes"], historical["non_plated_holes"]);
 }
 
-/// An oriented package with a circular non-plated hole is format 14 and keeps both features
-/// through read, write and a pinned project save/reopen; formats 1 and 4 refuse it.
+/// An oriented package with a circular non-plated hole keeps both features through read,
+/// write and a pinned project save/reopen in formats 7 and 14; formats 1 and 4 refuse it.
 #[test]
 fn oriented_footprint_with_npth_round_trip() {
     let mut mounted = package("resistor-0402", "diode-mounted", Some(json!({"polarized":true,"pin_1":"1","zero":"ipc-7351"})));

@@ -149,15 +149,12 @@ fn package_maps_cover_every_terminal_and_pad_once() {
     assert!(package.validate_definitions(&symbol, &footprint).is_err());
 }
 
-/// A package refuses a footprint saved with pad stacks, which projects cannot use yet.
-#[test]
-fn package_refuses_a_pad_stack_footprint() {
-    let docs = documents();
-    let symbol = crate::library::parse_symbol(&docs["symbols/resistor.json"]).unwrap();
-    let mut native: serde_json::Value = serde_json::from_str(&docs["footprints/resistor-0603.json"]).unwrap();
+/// Convert the resistor fixture's surface lands to pad stacks without changing its identity.
+fn resistor_with_pad_stacks(text: &str) -> Result<String, String> {
+    let mut native: serde_json::Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
     let stacks: Vec<serde_json::Value> = native["pads"]
         .as_array()
-        .unwrap()
+        .ok_or("Resistor fixture has no pad array.")?
         .iter()
         .map(|pad| {
             json!({"number":pad["number"],"center":pad["center"],"stack":{"lands":{
@@ -167,10 +164,46 @@ fn package_refuses_a_pad_stack_footprint() {
     native["format"] = json!(crate::board::definition::CURRENT_FORMAT);
     native["pads"] = json!([]);
     native["pad_stacks"] = json!(stacks);
-    let footprint = crate::board::definition::read_saved(native.to_string().as_bytes()).unwrap();
-    let package = PartDefinition::read(&docs["parts/resistor.json"]).unwrap().packages["0603"].clone();
+    Ok(native.to_string())
+}
+
+/// A package refuses a footprint saved with pad stacks, which projects cannot use yet.
+#[test]
+fn package_refuses_a_pad_stack_footprint() -> Result<(), String> {
+    let docs = documents();
+    let symbol = crate::library::parse_symbol(&docs["symbols/resistor.json"])?;
+    let native = resistor_with_pad_stacks(&docs["footprints/resistor-0603.json"])?;
+    let footprint = crate::board::definition::read_saved(native.as_bytes())?;
+    let part = PartDefinition::read(&docs["parts/resistor.json"])?;
+    let package = part.packages.get("0603").ok_or("Resistor fixture has no 0603 package.")?;
     let error = package.validate_definitions(&symbol, &footprint).unwrap_err();
     assert!(error.contains("cannot be used in projects or boards yet"), "{error}");
+    Ok(())
+}
+
+/// The catalog enforces footprint usability even for a package with no symbol or terminal map.
+#[test]
+fn catalog_refuses_a_pad_stack_package_without_a_symbol() -> Result<(), String> {
+    let mut docs = documents();
+    let mut part = PartDefinition::read(&docs["parts/resistor.json"])?;
+    part.symbol = None;
+    for package in part.packages.values_mut() {
+        package.mapping.clear();
+    }
+    docs.insert("parts/resistor.json".into(), part.encode()?);
+    let mut catalog = Catalog::default();
+    let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    catalog.install("demo", Arc::new(NativeSource::load(&docs)?))?;
+    let resolved = catalog.resolve_part(&reference)?;
+    assert!(resolved.symbol.is_none() && resolved.footprints.contains_key("0603"));
+
+    let path = "footprints/resistor-0603.json";
+    let native = resistor_with_pad_stacks(&docs[path])?;
+    docs.insert(path.into(), native);
+    catalog.install("demo", Arc::new(NativeSource::load(&docs)?))?;
+    let error = catalog.resolve_part(&reference).unwrap_err();
+    assert!(error.starts_with("Package 0603:") && error.contains("cannot be used in projects or boards yet"), "{error}");
+    Ok(())
 }
 
 /// A package's independent unconnected-pad vector accepts 1,024 unique pads and names the next count.
