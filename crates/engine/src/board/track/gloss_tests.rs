@@ -263,16 +263,20 @@ fn disjoint_elbow_fixture(count: i64, already_optimal: bool) -> Session {
     s
 }
 
-/// Open two nested U-detours with fixed UUIDs so the inner chain is glossed first: inner
-/// `(0,10)-(0,14)-(10,14)-(10,10)` mm and outer `(-2,12)-(-2,16)-(12,16)-(12,12)` mm.
-fn nested_detour_fixture() -> Session {
+/// Open nested U-detours in a chosen UUID order: inner `(0,10)-(0,14)-(10,14)-(10,10)` mm
+/// and outer `(-2,12)-(-2,16)-(12,16)-(12,12)` mm. The outer shortcut is blocked until the
+/// inner detour has shortened.
+fn nested_detour_fixture(outer_first: bool) -> Session {
     let mut s = tests::routed_fixture();
+    s.apply(SET_RULES, &json!({"board": board(&s), "rules": {"clearance_nm": IPC_2221A_B4_50V_SPACING_NM}, "expected_revision": s.revision()}))
+        .unwrap();
     let front = tests::copper_layers(&s)[0];
     let mut project = s.project().unwrap().clone();
     let b = std::sync::Arc::make_mut(&mut project.board);
     let inner = [at(0, 10 * MM), at(0, 14 * MM), at(10 * MM, 14 * MM), at(10 * MM, 10 * MM)];
     let outer = [at(-2 * MM, 12 * MM), at(-2 * MM, 16 * MM), at(12 * MM, 16 * MM), at(12 * MM, 12 * MM)];
-    for (base, points) in [(0x6100_0000u128, inner), (0x6200_0000u128, outer)] {
+    let order = if outer_first { [outer, inner] } else { [inner, outer] };
+    for (base, points) in [0x6100_0000u128, 0x6200_0000u128].into_iter().zip(order) {
         for (i, leg) in points.windows(2).enumerate() {
             b.tracks.push(Track {
                 id: Uuid::from_u128(base + i as u128),
@@ -288,28 +292,55 @@ fn nested_detour_fixture() -> Session {
     s
 }
 
-/// Regression (8a F1): once the inner detour is glossed, its removed source segments must not
-/// keep blocking the outer detour's homotopy check. Both chains shorten in one call, and a
-/// repeat call is a no-op (idempotent).
+/// Regression: the inner-first case must ignore removed inner sources in the same sweep;
+/// outer-first must revisit the blocked chain. Both converge in one command, with one undo.
+/// A truncated search must refuse without publishing any intermediate copper.
 #[test]
 fn gloss_nested_detours_shorten_in_one_call_and_repeat_is_noop() {
-    let mut s = nested_detour_fixture();
-    let selected = all_tracks(&s);
-    assert_eq!(selected.len(), 6);
-    let first = gloss(&mut s, &selected, "strong", false);
-    assert_eq!(first["changed"], true);
-    assert_eq!(first["length_before_nm"], 40 * MM as u64);
-    assert_eq!(first["length_after_nm"], 24 * MM as u64, "both nested detours shorten in the first call: {first}");
-    assert_eq!(first["corners_after"], 0);
-    let remaining = all_tracks(&s);
-    assert_eq!(remaining, vec![Uuid::from_u128(0x6100_0000), Uuid::from_u128(0x6200_0000)]);
+    for outer_first in [false, true] {
+        let mut s = nested_detour_fixture(outer_first);
+        let selected = all_tracks(&s);
+        assert_eq!(selected.len(), 6);
+        let before = s.snapshot().unwrap();
+        let revision = s.revision();
+        let params = json!({"board": board(&s), "tracks": selected, "strength": "strong", "expected_revision": revision, "dry_run": !outer_first});
+        let bounded = s.gloss_tracks_with_limits(&params, GLOSS_REPORT_MAX_BYTES, 2);
+        let mut preview = if outer_first {
+            // Both sweeps change copper, but there is no budget left to confirm stability.
+            let err = bounded.unwrap_err();
+            assert!(matches!(err, CommandError::CapExceeded(message) if message.contains("did not converge within 2 sweeps")));
+            assert_eq!(s.revision(), revision);
+            assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+            gloss(&mut s, &selected, "strong", true)
+        } else {
+            // Both chains must change in the first sweep; the second confirms stability.
+            bounded.unwrap()["gloss_tracks"].clone()
+        };
+        assert_eq!(s.revision(), revision);
+        assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+        let first = gloss(&mut s, &selected, "strong", false);
+        assert_eq!(s.revision(), revision + 1);
+        preview["dry_run"] = json!(false);
+        assert_eq!(preview, first, "dry run must preview the final sweep result");
+        assert_eq!(first["changed"], true);
+        assert_eq!(first["length_before_nm"], 40 * MM as u64);
+        assert_eq!(first["length_after_nm"], 24 * MM as u64, "both detours shorten on the first call (outer_first={outer_first}): {first}");
+        assert_eq!(first["corners_after"], 0);
+        let remaining = all_tracks(&s);
+        assert_eq!(remaining, vec![Uuid::from_u128(0x6100_0000), Uuid::from_u128(0x6200_0000)]);
+        let counts = drc_counts(&mut s);
+        assert_eq!(counts["clearance"], 0, "DRC clearance clean: {counts}");
+        assert_eq!(counts["short"], 0, "DRC short clean: {counts}");
 
-    let revision = s.revision();
-    let second = gloss(&mut s, &remaining, "strong", false);
-    assert_eq!(second["changed"], false, "a repeat gloss changes nothing: {second}");
-    assert_eq!(second["length_before_nm"], first["length_after_nm"]);
-    assert_eq!(second["length_after_nm"], first["length_after_nm"]);
-    assert_eq!(s.revision(), revision);
+        let revision = s.revision();
+        let second = gloss(&mut s, &remaining, "strong", false);
+        assert_eq!(second["changed"], false, "a repeat gloss changes nothing (outer_first={outer_first}): {second}");
+        assert_eq!(second["length_before_nm"], first["length_after_nm"]);
+        assert_eq!(second["length_after_nm"], first["length_after_nm"]);
+        assert_eq!(s.revision(), revision);
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), encode_documents(before).unwrap());
+    }
 }
 
 /// The overlay reuses speculative slots after no-op chains rather than accumulating

@@ -12,8 +12,9 @@
 //!
 //! Three strength levels are supported: `off` performs collinear and stacked-duplicate
 //! cleanup only, `weak` limits pull-tight to local two-segment corners, and `strong`
-//! (default) shortens multi-corner detours across the whole chain until a fixed point is
-//! reached. Repeating gloss on the resulting tracks changes nothing (idempotent). Applying
+//! (default) revisits selected chains until a sweep makes no changes. Repeating strong
+//! gloss on the surviving selection is a no-op. If its work bounds are exhausted before
+//! convergence, the command refuses the edit rather than publishing a partial result. Applying
 //! deletes and reshapes through the shared track commands in one private transaction and
 //! publishes one undo step; `dry_run` returns the same diff without changing revision or
 //! history.
@@ -32,9 +33,12 @@ use crate::board::{
 /// Accepted `scope` spellings for `pcb.gloss_tracks`.
 pub(crate) const SCOPE_NAMES: [&str; 1] = ["selected"];
 
-/// Maximum pull-tight passes per chain before stopping. Every accepted move strictly
-/// improves `(length, corners)`, so practical chains converge in a few passes.
-const MAX_PASSES: usize = 64;
+/// Maximum accepted pull-tight moves per chain in one sweep. Each move improves
+/// `(length, corners)`; strong gloss probes once more at the limit to prove stability.
+const MAX_CHAIN_MOVES: usize = 64;
+
+/// Maximum sweeps of the surviving selection, including the confirming no-change sweep.
+const MAX_STRONG_SWEEPS: usize = 64;
 
 /// Floating-point tolerance in nanometres for comparing segment path lengths.
 const LENGTH_EPS_NM: f64 = 1e-6;
@@ -365,7 +369,7 @@ impl<'a> GlossContext<'a> {
     /// Collect obstacle reference points on `layer` that no shortcut of `chain` may sweep over.
     /// Source copper already removed from the working overlay by an earlier glossed chain is
     /// skipped; that chain's replacement vertices come from `glossed_points` instead, so the
-    /// homotopy check matches the live overlay and a repeat gloss changes nothing.
+    /// homotopy check matches the live overlay during the sweep.
     fn homotopy_obstacles(&self, chain: &Chain, chain_src: &BTreeSet<usize>) -> Vec<Point> {
         let start = chain.vertices[0];
         let end = chain.vertices[chain.vertices.len() - 1];
@@ -484,7 +488,10 @@ impl<'a> GlossContext<'a> {
         }
 
         let mut gloss_result: Result<(), CommandError> = Ok(());
-        for _pass in 0..MAX_PASSES {
+        for pass in 0..=MAX_CHAIN_MOVES {
+            if pass == MAX_CHAIN_MOVES && strength != Strength::Strong {
+                break;
+            }
             let max_span = match strength {
                 Strength::Off => 0,
                 Strength::Weak => 2.min(verts.len() - 1),
@@ -561,6 +568,12 @@ impl<'a> GlossContext<'a> {
                             }
                         }
                         if all_clear {
+                            if pass == MAX_CHAIN_MOVES {
+                                gloss_result = Err(CommandError::CapExceeded(format!(
+                                    "strong gloss did not converge within {MAX_CHAIN_MOVES} moves in one chain; gloss fewer tracks at a time"
+                                )));
+                                break 'search;
+                            }
                             verts.splice(i..=j, cand);
                             collapse_collinear(&mut verts);
                             improved = true;
@@ -623,6 +636,55 @@ fn apply_merge_pass(transaction: &mut Session, target: BoardTarget, active: &mut
     Ok(())
 }
 
+/// Try each chain once in deterministic order on the current transaction snapshot. The
+/// shared overlay preserves clearance against earlier replacements in this sweep. Apply the
+/// planned edits and final merge only to the private transaction; return whether it changed.
+fn apply_gloss_sweep(transaction: &mut Session, target: BoardTarget, active: &mut BTreeSet<Uuid>, strength: Strength) -> Result<bool, CommandError> {
+    let (mut removed, mut reshaped) = {
+        let query = transaction.clearance_query_with_rules(target, &json!({}))?;
+        let project = transaction.open_project()?;
+        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        let chains = decompose_chains(view, active);
+        let mut ctx = GlossContext::new(&query, view);
+        let mut removed = Vec::new();
+        let mut reshaped = Vec::new();
+        for chain in &chains {
+            let final_verts = ctx.gloss_chain(chain, strength)?;
+            if final_verts == chain.vertices {
+                continue;
+            }
+            let mut pool = chain.track_ids.clone();
+            pool.sort();
+            let new_count = final_verts.len().saturating_sub(1);
+            for idx in 0..new_count {
+                let id = pool[idx];
+                let (start, end) = (final_verts[idx], final_verts[idx + 1]);
+                if let Ok(pos) = view.tracks().binary_search_by_key(&id, |t| t.id) {
+                    let cur = &view.tracks()[pos];
+                    if cur.start != start || cur.end != end {
+                        reshaped.push((id, start, end));
+                    }
+                }
+            }
+            removed.extend_from_slice(&pool[new_count..]);
+        }
+        (removed, reshaped)
+    };
+    if removed.is_empty() && reshaped.is_empty() {
+        return Ok(false);
+    }
+    removed.sort();
+    reshaped.sort_by_key(|(id, ..)| *id);
+    apply_edits(transaction, target, &removed, &reshaped)?;
+    for id in &removed {
+        active.remove(id);
+    }
+    apply_merge_pass(transaction, target, active)?;
+    // The caller publishes one edit. No intermediate board needs to stay in private undo.
+    transaction.undo.clear();
+    Ok(true)
+}
+
 impl Session {
     /// Pull-tight gloss addressed track segments in the same homotopy class, or report the
     /// full diff on a dry run. Applies all deletions and reshapes in one private transaction
@@ -635,6 +697,12 @@ impl Session {
 
     /// [`Self::gloss_tracks`] with an explicit report byte budget.
     pub(crate) fn gloss_tracks_within(&mut self, params: &Value, report_budget: usize) -> Result<Value, CommandError> {
+        self.gloss_tracks_with_limits(params, report_budget, MAX_STRONG_SWEEPS)
+    }
+
+    /// Strong gloss also requires a stable sweep within `sweep_limit`; exhausting that budget
+    /// returns `cap_exceeded` without changing the live board or its undo history.
+    pub(super) fn gloss_tracks_with_limits(&mut self, params: &Value, report_budget: usize, sweep_limit: usize) -> Result<Value, CommandError> {
         self.validate_project_command(GLOSS_TRACKS, params)?;
         self.check_revision(params)?;
         let scope = params.get("scope").and_then(Value::as_str).unwrap_or("selected");
@@ -683,50 +751,29 @@ impl Session {
         // Step 1: clean up collinear and stacked duplicate segments first.
         apply_merge_pass(&mut transaction, target, &mut active)?;
 
-        // Step 2: pull-tight gloss in the same homotopy class when strength is weak or strong.
-        if strength != Strength::Off && !active.is_empty() {
-            let query = transaction.clearance_query_with_rules(target, &json!({}))?;
-            let (removed, reshaped) = {
-                let tx_project = transaction.open_project()?;
-                let tx_view = tx_project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-                let chains = decompose_chains(tx_view, &active);
-                let mut ctx = GlossContext::new(&query, tx_view);
-                let mut removed = Vec::new();
-                let mut reshaped = Vec::new();
-                for chain in &chains {
-                    let final_verts = ctx.gloss_chain(chain, strength)?;
-                    if final_verts == chain.vertices {
-                        continue;
-                    }
-                    let mut pool = chain.track_ids.clone();
-                    pool.sort();
-                    let new_count = final_verts.len().saturating_sub(1);
-                    for idx in 0..new_count {
-                        let id = pool[idx];
-                        let (start, end) = (final_verts[idx], final_verts[idx + 1]);
-                        if let Ok(pos) = tx_view.tracks().binary_search_by_key(&id, |t| t.id) {
-                            let cur = &tx_view.tracks()[pos];
-                            if cur.start != start || cur.end != end {
-                                reshaped.push((id, start, end));
-                            }
-                        }
-                    }
-                    for &id in &pool[new_count..] {
-                        removed.push(id);
-                    }
-                }
-                removed.sort();
-                reshaped.sort_by_key(|(id, ..)| *id);
-                (removed, reshaped)
-            };
-            if !removed.is_empty() || !reshaped.is_empty() {
-                apply_edits(&mut transaction, target, &removed, &reshaped)?;
-                for id in &removed {
-                    active.remove(id);
-                }
-                // Step 3: final collinear merge so the output is minimal and idempotent.
-                apply_merge_pass(&mut transaction, target, &mut active)?;
+        // Strong gloss needs a no-change sweep, not just a fixed point for each chain in
+        // isolation. Rebuild chains and clearance from the actual surviving tracks so a
+        // chain blocked earlier can use clearance opened by a later chain or merge.
+        match strength {
+            Strength::Off => {}
+            Strength::Weak if !active.is_empty() => {
+                apply_gloss_sweep(&mut transaction, target, &mut active, strength)?;
             }
+            Strength::Strong => {
+                let mut stable = active.is_empty();
+                for _ in 0..sweep_limit {
+                    if stable || !apply_gloss_sweep(&mut transaction, target, &mut active, strength)? {
+                        stable = true;
+                        break;
+                    }
+                }
+                if !stable {
+                    return Err(CommandError::CapExceeded(format!(
+                        "strong gloss did not converge within {sweep_limit} sweeps; gloss fewer tracks at a time"
+                    )));
+                }
+            }
+            Strength::Weak => {}
         }
 
         // Compute the unified before/after diff against the original snapshot.
