@@ -182,6 +182,7 @@ fn package_refuses_a_pad_stack_footprint() -> Result<(), String> {
 }
 
 /// The catalog enforces footprint usability even for a package with no symbol or terminal map.
+/// Each case uses its own catalog because the fixtures share an immutable footprint revision.
 #[test]
 fn catalog_refuses_a_pad_stack_package_without_a_symbol() -> Result<(), String> {
     let mut docs = documents();
@@ -191,17 +192,18 @@ fn catalog_refuses_a_pad_stack_package_without_a_symbol() -> Result<(), String> 
         package.mapping.clear();
     }
     docs.insert("parts/resistor.json".into(), part.encode()?);
-    let mut catalog = Catalog::default();
     let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
-    catalog.install("demo", Arc::new(NativeSource::load(&docs)?))?;
-    let resolved = catalog.resolve_part(&reference)?;
+    let mut legacy_catalog = Catalog::default();
+    legacy_catalog.install("demo", Arc::new(NativeSource::load(&docs)?))?;
+    let resolved = legacy_catalog.resolve_part(&reference)?;
     assert!(resolved.symbol.is_none() && resolved.footprints.contains_key("0603"));
 
     let path = "footprints/resistor-0603.json";
     let native = resistor_with_pad_stacks(&docs[path])?;
     docs.insert(path.into(), native);
-    catalog.install("demo", Arc::new(NativeSource::load(&docs)?))?;
-    let error = catalog.resolve_part(&reference).unwrap_err();
+    let mut pad_stack_catalog = Catalog::default();
+    pad_stack_catalog.install("demo", Arc::new(NativeSource::load(&docs)?))?;
+    let error = pad_stack_catalog.resolve_part(&reference).unwrap_err();
     assert!(error.starts_with("Package 0603:") && error.contains("cannot be used in projects or boards yet"), "{error}");
     Ok(())
 }
