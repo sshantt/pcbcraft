@@ -1,7 +1,7 @@
 //! Read-only shape diagnostics on retained analytic fill, not the authored outline or mesh.
-use super::{Problem, ProblemKind, clip, lost_in_windows, neck_erosion_nm, open_island};
+use super::{Problem, ProblemKind, lost_in_windows, neck_erosion_nm, open_island};
 use crate::schematic::Point;
-use pcbcraft_geometry::planar::{Operation, Regions, TOLERANCE_NM};
+use pcbcraft_geometry::planar::{Regions, TOLERANCE_NM};
 use uuid::Uuid;
 
 /// Default PCBcraft fill-angle policy, not a claim about any fabricator's capability.
@@ -50,27 +50,15 @@ fn slivers(region: &Regions, width_nm: i64) -> Result<Vec<Point>, String> {
         }
         let Some(perimeter) = removed.opening_scrap_perimeter_nm(radius).map_err(|e| e.to_string())? else { continue };
         let area = removed.area().map_err(|e| e.to_string())?;
-        // Half the analytic perimeter is a rotation-invariant length scale for a
-        // non-cap strip. Ignore tolerance-scale fringes as extended slivers.
-        let extended = perimeter >= 2. * width_nm as f64 && area.value_nm2 - area.error_bound_nm2 > TOLERANCE_NM * perimeter / 2.;
-        if extended || changes_local_topology(region, removed, bounds, width_nm)? {
+        // Opening at the rule radius already tests width. A real non-cap loss
+        // can be short and leave connectivity unchanged (for example, a stub).
+        // Use perimeter only to reject tolerance-scale fringes: for a long thin
+        // strip, area divided by half its perimeter approximates its thickness.
+        if area.value_nm2 - area.error_bound_nm2 > TOLERANCE_NM * perimeter / 2. {
             points.push(at);
         }
     }
     Ok(points)
-}
-
-/// Compare connectivity around this component only. The cut is wholly inside the
-/// crop, so its topology change cannot come from clipping at the crop boundary.
-/// A web break can merge two interior voids or connect a void to the exterior even
-/// when there is still just one connected copper island overall.
-fn changes_local_topology(region: &Regions, removed: &Regions, [x0, y0, x1, y1]: [f64; 4], width_nm: i64) -> Result<bool, String> {
-    let margin = width_nm + 1;
-    let before = region
-        .intersect_window([x0.floor() as i64 - margin, y0.floor() as i64 - margin, x1.ceil() as i64 + margin, y1.ceil() as i64 + margin])
-        .map_err(|e| format!("Could not crop copper around an opening loss: {e}"))?;
-    let after = clip(&before, removed, Operation::Difference).map_err(|e| format!("Could not compare copper around an opening loss: {e}"))?;
-    Ok((before.region_count(), before.hole_count()) != (after.region_count(), after.hole_count()))
 }
 
 /// Round a bounded analytic location only at the report boundary, not during measurement.
@@ -95,7 +83,8 @@ mod tests {
     /// Opening cuts one short web in each fixture without disconnecting the plane.
     #[test]
     fn sliver_check_locates_short_webs_that_merge_holes_without_splitting_copper() -> Result<(), String> {
-        use super::super::rect;
+        use super::super::{clip, rect};
+        use pcbcraft_geometry::planar::Operation;
 
         let stock = rect([0, 0, 2_000_000, 2_000_000])?;
         // A 50 x 80 µm web. The opening can join the two voids (or join one to

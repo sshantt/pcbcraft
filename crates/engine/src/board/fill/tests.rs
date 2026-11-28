@@ -1195,6 +1195,46 @@ fn zone_check_locates_a_narrow_bridge_without_reporting_an_acute_angle() -> Resu
     Ok(())
 }
 
+/// A short tab has no acute tip and losing it doesn't change the plane's topology.
+#[test]
+fn zone_check_locates_a_short_copper_tab_only_before_cleanup() -> Result<(), String> {
+    let mut s = necked(None);
+    let zone = view(&s).zones()[0].clone();
+    let (cx, base) = (46_000_000, 8_000_000);
+    // A 60 × 50 µm tab on a long edge, small enough to escape the old perimeter gate.
+    let points = [
+        [-1_000_000, -1_000_000],
+        [1_000_000, -1_000_000],
+        [1_000_000, 0],
+        [30_000, 0],
+        [30_000, 50_000],
+        [-30_000, 50_000],
+        [-30_000, 0],
+        [-1_000_000, 0],
+    ]
+    .map(|[dx, dy]| Point { x_nm: cx + dx, y_nm: base + dy });
+    let set_zone = super::super::zones::SET_ZONE;
+    s.apply(set_zone, &json!({"zone":zone.id,"points":points,"expected_revision":s.revision()})).map_err(|e| e.to_string())?;
+    let params = json!({});
+    let before = s.check_design(&params).map_err(|e| e.to_string())?;
+    for kind in ["zone_acute_angle", "zone_shape_check_unavailable", "zone_fill_unavailable"] {
+        assert!(before["counts"][kind].is_null(), "{kind}: {before}");
+    }
+    assert_eq!(before["counts"]["zone_sliver"], 1, "{before}");
+    let hit = before["violations"].as_array().and_then(|rows| rows.iter().find(|row| row["kind"] == "zone_sliver")).ok_or("missing tab sliver")?;
+    assert_eq!(hit["items"], json!([zone.id]), "{hit}");
+    assert!(hit["at"]["x_nm"].as_i64().is_some_and(|x| (cx - 30_000..=cx + 30_000).contains(&x)), "{hit}");
+    assert!(hit["at"]["y_nm"].as_i64().is_some_and(|y| (base + 6_300..base + 50_000).contains(&y)), "{hit}");
+
+    let options = Options { min_neck_width_nm: Some(150_000), ..zone.options };
+    s.apply(set_zone, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).map_err(|e| e.to_string())?;
+    let after = s.check_design(&params).map_err(|e| e.to_string())?;
+    for kind in ["zone_sliver", "zone_acute_angle", "zone_shape_check_unavailable", "zone_fill_unavailable"] {
+        assert!(after["counts"][kind].is_null(), "{kind}: {after}");
+    }
+    Ok(())
+}
+
 /// Keep one real check-design path while supplying retained copper with a large
 /// independent clearance batch, instead of adding a thousand unrelated command edits.
 #[test]
