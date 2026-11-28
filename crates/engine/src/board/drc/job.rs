@@ -12,10 +12,27 @@ use crate::board::{
 
 pub use super::super::work::{Progress as CheckProgress, Source as CheckSource};
 
+/// Check groups available to the in-editor live monitor. Unrouted connections, zone
+/// diagnostics, shorts and copper dimensions remain part of an explicit full run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveChecks {
+    pub clearance: bool,
+    pub outline: bool,
+    pub courtyards: bool,
+}
+
+impl LiveChecks {
+    /// Return whether any check is selected; an empty live selection does not queue work.
+    pub fn any(self) -> bool {
+        self.clearance || self.outline || self.courtyards
+    }
+}
+
 /// One captured read-only DRC. Dropping it cancels unfinished work without publishing a
 /// partial report. Pair-heavy phases yield after a caller-supplied work budget.
 pub struct CheckJob {
     source: CheckSource,
+    live: Option<LiveChecks>,
     phase: u8,
     lands: Vec<Land>,
     builder: Option<IslandBuilder>,
@@ -38,10 +55,25 @@ impl Session {
     /// Validate board/rules and capture an immutable checker job without geometry work,
     /// project serialization, authored changes or an undo entry.
     pub fn design_check_job(&self, params: &Value) -> Result<CheckJob, CommandError> {
+        self.design_check_job_for(params, None)
+    }
+
+    /// Capture selected live phases of the same read-only checker. Empty selections refuse
+    /// rather than producing a report that could be mistaken for a clean board.
+    pub fn live_design_check_job(&self, target: BoardTarget, checks: LiveChecks) -> Result<CheckJob, CommandError> {
+        if !checks.any() {
+            return Err(CommandError::Unavailable("Select at least one live check".into()));
+        }
+        self.design_check_job_for(&json!({"board": target.board}), Some(checks))
+    }
+
+    /// Resolve a common snapshot and effective rules, preparing zone work only for a full check.
+    fn design_check_job_for(&self, params: &Value, live: Option<LiveChecks>) -> Result<CheckJob, CommandError> {
         self.validate_project_command(CHECK_DESIGN, params)?;
         let (view, effective) = self.design_check_inputs(params)?;
         let target = view.target;
-        let zone_worker = if view.zones().is_empty() || !view.zone_fill_enabled() { None } else { Some(self.prepare_zone_fill(target, false)?) };
+        let zone_worker =
+            if live.is_some() || view.zones().is_empty() || !view.zone_fill_enabled() { None } else { Some(self.prepare_zone_fill(target, false)?) };
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         Ok(CheckJob {
             source: CheckSource {
@@ -53,6 +85,7 @@ impl Session {
                 target,
                 effective,
             },
+            live,
             phase: 0,
             lands: Vec::new(),
             builder: None,
@@ -139,18 +172,28 @@ impl CheckJob {
             return false;
         };
         let rules = self.source.effective.values;
+        let clearance = self.live.is_none_or(|checks| checks.clearance);
+        let outline = self.live.is_none_or(|checks| checks.outline);
+        let courtyards = self.live.is_none_or(|checks| checks.courtyards);
+        let needs_copper = clearance || outline;
         match self.phase {
             0 => {
                 let footprints: Vec<_> = view.footprints_range(self.work, budget.min(32)).collect();
-                self.courtyards.extend(footprints.iter().filter_map(super::courtyard::Courtyard::capture));
-                self.lands.extend(lands_from_footprints(footprints.into_iter()));
+                if courtyards {
+                    self.courtyards.extend(footprints.iter().filter_map(super::courtyard::Courtyard::capture));
+                }
+                if needs_copper {
+                    self.lands.extend(lands_from_footprints(footprints.into_iter()));
+                }
                 self.work = self.work.saturating_add(budget.min(32));
                 if self.work < self.source.snapshot.board.footprints.len() {
                     return false;
                 }
-                self.builder = Some(IslandBuilder::new(&self.lands, view.tracks(), view.vias()));
+                if needs_copper {
+                    self.builder = Some(IslandBuilder::new(&self.lands, view.tracks(), view.vias()));
+                }
             }
-            1 => {
+            1 if needs_copper => {
                 if !self.builder.as_mut().is_some_and(|b| b.step(budget)) {
                     self.work = self.work.saturating_add(budget);
                     return false;
@@ -160,7 +203,7 @@ impl CheckJob {
                 }
                 self.builder = Some(IslandBuilder::pad_contacts(&self.lands, view.tracks(), view.vias(), &self.members));
             }
-            2 => {
+            2 if needs_copper => {
                 if !self.builder.as_mut().is_some_and(|b| b.step_pads(self.lands.len(), budget)) {
                     self.work = self.work.saturating_add(budget);
                     return false;
@@ -179,10 +222,12 @@ impl CheckJob {
             3 => {
                 if let Some(g) = &self.geometry {
                     self.class_rules = capture_class_rules(view, g, &self.source.effective, &mut self.found);
-                    self.clearance_walk = Some(g.clearance_walk(rules.clearance_nm, self.class_rules.as_ref()));
+                    if clearance {
+                        self.clearance_walk = Some(g.clearance_walk(rules.clearance_nm, self.class_rules.as_ref()));
+                    }
                 }
             }
-            4 => {
+            4 if self.live.is_none() => {
                 view.check_dimensions(rules, self.class_rules.as_ref(), &mut self.found);
                 if let Some(g) = &self.geometry {
                     view.check_slot_rings(&g.lands, rules, self.class_rules.as_ref(), &mut self.found);
@@ -226,7 +271,7 @@ impl CheckJob {
                 }
                 self.clearance_walk = None;
             }
-            6 => {
+            6 if self.live.is_none() => {
                 let copper = self.zone_fill.as_ref().map_or(&self.copper, |fill| &fill.copper);
                 if let Ok(r) = view.ratsnest_with_copper(copper) {
                     for l in r.lines {
@@ -243,7 +288,7 @@ impl CheckJob {
                     }
                 }
             }
-            7 => {
+            7 if outline => {
                 if let Some(g) = &self.geometry {
                     let end = self.work.saturating_add(budget).min(g.items.len());
                     view.check_outline(&g.items[self.work..end], rules, self.class_rules.as_ref(), &mut self.found);
@@ -258,7 +303,7 @@ impl CheckJob {
                 }
                 self.cursor = (0, 1);
             }
-            8 => {
+            8 if courtyards => {
                 for _ in 0..budget {
                     let (i, j) = self.cursor;
                     if i >= self.courtyards.len() {
@@ -303,6 +348,30 @@ mod tests {
         persistence::encode_documents,
     };
     use std::sync::Arc;
+
+    /// Outline-only live work emits its ordinary finding; a courtyard-only job skips it.
+    #[test]
+    fn live_design_runs_selected_phases_and_rejects_empty_selection() -> Result<(), Box<dyn std::error::Error>> {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board": true}))?;
+        let target = view(&session).target;
+        let revision = session.revision();
+        let none = LiveChecks { clearance: false, outline: false, courtyards: false };
+        assert!(session.live_design_check_job(target, none).is_err());
+        for (checks, expected) in [(LiveChecks { outline: true, ..none }, 1), (LiveChecks { courtyards: true, ..none }, 0)] {
+            let mut job = session.live_design_check_job(target, checks)?;
+            for _ in 0..30 {
+                if job.step(1) {
+                    break;
+                }
+            }
+            let report = job.take_report().ok_or("live check did not finish")?;
+            assert_eq!(report.total, expected);
+            assert_eq!(report.counts.get(&Kind::NoOutline).copied().unwrap_or_default(), expected);
+            assert_eq!(session.revision(), revision);
+        }
+        Ok(())
+    }
 
     /// Every batch size agrees with the complete checker, including request-local provenance.
     /// Pending work and report consumption leave the source bytes and undo revision intact.

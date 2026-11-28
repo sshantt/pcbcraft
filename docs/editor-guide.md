@@ -868,7 +868,13 @@ zoom remain usable. **Esc** cancels unfinished work when the canvas owns keyboar
 input; closing the card or leaving its view also cancels it. **Run again** keeps
 only the latest queued request. An edit, rule change or
 project reopening discards obsolete completions, and stale findings stop drawing
-canvas markers. Desktop checks run on bounded workers; the browser advances the
+canvas markers. In the DRC card, turn on **Live checks** and choose copper clearance,
+board outline and edges, or courtyard overlap. While the card is open, the selected
+checks refresh after committed edits, and only findings for the current board version
+appear as markers. With none selected, no live job runs. **Run full check** turns off
+live checks and runs all checks, including dimensions, shorts, zone diagnostics and
+unrouted connections. Canceling a live check or closing its card stops monitoring.
+Desktop checks run on bounded workers; the browser advances the
 same engine checker in cooperative batches. Live MCP `pcb.check_design` waits for
 its report without blocking editor input, and fails if its source changes or its
 request expires. A headless command still returns its report directly. Both the

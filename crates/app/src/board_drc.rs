@@ -5,7 +5,7 @@ pub(crate) mod jobs;
 use pcbcraft_chrome::{properties, shell, units, workspace};
 use pcbcraft_engine::{
     board::{
-        drc::{CheckSource, Kind, Report},
+        drc::{CheckJob, CheckSource, Kind, LiveChecks, Report},
         view::BoardTarget,
     },
     schematic::Point,
@@ -16,6 +16,7 @@ use pcbcraft_engine::{
 struct Ran {
     source: CheckSource,
     outdated: bool,
+    live: bool,
     report: Report,
 }
 
@@ -30,6 +31,10 @@ pub(super) struct Drc {
     queue: jobs::Queue,
     generation: u64,
     waiting: bool,
+    waiting_live: bool,
+    live: bool,
+    selected: LiveChecks,
+    attempted_live: Option<(BoardTarget, u64)>,
     notice: Option<String>,
 }
 
@@ -45,6 +50,10 @@ impl Default for Drc {
             queue: Default::default(),
             generation: 0,
             waiting: false,
+            waiting_live: false,
+            live: false,
+            selected: LiveChecks { clearance: true, outline: true, courtyards: true },
+            attempted_live: None,
             notice: None,
         }
     }
@@ -88,37 +97,85 @@ fn label(kind: Kind) -> &'static str {
 }
 
 impl Drc {
-    /// Capture read-only checker work without preparing geometry on the interactive path.
+    /// Pause live monitoring and capture a full, read-only check for the selected board.
     pub(super) fn run(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget) -> Result<(), String> {
         let job = session.design_check_job(&serde_json::json!({"board":target.board})).map_err(|e| e.to_string())?;
-        self.generation = self.generation.wrapping_add(1);
-        self.queue.submit(jobs::Request { id: self.generation, job });
-        self.waiting = true;
-        self.notice = None;
-        self.focus = None;
+        self.live = false;
+        if self.result.as_ref().is_some_and(|ran| ran.live) {
+            self.result = None;
+        }
+        self.submit(job, false);
         self.open = true;
         self.collapsed = false;
         Ok(())
     }
 
-    /// Invalidate this view's generation before signaling cooperative worker cancellation.
+    /// Replace this view's pending work without publishing from a predecessor's generation.
+    fn submit(&mut self, job: CheckJob, live: bool) {
+        self.generation = self.generation.wrapping_add(1);
+        self.queue.submit(jobs::Request { id: self.generation, job });
+        self.waiting = true;
+        self.waiting_live = live;
+        self.notice = None;
+        self.focus = None;
+    }
+
+    /// Stop both the outstanding request and automatic live checks until opted in again.
     pub(super) fn cancel(&mut self) {
+        self.configure_live(false, self.selected);
+        self.abort();
+    }
+
+    /// Changing the monitor selection invalidates previous live results and job authority.
+    fn configure_live(&mut self, enabled: bool, selected: LiveChecks) {
+        if (self.live, self.selected) == (enabled, selected) {
+            return;
+        }
+        self.live = enabled;
+        self.selected = selected;
+        self.attempted_live = None;
+        if self.waiting_live || enabled {
+            self.abort();
+        }
+        if self.result.as_ref().is_some_and(|ran| ran.live) || enabled {
+            self.result = None;
+            self.focus = None;
+        }
+        self.notice = None;
+    }
+
+    /// Invalidate this view's generation before signaling cooperative worker cancellation.
+    fn abort(&mut self) {
         if self.waiting {
             self.generation = self.generation.wrapping_add(1);
             self.waiting = false;
+            self.waiting_live = false;
             self.notice = Some("Check canceled".into());
             self.queue.cancel();
         }
     }
 
-    /// Poll without blocking; only a current request for this view/board can publish a report.
+    /// Queue a selected live check once per board revision without blocking the editor.
+    /// Only a current request for this view and board can publish a report.
     pub(super) fn poll(&mut self, session: &pcbcraft_engine::Session, target: Option<BoardTarget>) -> bool {
         if let Some(ran) = &mut self.result {
             ran.outdated = !ran.source.is_current(session);
         }
         if self.waiting && !self.queue.current(session, target) {
-            self.cancel();
+            self.abort();
             self.notice = Some("Board changed; check discarded".into());
+        }
+        if self.open
+            && self.live
+            && self.selected.any()
+            && let Some(board) = target
+            && self.attempted_live != Some((board, session.revision()))
+        {
+            self.attempted_live = Some((board, session.revision()));
+            match session.live_design_check_job(board, self.selected) {
+                Ok(job) => self.submit(job, true),
+                Err(error) => self.notice = Some(error.to_string()),
+            }
         }
         let completion = self.queue.poll();
         let changed = completion.is_some();
@@ -126,12 +183,13 @@ impl Drc {
             && completion.id == self.generation
         {
             self.waiting = false;
+            let live = std::mem::take(&mut self.waiting_live);
             if Some(completion.source.target()) != target || !completion.source.is_current(session) {
                 self.notice = Some("Board changed; check discarded".into());
             } else {
                 match completion.report {
                     Ok(Some(report)) => {
-                        self.result = Some(Ran { source: completion.source, outdated: false, report });
+                        self.result = Some(Ran { source: completion.source, outdated: false, live, report });
                         self.notice = None;
                     }
                     Ok(None) => self.notice = Some("Check canceled".into()),
@@ -158,10 +216,12 @@ impl Drc {
         match &self.result {
             Some(ran) if Some(ran.source.target()) == board => {
                 let stale = if ran.source.revision() == revision && !ran.outdated { "" } else { " (out of date)" };
+                let name = if ran.live { "Live DRC" } else { "DRC" };
                 match ran.report.total {
-                    0 => format!("DRC clean{stale}"),
-                    1 => format!("DRC 1 issue{stale}"),
-                    total => format!("DRC {total} issues{stale}"),
+                    0 if ran.live => format!("{name}: no selected findings{stale}"),
+                    0 => format!("{name} clean{stale}"),
+                    1 => format!("{name} 1 issue{stale}"),
+                    total => format!("{name} {total} issues{stale}"),
                 }
             }
             _ => "DRC not run".into(),
@@ -170,10 +230,10 @@ impl Drc {
 
     /// Marker positions for this board while the card is open, with the focused finding
     /// flagged. A closed card draws no markers.
-    pub(super) fn markers(&self, board: Option<BoardTarget>) -> Vec<(Point, bool)> {
+    pub(super) fn markers(&self, session: &pcbcraft_engine::Session, board: Option<BoardTarget>) -> Vec<(Point, bool)> {
         self.result
             .as_ref()
-            .filter(|ran| self.open && !ran.outdated && Some(ran.source.target()) == board)
+            .filter(|ran| self.open && !ran.outdated && Some(ran.source.target()) == board && ran.source.is_current(session))
             .map(|ran| ran.report.violations.iter().enumerate().map(|(index, violation)| (violation.at, self.focus == Some(index))).collect())
             .unwrap_or_default()
     }
@@ -203,15 +263,29 @@ impl Drc {
                 if self.waiting && pcbcraft_chrome::controls::button(ui, "Cancel check").clicked() {
                     self.cancel();
                 }
-                if pcbcraft_chrome::controls::button(ui, "Run again").clicked() {
+                let caption = if self.live { "Run full check" } else { "Run again" };
+                if pcbcraft_chrome::controls::button(ui, caption).clicked() {
                     action = Action::Rerun;
                 }
                 if pcbcraft_chrome::controls::button(ui, "Close").clicked() {
                     close = true;
                 }
             });
+            let mut live = self.live;
+            let mut selected = self.selected;
+            pcbcraft_chrome::controls::checkbox(ui, &mut live, "Live checks");
+            if live {
+                pcbcraft_chrome::controls::checkbox(ui, &mut selected.clearance, "Copper clearance");
+                pcbcraft_chrome::controls::checkbox(ui, &mut selected.outline, "Board outline and edges");
+                pcbcraft_chrome::controls::checkbox(ui, &mut selected.courtyards, "Courtyard overlap");
+                ui.label(shell::dim("Other checks run only in a full check."));
+                if !selected.any() {
+                    ui.label(shell::dim("Select at least one live check."));
+                }
+            }
+            self.configure_live(live, selected);
             if self.waiting {
-                if let Some(progress) = self.queue.progress() {
+                if let Some(progress) = self.queue.progress_for(self.generation) {
                     ui.label(progress.stage);
                     let fraction = progress.completed as f32 / progress.total.max(1) as f32;
                     pcbcraft_chrome::controls::progress(ui, "drc", fraction);
@@ -232,7 +306,7 @@ impl Drc {
             ui.label(shell::dim(format!("Revision {}", ran.source.revision())));
             let report = &ran.report;
             if report.total == 0 {
-                ui.label("No problems found with the current rules.");
+                ui.label(if ran.live { "No findings in the selected checks." } else { "No problems found with the current rules." });
             } else {
                 let summary: Vec<_> = report.counts.iter().map(|(kind, count)| format!("{count} {}", label(*kind).to_lowercase())).collect();
                 ui.label(format!("{} issue{}: {}", report.total, if report.total == 1 { "" } else { "s" }, summary.join(", ")));
@@ -275,6 +349,58 @@ mod tests {
     use super::*;
     use pcbcraft_engine::Session;
     use serde_json::json;
+    /// Selected checks refresh after an edit; stale markers vanish before the next queue poll.
+    #[test]
+    fn live_markers_follow_selection_and_current_revision() -> Result<(), Box<dyn std::error::Error>> {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true}))?;
+        let target = session.project().and_then(|project| project.board_target()).ok_or("missing board target")?;
+        let layer = session
+            .project()
+            .and_then(|project| project.board_view(target))
+            .ok_or("missing board view")?
+            .layers()
+            .into_iter()
+            .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+            .ok_or("missing outline layer")?
+            .id;
+        let outline = LiveChecks { clearance: false, outline: true, courtyards: false };
+        let mut drc = Drc { open: true, ..Drc::default() };
+        drc.configure_live(true, outline);
+        for _ in 0..100 {
+            drc.poll(&session, Some(target));
+        }
+        assert_eq!(drc.markers(&session, Some(target)).len(), 1);
+        let generation = drc.generation;
+        let p = |x_nm: i64, y_nm: i64| json!({"x_nm": x_nm, "y_nm": y_nm});
+        session.apply(
+            pcbcraft_engine::ADD_DRAWING,
+            &json!({
+                "layer": layer, "points": [p(0, 0), p(1_000_000, 0), p(1_000_000, 1_000_000), p(0, 1_000_000)],
+                "closed": true, "expected_revision": session.revision()
+            }),
+        )?;
+        assert!(drc.markers(&session, Some(target)).is_empty());
+        for _ in 0..100 {
+            drc.poll(&session, Some(target));
+        }
+        assert_ne!(drc.generation, generation);
+        assert_eq!(drc.status(Some(target), session.revision()), "Live DRC: no selected findings");
+        let generation = drc.generation;
+        drc.poll(&session, Some(target));
+        assert_eq!(drc.generation, generation, "idle frames must not rerun a live check");
+        drc.configure_live(true, LiveChecks { outline: false, courtyards: true, ..outline });
+        assert!(drc.markers(&session, Some(target)).is_empty());
+        for _ in 0..100 {
+            drc.poll(&session, Some(target));
+        }
+        assert_eq!(drc.status(Some(target), session.revision()), "Live DRC: no selected findings");
+        drc.cancel();
+        assert!(!drc.live);
+        assert!(drc.result.is_none());
+        Ok(())
+    }
+
     /// Checks for separate views never share a completion generation or a report slot.
     #[test]
     fn independent_views_replacements_stale_edits_and_focus_cancellation() {
@@ -307,7 +433,7 @@ mod tests {
         }
         assert!(!first.pending());
         assert!(first.result.as_ref().unwrap().outdated);
-        assert!(first.markers(Some(target)).is_empty());
+        assert!(first.markers(&session, Some(target)).is_empty());
         assert_eq!(first.notice.as_deref(), Some("Board changed; check discarded"));
     }
 }
