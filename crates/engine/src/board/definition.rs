@@ -16,10 +16,10 @@ pub(crate) const NPTH_FORMAT: &str = "pcbcraft-footprint/4";
 const SLOT_FORMAT: &str = "pcbcraft-footprint/5";
 /// Historical format for any supported mix of holes, without an orientation statement.
 pub(crate) const MIXED_HOLES_FORMAT: &str = "pcbcraft-footprint/6";
-/// Native format for all newly authored footprints: format 6 plus an optional orientation statement.
-pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/7";
-/// Footprints with explicit pad stacks.
-pub(crate) const PAD_STACK_FORMAT: &str = "pcbcraft-footprint/12";
+/// Historical format for any supported mix of holes, with optional assembly orientation.
+const ORIENTATION_FORMAT: &str = "pcbcraft-footprint/7";
+/// Native format for all newly authored footprints: format 7 plus optional explicit pad stacks.
+pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/14";
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "resistor-0402",
@@ -223,7 +223,7 @@ pub struct FootprintDefinition {
     /// Optional local displacement of the default reference from the automatic anchor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_offset: Option<Point>,
-    /// Optional assembly orientation statement. Only format 7 can carry it; historical formats
+    /// Optional assembly orientation statement. Formats 7 and 14 can carry it; older formats
     /// read without one keep their format and bytes.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "orientation_object")]
     pub orientation: Option<Orientation>,
@@ -477,8 +477,8 @@ impl FootprintDefinition {
         found
     }
 
-    /// Refuse a definition that boards cannot place yet. Explicit pad stacks are kept in
-    /// libraries and editors, but board geometry, rules and outputs still read legacy pads.
+    /// Refuse explicit pad stacks outside libraries while projects, boards and the editor
+    /// still use legacy pad geometry.
     pub(crate) fn check_project_use(&self) -> Result<(), String> {
         if self.pad_stacks.is_empty() {
             Ok(())
@@ -487,16 +487,18 @@ impl FootprintDefinition {
         }
     }
 
-    /// Keep the historical feature requirements while allowing any supported mix in formats 6
-    /// and 7. Only the current format 7 can carry an orientation statement, which stays
-    /// optional there. Pad and hole dimensions are validated separately.
+    /// Preserve historical feature requirements. Only the current format carries explicit stacks;
+    /// both the current and historical orientation format can carry an orientation statement.
+    /// Pad and hole dimensions are validated separately.
     fn validate_format(&self) -> Result<(), String> {
         let matches_content = match self.format.as_str() {
-            PAD_STACK_FORMAT => !self.pad_stacks.is_empty(),
-            _ if !self.pad_stacks.is_empty() => return Err("pad stacks need the pad-stack footprint format".into()),
             CURRENT_FORMAT => true,
+            LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT | ORIENTATION_FORMAT if !self.pad_stacks.is_empty() => {
+                return Err("pad stacks need the pad-stack footprint format".into());
+            }
+            ORIENTATION_FORMAT => true,
             LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT if self.orientation.is_some() => {
-                return Err(format!("footprint format must be {CURRENT_FORMAT} for a definition with an orientation statement"));
+                return Err("footprint format does not support an orientation statement".into());
             }
             MIXED_HOLES_FORMAT => true,
             LEGACY_FORMAT => self.non_plated_holes.is_empty() && !self.has_plated_slots(),

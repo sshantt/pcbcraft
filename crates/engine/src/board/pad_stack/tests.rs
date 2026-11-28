@@ -1,5 +1,5 @@
 use super::*;
-use crate::board::definition::{CircularNpth, FootprintDefinition, PAD_STACK_FORMAT, read_saved, write_saved};
+use crate::board::definition::{CURRENT_FORMAT, CircularNpth, FootprintDefinition, read_saved, write_saved};
 use crate::board::slot::PlatedSlot;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -53,7 +53,7 @@ fn full_stacks() -> Value {
 /// The bundled header with its second pad and every new field moved into pad stacks.
 fn full_definition() -> Value {
     let mut value: Value = serde_json::from_str(HEADER).unwrap();
-    value["format"] = json!(PAD_STACK_FORMAT);
+    value["format"] = json!(CURRENT_FORMAT);
     value["library"] = json!("stack-fixture");
     value["pads"].as_array_mut().unwrap().truncate(1);
     value["pad_stacks"] = full_stacks();
@@ -235,9 +235,7 @@ fn pad_stack_definition_refusals() {
     refused(&|v| v["pad_stacks"][0]["stack"]["hole"]["drill_nm"] = json!(1), "unknown field `drill_nm`");
     refused(&|v| v["format"] = json!("pcbcraft-footprint/5"), "pad stacks need the pad-stack footprint format");
     refused(&|v| v["format"] = json!("pcbcraft-footprint/1"), "pad stacks need the pad-stack footprint format");
-    let mut legacy: Value = serde_json::from_str(HEADER).unwrap();
-    legacy["format"] = json!(PAD_STACK_FORMAT);
-    assert_eq!(read(&legacy).unwrap_err(), "footprint format does not match its authored hole content");
+    refused(&|v| v["format"] = json!("pcbcraft-footprint/7"), "pad stacks need the pad-stack footprint format");
     let mut stacks_only = value.clone();
     stacks_only["pads"] = json!([]);
     read(&stacks_only).unwrap();
@@ -253,6 +251,47 @@ fn pad_stack_definition_refusals() {
     let mut over = too_many.clone();
     over["pads"].as_array_mut().unwrap().push(numbered(1020));
     assert_eq!(read(&over).unwrap_err(), "a footprint has at most 1024 pads, not 1025");
+}
+
+/// Format 14 allows orientation and explicit stacks together. A stack number can be pin 1.
+#[test]
+fn orientation_accepts_a_numbered_stack() -> Result<(), String> {
+    let mut value = full_definition();
+    value["orientation"] = json!({"polarized":true,"pin_1":"3","zero":"ipc-7351"});
+    let definition = read(&value)?;
+    let bytes = write_saved(&definition)?;
+    let saved: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    assert_eq!(saved["orientation"], value["orientation"]);
+    assert_eq!(read(&saved)?, definition);
+    assert!(!crate::board::orientation::orientation_marked(&definition, crate::board::silkscreen::Settings::default()));
+    value["orientation"]["pin_1"] = json!("8");
+    assert!(matches!(read(&value), Err(error) if error.contains("orientation pin_1 names no pad")));
+    Ok(())
+}
+
+/// No surface or mechanical stack can add inner copper through an unconnected-layer override.
+/// Only the component side of a surface pad may override the plane connection.
+#[test]
+fn surface_and_mechanical_stacks_refuse_stray_copper() {
+    let stacks = full_stacks();
+    let shape = json!({"shape":"circle","size_x_nm":2_000_000,"size_y_nm":2_000_000});
+    for (index, numbered, reason) in [(1, true, "surface pad has no other copper"), (3, false, "mechanical hole without a pad number")] {
+        let mut stack = stacks[index]["stack"].clone();
+        assert!(check(&stack, numbered).is_ok(), "omitted override");
+        for rule in ["same", "none"] {
+            stack["unconnected_inner"] = json!(rule);
+            assert!(check(&stack, numbered).is_ok(), "rule {rule}");
+        }
+        stack["unconnected_inner"] = shape.clone();
+        assert!(matches!(check(&stack, numbered), Err(error) if error.contains(reason)));
+    }
+    let mut surface = stacks[1]["stack"].clone();
+    surface["thermal"] = json!([{"purpose":"component_side","connect":"direct"}]);
+    assert!(check(&surface, true).is_ok(), "component-side override");
+    for purpose in ["inner", "opposite_side"] {
+        surface["thermal"][0]["purpose"] = json!(purpose);
+        assert!(matches!(check(&surface, true), Err(error) if error.contains("surface pad has no other copper")));
+    }
 }
 
 /// A minimal plated through-hole stack for single-field boundary checks.
@@ -451,6 +490,9 @@ fn hole_findings_name_every_case() {
         let severity = if code == finding::SLOT_TOOL_WIDER_THAN_CUT { Severity::Warning } else { Severity::Blocking };
         assert!(found.iter().filter(|f| f.code == code).all(|f| f.severity == severity));
     }
+    let invalid_cut = drilled(HoleShape::Obround, Plating::Plated, size(0, Some(2_000_000)), Some(1_000_000)).findings("pad 7");
+    assert!(invalid_cut.iter().any(|f| f.code == finding::EXTRA_SIZE_NOT_POSITIVE));
+    assert!(invalid_cut.iter().all(|f| f.code != finding::SLOT_TOOL_WIDER_THAN_CUT));
     for hole in [
         drilled(HoleShape::Circle, Plating::Plated, None, None),
         drilled(HoleShape::Circle, Plating::Plated, size(1_000_000, None), Some(1_000_000)),
@@ -514,7 +556,7 @@ fn projects_and_editor_refuse_pad_stacks() {
 /// layer purpose and on one inner layer, and a non-plated mechanical hole.
 fn first_fixtures() -> Value {
     let mut value: Value = serde_json::from_str(HEADER).unwrap();
-    value["format"] = json!(PAD_STACK_FORMAT);
+    value["format"] = json!(CURRENT_FORMAT);
     value["library"] = json!("stack-fixture");
     value["pads"] = json!([]);
     value["pad_stacks"] = json!([
@@ -550,7 +592,7 @@ fn first_fixtures_round_trip_as_records() {
     let bytes = write_saved(&definition).unwrap();
     assert_eq!(read(&serde_json::from_slice(&bytes).unwrap()).unwrap(), definition);
     assert_eq!(write_saved(&read_saved(&bytes).unwrap()).unwrap(), bytes);
-    assert!(std::str::from_utf8(&bytes).unwrap().contains(PAD_STACK_FORMAT));
+    assert!(std::str::from_utf8(&bytes).unwrap().contains(CURRENT_FORMAT));
     assert!(definition.hole_findings().is_empty(), "{:?}", definition.hole_findings());
     let stacks = definition.pad_stacks();
     assert_eq!(stacks.len(), 3);

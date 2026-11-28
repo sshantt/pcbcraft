@@ -358,7 +358,7 @@ impl Hole {
             && self.shape != HoleShape::Circle
         {
             let cut = self.drilled.map_or(self.width_nm, |drilled| drilled.width_nm);
-            if tool.size_nm > cut {
+            if cut > 0 && tool.size_nm > cut {
                 report(
                     finding::SLOT_TOOL_WIDER_THAN_CUT,
                     Severity::Warning,
@@ -738,7 +738,7 @@ impl PadStack {
     /// Check the record on its own. `numbered` says whether it is an electrical pad.
     ///
     /// A numbered stack has a component-side land shape. Without a hole it is a surface pad
-    /// with no inner or opposite-side copper; with one, the hole must be plated, because a
+    /// with no inner or opposite-side copper or plane overrides; with one, the hole must be plated, because a
     /// non-plated hole never joins a net. An unnumbered stack is a free mechanical hole: a
     /// non-plated hole with no lands and no plane connections.
     pub fn validate(&self, numbered: bool) -> Result<(), String> {
@@ -766,15 +766,21 @@ impl PadStack {
             return Err("a stack template names a valid library, id and revision".into());
         }
         let plating = self.hole.as_ref().map(|hole| hole.plating);
-        let copper_free = self.lands.all().all(Land::is_none) && self.thermal.is_empty();
+        let has_unconnected_inner_shape = matches!(self.unconnected_inner, Land::Shape(_));
         let valid = if numbered {
             matches!(self.lands.component_side, Land::Shape(_))
                 && match plating {
-                    None => self.lands.inner.is_none() && self.lands.opposite_side.is_none() && self.lands.inner_by_index.is_empty(),
+                    None => {
+                        self.lands.inner.is_none()
+                            && self.lands.opposite_side.is_none()
+                            && self.lands.inner_by_index.is_empty()
+                            && !has_unconnected_inner_shape
+                            && self.thermal.iter().all(|entry| entry.purpose == Purpose::ComponentSide)
+                    }
                     Some(plating) => plating == Plating::Plated,
                 }
         } else {
-            plating == Some(Plating::NonPlated) && copper_free
+            plating == Some(Plating::NonPlated) && self.lands.all().all(Land::is_none) && !has_unconnected_inner_shape && self.thermal.is_empty()
         };
         if !valid {
             return Err(if numbered {

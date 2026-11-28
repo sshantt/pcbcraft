@@ -510,7 +510,7 @@ fn stack_pads(native: &mut Value) {
                 "component_side":{"shape":"rect","size_x_nm":pad["width_nm"],"size_y_nm":pad["height_nm"]},"inner":"none","opposite_side":"none"}}})
         })
         .collect();
-    native["format"] = json!(crate::board::definition::PAD_STACK_FORMAT);
+    native["format"] = json!(crate::board::definition::CURRENT_FORMAT);
     native["pads"] = json!([]);
     native["pad_stacks"] = json!(stacks);
 }

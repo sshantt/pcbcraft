@@ -67,9 +67,9 @@ class FootprintSchemaTests(unittest.TestCase):
 
     def test_pad_stacks_require_their_format_and_a_closed_record(self):
         """Accept stacked pads and holes only in the pad-stack format, with every record closed."""
-        schemas = [json.loads((ROOT / "docs/schemas" / f"footprint-v{n}.schema.json").read_text()) for n in ("1", "4", "5", "12")]
+        schemas = [json.loads((ROOT / "docs/schemas" / f"footprint-v{n}.schema.json").read_text()) for n in (1, 4, 5, 6, 7, 14)]
         registry = Registry().with_resources((schema["$id"], Resource.from_contents(schema)) for schema in schemas)
-        slots, stacks = (Draft202012Validator(schema, registry=registry) for schema in schemas[2:])
+        oriented, stacks = (Draft202012Validator(schema, registry=registry) for schema in schemas[-2:])
         through = {"number": "3", "center": {"x_nm": 0, "y_nm": 2540000}, "stack": {
             "hole": {"shape": "obround", "width_nm": 800000, "length_nm": 1600000, "rotation_mdeg": 90000, "plating": "plated",
                      "drilled": {"width_nm": 900000, "length_nm": 1700000}, "tool": {"size_nm": 900000}},
@@ -81,12 +81,14 @@ class FootprintSchemaTests(unittest.TestCase):
             "hole": {"shape": "circle", "width_nm": 3200000, "plating": "non_plated",
                      "countersink": [{"side": "component_side", "diameter_nm": 6000000, "angle_mdeg": 90000}]},
             "lands": {"component_side": "none", "inner": "none", "opposite_side": "none"}}}
-        value = dict(self.definition, format="pcbcraft-footprint/12", pad_stacks=[through, mechanical])
+        value = dict(self.definition, format="pcbcraft-footprint/14", pad_stacks=[through, mechanical])
         stacks.validate(value)
-        stacks.validate(dict(value, pads=[]))
-        self.assertFalse(slots.is_valid(value))
-        self.assertFalse(self.validator.is_valid(value))
-        self.assertFalse(stacks.is_valid(self.definition))
+        stacks.validate(dict(value, pads=[], orientation={"polarized": True, "pin_1": "3"}))
+        self.assertFalse(oriented.is_valid(dict(value, format="pcbcraft-footprint/7")))
+        plain = dict(self.definition, format="pcbcraft-footprint/14")
+        stacks.validate(plain)
+        self.assertFalse(stacks.is_valid(dict(plain, pads=[])))
+        self.assertFalse(stacks.is_valid(dict(value, orientation={"pin_1": "3"})))
         hole = through["stack"]["hole"]
         invalid_stacks = (
             [], None, [dict(through, colour="red")],
@@ -100,9 +102,9 @@ class FootprintSchemaTests(unittest.TestCase):
 
     def test_first_pad_stack_fixtures_validate(self):
         """Accept a surface pad, a plated pad with lands that differ by layer, and a mechanical hole."""
-        schemas = [json.loads((ROOT / "docs/schemas" / f"footprint-v{n}.schema.json").read_text()) for n in ("1", "5", "12")]
+        schemas = [json.loads((ROOT / "docs/schemas" / f"footprint-v{n}.schema.json").read_text()) for n in (1, 4, 5, 6, 7, 14)]
         registry = Registry().with_resources((schema["$id"], Resource.from_contents(schema)) for schema in schemas)
-        stacks = Draft202012Validator(schemas[2], registry=registry)
+        stacks = Draft202012Validator(schemas[-1], registry=registry)
         surface = {"number": "1", "center": {"x_nm": -2540000, "y_nm": 0}, "stack": {
             "lands": {"component_side": {"shape": "rect", "size_x_nm": 600000, "size_y_nm": 500000}, "inner": "none", "opposite_side": "none"},
             "mask": {"component_side": {"mode": "expansion", "expansion_nm": 50000, "from": "pad"}},
@@ -116,7 +118,7 @@ class FootprintSchemaTests(unittest.TestCase):
         mechanical = {"center": {"x_nm": 3810000, "y_nm": 0}, "stack": {
             "hole": {"shape": "circle", "width_nm": 3200000, "plating": "non_plated"},
             "lands": {"component_side": "none", "inner": "none", "opposite_side": "none"}}}
-        stacks.validate(dict(self.definition, format="pcbcraft-footprint/12", pads=[], pad_stacks=[surface, through, mechanical]))
+        stacks.validate(dict(self.definition, format="pcbcraft-footprint/14", pads=[], pad_stacks=[surface, through, mechanical]))
 
     def test_reference_metadata_and_pad_identifiers_reject_control_characters(self):
         """Catch newline suffixes that Python's dollar anchor previously accepted."""

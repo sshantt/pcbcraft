@@ -16,9 +16,9 @@ commands that respect this flag. The historical format-15
 placement schema below remains frozen and does not accept this newer field.
 
 Historical board format 15 adds local reference position and print overrides.
-These fields are optional in current boards. New footprint exports and publications use `pcbcraft-footprint/7` for any supported
-mix of pads and holes, with or without an [assembly orientation](#assembly-orientation)
-statement. Published and project-pinned revisions retain their
+These fields are optional in current boards. New footprint exports and publications
+use `pcbcraft-footprint/14`, which supports optional [pad stacks](#pad-stacks-and-the-hole-record)
+and [assembly orientation](#assembly-orientation). Published and project-pinned revisions retain their
 original formats and addresses.
 
 | Document | Format | Machine-readable schema |
@@ -27,8 +27,8 @@ original formats and addresses.
 | Historical footprint with circular non-plated through holes and no slots | `pcbcraft-footprint/4` | [Format 4 schema](../schemas/footprint-v4.schema.json) |
 | Historical footprint with plated slots | `pcbcraft-footprint/5` | [Format 5 schema](../schemas/footprint-v5.schema.json) |
 | Historical footprint with any supported mix of pads and holes and no orientation statement | `pcbcraft-footprint/6` | [Format 6 schema](../schemas/footprint-v6.schema.json) |
-| Current footprint definition, with an optional assembly orientation statement | `pcbcraft-footprint/7` | [Format 7 schema](../schemas/footprint-v7.schema.json) |
-| Published footprint with explicit pad stacks | `pcbcraft-footprint/12` | [Format 12 schema](../schemas/footprint-v12.schema.json) |
+| Historical footprint with an optional assembly orientation statement | `pcbcraft-footprint/7` | [Format 7 schema](../schemas/footprint-v7.schema.json) |
+| Current footprint definition, with optional assembly orientation and pad stacks | `pcbcraft-footprint/14` | [Format 14 schema](../schemas/footprint-v14.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
 The schemas use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core).
@@ -97,15 +97,15 @@ also accept `null` for some optional Rust fields as a compatibility input.
 | `revision` | Integer 1…4,294,967,295 | Immutable content revision |
 | `name`, `license` | Nonempty trimmed strings, at most 200 UTF-8 bytes each | Display name and license declaration |
 | `source` | Required `kind`, `reference`, `locator` strings | Provenance, preserved when pinned |
-| `pads` | Up to 1,024 distinct numbered pads. An empty array requires at least one non-plated hole and format 4, 6 or 7 | Physical lands with optional plated circular or obround holes |
-| `non_plated_holes` | 1…128 entries when present. Required in format 4, optional in formats 5, 6 and 7, forbidden in format 1 | Circular mechanical holes with a local `center` and positive finished `diameter_nm` |
-| `pad_stacks` | 1…1,024 entries when present; required in the pad-stack format, forbidden in the others | Pads and mechanical holes in the shared hole and pad-stack record; see [Pad stacks and the hole record](#pad-stacks-and-the-hole-record) |
+| `pads` | Up to 1,024 distinct numbered pads. May be empty in formats 4, 6, 7 and 14 if there is at least one non-plated hole or an explicit stack (format 14 only) | Physical lands with optional plated circular or obround holes |
+| `non_plated_holes` | 1…128 entries when present. Required in format 4, optional in formats 5, 6, 7 and 14, forbidden in format 1 | Circular mechanical holes with a local `center` and positive finished `diameter_nm` |
+| `pad_stacks` | 1…1,024 entries when present, allowed only in format 14 | Pads and mechanical holes in the shared hole and pad-stack record; see [Pad stacks and the hole record](#pad-stacks-and-the-hole-record) |
 | `graphics` | 0…64 rectangles | Fabrication, silkscreen or courtyard geometry |
 | `artwork` | Optional 1…256 parameterized objects | Lines, rectangles, circles, arcs, polylines or stroke text |
 | `silkscreen` | Optional 1…64 centerline paths | Physical paths clipped against pad clearance |
 | `reference` | Optional `pcbcraft-stroke-1` or `pcbcraft-technical-1` | Enable generated reference text using this font |
 | `reference_offset` | Optional nonzero local point | Displace the generated reference from its automatic anchor |
-| `orientation` | Optional in format 7 and forbidden in the earlier formats | Polarity, pin 1 pad and stated zero orientation for assembly |
+| `orientation` | Optional in formats 7 and 14, forbidden in earlier formats | Polarity, pin 1 pad and stated zero orientation for assembly |
 
 Source strings are nonempty, trimmed and free of control characters. Their UTF-8
 byte limits are 64 for `kind`, 2,048 for `reference` and 1,024 for `locator`.
@@ -115,7 +115,7 @@ Pad numbers and mapping identifiers retain their spelling, including `01`.
 They contain 1…8 ASCII letters, digits, `+`, `-` or `_`. The
 [footprint guide](footprint-library.md#definition-and-placement-contract)
 defines the existing land shapes, copper bindings and drill relationships.
-In formats 5, 6 and 7 a pad may use `plated_slot` in place of `drill_nm`, only with
+In formats 5, 6, 7 and 14 a pad may use `plated_slot` in place of `drill_nm`, only with
 `copper: "all_copper"`. Its anchor is the pad centre. `width_nm` is the finished
 opening width and `length_nm` is the full end-to-end length, including both
 round caps. Both use the existing footprint dimension bounds and length must be
@@ -142,7 +142,7 @@ A `non_plated_holes` entry has exactly `center` and `diameter_nm` (1…100,000,0
 The array implies a non-plated through hole with no copper land. It has no pad
 number and does not participate in terminal mappings or connectivity. Footprint
 rotation and side changes transform its center. Removing the last non-plated
-hole omits the array from the next export, which stays at format 7.
+hole omits the array from the next export, which still uses format 14.
 
 ## Pad stacks and the hole record
 
@@ -213,8 +213,10 @@ give each side a `mode`: `rule` (the default), `expansion` with a signed
 the stack it was copied from; the stack is always stored in full.
 
 A numbered stack has a component-side land shape. Without a hole it is a surface
-pad with no other copper; its hole, if any, is plated. An unnumbered stack has a
-non-plated hole and no lands or plane connections.
+pad with no other copper or plane overrides outside the component side; its hole,
+if any, is plated. An unnumbered stack has a non-plated hole and no lands or plane
+connections. Neither a surface pad nor an unnumbered stack may set an explicit
+`unconnected_inner` shape; the default or either rule string adds no copper.
 
 Every reader sees older pads and holes in the same record: a surface pad has no
 inner or opposite-side copper, a through-hole pad repeats its land on every layer
@@ -402,7 +404,7 @@ change an existing adoption.
 
 IPC-7351 section 7.3.1 asks that a device's orientation and polarity be defined in
 the CAD data, and section 16 defines placement rotations from the library's zero
-component orientation. A format-7 definition can state both in `orientation`:
+component orientation. Format 7 or 14 can state both in `orientation`:
 
 | Field | Type and constraint | Meaning |
 | --- | --- | --- |
@@ -411,9 +413,9 @@ component orientation. A format-7 definition can state both in `orientation`:
 | `zero` | Optional, exactly `ipc-7351` | The drawn rotation is the IPC-7351 zero component orientation |
 
 The object is closed to unknown fields, `null` is refused for each field and for the
-object, and `pin_1` must name an existing pad. The editor does not keep the statement
-yet, so it declines to open or fork a definition that has one instead of dropping it;
-a format-7 definition without a statement opens normally.
+object, and `pin_1` must name an existing pad or numbered stack. The editor declines
+to open or fork definitions containing an orientation statement or explicit stacks
+rather than dropping those fields.
 Symbols and parts carry no orientation data.
 
 Whether a part shows its orientation on the board is derived from geometry, not
@@ -448,16 +450,16 @@ other fields or project state.
   outline, including both ends; the board annular-ring rule checks the minimum
   remaining margin.
 - Pad-stack numbers are distinct from each other and from `pads`. A hole's
-  length, corner radius, tolerances, counterholes, plating flags and reserved
-  fields agree with its shape and plating. Land shapes carry exactly the values
+  length, corner radius, tolerances, counterholes and plating flags agree with
+  its shape and plating. Land shapes carry exactly the values
   of their kind, inner layer indices are distinct, reliefs are complete, mask
   and paste openings carry only the values of their mode, and a hole-edge
   expansion needs a hole.
 - Drawing extents after tessellation stay within definition bounds. Lines have
   distinct endpoints, rectangles have ordered corners, and polyline segments
   have distinct consecutive points. Text is nonblank and control-free.
-- An `orientation` statement appears only in `pcbcraft-footprint/7`, and its
-  `pin_1`, when given, names one of the definition's pads.
+- An `orientation` statement appears only in `pcbcraft-footprint/7` or
+  `pcbcraft-footprint/14`; `pin_1`, when given, names a pad or numbered stack.
 - Metadata meets the UTF-8 byte limits and trimming rules. JSON Schema's string
   lengths count Unicode characters, so its bounds alone cannot establish this.
 - Placement IDs and component references resolve in the owning board/project.
@@ -486,17 +488,16 @@ definitions carrying this extension. Definitions with no new data keep their
 existing bytes on no-op save. The format-15 board extension provides an explicit
 version for placed overrides.
 
-Version 7, the current write format, is version 6 plus an optional `orientation`
-statement. Both accept surface lands, round plated holes, plated slots and circular
-non-plated holes in one schema. Removing a slot or non-plated hole keeps the
-next export at version 7. Formats 1, 4, 5 and 6 keep their historical requirements
-and remain readable.
+Format 14 is the single current write format, whether or not the footprint uses
+explicit pad stacks. It accepts all fields from format 7 and adds the optional
+`pad_stacks` array. New exports still write format 14 after a slot or non-plated
+hole is removed. Older readers reject it rather than dropping fields.
+
+Formats 1, 4, 5, 6 and 7 remain readable and their saved revisions are not upgraded.
 Format 1 accepts surface and round plated lands. Format 4 requires a circular
 non-plated hole and excludes plated slots. Format 5 requires at least one plated
-slot and permits circular non-plated holes. Format 6 accepts any supported mix.
-Formats 1, 4, 5 and 6 refuse an orientation statement. Opening a newly exported
-definition requires a reader that supports format 7. Older
-readers refuse unknown footprint versions.
+slot and permits circular non-plated holes. Format 6 accepts any mix of these.
+Format 7 adds optional `orientation`; none of these older formats accepts stacks.
 
 Slot-bearing editor drafts use `pcbcraft-library-item/4`. Schematic and board
 clipboard envelopes carrying slots use `pcbcraft-clipboard/7` and `/8`
@@ -505,12 +506,6 @@ and `/11`. These checks follow the actual slot geometry in the pinned definition
 The board-local appearance fields above extend the first format-15 implementation
 before its release. Later changes to the released board contract require their
 own version and compatibility review.
-
-Definitions with explicit pad stacks use format 12,
-`pcbcraft-footprint/12`. That format also accepts every older pad, slot and
-hole field. A definition without pad stacks keeps its existing format and bytes,
-and the pad-stack format is refused when no stacks are present. Earlier readers
-refuse the new format rather than dropping stacked pads.
 
 Offsets are additive. Adopting a definition revision with a changed default
 preserves the placement's displacement and recomputes its position. A definition
