@@ -233,6 +233,11 @@ give each side a `mode`: `rule` (the default), `expansion` with a signed
 1…64 explicit shapes. `template` records the `library`, `id` and `revision` of
 the stack it was copied from; the stack is always stored in full.
 
+On supported surface pads, `none` on the component side suppresses that pad's
+opening in the corresponding solder-mask or paste plot. It does not remove
+copper or separately drawn mask or paste artwork. The opening follows the pad
+to the back layer when the footprint is flipped.
+
 A numbered stack cannot set `component_side` to `"same"` and must carry copper on
 at least one layer or an explicit mask or paste shape opening. Without a hole it
 is a surface pad with no inner or opposite-side copper and no plane overrides
@@ -252,8 +257,8 @@ down to whole nanometers, with a minimum of 1 nm. A 1 nm short side cannot
 hold that radius and remains library-only; a 2 nm short side can hold it. The
 native ratio stays unchanged. A project-usable stack must have no hole, other
 land, non-default unconnected-inner rule, thermal override or template. Use
-`rule` or `expansion` from the pad edge on the component side and leave the
-opposite side at its default.
+`rule`, `none` or `expansion` from the pad edge on the component side and leave
+the opposite side at its default.
 
 Mask and paste expand independently by the signed nanometers on each edge.
 Positive grows, negative shrinks, and a dimension at or below zero closes the

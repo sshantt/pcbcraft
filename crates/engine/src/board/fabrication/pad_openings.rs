@@ -9,6 +9,7 @@ use crate::board::{
 };
 
 /// The same geometry as copper, an explicit signed expansion, or a closed opening.
+/// Either authored suppression or a collapsed expansion can close the opening.
 pub(crate) enum ResolvedOpening<'a> {
     Default(&'a PadView),
     Expanded(Box<PadView>),
@@ -35,6 +36,7 @@ pub(crate) fn resolve<'a>(
     let opening = if mask { &stack.mask.component_side } else { &stack.paste.component_side };
     let margin = match (opening.mode, opening.from, opening.expansion_nm) {
         (OpeningMode::Rule, _, _) => return Ok(ResolvedOpening::Default(pad)),
+        (OpeningMode::None, None, None) if opening.shapes.is_empty() => return Ok(ResolvedOpening::Closed),
         (OpeningMode::Expansion, None | Some(Edge::Pad), Some(margin)) => margin,
         _ => return Err(format!("Pad {} has an unsupported fabrication opening.", pad.number)),
     };

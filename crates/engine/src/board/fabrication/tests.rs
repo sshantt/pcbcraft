@@ -6,6 +6,8 @@ use crate::board::{
 };
 use std::io::Read as _;
 
+mod no_pad_openings;
+
 /// Two identical lands exercise aperture reuse as their placement rotates and flips.
 fn aperture_fixture(shape: PadShape, width: i64, height: i64, pad_rotation: u16, rotation: u16, bottom: bool) -> Session {
     aperture_fixture_with_pads(&[(shape, width, height, pad_rotation); 2], rotation, bottom)
