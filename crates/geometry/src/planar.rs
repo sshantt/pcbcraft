@@ -15,7 +15,9 @@ use crate::{ErrorCode, GeometryError, Result, guard::guard};
 mod arrangement;
 mod bounds;
 mod bulge;
+mod corners;
 mod kernel;
+mod opening;
 mod overlay;
 mod stroke;
 
@@ -250,6 +252,11 @@ impl Regions {
     /// Number of separate regions; each can contain its own holes.
     pub fn region_count(&self) -> usize {
         self.regions.len()
+    }
+
+    /// Number of interior void loops across all material regions.
+    pub fn hole_count(&self) -> usize {
+        self.regions.iter().map(|region| region.holes.len()).sum()
     }
 
     /// Owned individual regions, retaining holes, for island filtering and connectivity.
@@ -558,6 +565,35 @@ impl Regions {
             kernel::check_operand_health(cut).ok()?;
         }
         overlay::assembled(arrangement::difference_many(self, cuts)?).ok()
+    }
+
+    /// Intersect with an axis-aligned box in board nm. For a face assembled from independent
+    /// clearance cuts, omit only holes proved disjoint from the box before constructing the
+    /// local Boolean operand. Retained boundary curves are unchanged, not tessellated.
+    pub fn intersect_window(&self, [x0, y0, x1, y1]: [i64; 4]) -> Result<Self> {
+        if x0 >= x1 || y0 >= y1 {
+            return Err(invalid("planar window must have positive width and height"));
+        }
+        let window = Self::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]])?;
+        if !self.assembled {
+            return self.boolean(&window, Operation::Intersection);
+        }
+        guard("planar window", || {
+            let envelope = window.profile_bounds()[0][0];
+            let overlaps = |profile| bounds::near(envelope, profile, BOX_RESERVE_MM);
+            let regions = self
+                .regions
+                .iter()
+                .zip(self.profile_bounds())
+                .filter(|(_, profiles)| overlaps(profiles[0]))
+                .map(|(region, profiles)| Region2 {
+                    outer: region.outer.clone(),
+                    holes: region.holes.iter().zip(&profiles[1..]).filter(|(_, profile)| overlaps(**profile)).map(|(hole, _)| hole.clone()).collect(),
+                })
+                .collect();
+            let local = Self { regions, assembled: true, ..Self::default() };
+            kernel::boolean(&local, &window, Operation::Intersection)
+        })
     }
 
     /// Unite a batch in balanced kernel rounds, converting each source region once. Holes

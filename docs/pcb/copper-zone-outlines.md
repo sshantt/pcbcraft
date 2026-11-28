@@ -110,7 +110,14 @@ net identities produce no conductive fill and remain explicit findings.
 Connectivity and airwires use actual retained islands, so disconnected pieces of
 one zone do not become electrically joined merely by sharing its UUID. DRC uses
 the same analytic material; stricter diagnostic thresholds check that material
-without silently refilling it under different rules. Display triangles have no
+without silently refilling it under different rules. `pcb.check_design` and the
+editor's design check locate convex copper tips below 30° using the actual
+line and arc tangents. They also report thin islands, split necks, narrow webs
+between voids, and extended slivers that would be lost by opening the retained
+material at the zone's minimum neck width (or the check's minimum track width
+if none is set). Rounding a single straight-sided corner is not a sliver.
+If a shape check cannot finish, the report marks that check incomplete; it does
+not remove copper or discard the other findings. Display triangles have no
 electrical authority. An explicitly net-assigned via connects wherever its land
 touches retained fill on a layer it spans. Advanced pour and thermal policies are
 tracked in [#304](https://github.com/tangency-labs/pcbcraft/issues/304).

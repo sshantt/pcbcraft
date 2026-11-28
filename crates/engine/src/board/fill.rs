@@ -19,6 +19,7 @@ use uuid::Uuid;
 mod arcs;
 mod cache;
 mod cuts;
+mod manufacturability;
 pub(crate) mod reference;
 mod templates;
 pub mod worker;
@@ -52,6 +53,12 @@ pub enum ProblemKind {
     Unavailable,
     Clearance,
     BoardEdge,
+    /// A convex material corner below the fill angle limit.
+    AcuteAngle,
+    /// A neck or sliver below the fill width limit.
+    Sliver,
+    /// Current geometry could not be checked for one or both fill shape rules.
+    ShapeCheckUnavailable,
 }
 
 /// An explicit zone problem; unavailable copper is never an empty successful fill.
@@ -421,20 +428,14 @@ fn open_fill(base: &Regions, cuts: &Cuts, material: Regions, width_nm: i64, spli
         check_cancel(canceled)?;
         // A refusal of the whole island is retried in windows, whose own refusals are returned.
         if split == 0
-            && let Ok(grown) = regrown(&island, r)
-            && let Ok(opened) = clip(&grown, &island, Operation::Intersection)
-            && let Ok(removed) = clip(&island, &grown, Operation::Difference)
+            && let Ok((opened, removed)) = open_island(&island, r)
         {
             islands.extend(opened.islands());
             lost.extend(removed.islands());
             continue;
         }
         windowed = true;
-        let b = island.bounds_nm().ok_or("Zone fill island has no bounds.")?;
-        let window = [b[0].floor() as i64 - 1, b[1].floor() as i64 - 1, b[2].ceil() as i64 + 1, b[3].ceil() as i64 + 1];
-        let mut pieces = Vec::new();
-        windowed_lost(&island, r, window, 0, split, &mut pieces, canceled)?;
-        lost.extend(merge_pieces(pieces, canceled)?);
+        lost.extend(lost_in_windows(&island, r, split, canceled)?);
     }
     if windowed {
         // Subtract the removed pieces with the zone's own cuts, through the same assembled
@@ -448,6 +449,22 @@ fn open_fill(base: &Regions, cuts: &Cuts, material: Regions, width_nm: i64, spli
             .collect();
     }
     Ok(Opened { islands, lost })
+}
+
+/// Open one island within the whole-profile kernel budget.
+fn open_island(island: &Regions, r: f64) -> Result<(Regions, Regions), String> {
+    let grown = regrown(island, r)?;
+    Ok((clip(&grown, island, Operation::Intersection)?, clip(island, &grown, Operation::Difference)?))
+}
+
+/// The losses are independently useful to DRC; only fill creation needs to rebuild the
+/// retained result from the authored stock and cutters after a windowed opening.
+fn lost_in_windows(island: &Regions, r: f64, split: u32, canceled: Option<&AtomicBool>) -> Result<Vec<Regions>, String> {
+    let b = island.bounds_nm().ok_or("Zone fill island has no bounds.")?;
+    let window = [b[0].floor() as i64 - 1, b[1].floor() as i64 - 1, b[2].ceil() as i64 + 1, b[3].ceil() as i64 + 1];
+    let mut pieces = Vec::new();
+    windowed_lost(island, r, window, 0, split, &mut pieces, canceled)?;
+    merge_pieces(pieces, canceled)
 }
 
 /// Erode and regrow by the same radius, naming the failing stage.
@@ -491,8 +508,9 @@ fn windowed_lost(
 /// the window margin rounds that distance up with one additional nanometre for the kernel.
 fn window_lost(island: &Regions, r: f64, [x0, y0, x1, y1]: [i64; 4]) -> Result<Vec<Regions>, String> {
     let margin = (2. * r).ceil() as i64 + 1;
-    let near = rect([x0 - margin, y0 - margin, x1 + margin, y1 + margin])?;
-    let local = clip(island, &near, Operation::Intersection).map_err(|e| format!("Neck removal could not cut a fill window: {e}"))?;
+    let local = island
+        .intersect_window([x0 - margin, y0 - margin, x1 + margin, y1 + margin])
+        .map_err(|e| format!("Neck removal could not cut a fill window: {e}"))?;
     if local.is_empty() {
         return Ok(Vec::new());
     }
@@ -699,6 +717,8 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
         for (index, zone) in filled.zones.iter().enumerate() {
             let authored = view.zones().iter().find(|z| z.id == zone.id).ok_or("Missing authored fill zone")?;
             for island in &zone.islands {
+                let min_width_nm = authored.options.min_neck_width_nm.unwrap_or(rules.min_track_width_nm);
+                manufacturability::check_island(zone.id, &island.region, min_width_nm, authored.points[0], &mut problems);
                 if let Some(inset) = &inset
                     && !clip(&island.region, inset, Operation::Difference)?.is_empty()
                 {

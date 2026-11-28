@@ -1142,6 +1142,116 @@ fn necked(min_neck_width_nm: Option<i64>) -> Session {
     s
 }
 
+/// The 15° tip is visible in the read-only shared check on current copper. The same
+/// check stops reporting it when neck cleanup rounds it away, although the saved tip
+/// remains in the authored outline. Isolated browser preparation reports the same tip.
+#[test]
+fn zone_check_reports_a_fifteen_degree_tip_only_before_cleanup() -> Result<(), String> {
+    let mut s = necked(None);
+    let zone = view(&s).zones()[0].clone();
+    let tip = Point { x_nm: 60_000_000, y_nm: 5_000_000 };
+    // atan(2.63305 / 20) is approximately 7.5° on each side of the tip.
+    let points = [Point { x_nm: 40_000_000, y_nm: 2_366_950 }, tip, Point { x_nm: 40_000_000, y_nm: 7_633_050 }];
+    let set_zone = super::super::zones::SET_ZONE;
+    s.apply(set_zone, &json!({"zone":zone.id,"points":points,"expected_revision":s.revision()})).map_err(|e| e.to_string())?;
+    let params = json!({});
+    let revision = s.revision();
+    let before = crate::persistence::encode_documents(s.snapshot().ok_or("missing board snapshot")?)?;
+    let expected = s.execute(crate::CHECK_DESIGN, &params).map_err(|e| e.to_string())?["design_check"].clone();
+    assert_eq!(expected["counts"]["zone_acute_angle"], 1, "{expected}");
+    assert_eq!(expected["counts"]["zone_shape_check_unavailable"], serde_json::Value::Null, "{expected}");
+    let violations = expected["violations"].as_array().ok_or("missing findings")?;
+    assert!(violations.iter().any(|v| v["kind"] == "zone_acute_angle" && v["items"] == json!([zone.id]) && v["at"] == json!(tip)));
+
+    let mut job = s.design_check_job(&params).map_err(|e| e.to_string())?;
+    let request = job.browser_zone_request().ok_or("missing fill worker request")??;
+    job.accept_browser_zones(&super::worker::execute(&request))?;
+    while !job.step(7) {}
+    assert_eq!(json!(job.take_report().ok_or("missing isolated report")?), expected);
+    assert_eq!(s.revision(), revision);
+    assert_eq!(crate::persistence::encode_documents(s.snapshot().ok_or("missing board snapshot")?)?, before);
+
+    let options = Options { min_neck_width_nm: Some(150_000), ..zone.options };
+    s.apply(set_zone, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).map_err(|e| e.to_string())?;
+    assert!(view(&s).zones()[0].points.contains(&tip));
+    let cleaned = s.check_design(&params).map_err(|e| e.to_string())?;
+    for kind in ["zone_acute_angle", "zone_sliver", "zone_shape_check_unavailable", "zone_fill_unavailable"] {
+        assert!(cleaned["counts"][kind].is_null(), "{kind}: {cleaned}");
+    }
+    Ok(())
+}
+
+/// Width diagnostics use current material, not how many cuts the last fill reported.
+/// A narrow bridge has no acute corner; it is found at the bridge and gone after cleanup.
+#[test]
+fn zone_check_locates_a_narrow_bridge_without_reporting_an_acute_angle() -> Result<(), String> {
+    let before = necked(None).check_design(&json!({})).map_err(|e| e.to_string())?;
+    assert_eq!(before["counts"]["zone_sliver"], 1, "{before}");
+    assert!(before["counts"]["zone_acute_angle"].is_null(), "{before}");
+    let hit = before["violations"].as_array().and_then(|v| v.iter().find(|row| row["kind"] == "zone_sliver")).ok_or("missing sliver")?;
+    assert!(hit["at"]["x_nm"].as_i64().is_some_and(|x| (46_000_000..50_000_000).contains(&x)), "{hit}");
+    let after = necked(Some(150_000)).check_design(&json!({})).map_err(|e| e.to_string())?;
+    assert!(after["counts"]["zone_sliver"].is_null() && after["counts"]["zone_shape_check_unavailable"].is_null(), "{after}");
+    Ok(())
+}
+
+/// Keep one real check-design path while supplying retained copper with a large
+/// independent clearance batch, instead of adding a thousand unrelated command edits.
+#[test]
+fn zone_check_handles_a_dense_assembled_plane() -> Result<(), String> {
+    let mut s = necked(None);
+    let zone = view(&s).zones()[0].id;
+    let stock_bounds = [38_000_000, 1_000_000, 60_000_000, 22_000_000];
+    let [x0, y0, x1, y1] = stock_bounds;
+    let points = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"points":points,"expected_revision":s.revision()})).map_err(|e| e.to_string())?;
+    let v = view(&s);
+    let job = s.prepare_zone_fill(v.target, false).map_err(|e| e.to_string())?;
+    let mut filled = Arc::unwrap_or_clone(compute(v)?);
+    let stock = rect(stock_bounds)?;
+    // Same eight-edge analytic clearance profile as the assembled Boolean-budget
+    // fixture, with separation safely greater than the check's neck width.
+    let pad = Regions::rounded_core(&[[0, 0], [150_000, 0], [150_000, 150_000], [0, 150_000]], 25_000.).map_err(|e| e.to_string())?;
+    let holes = (0..1050)
+        .map(|i| pad.place_profile([39_000_000 + (i % 35) * 500_000, 2_000_000 + (i / 35) * 500_000]).ok_or("invalid test clearance"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let region = Cuts::new(holes).subtract(stock, None)?;
+    assert_eq!((region.region_count(), region.hole_count()), (1, 1050));
+    assert!(open_island(&region, neck_erosion_nm(150_000)).is_err(), "fixture must require windows");
+    let island = &mut filled.zones[0].islands[0];
+    island.mesh = region.display_mesh(5_000).map_err(|e| e.to_string())?;
+    island.region = region;
+    job.slot.set(Ok(Arc::new(filled))).map_err(|_| "fill fixture slot already set")?;
+
+    let report = s.check_design(&json!({})).map_err(|e| e.to_string())?;
+    for kind in ["zone_fill_unavailable", "zone_shape_check_unavailable"] {
+        assert!(report["counts"][kind].is_null(), "{kind}: {report}");
+    }
+    Ok(())
+}
+
+/// All corners are at least 45°. None is a neck or sliver, including when the
+/// bisector is aligned to an axis (the 70° false positive in the old check).
+#[test]
+fn zone_check_does_not_call_ordinary_rotated_corners_slivers() -> Result<(), String> {
+    for (angle, rotation) in [(45_f64, 0_f64), (60., 17.), (70., 0.), (70., 35.)] {
+        let mut s = necked(None);
+        let zone = view(&s).zones()[0].id;
+        let tip = Point { x_nm: 45_000_000, y_nm: 8_000_000 };
+        let flank = |sign: f64| {
+            let direction = (rotation + sign * angle / 2.).to_radians();
+            Point { x_nm: tip.x_nm + (4_000_000. * direction.cos()).round() as i64, y_nm: tip.y_nm + (4_000_000. * direction.sin()).round() as i64 }
+        };
+        let points = [tip, flank(-1.), flank(1.)];
+        s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"points":points,"expected_revision":s.revision()})).map_err(|e| e.to_string())?;
+        let report = s.check_design(&json!({})).map_err(|e| e.to_string())?;
+        for kind in ["zone_sliver", "zone_acute_angle", "zone_shape_check_unavailable", "zone_fill_unavailable"] {
+            assert!(report["counts"][kind].is_null(), "{angle}°, rotated {rotation}°: {kind}: {report}");
+        }
+    }
+    Ok(())
+}
+
 /// The parts left after eroding all of a zone's filled material by `distance_nm`.
 fn parts_after_erosion(zone: &ZoneFill, distance_nm: i64) -> usize {
     let regions: Vec<_> = zone.islands.iter().map(|island| island.region.clone()).collect();

@@ -75,6 +75,12 @@ pub enum Kind {
     OutsideBoard,
     EdgeClearance,
     CourtyardOverlap,
+    /// A filled-copper corner is sharper than the angle limit.
+    ZoneAcuteAngle,
+    /// Actual filled material contains a neck or sliver below the width limit.
+    ZoneSliver,
+    /// Fill is available, but a current fill shape check could not be completed.
+    ZoneShapeCheckUnavailable,
 }
 
 /// Intended membership participating in a short. `net` is snapshot-local accepted or logical
@@ -273,6 +279,9 @@ impl BoardView<'_> {
                 ProblemKind::Unavailable => Kind::ZoneFillUnavailable,
                 ProblemKind::Clearance => Kind::Clearance,
                 ProblemKind::BoardEdge => Kind::EdgeClearance,
+                ProblemKind::AcuteAngle => Kind::ZoneAcuteAngle,
+                ProblemKind::Sliver => Kind::ZoneSliver,
+                ProblemKind::ShapeCheckUnavailable => Kind::ZoneShapeCheckUnavailable,
             };
             let mut items = vec![problem.zone.to_string()];
             items.extend(problem.items);
