@@ -13,6 +13,9 @@ use pcbcraft_mcp::{
 };
 use serde_json::{Value, json};
 
+#[path = "command_parity/remainder/mod.rs"]
+mod remainder;
+
 /// An idle editor that owns a separate project session and cannot run window commands.
 struct IdleEditor(Session);
 
@@ -99,13 +102,15 @@ enum Mode {
     PreparedClipboard { board: bool },
     /// Request only the revision for an authored edit.
     Revision,
+    /// An authored edit whose reply includes the named report field.
+    Report(&'static str),
     /// An authored edit which still returns a payload without inspection.
     Cut,
     /// The command allocates identities; compare the revision reply and redact only the
     /// specified *new* identities in project inspection, not any of its existing IDs.
     Allocate(&'static [&'static [&'static str]]),
 }
-use Mode::{Allocate, CaptureEdit, CaptureRevision, Cut, Edit, ParameterEdit, Payload, PreparedClipboard, Read, Revision};
+use Mode::{Allocate, CaptureEdit, CaptureRevision, Cut, Edit, ParameterEdit, Payload, PreparedClipboard, Read, Report, Revision};
 
 /// Paths within a group are aliases of one fresh UUID. Different groups may not alias.
 fn match_allocations(state: &mut Value, before: &Value, groups: &[&[&str]]) {
@@ -174,12 +179,13 @@ fn prepared_clipboard(reply: &mut Value, fixture: &Session, board: bool) {
     reply["clipboard"] = if board {
         let fragment = BoardFragment::from_text(text).unwrap();
         assert_eq!(fragment.counts(), (0, 1, 0, 0));
-        let before = dest.project().unwrap().boards().next().unwrap().drawings().len();
+        let before = dest.project().unwrap().boards().next().unwrap().drawings();
         seed(&mut dest, "pcb.paste", params);
         let view = dest.project().unwrap().boards().next().unwrap();
-        let drawings = view.drawings();
-        assert_eq!(drawings.len(), before + 1);
-        let drawing = &drawings[before];
+        // Storage sorts drawings by UUID; paste allocates a fresh UUID, not a last index.
+        let (kept, pasted): (Vec<_>, Vec<_>) = view.drawings().into_iter().partition(|d| before.iter().any(|b| b.id == d.id));
+        assert_eq!(kept, before, "paste must leave existing drawings unchanged");
+        let [drawing] = pasted.as_slice() else { panic!("paste must add exactly one drawing, got {pasted:?}") };
         let layer = view.layers().into_iter().find(|layer| layer.id == drawing.layer).expect("pasted outline layer");
         json!({"anchor":fragment.anchor(),"points":drawing.points,"closed":drawing.closed,"stroke_nm":drawing.stroke_nm,"layer":layer.purpose})
     } else {
@@ -232,7 +238,9 @@ struct Coverage(BTreeSet<&'static str>);
 impl Coverage {
     /// Exercise each case against a clean opening. An edit must advance history, and a read must
     /// leave it unchanged. Supply the revision of that opening to guarded commands only.
-    fn run(&mut self, fixture: &Session, cases: &[(&'static str, Mode, Value)]) {
+    /// Return the compared replies in case order for case-specific checks.
+    fn run(&mut self, fixture: &Session, cases: &[(&'static str, Mode, Value)]) -> Vec<Value> {
+        let mut replies = Vec::new();
         for &(id, mode, ref params) in cases {
             let mut pair = Pair::open(fixture);
             let before = pair.inspect();
@@ -288,7 +296,7 @@ impl Coverage {
                 Read | Payload(_) | PreparedClipboard { .. } => {
                     assert_eq!(before, after, "read-only command {id} changed the project or history");
                 }
-                Edit | ParameterEdit | CaptureEdit | CaptureRevision | Revision | Cut | Allocate(_) => {
+                Edit | ParameterEdit | CaptureEdit | CaptureRevision | Revision | Report(_) | Cut | Allocate(_) => {
                     assert!(after["revision"].as_u64().unwrap() > revision, "{id} did not advance the revision");
                     assert_eq!(after["can_undo"], true, "{id} did not enter history");
                     if let Some(before) = &parameters_before {
@@ -312,12 +320,18 @@ impl Coverage {
                 Revision | CaptureRevision | Allocate(_) => {
                     assert_eq!(reply, json!({"revision":after["revision"]}), "{id} did not suppress inspection");
                 }
+                Report(field) => {
+                    assert!(!reply[field].is_null(), "{id} did not return {field}");
+                    assert_eq!(reply["revision"], after["revision"], "{id} did not report the committed revision");
+                }
                 Cut => assert!(reply["clipboard"].as_str().is_some_and(|s| !s.is_empty()), "{id} lost the clipboard"),
                 Payload(field) => assert!(!reply[field].is_null(), "{id} did not return {field}"),
                 Read | PreparedClipboard { .. } => assert!(!reply.is_null(), "{id} returned no result"),
             }
             assert!(self.0.insert(id), "duplicate parity case: {id}");
+            replies.push(reply);
         }
+        replies
     }
 }
 
@@ -337,6 +351,11 @@ fn schematic_cases(coverage: &mut Coverage) {
     let part = project.part_instance_addresses().next().unwrap();
     let unused_pin = project.no_connect_target(project.symbols()[0].terminals()[0]).unwrap();
     let symbols = json!({"symbols":[isolated],"wires":[]});
+    // All three placed resistors pin the same symbol revision.
+    let definition = &project.components().next().unwrap().definition;
+    let where_used = json!({"library":definition.library,"kind":"symbol","definition":definition.id,"definition_revision":definition.revision()});
+    let uses = coverage.run(&s, &[("library.where_used", Read, where_used)]);
+    assert_eq!(uses[0]["instances"].as_array().map(Vec::len), Some(3));
     coverage.run(
         &s,
         &[
@@ -484,7 +503,15 @@ fn board_cases(coverage: &mut Coverage) {
     let state = seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2}));
     let board = &state["project"]["boards"][0]["id"];
     // Before any footprints are placed, the board has a well-defined empty accepted netlist.
-    coverage.run(&s, &[("pcb.export_netlist", Payload("netlist"), json!({"board":board,"dry_run":true}))]);
+    let replies = coverage.run(
+        &s,
+        &[
+            ("pcb.export_netlist", Payload("netlist"), json!({"board":board,"dry_run":true})),
+            ("pcb.inspect_layer_groups", Read, json!({"board":board})),
+            ("pcb.inspect_zone_fill", Read, json!({"board":board})),
+        ],
+    );
+    assert_eq!(replies[1]["layer_groups"]["outer"].as_array().map(Vec::len), Some(2));
     let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
     let outline = &layers.iter().find(|l| l["purpose"] == "outline").unwrap()["id"];
     let copper = &layers.iter().find(|l| l["purpose"] == "copper").unwrap()["id"];
@@ -603,6 +630,40 @@ fn placement_cases(coverage: &mut Coverage) {
     coverage.run(&s, &[("pcb.align_footprints", Edit, json!({"footprints":footprints,"mode":"top","expected_revision":null}))]);
 }
 
+/// Compare pin-function selection on a placed dual amplifier with alternate functions.
+fn pin_function_case(coverage: &mut Coverage) {
+    use pcbcraft_engine::library::{SYMBOL_FORMAT_V5, sources::symbol_digest};
+    let mut symbol: Value = serde_json::from_str(include_str!("../../../examples/native-parts/symbols/dual-amplifier.json")).unwrap();
+    symbol["format"] = json!(SYMBOL_FORMAT_V5);
+    for terminal in symbol["terminals"].as_array_mut().unwrap() {
+        if terminal["id"] == "2" || terminal["id"] == "5" {
+            terminal["alternates"] = json!([{"name":"ADC_IN","electrical_type":"input"}]);
+        }
+    }
+    let mut s = Session::default();
+    s.execute("project.new", &json!({})).unwrap();
+    let documents = json!({"library.json":include_str!("../../../examples/native-parts/library.json"),"symbols/dual.json":symbol.to_string()});
+    s.execute("library.load_source", &json!({"source":"parity-units","documents":documents})).unwrap();
+    let digest = symbol_digest(&s.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap()).unwrap();
+    for (unit, x_nm) in [("a", 0), ("b", 25_400_000)] {
+        seed(
+            &mut s,
+            "schematic.place_symbol",
+            json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,
+                "definition_digest":digest,"unit":unit,"x_nm":x_nm,"y_nm":0}),
+        );
+    }
+    let part = s.project().unwrap().symbols()[0].component_id();
+    coverage.run(
+        &s,
+        &[(
+            "part_instances.set_pin_function",
+            Report("pin_function_change"),
+            json!({"target":{"part":part,"terminal":"2"},"function":"ADC_IN","expected_revision":null}),
+        )],
+    );
+}
+
 // These commands remain outside the paired cases of this partial slice, not necessarily
 // unavailable. Keep the reasons attached to the IDs so gaps cannot go unreported.
 const EXCLUSIONS: &[(&str, &[&str])] = &[
@@ -619,8 +680,10 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.set_track_width",
             "pcb.set_via_net",
             "pcb.set_via_size",
+            "pcb.unroute_connection",
         ],
     ),
+    ("desktop defers package completion to its worker before MCP dispatch", &["schematic.complete_packages"]),
     (
         "successful command allocates identities or capture metadata independently; no reply normalization or cross-session ID matching is used",
         &[
@@ -671,6 +734,10 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ),
     ("no synthetic ambiguous net lineage prepared", &["nets.resolve_ambiguity"]),
     ("no authored zone in the board fixture", &["pcb.delete_zones", "pcb.set_zone"]),
+    (
+        "desktop defers zone filling to a view-owned worker; both commands mutate derived fill shared by fixture openings",
+        &["pcb.refill_zones", "pcb.unfill_zones"],
+    ),
     ("no authored assembly profile in the board fixture", &["pcb.set_assembly_profile"]),
     (
         "no editable dangling junction, routed segment, corner or explicit healing scenario in the wire fixture",
@@ -699,23 +766,15 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "library.apply_adoption",
             "library.preview_adoption",
             "library.preview_footprint_revision",
-            "library.where_used",
             "nets.inspect_appearance",
             "nets.set_appearance",
             "nets.set_properties",
-            "part_instances.set_pin_function",
             "pcb.apply_footprint_revision",
             "pcb.edit_teardrops",
-            "pcb.inspect_layer_groups",
-            "pcb.inspect_zone_fill",
             "pcb.merge_tracks",
-            "pcb.refill_zones",
             "pcb.set_output_recipe",
             "pcb.set_test_point",
-            "pcb.unfill_zones",
-            "pcb.unroute_connection",
             "project.compare_netlist",
-            "schematic.complete_packages",
             "schematic.preview_split_sheet",
             "schematic.split_sheet",
         ],
@@ -743,6 +802,7 @@ fn command_parity_catalog_and_successful_cases() {
     hierarchy_cases(&mut coverage);
     board_cases(&mut coverage);
     placement_cases(&mut coverage);
+    pin_function_case(&mut coverage);
     for id in coverage.0 {
         assert!(uncovered.remove(id), "successful case {id} is not in the catalog");
     }
