@@ -11,7 +11,8 @@
 //! outline contours and the board's overall dimensions. Every coordinate
 //! is written in the board's output frame: measured from its placement origin with Y up, seen
 //! from the top.
-//! Single-land surface stacks may expand mask or paste from their copper edges. Otherwise mask includes pads on the outer
+//! Single-land surface stacks may expand mask or paste from their copper edges, or close
+//! either opening with an explicit `none`. Otherwise mask includes pads on the outer
 //! copper layer, while paste excludes through-hole pads. Rounded pad macros use circular
 //! primitives; exceptional snapped contours and obround strokes retain their existing fallbacks.
 //! Vias receive no automatic mask opening; authored mask artwork can still open them.

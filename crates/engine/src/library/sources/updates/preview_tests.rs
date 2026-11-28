@@ -19,6 +19,7 @@ use crate::{
 use std::sync::Arc;
 
 mod adoption;
+mod no_openings;
 
 /// Author two original library footprints and an original symbol; build the board with the shared commands.
 fn fixture(edit_pad: impl FnOnce(&mut RectPad), owned_part: bool) -> (Session, Documents, Value) {

@@ -610,10 +610,20 @@ fn single_land_project_use_refuses_unimplemented_stack_features() {
     supported.check_project_use().unwrap();
     assert_eq!(supported.board_pads().count(), 1);
     assert!(crate::authoring::Item::from_footprint(&supported).unwrap_err().contains("cannot be edited here yet"));
-    let rejected: [fn(&mut Value); 7] = [
+    // Component-side suppression is part of the subset; it keeps the land on the board.
+    for material in ["mask", "paste"] {
+        let mut none = value.clone();
+        none["pad_stacks"][0]["stack"][material] = json!({"component_side":{"mode":"none"}});
+        let definition = read(&none).unwrap();
+        definition.check_project_use().unwrap();
+        assert_eq!(definition.board_pads().count(), 1, "{material}");
+    }
+    let rejected: [fn(&mut Value); 9] = [
         |stack| stack["lands"]["component_side"]["offset_x_nm"] = json!(1),
         |stack| stack["lands"]["component_side"]["rotation_mdeg"] = json!(1),
         |stack| stack["mask"]["opposite_side"] = json!({"mode":"expansion","expansion_nm":1}),
+        |stack| stack["mask"]["opposite_side"] = json!({"mode":"none"}),
+        |stack| stack["paste"]["opposite_side"] = json!({"mode":"none"}),
         |stack| stack["lands"]["component_side"] = polygon(3),
         |stack| stack["template"] = json!({"library":"local","id":"plain","revision":1}),
         |stack| stack["unconnected_inner"] = json!("none"),

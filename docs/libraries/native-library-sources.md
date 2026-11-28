@@ -221,9 +221,10 @@ reports whether the complete number sets differ. `mask_openings` and
 `paste_openings` list the pad-derived openings on each physical side using the
 same geometry as Gerber export, before separate technical-layer artwork. Each
 entry gives its side, shape, width, height and corner radius in the pad's axes.
-`mask_sides` and `paste_sides` list only sides with an open aperture. A signed
-expansion that closes the aperture contributes no entry. An explicit zero
-expansion and the equivalent land-sized default do not flag a material change.
+`mask_sides` and `paste_sides` list only sides with an open aperture. An explicit
+`none` opening, or a signed expansion that closes the aperture, contributes no entry.
+An explicit zero expansion and the equivalent land-sized default do not flag a
+material change, and neither do `none` and an expansion that closes the same aperture.
 
 A `loose_ends` row means an existing straight track cap or through via touches
 the old pad on shared copper but would no longer touch its same-number
