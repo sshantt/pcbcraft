@@ -1039,6 +1039,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "dry_run": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -2841,11 +2844,18 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
           },
           "group": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "rebind": {
             "format": "uuid",
             "type": "string"
           }

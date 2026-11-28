@@ -36,13 +36,21 @@ impl Project {
 
 impl Session {
     /// Author one atomic part-group catalog transaction. Stale, invalid and no-op requests
-    /// publish no catalog or history change. Removing a group that any part instance belongs to
-    /// is refused and names those part instances.
+    /// publish no catalog or history change. Used groups require an explicit rebind; refusal
+    /// lists referencing part instances, and rebind preserves unrelated memberships. Preview
+    /// and protection refusal return before copying the catalog or membership index.
     pub(crate) fn edit_part_group(&mut self, command: &str, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
+        let removal = if command == REMOVE { Some(self.prepare_class_removal(command, params)?) } else { None };
+        if removal.is_some() && params["dry_run"].as_bool() == Some(true) {
+            return Ok(());
+        }
         let original = self.open_project()?;
         let mut catalog = (*original.part_groups).clone();
-        let id = if command == CREATE {
+        let mut rebound = None;
+        let id = if let Some(removal) = &removal {
+            removal.source
+        } else if command == CREATE {
             if catalog.groups.len() >= MAX_GROUPS {
                 return Err(CommandError::Unavailable("Part-group catalog is full.".into()));
             }
@@ -50,21 +58,13 @@ impl Session {
         } else {
             parse_group(&params["group"])?
         };
-        if command == REMOVE {
-            if catalog.get(id).is_none() {
-                return Err(CommandError::InvalidParams("Unknown part group.".into()));
-            }
-            let members: Vec<_> = original
-                .part_group_memberships
-                .iter()
-                .filter(|membership| membership.group == id)
-                .map(|membership| part_instance_address(membership.part_instance))
-                .collect();
-            if !members.is_empty() {
-                return Err(CommandError::InvalidParams(format!(
-                    "The part group still has members ({}); remove them from the group first.",
-                    members.join(", ")
-                )));
+        if let Some(removal) = removal {
+            if let Some(replacement) = removal.replacement
+                && original.part_group_memberships.referencing_parts(id).next().is_some()
+            {
+                let mut memberships = (*original.part_group_memberships).clone();
+                memberships.rebind(id, replacement);
+                rebound = Some(memberships);
             }
             catalog.groups.retain(|group| group.id != id);
         } else {
@@ -86,6 +86,9 @@ impl Session {
         catalog.validate().map_err(CommandError::InvalidParams)?;
         let mut candidate = original.group_candidate()?;
         candidate.part_groups = Arc::new(catalog);
+        if let Some(memberships) = rebound {
+            candidate.part_group_memberships = Arc::new(memberships);
+        }
         self.change(candidate)
     }
 

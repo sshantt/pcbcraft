@@ -132,15 +132,22 @@ canvas. The choice is remembered with your settings and available
 through `app.set_preferences`; each view keeps its saved dock side and floating
 positions, and project data and history are unchanged.
 
+Real removal of net classes or part groups with authored references is refused
+with the referencing record IDs unless an explicit `rebind` moves those references
+to another class or group in one undo step. A read-only `dry_run` returns the
+references without requiring a rebind, and does not remove anything.
+MCP retains readable refusals and also exposes their structured references.
+
 Part instances can be collected into named part groups shared by the schematic
 and the board. `part_groups.create`, `update`, `remove` and `inspect`
 manage the catalog, and `part_instances.set_groups` and
 `part_instances.inspect_groups` set and read a part instance's groups by its
-stable ID, so annotation does not change membership. A group that still has
-members cannot be removed. Projects with part groups use project/24 (expanded
-memberships) or project/39 (compact) unless profiles, pairs or a designator lock
-select project/36, /45 or /51. Board instance documents use instances/5 or /7
-for the two representations, or instances/8 when pairs are present. The compact
+stable ID, so annotation does not change membership. Removing a group with
+members requires an explicit rebind to another group. Current project and board
+instance formats support both expanded and compact memberships. Earlier projects
+used project/24 (expanded) or project/39 (compact), or project/36, /45 or /51
+when profiles, pairs or a designator lock were present. Earlier board instance
+documents used instances/5 or /7, or instances/8 when pairs were present. The compact
 UUID dictionary keeps dense memberships within the existing size limits without
 dropping supported membership. Earlier files
 keep the expanded representation while it fits, and compact files keep their

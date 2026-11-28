@@ -10,6 +10,7 @@ mod allocation_tests;
 pub mod annotation;
 pub mod authoring;
 pub mod board;
+pub mod class_references;
 pub mod clipboard;
 pub mod clipboard_text;
 pub mod command_api;
@@ -3216,6 +3217,7 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Existing replacement class for all current and retained references",
             },
+            Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "List references without removing or rebinding anything" },
         ],
     },
     Command {
@@ -3383,10 +3385,12 @@ const CATALOG: &[Command] = &[
     Command {
         id: part_groups::REMOVE,
         title: "Remove Part Group",
-        summary: "Remove a part group that no part instance belongs to; a group with members is refused and its members are listed.",
+        summary: "Remove an unused part group or explicitly rebind every membership to another group in one undo step.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "group", kind: ParamKind::ClassId, required: true, summary: "Stable part-group UUID from inspection" },
+            Param { name: "rebind", kind: ParamKind::ClassId, required: false, summary: "Different existing group for every membership" },
+            Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "List references without removing or rebinding anything" },
         ],
     },
     Command {
@@ -3472,6 +3476,12 @@ pub enum CommandError {
     CopperCollision {
         blockers: std::collections::BTreeSet<String>,
     },
+    /// Removal would leave authored records without their class; rebind them explicitly. Its
+    /// code stays `invalid_params`, with the referencing records in `details.references`.
+    ClassReferenced {
+        message: String,
+        references: Vec<class_references::ClassReference>,
+    },
     /// The command is real, but can't run in this state, like undo with nothing to undo.
     Unavailable(String),
     /// The edit was prepared against a revision different from `current`.
@@ -3513,6 +3523,8 @@ impl CommandError {
             Self::CapExceeded(_) => ErrorCode::CapExceeded,
             Self::VersionMismatch { .. } => ErrorCode::VersionMismatch,
             Self::OutOfScope { .. } => ErrorCode::OutOfScope,
+            // Published as `invalid_params`, as before; `details.references` is the added part.
+            Self::ClassReferenced { .. } => ErrorCode::InvalidParams,
         }
     }
 
@@ -3525,13 +3537,14 @@ impl CommandError {
             Self::OutOfScope { command } => json!({"command": command, "scope": SessionScope::ReadOnly.as_str()}),
             Self::StaleAnnotation { current, part_instances } => json!({"current_revision":current,"part_instances":part_instances}),
             Self::CopperCollision { blockers } => json!({"blockers": blockers}),
+            Self::ClassReferenced { references, .. } => json!({"references": references}),
             _ => json!({}),
         }
     }
 }
 
 impl std::fmt::Display for CommandError {
-    /// The message for people; the stale message names the current revision.
+    /// The message for people, with the current revision or referenced record IDs where relevant.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unknown(id) => write!(f, "unknown command `{id}`"),
@@ -3552,6 +3565,13 @@ impl std::fmt::Display for CommandError {
                     }
                 }
                 Ok(())
+            }
+            Self::ClassReferenced { message, references } => {
+                write!(
+                    f,
+                    "{message} References: {}",
+                    references.iter().map(class_references::ClassReference::record_id).collect::<Vec<_>>().join(", ")
+                )
             }
         }
     }
@@ -4421,6 +4441,8 @@ impl Session {
     /// record replacement and track merging return their full authored diff. Library
     /// queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.
+    /// Removal previews collect authored references once, checking the source and replacement
+    /// but not simulating eventual edit validation.
     /// Fabrication queries generate their file data once, after shared command validation.
     /// Board copy and cut return clipboard text bounded by the shared clipboard limit.
     /// Authorized symbol-field dry runs, annotation previews and split previews return proposals without
@@ -4440,6 +4462,10 @@ impl Session {
                 self.report_committed(id, params);
             }
             return Ok(result);
+        }
+        if matches!(id, net_classes::REMOVE | part_groups::REMOVE) && params["dry_run"].as_bool() == Some(true) {
+            let removal = self.prepare_class_removal(id, params)?;
+            return Ok(json!({"revision":self.revision(),"references":removal.references}));
         }
         if id == nets::intent::INSPECT {
             self.validate_project_command(id, params)?;
@@ -4641,8 +4667,9 @@ impl Session {
 
     /// Run the shared command without building an inspection snapshot. Returns the current
     /// revision, which remains unchanged on a no-op. Failed commands leave the project intact.
-    /// Preview commands may replace runtime-only cached authority without an authored edit.
-    /// Property and package dry runs validate a candidate without notifying the edit observer.
+    /// Class-removal previews use the same read-only validation as `execute`. Other previews
+    /// may replace runtime-only cached authority. Property and package dry runs validate a
+    /// candidate without notifying the edit observer.
     /// Setup handlers retain their revision checks and specific state diagnostics even when
     /// availability disables the command on an open project.
     /// New projects allocate independent use/occurrence UUIDs; ordinary sheet creation shares
@@ -4658,6 +4685,10 @@ impl Session {
         self.refuse_stale(id, params)?;
         if id == board::clipboard::CUT {
             self.cut_board(params)?;
+            return Ok(self.revision);
+        }
+        if matches!(id, net_classes::REMOVE | part_groups::REMOVE) && params["dry_run"].as_bool() == Some(true) {
+            self.prepare_class_removal(id, params)?;
             return Ok(self.revision);
         }
         if is_document_preview(id, params) {

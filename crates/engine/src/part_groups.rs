@@ -16,7 +16,7 @@ use uuid::Uuid;
 pub const CREATE: &str = "part_groups.create";
 /// Rename a part group, retaining its identity and membership.
 pub const UPDATE: &str = "part_groups.update";
-/// Remove a part group that no part instance belongs to.
+/// Remove an unused part group, or explicitly rebind its memberships to another group.
 pub const REMOVE: &str = "part_groups.remove";
 /// Inspect the part-group catalog without reading membership or connectivity.
 pub const INSPECT: &str = "part_groups.inspect";
@@ -200,6 +200,23 @@ impl Memberships {
         match self.position(part_instance) {
             Ok(index) => &self.by_part_instance[index].1,
             Err(_) => &[],
+        }
+    }
+
+    /// Probe each sorted instance set once, without flattening all memberships. Returned keys
+    /// retain index order and each instance appears at most once.
+    pub(crate) fn referencing_parts(&self, group: Uuid) -> impl Iterator<Item = PartInstanceKey> + '_ {
+        self.by_part_instance.iter().filter_map(move |(key, groups)| groups.binary_search(&group).ok().map(|_| *key))
+    }
+
+    /// Move every membership of a removed group to its replacement, merging duplicate entries.
+    /// Untouched per-instance sets remain shared with Undo; only changed sets are allocated.
+    pub(crate) fn rebind(&mut self, old: Uuid, replacement: Uuid) {
+        for (_, groups) in &mut self.by_part_instance {
+            if groups.binary_search(&old).is_ok() {
+                let rebound: BTreeSet<_> = groups.iter().map(|group| if *group == old { replacement } else { *group }).collect();
+                *groups = rebound.into_iter().collect();
+            }
         }
     }
 

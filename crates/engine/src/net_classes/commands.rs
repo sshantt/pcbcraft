@@ -33,12 +33,20 @@ pub(crate) fn parse_set(value: &Value) -> Result<Vec<Uuid>, CommandError> {
 impl Session {
     /// Author one atomic class transaction. Stale/invalid/no-op requests publish no catalog or
     /// history changes. Legacy storage is adopted only after the complete candidate validates.
+    /// Removal validation and reference collection precede all candidate copies; previews do
+    /// not prepare an edit.
     pub(crate) fn edit_net_class(&mut self, command: &str, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
+        let removal = if command == REMOVE { Some(self.prepare_class_removal(command, params)?) } else { None };
+        if removal.is_some() && params["dry_run"].as_bool() == Some(true) {
+            return Ok(());
+        }
         let original = self.open_project()?;
         let mut catalog = (*original.net_classes).clone();
         let mut registry = (*original.net_registry).clone();
-        let id = if command == CREATE {
+        let id = if let Some(removal) = &removal {
+            removal.source
+        } else if command == CREATE {
             if catalog.definitions.len() >= MAX_CLASSES {
                 return Err(CommandError::Unavailable("Net-class catalog is full.".into()));
             }
@@ -46,16 +54,8 @@ impl Session {
         } else {
             serde_json::from_value(params["class"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?
         };
-        if command == REMOVE {
-            if catalog.get(id).is_none() {
-                return Err(CommandError::NotFound("Unknown net class.".into()));
-            }
-            let referenced = registry.records.iter().any(|record| record.class_bindings.iter().any(|binding| binding.class == id));
-            if let Some(value) = params.get("rebind") {
-                let replacement: Uuid = serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
-                if replacement == id || catalog.get(replacement).is_none() {
-                    return Err(CommandError::InvalidParams("Choose a different existing replacement class.".into()));
-                }
+        if let Some(removal) = removal {
+            if let Some(replacement) = removal.replacement {
                 for record in &mut registry.records {
                     for binding in &mut record.class_bindings {
                         if binding.class == id {
@@ -65,10 +65,6 @@ impl Session {
                     record.class_bindings.sort();
                     record.class_bindings.dedup();
                 }
-            } else if referenced {
-                return Err(CommandError::InvalidParams(
-                    "The class has current or retained net assignments; explicitly rebind it before removal.".into(),
-                ));
             }
             catalog.definitions.retain(|class| class.id != id);
         } else {

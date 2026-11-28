@@ -1029,6 +1029,22 @@ mod tests {
 
     use super::*;
 
+    /// The current reply channel keeps coded references separate from human-readable text.
+    #[test]
+    fn reply_channel_distinguishes_typed_refusals_from_plain_json_errors() {
+        use pcbcraft_engine::class_references::ClassReference;
+        let refusal = pcbcraft_engine::CommandError::ClassReferenced {
+            message: "Explicitly rebind before removal.".into(),
+            references: vec![ClassReference::PartMembership { part_instance: "component-2".into() }],
+        };
+        let message = refusal.to_string();
+        let details = json!({"references":[{"kind":"part_membership","part_instance":"component-2"}]});
+        let typed = failed_reply(&Failure::from(refusal));
+        assert_eq!(typed, json!({"error":message,"code":"invalid_params","details":details}));
+        let text = typed.to_string();
+        assert_eq!(failed_reply(&Failure::from(text.clone())), json!({"error":text,"code":"unavailable","details":{}}));
+    }
+
     /// A server timeout cannot abandon a granted edit, and either ordering has one winner.
     #[test]
     fn package_commit_and_socket_timeout_are_one_decision() {
