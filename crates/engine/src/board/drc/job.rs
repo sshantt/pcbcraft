@@ -1,5 +1,12 @@
 //! Resumable read-only checker work shared by native workers and browser frame budgets.
-use super::*;
+use super::{
+    super::fill::{self, Diagnostics},
+    *,
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[allow(clippy::unwrap_used, reason = "opt-in diagnostic fails on invalid fixture setup; preserve the matched measurement source")]
@@ -31,9 +38,11 @@ pub struct CheckJob {
     found: Findings,
     courtyards: Vec<super::courtyard::Courtyard>,
     report: Option<Report>,
-    zone_worker: Option<super::super::fill::FillJob>,
-    zone_problems: Option<Vec<super::super::fill::Problem>>,
-    zone_fill: Option<std::sync::Arc<super::super::fill::Fill>>,
+    canceled: Arc<AtomicBool>,
+    zone_worker: Option<fill::FillJob>,
+    zone_problems: Option<Vec<fill::Problem>>,
+    zone_fill: Option<Arc<fill::Fill>>,
+    zone_diagnostics: Option<Diagnostics>,
 }
 
 impl Session {
@@ -44,6 +53,7 @@ impl Session {
         let (view, effective) = self.design_check_inputs(params)?;
         let target = view.target;
         let zone_worker = if view.zones().is_empty() || !view.zone_fill_enabled() { None } else { Some(self.prepare_zone_fill(target, false)?) };
+        let canceled = zone_worker.as_ref().map_or_else(Arc::default, fill::FillJob::cancellation);
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         Ok(CheckJob {
             source: CheckSource {
@@ -69,9 +79,11 @@ impl Session {
             found: Findings::default(),
             courtyards: Vec::new(),
             report: None,
+            canceled,
             zone_worker,
             zone_problems: None,
             zone_fill: None,
+            zone_diagnostics: None,
         })
     }
 }
@@ -97,8 +109,24 @@ impl CheckJob {
     pub fn source(&self) -> &CheckSource {
         &self.source
     }
+    /// The host and any in-flight fill or shape calculation observe this same flag.
+    pub fn cancellation(&self) -> Arc<AtomicBool> {
+        self.canceled.clone()
+    }
     /// Stage-local progress, available without waiting on worker completion.
     pub fn progress(&self) -> CheckProgress {
+        if self.phase == 4 {
+            if let Some(job) = &self.zone_worker
+                && self.zone_problems.is_none()
+            {
+                return job.progress();
+            }
+            if let Some(diagnostics) = &self.zone_diagnostics {
+                // Adaptive window and scrap work has no known total.
+                let (stage, completed) = diagnostics.window_progress().map_or(("Checking zone copper", 0), |n| ("Checking zone width windows", n));
+                return CheckProgress { stage, completed, total: 0 };
+            }
+        }
         let stage = [
             "Preparing board",
             "Copper contacts",
@@ -132,18 +160,24 @@ impl CheckJob {
         };
         CheckProgress { stage: stage[self.phase as usize], completed: self.work.min(total), total }
     }
-    /// Advance at most `budget` pair/outline units, yielding at every stage boundary.
-    /// Footprint projection uses ranges of at most 32 placements; remaining preparation/
-    /// finalization stages yield at phase boundaries and retain supported model/report bounds.
+    /// Advance at most `budget` pair/outline or zone diagnostic units, yielding at phase
+    /// boundaries. Footprint projection uses ranges of at most 32 placements. A single
+    /// kernel call cannot be interrupted, but zone work samples cancellation between calls.
     /// A zero budget does no work. Completion returns no partial findings; take the report once.
     pub fn step(&mut self, budget: usize) -> bool {
+        if self.canceled.load(Ordering::Acquire) {
+            self.phase = 10;
+            self.report = None;
+            return true;
+        }
         if self.phase == 10 {
             return true;
         }
         if budget == 0 {
             return false;
         }
-        let Some(view) = self.source.snapshot.board_view(self.source.target) else {
+        let snapshot = self.source.snapshot.clone();
+        let Some(view) = snapshot.board_view(self.source.target) else {
             return false;
         };
         let rules = self.source.effective.values;
@@ -212,16 +246,18 @@ impl CheckJob {
                 }
             }
             4 => {
+                if self.zone_problems.is_none() && !self.step_zones(view, budget) {
+                    return false;
+                }
+                if self.canceled.load(Ordering::Acquire) {
+                    self.phase = 10;
+                    return true;
+                }
+                // Preserve original finding order; never add findings from a pending cursor.
                 view.check_dimensions(rules, self.class_rules.as_ref(), &mut self.found);
                 if let Some(g) = &self.geometry {
                     view.check_plated_rings(&g.lands, rules, self.class_rules.as_ref(), &mut self.found);
-                    if let Some(problems) = self.zone_problems.take() {
-                        BoardView::add_zone_problems(problems, &mut self.found);
-                    } else {
-                        let (fill, problems) = super::super::fill::diagnostics_with_fill(view, g, rules);
-                        self.zone_fill = fill;
-                        BoardView::add_zone_problems(problems, &mut self.found);
-                    }
+                    BoardView::add_zone_problems(self.zone_problems.take().unwrap_or_default(), &mut self.found);
                     let members = self.zone_fill.as_ref().map_or(&g.members, |fill| &fill.members);
                     view.check_shorts(&g.lands, members, &g.items, &mut self.found);
                 }
@@ -324,9 +360,65 @@ impl CheckJob {
         self.work = 0;
         self.phase == 10
     }
+    fn step_zones(&mut self, view: BoardView<'_>, budget: usize) -> bool {
+        if view.zones().is_empty() {
+            self.zone_fill = view.filled_zones().and_then(Result::ok);
+            return true;
+        }
+        if self.zone_diagnostics.is_none() {
+            let Some(mut worker) = self.zone_worker.take() else {
+                self.zone_problems = Some(fill::unavailable(view, "Copper pours are removed. Use Pour copper to fill zones.".into()));
+                return true;
+            };
+            if !worker.step(1) {
+                self.zone_worker = Some(worker);
+                return false;
+            }
+            let fill = match worker.take_result() {
+                Ok(Some(fill)) => fill,
+                Ok(None) => {
+                    // Fill returned no output only after cancellation or lost source authority.
+                    self.canceled.store(true, Ordering::Release);
+                    return true;
+                }
+                Err(message) => {
+                    self.zone_problems = Some(fill::unavailable(view, message));
+                    return true;
+                }
+            };
+            self.zone_fill = Some(fill.clone());
+            if let Some(g) = &self.geometry {
+                match Diagnostics::new(view, g, self.source.effective.values, fill) {
+                    Ok(diagnostics) => self.zone_diagnostics = Some(diagnostics),
+                    Err(message) => {
+                        self.zone_problems = Some(fill::unavailable(view, message));
+                        return true;
+                    }
+                }
+            }
+            return self.zone_diagnostics.is_none();
+        }
+        if let Some(diagnostics) = &mut self.zone_diagnostics {
+            for _ in 0..budget {
+                let step = diagnostics.step(view, Some(&self.canceled));
+                if self.canceled.load(Ordering::Acquire) {
+                    return true;
+                }
+                self.zone_problems = match step {
+                    Ok(None) => continue,
+                    Ok(Some(problems)) => Some(problems),
+                    Err(message) => Some(fill::unavailable(view, message)),
+                };
+                self.zone_diagnostics = None;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Consume a complete report once; pending and canceled work never masquerades as a pass.
     pub fn take_report(&mut self) -> Option<Report> {
-        self.report.take()
+        self.report.take().filter(|_| !self.canceled.load(Ordering::Acquire))
     }
 }
 

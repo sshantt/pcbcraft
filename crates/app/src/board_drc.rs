@@ -216,8 +216,10 @@ impl Drc {
             if self.waiting {
                 if let Some(progress) = self.queue.progress() {
                     ui.label(progress.stage);
-                    let fraction = progress.completed as f32 / progress.total.max(1) as f32;
-                    pcbcraft_chrome::controls::progress(ui, "drc", fraction);
+                    if progress.total != 0 {
+                        let fraction = progress.completed as f32 / progress.total as f32;
+                        pcbcraft_chrome::controls::progress(ui, "drc", fraction);
+                    }
                 }
             } else if let Some(notice) = &self.notice {
                 ui.label(shell::dim(notice));

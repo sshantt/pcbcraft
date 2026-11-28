@@ -19,13 +19,17 @@ use uuid::Uuid;
 mod arcs;
 mod cache;
 mod cuts;
+mod diagnostics;
 mod manufacturability;
+mod opening;
 pub(crate) mod reference;
 mod templates;
 pub mod worker;
 pub(crate) use cache::Cache;
 pub use cache::FillJob;
 use cuts::{Cuts, near};
+pub(super) use diagnostics::Diagnostics;
+use opening::{WindowLoss, open_island};
 use templates::{Keepout, Memo, Thermal};
 
 /// Subtract display openings with the same local grouping used by copper fill. Only
@@ -427,12 +431,14 @@ fn open_fill(base: &Regions, cuts: &Cuts, material: Regions, width_nm: i64, spli
     for island in material.islands() {
         check_cancel(canceled)?;
         // A refusal of the whole island is retried in windows, whose own refusals are returned.
-        if split == 0
-            && let Ok((opened, removed)) = open_island(&island, r)
-        {
-            islands.extend(opened.islands());
-            lost.extend(removed.islands());
-            continue;
+        if split == 0 {
+            let whole = open_island(&island, r, canceled);
+            check_cancel(canceled)?;
+            if let Ok((opened, removed)) = whole {
+                islands.extend(opened.islands());
+                lost.extend(removed.islands());
+                continue;
+            }
         }
         windowed = true;
         lost.extend(lost_in_windows(&island, r, split, canceled)?);
@@ -451,92 +457,15 @@ fn open_fill(base: &Regions, cuts: &Cuts, material: Regions, width_nm: i64, spli
     Ok(Opened { islands, lost })
 }
 
-/// Open one island within the whole-profile kernel budget.
-fn open_island(island: &Regions, r: f64) -> Result<(Regions, Regions), String> {
-    let grown = regrown(island, r)?;
-    Ok((clip(&grown, island, Operation::Intersection)?, clip(island, &grown, Operation::Difference)?))
-}
-
-/// The losses are independently useful to DRC; only fill creation needs to rebuild the
-/// retained result from the authored stock and cutters after a windowed opening.
+/// Drain the same window walk on the explicit fill path, which remains worker-owned.
 fn lost_in_windows(island: &Regions, r: f64, split: u32, canceled: Option<&AtomicBool>) -> Result<Vec<Regions>, String> {
-    let b = island.bounds_nm().ok_or("Zone fill island has no bounds.")?;
-    let window = [b[0].floor() as i64 - 1, b[1].floor() as i64 - 1, b[2].ceil() as i64 + 1, b[3].ceil() as i64 + 1];
-    let mut pieces = Vec::new();
-    windowed_lost(island, r, window, 0, split, &mut pieces, canceled)?;
-    merge_pieces(pieces, canceled)
-}
-
-/// Erode and regrow by the same radius, naming the failing stage.
-fn regrown(material: &Regions, r: f64) -> Result<Regions, String> {
-    let eroded = material.offset_distance(-r).map_err(|e| format!("Neck removal could not erode the fill: {e}"))?;
-    eroded.offset_distance(r).map_err(|e| format!("Neck removal could not regrow the fill: {e}"))
-}
-
-/// Collect the removed pieces of `island` inside `window`. A window the kernel refuses splits into
-/// quadrants until `NECK_WINDOW_DEPTH`; levels below `split` split without trying.
-fn windowed_lost(
-    island: &Regions,
-    r: f64,
-    window: [i64; 4],
-    depth: u32,
-    split: u32,
-    out: &mut Vec<Regions>,
-    canceled: Option<&AtomicBool>,
-) -> Result<(), String> {
     check_cancel(canceled)?;
-    let [x0, y0, x1, y1] = window;
-    let divisible = depth < NECK_WINDOW_DEPTH && x1 - x0 >= 2 && y1 - y0 >= 2;
-    if depth >= split || !divisible {
-        match window_lost(island, r, window) {
-            Ok(pieces) => {
-                out.extend(pieces);
-                return Ok(());
-            }
-            Err(error) if !divisible => return Err(error),
-            Err(_) => {}
+    let mut walk = WindowLoss::new(island, split)?;
+    loop {
+        if let Some(lost) = walk.step(island, r, canceled)? {
+            return Ok(lost);
         }
     }
-    let (xm, ym) = (x0 + (x1 - x0) / 2, y0 + (y1 - y0) / 2);
-    for quadrant in [[x0, y0, xm, ym], [xm, y0, x1, ym], [x0, ym, xm, y1], [xm, ym, x1, y1]] {
-        windowed_lost(island, r, quadrant, depth + 1, split, out, canceled)?;
-    }
-    Ok(())
-}
-
-/// The removed pieces of `island` inside one window. Opening depends on material within `2r`:
-/// the window margin rounds that distance up with one additional nanometre for the kernel.
-fn window_lost(island: &Regions, r: f64, [x0, y0, x1, y1]: [i64; 4]) -> Result<Vec<Regions>, String> {
-    let margin = (2. * r).ceil() as i64 + 1;
-    let local = island
-        .intersect_window([x0 - margin, y0 - margin, x1 + margin, y1 + margin])
-        .map_err(|e| format!("Neck removal could not cut a fill window: {e}"))?;
-    if local.is_empty() {
-        return Ok(Vec::new());
-    }
-    let grown = regrown(&local, r)?;
-    let removed = clip(&local, &grown, Operation::Difference).map_err(|e| format!("Neck removal could not separate removed necks: {e}"))?;
-    let inside = clip(&removed, &rect([x0, y0, x1, y1])?, Operation::Intersection)
-        .map_err(|e| format!("Neck removal could not cut removed necks to their window: {e}"))?;
-    Ok(inside.islands().collect())
-}
-
-/// Unite window pieces that meet across window seams, so each removed piece is reported once.
-fn merge_pieces(pieces: Vec<Regions>, canceled: Option<&AtomicBool>) -> Result<Vec<Regions>, String> {
-    let (pieces, bounds): (Vec<_>, Vec<_>) = pieces.into_iter().filter_map(|piece| piece.bounds_nm().map(|b| (piece, b))).unzip();
-    let tree = super::clearance::index::Tree::new(bounds.clone());
-    let all: Vec<_> = (0..pieces.len()).collect();
-    let mut merged = Vec::new();
-    for group in cuts::components(&tree, &bounds, &all, canceled)? {
-        check_cancel(canceled)?;
-        let shapes: Vec<_> = group.into_iter().map(|index| pieces[index].clone()).collect();
-        let united = match shapes.as_slice() {
-            [only] => only.clone(),
-            _ => Regions::union_all(&shapes).map_err(|e| format!("Neck removal could not join removed necks across windows: {e}"))?,
-        };
-        merged.extend(united.islands());
-    }
-    Ok(merged)
 }
 
 /// An axis-aligned rectangle with integer corners.
@@ -678,104 +607,25 @@ pub(super) fn diagnostics(view: BoardView<'_>, geometry: &BoardGeometry, rules: 
     diagnostics_with_fill(view, geometry, rules).1
 }
 
-/// Either dilation direction establishes the same pair clearance. Fall back
-/// to offsetting the other member when a concave clipped loop cannot be offset.
-fn tighter_zone_violation(a: &Regions, b: &Regions, clearance_nm: i64) -> Result<bool, String> {
-    if let (Some(x), Some(y)) = (a.bounds_nm(), b.bounds_nm())
-        && !near(x, y, clearance_nm as f64 + cuts::BOUND_RESERVE_NM)
-    {
-        return Ok(false);
-    }
-    let intersects = |within: &Regions, offsetting: &Regions| {
-        let grown = offsetting.offset(clearance_nm).map_err(|e| format!("Could not expand a plane for clearance checking: {e}"))?;
-        clip(within, &grown, Operation::Intersection)
-            .map(|overlap| !overlap.is_empty())
-            .map_err(|e| format!("Could not compare the expanded planes: {e}"))
-    };
-    intersects(b, a).or_else(|first| intersects(a, b).map_err(|second| format!("{first} / {second}")))
-}
-
 /// Keep analytic findings and the corresponding physical connectivity in one captured result.
-/// A failed fill yields an unavailable-zone finding and no conductive fallback material.
+/// Headless and isolated browser checks drain the same cursor as the native worker.
 pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values) -> (Option<Arc<Fill>>, Vec<Problem>) {
     if view.zones().is_empty() {
         return (view.filled_zones().and_then(Result::ok), Vec::new());
     }
-    let mut captured = None;
-    let inspect = |captured: &mut Option<Arc<Fill>>| -> Result<Vec<Problem>, String> {
-        let filled = view.fill_for_check()?;
-        *captured = Some(filled.clone());
-        let mut problems = filled.problems.clone();
-        // A successful, source-matched pour has already applied the authoring clearance
-        // and edge inset, including the numerical reserve. Repeat the geometric checks only
-        // where a request asks for more than the corresponding cuts guaranteed.
-        let authored_rules = view.effective_rules().values;
-        let objects = if rules.clearance_nm > authored_rules.clearance_nm { obstacles(view, geometry)? } else { Vec::new() };
-        let inset = (rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
-            .then(|| board_region(view)?.offset(-rules.edge_clearance_nm).map_err(|e| e.to_string()))
-            .transpose()?;
-        for (index, zone) in filled.zones.iter().enumerate() {
-            let authored = view.zones().iter().find(|z| z.id == zone.id).ok_or("Missing authored fill zone")?;
-            for island in &zone.islands {
-                let min_width_nm = authored.options.min_neck_width_nm.unwrap_or(rules.min_track_width_nm);
-                manufacturability::check_island(zone.id, &island.region, min_width_nm, authored.points[0], &mut problems);
-                if let Some(inset) = &inset
-                    && !clip(&island.region, inset, Operation::Difference)?.is_empty()
-                {
-                    problems.push(Problem {
-                        kind: ProblemKind::BoardEdge,
-                        zone: zone.id,
-                        message: "Filled copper violates the board-edge clearance.".into(),
-                        at: authored.points[0],
-                        items: Vec::new(),
-                    });
-                }
-                // Check in the same deterministic priority order used to build the cuts.
-                // Expanding the earlier plane also avoids offsetting a more complex low-priority
-                // island that was already carved around that plane.
-                for other in filled.zones.iter().skip(index + 1).filter(|other| other.net != zone.net && other.layer == zone.layer) {
-                    let guaranteed = zone.clearance_nm.max(other.clearance_nm);
-                    if rules.clearance_nm <= guaranteed - CLEARANCE_RESERVE_NM {
-                        continue;
-                    }
-                    for foreign in &other.islands {
-                        if tighter_zone_violation(&island.region, &foreign.region, rules.clearance_nm)? {
-                            problems.push(Problem {
-                                kind: ProblemKind::Clearance,
-                                zone: zone.id,
-                                message: "Filled copper violates another zone's clearance.".into(),
-                                at: authored.points[0],
-                                items: vec![other.id.to_string()],
-                            });
-                        }
-                    }
-                }
-                let bounds = island.region.bounds_nm().ok_or("Retained island has no bounds.")?;
-                for other in objects.iter().filter(|o| o.net != Some(zone.net) && o.object.layers.contains(&zone.layer)) {
-                    let guaranteed = other.clearance_nm.max(zone.clearance_nm - CLEARANCE_RESERVE_NM);
-                    if rules.clearance_nm > guaranteed
-                        && near(bounds, other.object.contour.bounds(), rules.clearance_nm as f64 + cuts::BOUND_RESERVE_NM)
-                        && intersects_copper(&island.region, &other.object.contour, rules.clearance_nm)
-                            .map_err(|e| format!("Could not check clearance to {}: {e}", other.object.name))?
-                    {
-                        problems.push(Problem {
-                            kind: ProblemKind::Clearance,
-                            zone: zone.id,
-                            message: "Filled copper violates another net's clearance.".into(),
-                            at: other.object.at,
-                            items: vec![other.object.name.clone()],
-                        });
-                    }
-                }
+    let fill = match view.fill_for_check() {
+        Ok(fill) => fill,
+        Err(message) => return (None, unavailable(view, message)),
+    };
+    let inspect = || {
+        let mut walk = Diagnostics::new(view, geometry, rules, fill.clone())?;
+        loop {
+            if let Some(problems) = walk.step(view, None)? {
+                return Ok::<_, String>(problems);
             }
         }
-        Ok(problems)
     };
-    let problems = match inspect(&mut captured) {
-        Ok(problems) => problems,
-        Err(message) => unavailable(view, message),
-    };
-    (captured, problems)
+    (Some(fill.clone()), inspect().unwrap_or_else(|message| unavailable(view, message)))
 }
 
 /// Associate a valid-source calculation failure with authored zone intent, without inventing copper.

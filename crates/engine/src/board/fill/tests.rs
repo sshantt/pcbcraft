@@ -1300,7 +1300,7 @@ fn zone_check_handles_a_dense_assembled_plane() -> Result<(), String> {
         .collect::<Result<Vec<_>, _>>()?;
     let region = Cuts::new(holes).subtract(stock, None)?;
     assert_eq!((region.region_count(), region.hole_count()), (1, 1050));
-    assert!(open_island(&region, neck_erosion_nm(150_000)).is_err(), "fixture must require windows");
+    assert!(open_island(&region, neck_erosion_nm(150_000), None).is_err(), "fixture must require windows");
     let island = &mut filled.zones[0].islands[0];
     island.mesh = region.display_mesh(5_000).map_err(|e| e.to_string())?;
     island.region = region;
@@ -1310,7 +1310,22 @@ fn zone_check_handles_a_dense_assembled_plane() -> Result<(), String> {
     for kind in ["zone_fill_unavailable", "zone_shape_check_unavailable"] {
         assert!(report["counts"][kind].is_null(), "{kind}: {report}");
     }
-    Ok(())
+    let mut native = s.design_check_job(&json!({})).map_err(|e| e.to_string())?;
+    let mut windows = 0;
+    for _ in 0..100_000 {
+        if native.step(1) {
+            assert!(windows > 1, "each step must visit at most one fallback window");
+            assert_eq!(json!(native.take_report().ok_or("no native report")?), report);
+            return Ok(());
+        }
+        assert!(native.take_report().is_none());
+        let progress = native.progress();
+        if progress.stage == "Checking zone width windows" {
+            assert!(progress.completed <= windows + 1);
+            windows = progress.completed;
+        }
+    }
+    Err("fixture did not finish within the step bound".into())
 }
 
 /// All corners are at least 45°. None is a neck or sliver, including when the

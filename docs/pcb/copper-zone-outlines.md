@@ -121,8 +121,10 @@ edge. The corner exemption requires one tangent regrowth arc and a real
 convex turn in the clearance or outline; tangential joins do not count.
 Acute tips and narrow webs, including webs between a via clearance and a
 straight zone edge, are not exempt.
-If a shape check cannot finish, the report marks that check incomplete; it does
-not remove copper or discard the other findings. Display triangles have no
+If geometry prevents a shape check from finishing, the report marks that check
+incomplete without removing copper or discarding the other findings. The native
+checker budgets opening windows and seam work separately, and samples Cancel
+between geometry calls without returning a partial report. Display triangles have no
 electrical authority. An explicitly net-assigned via connects wherever its land
 touches retained fill on a layer it spans. Advanced pour and thermal policies are
 tracked in [#304](https://github.com/tangency-labs/pcbcraft/issues/304).
