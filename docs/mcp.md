@@ -307,12 +307,14 @@ records without resolving physical connectivity. These are collection filters,
 not general query expressions.
 
 `page_size` defaults to 1,000 and accepts 1 through 5,000. The byte limit can
-make a page shorter. For the first page, omit `cursor` or set it to null.
-Continue with the same `kind` and the reply's `next_cursor` object as `cursor`;
-only a null `next_cursor` means the collection is exhausted. Treat
-the cursor as opaque and reuse it only in the session that issued it. If an
-edit, undo, redo, project reopen, close or save metadata change invalidates it,
-restart without a cursor. Reads do not change the revision or undo history.
+make a page shorter. For the first page, omit `cursor` from the MCP tool call;
+MCP rejects an explicit null `cursor`. The direct `project.inspect_page`
+method also accepts null for the first page. Continue with the same `kind` and
+pass the reply's `next_cursor` object as `cursor`; a null `next_cursor` means
+the collection is exhausted. Treat the cursor as opaque and reuse it only in
+the session that issued it. If an edit, undo, redo, project reopen, close or
+save metadata change invalidates it, restart without a cursor. Reads do not
+change the revision or undo history.
 
 The existing `inspect_project` snapshot tool and `pcbcraft://project` resource
 keep their prior behavior and limits (unlimited in headless MCP, 16 MiB live

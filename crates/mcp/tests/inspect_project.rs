@@ -55,7 +55,7 @@ fn inspect_tool(server: &mut Server, name: &str, args: Value) -> Value {
     inspect_reply(server, name, args)["result"].clone()
 }
 
-/// Missing required tool arguments and unknown fields are rejected as JSON-RPC -32602 errors.
+/// Arguments that fail MCP tool schema validation are rejected as JSON-RPC -32602 errors.
 fn assert_protocol_invalid_params(server: &mut Server, name: &str, args: Value) {
     let reply = inspect_reply(server, name, args);
     assert_eq!(reply["error"]["code"], -32602, "{reply}");
@@ -145,6 +145,18 @@ fn twenty_thousand_terminals_fit_four_mcp_replies() {
     let recovered = serde_json::from_slice::<Value>(&summary).unwrap();
     assert!(recovered["project"]["schematic"]["wires"][0]["id"].as_str().is_some_and(|id| !id.is_empty()));
     assert_eq!(recovered, expected);
+}
+
+/// MCP accepts an omitted first-page cursor but rejects explicit null before dispatch.
+#[test]
+fn inspect_project_page_requires_omitting_the_first_page_cursor() -> Result<(), &'static str> {
+    let snapshot = fixture(1).snapshot().ok_or("expected a fixture project")?;
+    let mut server = Server::new(Box::new(Headless::with_project(snapshot)));
+    let first = body(&inspect(&mut server, json!({"kind":"terminal","page_size":1})));
+    assert_eq!(first["items"].as_array().map(Vec::len), Some(1));
+    assert!(first["next_cursor"].is_object());
+    assert_protocol_invalid_params(&mut server, "inspect_project_page", json!({"kind":"terminal","page_size":1,"cursor":null}));
+    Ok(())
 }
 
 /// Invalid bounds, a mismatched filter or an outdated cursor cannot change the project.
