@@ -1292,6 +1292,24 @@ fn zone_check_does_not_call_ordinary_rotated_corners_slivers() -> Result<(), Str
     Ok(())
 }
 
+/// A 20 µm outside chamfer adds a third straight support to the opening scrap,
+/// but only trims a broad corner; it doesn't create a surviving narrow feature.
+#[test]
+fn zone_check_does_not_call_a_chamfered_corner_a_sliver() -> Result<(), String> {
+    let mut s = necked(None);
+    let zone = view(&s).zones()[0].id;
+    let points = [[20_000, 0], [2_000_000, 0], [2_000_000, 2_000_000], [0, 2_000_000], [0, 20_000]]
+        .map(|[x, y]| Point { x_nm: 45_000_000 + x, y_nm: 8_000_000 + y });
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"points":points,"expected_revision":s.revision()})).map_err(|e| e.to_string())?;
+    assert_eq!(compute(view(&s))?.zones[0].islands.len(), 1, "the test must check retained copper");
+    let report = s.check_design(&json!({"min_track_width_nm":150_000})).map_err(|e| e.to_string())?;
+    assert_eq!(report["rules"]["min_track_width_nm"], 150_000, "{report}");
+    for kind in ["zone_sliver", "zone_acute_angle", "zone_shape_check_unavailable", "zone_fill_unavailable"] {
+        assert!(report["counts"][kind].is_null(), "{kind}: {report}");
+    }
+    Ok(())
+}
+
 /// The parts left after eroding all of a zone's filled material by `distance_nm`.
 fn parts_after_erosion(zone: &ZoneFill, distance_nm: i64) -> usize {
     let regions: Vec<_> = zone.islands.iter().map(|island| island.region.clone()).collect();

@@ -6,8 +6,8 @@ use solidcore_record::{Seg2, Vec2};
 
 impl Regions {
     /// Measure a discarded component's boundary in nm. Return `None` for a simple
-    /// corner cap: two straight supports and one tangent arc from the regrowth disk.
-    /// Multiple collinear segments or segments of the same arc do not affect the result.
+    /// corner cap: a convex chain of straight supports and one tangent regrowth arc.
+    /// Bevels, collinear splits and splits of the same arc do not affect the result.
     pub fn opening_scrap_perimeter_nm(&self, radius_nm: f64) -> Result<Option<f64>> {
         guard("planar opening scrap", || {
             let [region] = self.regions.as_slice() else { return Err(invalid("opening scrap must be one region")) };
@@ -27,8 +27,9 @@ impl Regions {
     }
 }
 
-/// The circular edge of a single-corner cap meets both original sides tangentially.
-/// A slot, web or stub has further boundary geometry or crosses at least one side.
+/// A corner cap closes against a single regrowth arc, tangent to both outer supports.
+/// Convex bevels can trim the wedge between those supports without cutting into the disk.
+/// A slot, web or stub need not be large, but cannot be such a trimmed convex wedge.
 fn corner_cap(segs: &[Seg2], radius_mm: f64) -> bool {
     const RESERVE: f64 = 2. * TOLERANCE_MM;
     let Some(first) = segs
@@ -58,23 +59,32 @@ fn corner_cap(segs: &[Seg2], radius_mm: f64) -> bool {
     // Boolean can trim a nearly tangent join without moving the supporting line.
     let Some(after_arc) = ordered.peek().copied().and_then(line_support) else { return false };
     let Some(before_arc) = line_support(&segs[(first + segs.len() - 1) % segs.len()]) else { return false };
-    let distance = |(a, n): (Vec2, Vec2), p: Vec2| ((p.x - a.x) * n.x + (p.y - a.y) * n.y).abs();
-    if [after_arc, before_arc].into_iter().any(|side| (distance(side, center) - radius).abs() > RESERVE) {
+    // The arc bends away from the scrap. Its sign gives the interior side of
+    // the original chain independent of winding (left for a clockwise arc).
+    let inward = -total.signum();
+    let clearance = |(a, n): (Vec2, Vec2)| inward * ((center.x - a.x) * n.x + (center.y - a.y) * n.y);
+    if [after_arc, before_arc].into_iter().any(|side| (clearance(side) - radius).abs() > RESERVE) {
         return false;
     }
-    let on = |side, a, b| distance(side, a) <= RESERVE && distance(side, b) <= RESERVE;
-    let mut switched = false;
+    // A bevel may be farther from the disk than the tangent sides. Every
+    // support must still contain the disk on its material side, and the chain
+    // must turn only convexly and less than half a revolution.
+    const TURN_EPS: f64 = 1e-12;
+    let mut previous = after_arc.1;
+    let mut turning = 0.;
     for edge in ordered {
-        let Seg2::Line { a, b } = *edge else { return false };
-        if !switched && on(after_arc, a, b) {
-            continue;
-        }
-        if !on(before_arc, a, b) {
+        let Some(side) = line_support(edge) else { return false };
+        let normal = side.1;
+        let cross = previous.x * normal.y - previous.y * normal.x;
+        let dot = previous.x * normal.x + previous.y * normal.y;
+        let turn = (inward * cross).atan2(dot);
+        if turn < -TURN_EPS || clearance(side) + RESERVE < radius {
             return false;
         }
-        switched = true;
+        turning += turn.max(0.);
+        previous = normal;
     }
-    switched
+    (TURN_EPS..std::f64::consts::PI).contains(&turning)
 }
 
 /// A point and unit normal defining a nondegenerate supporting line.
