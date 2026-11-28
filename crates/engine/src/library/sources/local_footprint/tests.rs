@@ -478,3 +478,67 @@ fn fork_reference_distinguishes_revision_prefixes() {
     assert_eq!(fork_reference("lib", "fp", 1, "Fork of lib/fp r1; original"), "Fork of lib/fp r1; original");
     assert_eq!(fork_reference("lib", "fp", 1, "Fork of lib/fp r10; original"), "Fork of lib/fp r1; Fork of lib/fp r10; original");
 }
+
+/// Preview and apply stay one linear pass on a populated board: 8x the board copper costs
+/// about 8x, never the 64x of a pad-by-track nested scan, and Undo restores the copper in one step.
+#[test]
+fn preview_and_apply_scale_linearly_with_board_copper() {
+    let mut fastest = Vec::new();
+    for tracks in [1024_usize, 8192] {
+        let (mut session, _, first, _) = two_connector_board(false);
+        if session.project().unwrap().boards().next().unwrap().setup().is_none() {
+            session
+                .apply(
+                    crate::INITIALIZE_BOARD_SETUP,
+                    &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+        }
+        let board = session.project().unwrap().boards().next().unwrap();
+        let front = board
+            .setup()
+            .unwrap()
+            .layers()
+            .iter()
+            .find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper && layer.side == Some(crate::board::setup::Side::Front))
+            .unwrap()
+            .id;
+        Arc::make_mut(&mut Arc::make_mut(session.project.as_mut().unwrap()).board).tracks = (1..=tracks)
+            .map(|i| {
+                let y_nm = 10_000_000 + 110_000 * i64::try_from(i).unwrap();
+                crate::board::track::Track {
+                    id: uuid::Uuid::from_u128(u128::try_from(i).unwrap()),
+                    locked: false,
+                    layer: front,
+                    width_nm: 100_000,
+                    start: crate::schematic::Point { x_nm: 0, y_nm },
+                    end: crate::schematic::Point { x_nm: 500_000, y_nm },
+                }
+            })
+            .collect();
+        let copper = session.snapshot().unwrap().board.tracks.clone();
+        let draft = serde_json::to_value(forked_widened_footprint(&session, &first, 300_000)).unwrap();
+        let mut best = (std::time::Duration::MAX, std::time::Duration::MAX);
+        for _ in 0..3 {
+            let rev = session.revision();
+            let params = json!({"part_instance":first,"item":draft,"expected_revision":rev});
+            let start = std::time::Instant::now();
+            let preview = session.execute(PREVIEW_LOCAL_FOOTPRINT, &params).unwrap();
+            best.0 = best.0.min(start.elapsed());
+            assert_eq!(preview["applied"], false);
+            let start = std::time::Instant::now();
+            let applied = session.execute(APPLY_LOCAL_FOOTPRINT, &params).unwrap();
+            best.1 = best.1.min(start.elapsed());
+            assert_eq!(applied["revision"], rev + 1);
+            assert_eq!(session.snapshot().unwrap().board.tracks, copper);
+            session.apply("edit.undo", &Value::Null).unwrap();
+            assert_eq!(session.revision(), rev + 2);
+            assert_eq!(session.snapshot().unwrap().board.tracks, copper);
+        }
+        eprintln!("local footprint at {tracks} tracks: preview {:?}, apply {:?}", best.0, best.1);
+        fastest.push(best.0 + best.1);
+    }
+    let ratio = fastest[1].as_secs_f64() / fastest[0].as_secs_f64().max(1e-9);
+    eprintln!("local footprint 8192/1024 track cost ratio {ratio:.2}");
+    assert!(ratio < 24.0, "8x the copper cost {ratio:.1}x; a nested pad-by-track scan would cost about 64x");
+}
