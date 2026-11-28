@@ -186,6 +186,15 @@ impl Project {
         self.schematic_packages.definitions.get(key).or_else(|| self.board.definitions.get(key))
     }
 
+    /// Look up the pinned native footprint definition for one placed component without scanning
+    /// or serializing every assignment in the project.
+    pub fn placed_footprint_definition(&self, component: &str) -> Option<Arc<definition::FootprintDefinition>> {
+        let ordinal = crate::part_groups::part_instance_key(component)?;
+        let placement = self.board.footprint_for_part_instance(ordinal)?;
+        let key = placement.key()?;
+        self.assignment_definition(&key).cloned()
+    }
+
     /// List built-in and project-pinned physical packages by immutable identity. Old pinned
     /// revisions remain selectable offline; conflicting current-source content is never adopted.
     pub fn footprint_catalog(&self) -> Vec<Arc<definition::FootprintDefinition>> {

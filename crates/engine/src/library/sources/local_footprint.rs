@@ -41,6 +41,9 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
                 "Legacy marker footprints without a pinned native package cannot receive a local footprint variant.".into(),
             ));
         }
+        if placement.locked {
+            return Err(CommandError::InvalidParams("Unlock the footprint before applying a local footprint variant.".into()));
+        }
         if !assignment.is_some_and(|assignment| placement.key().as_ref() == Some(&assignment.key())) {
             return Err(CommandError::InvalidParams(
                 "Placed footprint and current package choice differ; reconcile the pending board update before applying a local footprint variant."
@@ -49,6 +52,14 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
         }
     }
     let assignment = assignment.ok_or_else(|| CommandError::Unavailable("Part instance has no pinned native footprint to customize.".into()))?;
+    if let Some(placement) = placement
+        && (placement.mapping.as_ref() != Some(&assignment.mapping) || placement.unconnected_pads != assignment.unconnected_pads)
+    {
+        return Err(CommandError::InvalidParams(
+            "Placed footprint and package assignment have different terminal maps; reconcile the pending board update before applying a local footprint variant."
+                .into(),
+        ));
+    }
     let pinned = project
         .assignment_definition(&assignment.key())
         .cloned()
@@ -155,6 +166,15 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
     next_assignment.definition = derived.id.clone();
     next_assignment.definition_revision = derived.revision;
 
+    let mut closure = crate::persistence::Documents::new();
+    if let Some(next_selection) = &derived_selection {
+        crate::part_instances::storage::collect(next_selection, &mut closure).map_err(CommandError::InvalidParams)?;
+    } else {
+        let path = format!("library/footprints/{}/{}.r{}.json", derived.library, derived.id, derived.revision);
+        let bytes = crate::board::definition::write_saved(&derived).map_err(CommandError::InvalidParams)?;
+        crate::part_instances::storage::insert(&mut closure, path, bytes).map_err(CommandError::InvalidParams)?;
+    }
+
     let mut candidate = project.clone();
     if let Some(next_selection) = derived_selection {
         let component = Arc::make_mut(&mut candidate.components)
@@ -164,23 +184,11 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
     }
     if candidate.board_target().is_some() {
         let board = Arc::make_mut(&mut candidate.board);
-        board.definitions.insert(derived.key(), derived.clone());
-        board.assignments.insert(instance_id, next_assignment);
-        if let Some(fp) = board.footprint_for_part_instance_mut(instance_id) {
-            fp.library = Some(derived.library.clone());
-            fp.definition = derived.id.clone();
-            fp.definition_revision = derived.revision;
-        }
-        if let Some(baseline) = board.baseline.as_mut()
-            && let Some(historical) = Arc::make_mut(baseline).components.get_mut(&instance_id)
-            && let Some(pkg) = historical.package.as_mut()
-            && pkg.library.as_deref() == Some(pinned.library.as_str())
-            && pkg.definition == pinned.id
-            && pkg.revision == pinned.revision
-        {
-            pkg.library = Some(derived.library.clone());
-            pkg.definition = derived.id.clone();
-            pkg.revision = derived.revision;
+        if placement.is_some() {
+            board.replace_reviewed_footprint(next_assignment, derived.clone()).map_err(CommandError::InvalidParams)?;
+        } else {
+            board.definitions.insert(derived.key(), derived.clone());
+            board.assignments.insert(instance_id, next_assignment);
         }
         let used = board.used_package_keys();
         board.definitions.retain(|key, _| used.contains(key));
@@ -192,9 +200,11 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
         packages.definitions.retain(|key, _| used.contains(key));
     }
 
+    if let Some(baseline) = &candidate.board.baseline {
+        baseline.validate_assets(&candidate).map_err(CommandError::InvalidParams)?;
+    }
     crate::part_instances::storage::validate_project(&candidate).map_err(CommandError::InvalidParams)?;
     Inventory::from_project(&candidate).map_err(CommandError::InvalidParams)?;
-    crate::persistence::encode_documents(Arc::new(candidate.clone())).map_err(CommandError::InvalidParams)?;
 
     if apply {
         session.change(candidate)?;
@@ -220,9 +230,10 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
 fn fork_reference(origin_library: &str, origin_id: &str, origin_revision: u32, existing: &str) -> String {
     let prefix = format!("Fork of {origin_library}/{origin_id} r{origin_revision}");
     let trimmed = existing.trim();
+    let already_prefixed = trimmed == prefix || trimmed.strip_prefix(&prefix).is_some_and(|rest| rest.starts_with(';'));
     let combined = if trimmed.is_empty() {
         prefix
-    } else if trimmed.starts_with(&prefix) {
+    } else if already_prefixed {
         trimmed.to_owned()
     } else {
         format!("{prefix}; {trimmed}")

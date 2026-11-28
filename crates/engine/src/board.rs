@@ -681,11 +681,6 @@ impl Board {
     pub(crate) fn footprint_for_part_instance(&self, instance: u64) -> Option<&Footprint> {
         self.footprints.get(*self.by_component.get(&instance)?)
     }
-    /// Mutate the instance's physical placement without scanning other footprints.
-    pub(crate) fn footprint_for_part_instance_mut(&mut self, instance: u64) -> Option<&mut Footprint> {
-        let index = *self.by_component.get(&instance)?;
-        self.footprints.get_mut(index)
-    }
     /// Find a terminal's corresponding physical pad by the explicit component mapping.
     pub(crate) fn pad_for(&self, component: u64, pin: &str) -> Option<Pad> {
         let f = self.footprint_for_part_instance(component)?;

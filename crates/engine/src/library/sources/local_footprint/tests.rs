@@ -235,9 +235,11 @@ fn native_part_local_footprint_variant_applies_roundtrips_and_undoes() {
     let local_fp_key =
         Key { library: local_lib.clone(), kind: Kind::Footprint, id: applied["local_footprint"]["id"].as_str().unwrap().into(), revision: 1 };
     assert_eq!(inventory.status(inventory.item(&local_fp_key).unwrap(), session.libraries()), "Project-only");
-    assert!(new_library(&local_lib, "Reserved", LICENSE).is_err());
+    let new_err = new_library(&local_lib, "Reserved", LICENSE).unwrap_err();
+    assert!(new_err.contains("project-"), "{new_err}");
     let bad_manifest = json!({"format": crate::library::LIBRARY_FORMAT, "id": local_lib, "name": "Reserved", "license": LICENSE}).to_string();
-    assert!(prepare(Arc::new(draft), &bad_manifest, 0, None, false).is_err());
+    let prep_err = prepare(Arc::new(draft), &bad_manifest, 0, None, false).unwrap_err();
+    assert!(prep_err.contains("project-"), "{prep_err}");
 
     // External source catalog is untouched.
     let orig_fp = session
@@ -366,4 +368,113 @@ fn symbol_only_instance_local_footprint_applies_and_undoes() {
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
+}
+
+/// Locked placements, pad test-point marks, and divergent placement/assignment terminal maps are
+/// refused consistently by preview and apply without modifying snapshot, revision, or history.
+#[test]
+fn locked_test_points_and_divergent_mapping_are_refused() {
+    let (mut session, _, first, _) = two_connector_board(false);
+    let draft = forked_widened_footprint(&session, &first, 250_000);
+    let ordinal = part_instance_key(&first).unwrap();
+
+    // Locked placement refused on both preview and apply; succeeds after unlock.
+    Arc::make_mut(&mut Arc::make_mut(session.project.as_mut().unwrap()).board).footprints_mut()[0].locked = true;
+    let before = session.snapshot().unwrap();
+    let rev = session.revision();
+    for command in [PREVIEW_LOCAL_FOOTPRINT, APPLY_LOCAL_FOOTPRINT] {
+        let err = session.execute(command, &json!({"part_instance":first,"item":draft,"expected_revision":rev})).unwrap_err();
+        assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("Unlock the footprint")), "{command}: {err:?}");
+        assert_eq!(session.revision(), rev);
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+    Arc::make_mut(&mut Arc::make_mut(session.project.as_mut().unwrap()).board).footprints_mut()[0].locked = false;
+
+    // Pad test-point marks refused on both preview and apply.
+    Arc::make_mut(&mut Arc::make_mut(session.project.as_mut().unwrap()).board).footprints_mut()[0]
+        .test_points
+        .insert("1".into(), crate::board::test_points::Flags { assembly: Some(crate::board::test_points::Sides::Top), fabrication: None });
+    let before = session.snapshot().unwrap();
+    for command in [PREVIEW_LOCAL_FOOTPRINT, APPLY_LOCAL_FOOTPRINT] {
+        let err = session.execute(command, &json!({"part_instance":first,"item":draft,"expected_revision":rev})).unwrap_err();
+        assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("test-point marks")), "{command}: {err:?}");
+        assert_eq!(session.revision(), rev);
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+    Arc::make_mut(&mut Arc::make_mut(session.project.as_mut().unwrap()).board).footprints_mut()[0].test_points.clear();
+
+    // Divergent placement vs assignment terminal map refused on both preview and apply.
+    Arc::make_mut(&mut Arc::make_mut(session.project.as_mut().unwrap()).board).assignments.get_mut(&ordinal).unwrap().mapping =
+        crate::board::parse_mapping(&json!({"1":"2","2":"1"})).unwrap();
+    let before = session.snapshot().unwrap();
+    for command in [PREVIEW_LOCAL_FOOTPRINT, APPLY_LOCAL_FOOTPRINT] {
+        let err = session.execute(command, &json!({"part_instance":first,"item":draft,"expected_revision":rev})).unwrap_err();
+        assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("different terminal maps")), "{command}: {err:?}");
+        assert_eq!(session.revision(), rev);
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+}
+
+/// Read-only sessions allow previewing a local footprint variant but refuse applying it.
+#[test]
+fn read_only_session_allows_preview_and_refuses_apply() {
+    let (session, _, first, _) = two_connector_board(false);
+    let draft = forked_widened_footprint(&session, &first, 250_000);
+    let mut read_only = Session::with_scope(crate::SessionScope::ReadOnly);
+    read_only.open_snapshot(session.snapshot().unwrap());
+    assert!(read_only.available(PREVIEW_LOCAL_FOOTPRINT));
+    assert!(!read_only.available(APPLY_LOCAL_FOOTPRINT));
+    let before = read_only.snapshot().unwrap();
+    let rev = read_only.revision();
+
+    let preview = read_only.execute(PREVIEW_LOCAL_FOOTPRINT, &json!({"part_instance":first,"item":draft,"expected_revision":rev})).unwrap();
+    assert_eq!(preview["applied"], false);
+    assert!(Arc::ptr_eq(&before, &read_only.snapshot().unwrap()));
+
+    let err = read_only.execute(APPLY_LOCAL_FOOTPRINT, &json!({"part_instance":first,"item":draft,"expected_revision":rev})).unwrap_err();
+    assert!(matches!(err, CommandError::OutOfScope { command: APPLY_LOCAL_FOOTPRINT }), "{err:?}");
+    assert_eq!(read_only.revision(), rev);
+    assert!(Arc::ptr_eq(&before, &read_only.snapshot().unwrap()));
+}
+
+/// Unplaced schematic-only instances with a pinned native footprint accept local variants,
+/// roundtrip offline without a board, and undo cleanly.
+#[test]
+fn unplaced_schematic_only_instance_applies_and_undoes() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":false})).unwrap();
+    session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let id = session.project().unwrap().components().next().unwrap().id();
+    session
+        .apply(
+            ASSIGN_FOOTPRINT,
+            &json!({
+                "component": id,
+                "library": "basic-components",
+                "definition": "resistor-0603",
+                "definition_revision": 4,
+                "mapping": {"1": "1", "2": "2"},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let before_bytes = encode_documents(session.snapshot().unwrap()).unwrap();
+    let draft = forked_widened_footprint(&session, &id, 200_000);
+    let applied = session.execute(APPLY_LOCAL_FOOTPRINT, &json!({"part_instance":id,"item":draft,"expected_revision":session.revision()})).unwrap();
+    assert_eq!(applied["applied"], true);
+    assert!(applied["footprint"].is_null());
+    assert!(applied["delta"].is_null());
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
+}
+
+/// Fork provenance avoids false prefix matches across revision numbers (e.g. r1 vs r10).
+#[test]
+fn fork_reference_distinguishes_revision_prefixes() {
+    assert_eq!(fork_reference("lib", "fp", 1, ""), "Fork of lib/fp r1");
+    assert_eq!(fork_reference("lib", "fp", 1, "Fork of lib/fp r1"), "Fork of lib/fp r1");
+    assert_eq!(fork_reference("lib", "fp", 1, "Fork of lib/fp r1; original"), "Fork of lib/fp r1; original");
+    assert_eq!(fork_reference("lib", "fp", 1, "Fork of lib/fp r10; original"), "Fork of lib/fp r1; Fork of lib/fp r10; original");
 }

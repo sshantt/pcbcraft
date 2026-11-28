@@ -2206,6 +2206,7 @@ fn definition_menus_separate_file_operations_from_library_actions() {
         for label in ["Preview pin table…", "Remap pins…"] {
             assert_eq!(h.query_by_label(label).is_some(), kind == Kind::Symbol, "{label}");
         }
+        assert_eq!(h.query_by_label("Apply to part instance").is_some(), kind == Kind::Footprint, "Apply to part instance");
     }
 }
 
@@ -2451,7 +2452,8 @@ fn fork_and_apply_local_footprint_returns_to_layout_and_preserves_siblings() {
     let copy_id = app.library_editors.active.unwrap();
     assert_ne!(copy_id, doc_id);
     assert!(app.library_editors.documents[&copy_id].local_target.is_none());
-    assert!(app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":copy_id,"expected_revision":0})).is_err());
+    let copy_err = app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":copy_id,"expected_revision":0})).unwrap_err();
+    assert!(copy_err.contains("Fork a footprint from the layout with Edit copy"), "{copy_err}");
     app.run_window_command(&ctx, "app.library_close", &json!({"document":copy_id,"discard":true})).unwrap();
 
     // Apply the layout-forked document to its part instance; returns to the board layout.

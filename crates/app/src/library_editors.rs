@@ -775,18 +775,8 @@ impl PcbApp {
                 let board = project.board_target().and_then(|target| project.board_view(target)).ok_or("Open a physical board first.")?;
                 let footprint =
                     board.footprints().find(|footprint| selected.contains(&footprint.id)).ok_or("Selected footprint no longer exists.")?;
-                let assignment = project
-                    .footprint_assignments()
-                    .into_iter()
-                    .find(|a| a["component"] == footprint.component)
-                    .ok_or("This placement has no pinned physical definition.")?;
-                let definition = project
-                    .footprint_catalog()
-                    .into_iter()
-                    .find(|d| {
-                        assignment["library"] == d.library && assignment["definition"] == d.id && assignment["definition_revision"] == d.revision
-                    })
-                    .ok_or("Pinned physical definition is unavailable.")?;
+                let definition =
+                    project.placed_footprint_definition(&footprint.component).ok_or("This placement has no pinned physical definition.")?;
                 let target = LocalTarget {
                     project: project.id(),
                     part_instance: footprint.component.clone(),
@@ -880,6 +870,7 @@ impl PcbApp {
         let available = active.and_then(|id| self.library_editors.documents.get(&id));
         let can_save = available.is_some_and(|doc| !doc.pending_any()) && !self.library_editors.busy();
         let can_apply_local = can_save
+            && self.session.available(pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT)
             && available.is_some_and(|doc| {
                 doc.session.snapshot().kind == Kind::Footprint
                     && doc.local_target.as_ref().is_some_and(|target| self.session.project().is_some_and(|project| project.id() == target.project))
@@ -961,10 +952,11 @@ impl PcbApp {
                             intents.borrow_mut().push(Intent::Remap);
                         }
                     }
-                    if pcbcraft_chrome::MenuItem::new("Apply to part instance")
-                        .named("definition_library:apply_local_footprint")
-                        .enabled(can_apply_local)
-                        .show(ui)
+                    if self.library_editors.active_kind() == Some(Kind::Footprint)
+                        && pcbcraft_chrome::MenuItem::new("Apply to part instance")
+                            .named("definition_library:apply_local_footprint")
+                            .enabled(can_apply_local)
+                            .show(ui)
                     {
                         intents.borrow_mut().push(Intent::ApplyLocal);
                     }
@@ -1149,10 +1141,13 @@ impl PcbApp {
         let mut layout_action = None;
         let id = self.library_editors.active?;
         let open_project = self.session.project().map(|project| project.id());
+        let apply_local_available = self.session.available(pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT);
         let doc = self.library_editors.documents.get_mut(&id)?;
         let kind = doc.session.snapshot().kind;
-        let can_apply_local =
-            can_save && kind == Kind::Footprint && doc.local_target.as_ref().is_some_and(|target| open_project == Some(target.project));
+        let can_apply_local = can_save
+            && apply_local_available
+            && kind == Kind::Footprint
+            && doc.local_target.as_ref().is_some_and(|target| open_project == Some(target.project));
         let title = if kind == Kind::Symbol { "Symbol Editor" } else { "Footprint Editor" };
         let mut tab = doc.ribbon_tab;
         let mut file_action = None;
