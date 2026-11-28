@@ -411,11 +411,21 @@ impl Fragment {
             return Err(invalid("flat fragments have no child sheets to relocate"));
         }
 
-        if destination.all_symbols().count() + self.project.all_symbols().count() > crate::schematic::MAX_SYMBOLS
-            || destination.sheets.iter().map(|s| s.wires.len()).sum::<usize>() + self.project.wires().len() > crate::schematic::wiring::MAX_WIRES
-            || destination.sheets.iter().map(|s| s.net_labels.len()).sum::<usize>() + self.project.net_labels().len() > crate::net_labels::MAX_LABELS
-            || destination.texts().len() + self.project.texts().len() > crate::sheet_text::MAX_TEXTS
-        {
+        crate::limits::check("symbols", crate::schematic::MAX_SYMBOLS, destination.all_symbols().count() + self.project.all_symbols().count())
+            .map_err(CommandError::CapExceeded)?;
+        crate::limits::check(
+            "wires",
+            crate::schematic::wiring::MAX_WIRES,
+            destination.sheets.iter().map(|s| s.wires.len()).sum::<usize>() + self.project.wires().len(),
+        )
+        .map_err(CommandError::CapExceeded)?;
+        crate::limits::check(
+            "net_labels",
+            crate::net_labels::MAX_LABELS,
+            destination.sheets.iter().map(|s| s.net_labels.len()).sum::<usize>() + self.project.net_labels().len(),
+        )
+        .map_err(CommandError::CapExceeded)?;
+        if destination.texts().len() + self.project.texts().len() > crate::sheet_text::MAX_TEXTS {
             return Err(CommandError::CapExceeded("pasted objects exceed project limits".into()));
         }
         if options.net_name_suffix.len() > 200 || options.net_name_suffix.chars().any(char::is_control) {

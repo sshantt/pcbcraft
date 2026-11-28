@@ -1887,10 +1887,7 @@ fn check_document_entry(path: &str, bytes: &[u8]) -> Result<(), String> {
     if !is_document_path(path) {
         return Err(format!("{path}: unexpected project path"));
     }
-    if bytes.len() > MAX_DOCUMENT_BYTES {
-        return Err(format!("{path}: document exceeds its size limit"));
-    }
-    Ok(())
+    crate::limits::check("document_bytes", MAX_DOCUMENT_BYTES, bytes.len()).map_err(|error| format!("{path}: {error}"))
 }
 
 /// Report required or forbidden fields using the incoming envelope, not its layout alias.
@@ -2836,10 +2833,7 @@ impl DocumentsEncoder {
                 }
                 _ => return Err("document encoding is already complete".to_owned()),
             }
-            if self.bytes.len() > document_byte_limit {
-                self.size_limit_exceeded = true;
-                return Err("encoded document exceeds its size limit".to_owned());
-            }
+            self.check_document_size(document_byte_limit)?;
         }
         Ok(None)
     }
@@ -2913,10 +2907,7 @@ impl DocumentsEncoder {
             (true, InstanceTail::CompactMemberships) => b"    ]\n  }\n}\n",
             (false, InstanceTail::CompactMemberships) => b"    ]\n  }\n  }\n}\n",
         });
-        if self.bytes.len() > MAX_DOCUMENT_BYTES {
-            self.size_limit_exceeded = true;
-            return Err("Encoded instance document exceeds its size limit.".into());
-        }
+        self.check_document_size(MAX_DOCUMENT_BYTES)?;
         self.documents.insert(path.unwrap_or_else(|| ENTRY_POINT.into()), std::mem::take(&mut self.bytes));
         self.start_sheet()?;
         Ok(())
@@ -3008,13 +2999,15 @@ impl DocumentsEncoder {
         self.first = true;
     }
 
+    /// Remember a byte-limit refusal so the encoder can retry with compact memberships.
+    fn check_document_size(&mut self, maximum: usize) -> Result<(), String> {
+        crate::limits::check("document_bytes", maximum, self.bytes.len()).inspect_err(|_| self.size_limit_exceeded = true)
+    }
+
     /// Close the last array and object and retain the exact bytes under the document's path.
     fn finish_document(&mut self, path: String) -> Result<(), String> {
         self.bytes.extend_from_slice(DOCUMENT_END);
-        if self.bytes.len() > MAX_DOCUMENT_BYTES {
-            self.size_limit_exceeded = true;
-            return Err(format!("{path}: encoded document exceeds its size limit"));
-        }
+        self.check_document_size(MAX_DOCUMENT_BYTES).map_err(|error| format!("{path}: {error}"))?;
         self.documents.insert(path, std::mem::take(&mut self.bytes));
         Ok(())
     }
@@ -3031,10 +3024,9 @@ struct BoardByteCounter(usize);
 impl Write for BoardByteCounter {
     /// Refuse the first excess byte; never return a partial successful write.
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > MAX_DOCUMENT_BYTES - self.0 {
-            return Err(std::io::Error::other(format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES / (1024 * 1024))));
-        }
-        self.0 += bytes.len();
+        let count = self.0 + bytes.len();
+        crate::limits::check("document_bytes", MAX_DOCUMENT_BYTES, count).map_err(std::io::Error::other)?;
+        self.0 = count;
         Ok(bytes.len())
     }
 
@@ -3543,11 +3535,51 @@ mod tests {
                 assert!(too_large.step_records(1, written).unwrap().is_none());
                 return false;
             }
-            assert_eq!(too_large.step_records(1, written - 1).unwrap_err(), "encoded document exceeds its size limit");
+            assert_eq!(
+                too_large.step_records(1, written - 1).unwrap_err(),
+                format!("limit document_bytes ({}) exceeded: count {written}", written - 1)
+            );
             assert!(too_large.size_limit_exceeded);
             assert_eq!(too_large.phase, 34);
             true
         });
         assert!(checked, "the empty baseline must start emitting within the step bound");
+    }
+}
+
+#[cfg(test)]
+mod byte_limit_tests {
+    use super::*;
+
+    /// Exactly the cap fits; a failed one-byte write reports the attempted count and accepts nothing.
+    #[test]
+    fn board_byte_counter_reports_the_first_excess_byte() {
+        let maximum = MAX_DOCUMENT_BYTES;
+        let mut counter = BoardByteCounter(maximum - 1);
+        assert_eq!(counter.write(b" ").unwrap(), 1);
+        assert_eq!(counter.0, maximum);
+        let error = counter.write(b" ").unwrap_err();
+        assert_eq!(error.to_string(), format!("limit document_bytes ({maximum}) exceeded: count {}", maximum + 1));
+        assert_eq!(counter.0, maximum);
+    }
+
+    /// The buffered writer counts closing bytes before retaining the finished document.
+    #[test]
+    fn document_encoder_reports_the_first_excess_byte() {
+        let mut session = crate::Session::default();
+        session.apply("project.new", &serde_json::json!({})).unwrap();
+        let mut encoder = DocumentsEncoder::new(session.snapshot().unwrap());
+        let maximum = MAX_DOCUMENT_BYTES;
+        let body = maximum - DOCUMENT_END.len();
+        encoder.bytes.resize(body, b' ');
+        encoder.finish_document(ENTRY_POINT.into()).unwrap();
+        assert_eq!(encoder.documents[ENTRY_POINT].len(), maximum);
+        assert!(!encoder.size_limit_exceeded);
+        encoder.bytes = encoder.documents.remove(ENTRY_POINT).unwrap();
+        encoder.bytes.truncate(body + 1);
+        let error = encoder.finish_document(ENTRY_POINT.into()).unwrap_err();
+        assert_eq!(error, format!("{ENTRY_POINT}: limit document_bytes ({maximum}) exceeded: count {}", maximum + 1));
+        assert!(encoder.size_limit_exceeded);
+        assert!(!encoder.documents.contains_key(ENTRY_POINT));
     }
 }

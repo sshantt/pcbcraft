@@ -79,9 +79,7 @@ impl Session {
                     branches.iter().map(|branch| if *branch == selected.id { id } else { *branch }).collect::<BTreeSet<_>>().into_iter().collect();
             }
         }
-        if records.len() > MAX_RECORDS {
-            return Err(CommandError::Unavailable("Net identity registry is full.".into()));
-        }
+        crate::limits::check("net_records", MAX_RECORDS, records.len()).map_err(CommandError::Unavailable)?;
         project.net_registry = Arc::new(Registry { records: records.into_values().collect(), pairs: original.net_registry.pairs.clone() });
         project.net_registry.validate(&project).map_err(CommandError::InvalidParams)?;
         self.change(project)

@@ -370,9 +370,7 @@ impl Edit {
     /// Allocate one authored drawing route within the wire limit and prefer that gesture
     /// over older branch-free alternatives during local normalization.
     fn push_wire(&mut self, endpoints: [WireEndpoint; 2], path: &[Point]) -> Result<(), CommandError> {
-        if self.project.wires.len() >= MAX_WIRES {
-            return Err(CommandError::CapExceeded("the schematic wire limit has been reached".into()));
-        }
+        crate::limits::check("wires", MAX_WIRES, self.project.wires.len() + 1).map_err(CommandError::CapExceeded)?;
         let ordinal = self.id()?;
         let bends = super::interior(path)?;
         Arc::make_mut(&mut self.project.sheet_mut().wires).push(Wire { ordinal, endpoints, bends: Some(bends) });
@@ -394,9 +392,7 @@ impl Edit {
             OnPath::Corner(k) => (path[..=k].to_vec(), path[k..].to_vec()),
             OnPath::Leg(k) => (path[..=k].iter().copied().chain([at]).collect(), [at].into_iter().chain(path[k + 1..].iter().copied()).collect()),
         };
-        if self.project.wires.len() >= MAX_WIRES {
-            return Err(CommandError::CapExceeded("the schematic wire limit has been reached".into()));
-        }
+        crate::limits::check("wires", MAX_WIRES, self.project.wires.len() + 1).map_err(CommandError::CapExceeded)?;
         let node = self.free(at)?;
         let ordinal = self.id()?;
         let wires = Arc::make_mut(&mut self.project.sheet_mut().wires);

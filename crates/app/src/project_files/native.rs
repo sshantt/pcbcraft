@@ -118,7 +118,7 @@ pub(super) fn load(path: &Path) -> Result<Saved, String> {
         return load_folder(&path);
     }
     // A folder entry point has one fixed name; other files must be complete ZIP packages.
-    let bytes = read(&path).map_err(|error| format!("Could not read project: {error}"))?;
+    let bytes = read(&path).map_err(|error| format!("Could not read project {}: {error}", path.display()))?;
     let encoding = Encoding::detect(&bytes);
     if encoding == Encoding::Json {
         if path.file_name().is_some_and(|name| name == ENTRY_POINT || name == "project.pc") {

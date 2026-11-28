@@ -195,11 +195,25 @@ impl Directory {
 
     /// Read a bounded regular leaf through its captured parent; an absent leaf remains absent.
     pub(super) fn read(&self, name: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
+        self.read_bounded(name, limit, false)
+    }
+
+    /// The size error reports the observed document prefix, not the unchecked file length.
+    pub(super) fn read_document(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        self.read_bounded(name, pcbcraft_engine::persistence::MAX_DOCUMENT_BYTES, true)
+    }
+
+    /// Share the no-follow read and retain the existing recovery-file diagnostic.
+    fn read_bounded(&self, name: &str, limit: usize, document: bool) -> io::Result<Option<Vec<u8>>> {
         let Some(file) = self.open_file(name)? else { return Ok(None) };
         let mut bytes = Vec::new();
         file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
         if bytes.len() > limit {
-            return Err(io::Error::other("Document exceeds size limit"));
+            return Err(io::Error::other(if document {
+                crate::document_size_error(limit, bytes.len())
+            } else {
+                "Document exceeds size limit".into()
+            }));
         }
         Ok(Some(bytes))
     }

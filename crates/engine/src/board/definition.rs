@@ -537,9 +537,7 @@ impl FootprintDefinition {
     /// A format that does not match the authored features and a `pin_1` naming no pad are
     /// also refused with their own reasons.
     fn validate_mode(&self, draft: bool) -> Result<(), String> {
-        if self.pads.len() > MAX_PADS {
-            return Err(format!("a footprint has at most {MAX_PADS} pads, not {}", self.pads.len()));
-        }
+        crate::limits::check("pads", MAX_PADS, self.pads.len())?;
         if self.artwork.len() > MAX_ARTWORK {
             return Err(format!("a footprint has at most {MAX_ARTWORK} artwork objects, not {}", self.artwork.len()));
         }

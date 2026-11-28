@@ -353,7 +353,7 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
         // This checkpoint exercises a directory being replaced after resolution. Publication
         // remains bound to the captured parent, and the final consistency check refuses adoption.
         checkpoint(&format!("resolved:{relative}"))?;
-        let current = bound.parent.read(&bound.name, MAX_DOCUMENT_BYTES).map_err(error)?;
+        let current = bound.parent.read_document(&bound.name).map_err(error)?;
         if current != before && current != after {
             return Err(format!("{relative} changed during recovery; publication stopped."));
         }
@@ -643,7 +643,7 @@ fn bind_document(root: &crate::bound::Directory, relative: &str, create: bool) -
 /// Read through the same no-follow parent binding used for writes, preserving absence.
 fn bound_existing(root: &crate::bound::Directory, relative: &str) -> Result<Option<Vec<u8>>, String> {
     let Some(bound) = bind_document(root, relative, false)? else { return Ok(None) };
-    bound.parent.read(&bound.name, MAX_DOCUMENT_BYTES).map_err(|error| format!("{relative}: {error}"))
+    bound.parent.read_document(&bound.name).map_err(|error| format!("{relative}: {error}"))
 }
 
 /// Refuse symlinked or non-directory roots and owned subdirectories.
@@ -668,7 +668,7 @@ fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     File::open(path).map_err(error)?.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(error)?;
     if bytes.len() > limit {
-        return Err(format!("{}: exceeds size limit", path.display()));
+        return Err(format!("{}: {}", path.display(), crate::document_size_error(limit, bytes.len())));
     }
     Ok(bytes)
 }

@@ -141,26 +141,35 @@ fn schematic_at_the_symbol_and_wire_limits_saves_and_reloads() {
     oversized.numeric_id_high_water = Some(first_id + 2);
     let oversized_documents = encode_documents(Arc::new(oversized)).unwrap();
     let error = decode_documents(&oversized_documents).unwrap_err();
-    assert!(error.contains("symbol or wire limit"), "{error}");
+    assert_eq!(error, format!("project.json, sheets, board.json: limit wires ({MAX_WIRES}) exceeded: count {}", MAX_WIRES + 1));
 
     let before = session.snapshot().unwrap();
     let revision_before = session.revision();
-    let history_before = (session.undo.len(), session.redo.len());
+    let history = (session.undo.len(), session.redo.len());
     let sheet = sheets[0].sheet.to_string();
     let symbol =
         session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","sheet":sheet,"x_nm":0,"y_nm":row_y(ROWS),"expected_revision":revision_before}));
-    assert!(matches!(symbol, Err(crate::CommandError::CapExceeded(ref reason)) if reason.contains(&format!("{MAX_SYMBOLS} symbols"))));
+    assert!(
+        matches!(symbol, Err(crate::CommandError::CapExceeded(ref reason)) if reason == &format!("limit symbols ({MAX_SYMBOLS}) exceeded: count {}", MAX_SYMBOLS + 1)),
+        "{symbol:?}"
+    );
     let wire = session.apply(
         DRAW_WIRE,
         &json!({"sheet":sheet,"from":{"x_nm":0,"y_nm":row_y(ROWS)},"to":{"x_nm":GRID_NM,"y_nm":row_y(ROWS)},"bends":[],"expected_revision":revision_before}),
     );
-    assert!(matches!(wire, Err(crate::CommandError::CapExceeded(ref reason)) if reason.contains("wire limit")));
     assert!(
-        matches!(paste(&mut session, &text, sheets[0], ROWS), Err(crate::CommandError::CapExceeded(ref reason)) if reason == "pasted objects exceed project limits")
+        matches!(wire, Err(crate::CommandError::CapExceeded(ref reason)) if reason == &format!("limit wires ({MAX_WIRES}) exceeded: count {}", MAX_WIRES + 1)),
+        "{wire:?}"
+    );
+    let pasted = paste(&mut session, &text, sheets[0], ROWS);
+    assert!(
+        matches!(pasted, Err(crate::CommandError::CapExceeded(ref reason)) if reason == &format!("limit symbols ({MAX_SYMBOLS}) exceeded: count {}", MAX_SYMBOLS + ROW)),
+        "{pasted:?}"
     );
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision_before);
-    assert_eq!((session.undo.len(), session.redo.len()), history_before);
+    assert_eq!((session.undo.len(), session.redo.len()), history);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), documents);
 }
 
 /// A sheet holds exactly the net-label limit, built from pasted columns, and saves and reloads.
@@ -196,25 +205,28 @@ fn sheet_at_the_net_label_limit_saves_and_reloads() {
     assert_eq!(encode_documents(reopened.clone()).unwrap(), documents);
     assert_eq!(reopened.net_labels().len(), MAX_LABELS);
     assert_eq!(decode_packed(&encode_packed(project.clone()).unwrap()).unwrap().documents, documents);
+    let reason = |count| format!("limit net_labels ({MAX_LABELS}) exceeded: count {count}");
     let mut over = (*project).clone();
     let mut label = over.net_labels()[0].clone();
     label.id = over.allocation_high_water() + 1;
     label.at = Point { x_nm: -20 * GRID_NM, y_nm: 0 };
     Arc::make_mut(&mut over.sheet_mut().net_labels).push(label);
-    assert_eq!(over.validate_net_labels().unwrap_err(), "sheet exceeds the named-label limit");
+    over.numeric_id_high_water = Some(over.allocation_high_water());
+    let oversized = encode_documents(Arc::new(over)).unwrap();
+    assert_eq!(decode_documents(&oversized).unwrap_err(), reason(MAX_LABELS + 1));
 
     let before = session.snapshot().unwrap();
-    let revision_before = session.revision();
-    let history_before = (session.undo.len(), session.redo.len());
-    let extra = json!({"name":"EXTRA","style":"local","x_nm":-20 * GRID_NM,"y_nm":0,"expected_revision":revision_before});
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+    let extra = json!({"name":"EXTRA","style":"local","x_nm":-20 * GRID_NM,"y_nm":0,"expected_revision":revision});
     let refused = session.apply(net_labels::ADD, &extra).unwrap_err();
-    assert!(matches!(refused, crate::CommandError::CapExceeded(ref reason) if reason.contains(&format!("{MAX_LABELS} named labels"))), "{refused}");
-    assert!(
-        matches!(paste_column(&mut session, MAX_LABELS / COLUMN, "_extra"), Err(crate::CommandError::CapExceeded(ref reason)) if reason == "pasted objects exceed project limits")
-    );
+    assert!(matches!(refused, crate::CommandError::CapExceeded(ref message) if message == &reason(MAX_LABELS + 1)), "{refused}");
+    let pasted = paste_column(&mut session, MAX_LABELS / COLUMN, "_extra").unwrap_err();
+    assert!(matches!(pasted, crate::CommandError::CapExceeded(ref message) if message == &reason(MAX_LABELS + COLUMN)), "{pasted}");
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
-    assert_eq!(session.revision(), revision_before);
-    assert_eq!((session.undo.len(), session.redo.len()), history_before);
+    assert_eq!(session.revision(), revision);
+    assert_eq!((session.undo.len(), session.redo.len()), history);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), documents);
 
     session.apply(CREATE_SHEET, &json!({"name":"Second","expected_revision":session.revision()})).unwrap();
     let second = session.project().unwrap().sheets().nth(1).unwrap().target;

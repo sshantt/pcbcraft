@@ -100,7 +100,8 @@ impl RegistryValidation {
     pub(crate) fn step(&mut self, registry: &Registry, project: &Project) -> Result<bool, String> {
         match self.phase {
             0 => {
-                if registry.records.len() > MAX_RECORDS || (!registry.records.is_empty() && !project.has_sheet_occurrences()) {
+                crate::limits::check("net_records", MAX_RECORDS, registry.records.len())?;
+                if !registry.records.is_empty() && !project.has_sheet_occurrences() {
                     return Err("Net registry requires adopted occurrences and a bounded record count.".into());
                 }
                 if registry.pairs.len() > MAX_PAIRS {

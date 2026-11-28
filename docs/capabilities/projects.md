@@ -21,6 +21,12 @@
 - Supported split document schemas remain readable under the [current project
   layout](../formats/native-project-storage.md#compatibility-and-fixtures). Each split JSON
   document can be up to 18 MiB in a project folder or `.pc` archive.
+- Capacity refusals for `tracks`, `vias`, `path_points`, `symbols`, `part_instances`, `wires`,
+  `net_labels`, footprint `pads`, `terminals`, `net_records`, and individual `document_bytes`
+  name the limit, inclusive maximum, and attempted count. Library package pad limits and command
+  parameter checks have separate diagnostics. On a bounded file read the count is the observed
+  prefix, not the full file size. A refused edit does not publish a partial project or change its
+  revision.
 - Explicit CLI conversion copies the previous split layout to a new folder or package without
   changing the source.
 - [stable single-use sheet occurrences](../formats/sheet-occurrence-storage.md) survive hierarchy edits,

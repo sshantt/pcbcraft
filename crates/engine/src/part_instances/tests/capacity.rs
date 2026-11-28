@@ -167,14 +167,23 @@ fn ball_grid_array_at_the_pad_and_terminal_limits_places_saves_and_reopens() {
     let refused = |symbol: Json, footprint: Json, part: Json| {
         let mut session = Session::default();
         session.apply("project.new", &json!({"create_board":true})).unwrap();
-        load(&mut session, symbol, footprint, part).to_string()
+        let before = session.snapshot().unwrap();
+        let revision = session.revision();
+        let history = (session.undo.len(), session.redo.len());
+        let documents = encode_documents(before.clone()).unwrap();
+        let problems = load(&mut session, symbol, footprint, part).to_string();
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), history);
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), documents);
+        problems
     };
     let problems = refused(symbol(MAX_TERMINALS), footprint(MAX_PADS + 1, 0), part(MAX_TERMINALS));
-    assert!(problems.contains("a footprint has at most 1024 pads, not 1025"), "{problems}");
+    assert!(problems.contains(&format!("limit pads ({MAX_PADS}) exceeded: count {}", MAX_PADS + 1)), "{problems}");
     let problems = refused(symbol(MAX_TERMINALS), footprint(MAX_PADS, MAX_ARTWORK + 1), part(MAX_TERMINALS));
     assert!(problems.contains("a footprint has at most 256 artwork objects, not 257"), "{problems}");
     let problems = refused(symbol(MAX_TERMINALS + 1), footprint(MAX_PADS, 0), part(MAX_TERMINALS));
-    assert!(problems.contains("a symbol has 1 to 1024 terminals, not 1025"), "{problems}");
+    assert!(problems.contains(&format!("limit terminals ({MAX_TERMINALS}) exceeded: count {}", MAX_TERMINALS + 1)), "{problems}");
     let problems = refused(symbol(MAX_TERMINALS), footprint(MAX_PADS, 0), part(MAX_TERMINALS + 1));
     assert!(problems.contains("`mapping` holds at most 1024 identities; read 1025"), "{problems}");
     let mut excessive = part(1);
@@ -338,14 +347,14 @@ fn nearly_full_choice_document(board: bool) -> (Session, String, u64) {
 }
 
 /// The first refused edit must leave the published Arc, revision, undo/redo, and saved bytes intact.
-fn refuse_choice_overflow(session: &mut Session, command: &str, mut params: Json, reason: &str) {
+fn refuse_choice_overflow(session: &mut Session, command: &str, mut params: Json) {
     let before = session.snapshot().unwrap();
     let bytes = encode_documents(before.clone()).unwrap();
     let history = (session.undo.len(), session.redo.len());
     let revision = session.revision();
     params["expected_revision"] = json!(revision);
     let error = session.apply(command, &params).unwrap_err();
-    assert!(matches!(&error, crate::CommandError::InvalidParams(msg) if msg.contains(reason)), "{error:?}");
+    assert!(matches!(&error, crate::CommandError::InvalidParams(msg) if crate::limits::reports_document_overflow(msg)), "{error:?}");
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision);
     assert_eq!((session.undo.len(), session.redo.len()), history);
@@ -371,15 +380,13 @@ fn large_maps_preflight_unrouted_board_and_schematic_choice_documents() {
         assert!(saved[&path].len() <= MAX_DOCUMENT_BYTES && saved[&path].len() > MAX_DOCUMENT_BYTES - 24_000);
         drop(saved);
         params["component"] = json!(format!("component-{}", id + 1));
-        let board_limit = format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES / (1024 * 1024));
-        let reason = if board { board_limit.as_str() } else { "encoded document exceeds its size limit" };
-        refuse_choice_overflow(&mut session, ASSIGN_FOOTPRINT, params, reason);
+        refuse_choice_overflow(&mut session, ASSIGN_FOOTPRINT, params);
         if board {
-            refuse_choice_overflow(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":"component-1000","x_nm":0,"y_nm":0}), reason);
+            refuse_choice_overflow(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":"component-1000","x_nm":0,"y_nm":0}));
             session.open_snapshot(before);
             apply(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":"component-1000","x_nm":0,"y_nm":0}));
             assert!(encode_documents(session.snapshot().unwrap()).is_ok());
-            refuse_choice_overflow(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":"component-1001","x_nm":40_000_000,"y_nm":0}), reason);
+            refuse_choice_overflow(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":"component-1001","x_nm":40_000_000,"y_nm":0}));
         }
     }
 }

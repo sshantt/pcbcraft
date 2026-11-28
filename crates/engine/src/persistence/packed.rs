@@ -172,7 +172,7 @@ pub fn decode_packed(bytes: &[u8]) -> Result<PackedProject, String> {
 /// unaffected document bytes survive.
 /// Manifest-less previous split ZIPs are also accepted, but standalone containers remain refused.
 pub fn decode_legacy_packed(bytes: &[u8]) -> Result<PackedProject, String> {
-    decode_layout(bytes, "pcbcraft-container/2", "project.pc")
+    decode_layout(bytes, "pcbcraft-container/2", LEGACY_ENTRY_POINT)
 }
 
 /// Check a manifest's container format before its fields are read. A format from a newer
@@ -184,6 +184,8 @@ fn check_manifest_format(header: &serde_json::Value, format: &str) -> Result<(),
     }
     Ok(())
 }
+
+const LEGACY_ENTRY_POINT: &str = "project.pc";
 
 /// Share ZIP bounds, safe-path and integrity validation across explicit layout boundaries.
 fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<PackedProject, String> {
@@ -233,7 +235,18 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
         deflated &= entry.compression() == CompressionMethod::Deflated;
         let limit = if path.ends_with(MANIFEST) { MANIFEST_LIMIT } else { MAX_DOCUMENT_BYTES };
         let size = entry.size();
-        if size > limit as u64 || total + size > (MAX_DOCUMENTS_BYTES + MANIFEST_LIMIT) as u64 {
+        if size > limit as u64 {
+            // Name both supported entry points in size refusals, even before layout selection.
+            let is_document = |path| path == LEGACY_ENTRY_POINT || super::is_document_path(path);
+            if !path.ends_with(MANIFEST)
+                && !is_apple_metadata(path)
+                && (is_document(path) || path.split_once('/').is_some_and(|(_, relative)| is_document(relative)))
+            {
+                crate::limits::check_declared("document_bytes", limit, size).map_err(|error| format!("{name}: {error}"))?;
+            }
+            return Err(format!("{name}: ZIP payload exceeds its size limit"));
+        }
+        if total + size > (MAX_DOCUMENTS_BYTES + MANIFEST_LIMIT) as u64 {
             return Err(format!("{name}: ZIP payload exceeds its size limit"));
         }
         let mut payload = Vec::new();

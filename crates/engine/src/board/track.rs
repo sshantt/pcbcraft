@@ -77,6 +77,11 @@ pub const MIN_WIDTH_NM: i64 = 10_000;
 pub const MAX_WIDTH_NM: i64 = 10_000_000;
 /// Vertices accepted for one routed path.
 pub const MAX_PATH_POINTS: usize = 256;
+
+/// Refuse a route above the vertex limit before preparation; geometry is checked separately.
+pub fn validate_path_point_count(count: usize) -> Result<(), String> {
+    crate::limits::check("path_points", MAX_PATH_POINTS, count)
+}
 /// Track segments accepted on one board and in a command's track list. Clipboard text and
 /// routing work have separate limits; this count does not bound island-check latency.
 pub const MAX_TRACKS: usize = 65_536;
@@ -178,13 +183,8 @@ impl Via {
 
 /// Refuse an over-capacity board before inspecting records or deriving geometry.
 fn validate_counts(tracks: usize, vias: usize) -> Result<(), String> {
-    if tracks > MAX_TRACKS {
-        return Err(format!("a board can hold at most {MAX_TRACKS} track segments"));
-    }
-    if vias > MAX_VIAS {
-        return Err(format!("a board can hold at most {MAX_VIAS} vias"));
-    }
-    Ok(())
+    crate::limits::check("tracks", MAX_TRACKS, tracks)?;
+    crate::limits::check("vias", MAX_VIAS, vias)
 }
 
 /// Copper-layer identities from the current board setup; empty on an unconfigured board.
@@ -1417,7 +1417,8 @@ struct RouteAddition {
 fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, CommandError> {
     let layer = param(params, "layer")?;
     let points: Vec<Point> = param(params, "points")?;
-    if !(2..=MAX_PATH_POINTS).contains(&points.len()) || points.windows(2).any(|pair| pair[0] == pair[1]) {
+    validate_path_point_count(points.len()).map_err(CommandError::InvalidParams)?;
+    if points.len() < 2 || points.windows(2).any(|pair| matches!(pair, [from, to] if from == to)) {
         return Err(CommandError::InvalidParams(format!("a route needs 2 to {MAX_PATH_POINTS} points with distinct neighbors")));
     }
     let changes: Vec<LayerChange> = if params.get("layer_changes").is_some() { param(params, "layer_changes")? } else { Vec::new() };

@@ -71,6 +71,9 @@ mod parts_browser;
 mod path_edit;
 #[cfg(feature = "performance-harness")]
 pub mod performance;
+#[cfg(any(test, feature = "performance-harness"))]
+#[path = "performance/capacity_refusal.rs"]
+mod performance_capacity_refusal;
 mod placement_filters;
 mod preferences;
 mod project_browser;
