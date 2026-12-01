@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-use pcbcraft_board_solid::board1_xy;
+use pcbcraft_board_solid::{board1_xy, enclosure::Preview};
 use pcbcraft_chrome::render_workspace::Visibility;
 use pcbcraft_engine::board::{
     fill::Fill,
@@ -21,6 +21,7 @@ pub(super) enum Material {
     Mask,
     MaskOverCopper,
     Silkscreen,
+    Enclosure,
 }
 
 /// Copper is listed in stack order, followed by the board's authored exterior artwork layers.
@@ -38,7 +39,7 @@ pub(super) fn layer_bit(index: usize) -> u128 {
 }
 
 impl Material {
-    pub(super) const ALL: [Self; 5] = [Self::Substrate, Self::Copper, Self::Mask, Self::MaskOverCopper, Self::Silkscreen];
+    pub(super) const ALL: [Self; 6] = [Self::Substrate, Self::Copper, Self::Mask, Self::MaskOverCopper, Self::Silkscreen, Self::Enclosure];
     /// Preview colors in sRGB, shared with the material's base color in the ray tracer.
     pub(super) fn rgba(self) -> [u8; 4] {
         match self {
@@ -47,6 +48,7 @@ impl Material {
             Self::MaskOverCopper => mask_copper_tint(Self::Mask.rgba()),
             Self::Silkscreen => [234, 235, 224, 255],
             Self::Copper => [226, 159, 78, 255],
+            Self::Enclosure => [110, 146, 187, 255],
         }
     }
 }
@@ -94,18 +96,33 @@ pub(super) struct Selection<'a> {
     pub(super) artwork_only: bool,
 }
 
-/// Visit the full board or selected copper layers in millimeters relative to the board center.
+/// Visit the full board or selected copper layers and any temporary STEP preview in millimeters
+/// relative to the board center. The enclosure expands the fit bounds without moving that center.
 /// Downstream renderers see the same clipping, outward normals and board camera frame.
+/// Polls `cancelled` in 1,024-triangle batches and returns `Ok(None)` when cancelled.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn visit(
     mesh: &BoardMesh,
     board: BoardView<'_>,
     thickness_nm: i64,
     copper_offset_mm: f64,
     selection: Selection<'_>,
+    enclosure: Option<&Preview>,
+    cancelled: impl Fn() -> bool,
     mut emit: impl FnMut(Material, Option<Uuid>, [Vec3; 3], [Vec3; 3]),
-) -> Result<Bounds, String> {
+) -> Result<Option<Bounds>, String> {
+    const CANCEL_BATCH: usize = 1024;
+    if cancelled() {
+        return Ok(None);
+    }
     let Selection { layers: visible_layers, visibility, fill, artwork_only } = selection;
-    let positions: Vec<_> = mesh.positions_nm.iter().map(|&[x, y, z]| Vec3::new(x as f64, y as f64, z as f64) * 1e-6).collect();
+    let mut positions = Vec::with_capacity(mesh.positions_nm.len());
+    for (index, &point) in mesh.positions_nm.iter().enumerate() {
+        if index.is_multiple_of(CANCEL_BATCH) && cancelled() {
+            return Ok(None);
+        }
+        positions.push(mm(point));
+    }
     let mut bounds = Bounds::EMPTY;
     for &p in &positions {
         bounds.add(p);
@@ -134,7 +151,10 @@ pub(super) fn visit(
         };
         let front = face_visible(Side::Front);
         let back = face_visible(Side::Back);
-        for &triangle in &mesh.triangles {
+        for (index, &triangle) in mesh.triangles.iter().enumerate() {
+            if index.is_multiple_of(CANCEL_BATCH) && cancelled() {
+                return Ok(None);
+            }
             let drill = plated.as_ref().and_then(|plated| plated.barrel_center(triangle.map(|i| mesh.positions_nm[i as usize])));
             if drill.is_some() || visibility.substrate {
                 let mut points = triangle.map(|i| positions[i as usize]);
@@ -157,20 +177,83 @@ pub(super) fn visit(
             }
         }
     }
+    if cancelled() {
+        return Ok(None);
+    }
     if !artwork_only && (visibility.tracks || visibility.smd || visibility.through_hole || visibility.vias) {
         super::copper::visit(board, thickness_nm, copper_offset_mm, visible_layers, visibility, |layer, points| {
             append(Material::Copper, layer, points, None)
         })
         .map_err(|err| err.to_string())?;
     }
+    if cancelled() {
+        return Ok(None);
+    }
     if !artwork_only && let Some(fill) = fill {
         super::pours::visit(board, fill, thickness_nm, copper_offset_mm, visible_layers, |layer, points| {
             append(Material::Copper, Some(layer), points, None)
         })?;
     }
+    if cancelled() {
+        return Ok(None);
+    }
     super::surfaces::visit(board, thickness_nm, copper_offset_mm, selection, |material, layer, points| append(material, Some(layer), points, None))
         .map_err(|err| err.to_string())?;
-    Ok(Bounds { min: bounds.min - center, max: bounds.max - center })
+    if !artwork_only && let Some(enclosure) = enclosure {
+        if !visit_enclosure_centered(enclosure, center, &cancelled, |points, normals| emit(Material::Enclosure, None, points, normals)) {
+            return Ok(None);
+        }
+        bounds.add(mm(enclosure.bounds.min_nm));
+        bounds.add(mm(enclosure.bounds.max_nm));
+    }
+    if cancelled() {
+        return Ok(None);
+    }
+    Ok(Some(Bounds { min: bounds.min - center, max: bounds.max - center }))
+}
+
+/// Emit temporary STEP reference triangles relative to the board mesh's center and return the
+/// combined board + enclosure bounds in that same board-centered frame.
+pub(super) fn visit_enclosure(
+    board_mesh: &BoardMesh,
+    enclosure: &Preview,
+    cancelled: impl Fn() -> bool,
+    mut emit: impl FnMut([Vec3; 3], [Vec3; 3]),
+) -> Option<Bounds> {
+    let mut bounds = Bounds::EMPTY;
+    for &point in &board_mesh.positions_nm {
+        bounds.add(mm(point));
+    }
+    let center = bounds.center();
+    if !visit_enclosure_centered(enclosure, center, &cancelled, &mut emit) {
+        return None;
+    }
+    bounds.add(mm(enclosure.bounds.min_nm));
+    bounds.add(mm(enclosure.bounds.max_nm));
+    Some(Bounds { min: bounds.min - center, max: bounds.max - center })
+}
+
+/// Emit enclosure triangles shifted by `center`, polling `cancelled` every 1,024 triangles.
+fn visit_enclosure_centered(enclosure: &Preview, center: Vec3, cancelled: &impl Fn() -> bool, mut emit: impl FnMut([Vec3; 3], [Vec3; 3])) -> bool {
+    const CANCEL_BATCH: usize = 1024;
+    let mut emitted = 0usize;
+    for mesh in &enclosure.meshes {
+        for indices in &mesh.triangles {
+            if emitted.is_multiple_of(CANCEL_BATCH) && cancelled() {
+                return false;
+            }
+            emitted += 1;
+            let [a, b, c] = indices.map(|i| mm(mesh.positions_nm[i as usize]) - center);
+            if let Some(normal) = (b - a).cross(c - a).normalized() {
+                emit([a, b, c], [normal; 3]);
+            }
+        }
+    }
+    !cancelled()
+}
+
+fn mm([x, y, z]: [i64; 3]) -> Vec3 {
+    Vec3::new(x as f64, y as f64, z as f64) * 1e-6
 }
 
 struct PlatedDrills {

@@ -150,8 +150,8 @@ PCB Layout to watch outline and hole changes as you edit or undo. The left
 [![The 3D renderer showing the LED flasher with the Browser on the left and Layers and Visibility filters below the compass.](book/images/board-3d.png)](book/images/board-3d.png)
 
 Drag to orbit, middle-drag to pan, and scroll to zoom. Use the compass to look
-along a board axis or return to the isometric view. **Fit** frames the board in
-the current orientation.
+along a board axis or return to the isometric view. **Fit** frames the board
+and any STEP reference in the current orientation.
 
 **Ray tracing** toggles live GPU path tracing. Orbit, pan, zoom and Fit work
 in both modes. The raster preview follows the camera during navigation.
@@ -193,6 +193,28 @@ accepts component models and footprint bindings from its caller. The
 model transforms and persistent bindings. The remaining desktop model
 workflow is tracked in [#86](https://github.com/tangency-labs/pcbcraft/issues/86),
 and blind and buried via spans are tracked in [#254](https://github.com/tangency-labs/pcbcraft/issues/254).
+
+To compare the board with an enclosure, use **Preview STEP…** for a file already
+in the board/1 frame, or **Preview Y-up STEP…** to turn the file's +Y to board
++Z about +X. Both keep the origin at board zero and use the units declared in
+the STEP file. The reference is rendered in both 3D modes. It is temporary:
+editing the document, undoing or redoing, or toggling layers does not cancel a
+pending STEP import, while **Clear STEP**, switching boards, leaving or
+reopening 3D, or opening another project removes it and cancels any pending
+import immediately so another pane can start a preview. Cancelled background
+threads stop between 64 KiB file read chunks, between bodies or occurrences,
+and in 1,024-triangle validation and scene batches (an active STEP parse,
+per-body B-rep decode, or per-body tessellation call finishes before the thread
+exits). The reference is not saved, linked, or included in electrical data,
+fabrication or export. This is a visual reference, not a clearance check or
+face mating tool.
+
+The preview uses AP203, AP214 or AP242 geometry. It refuses partial imports and
+reports examples of the refused items; on narrow panes the notice truncates to
+fit and hovering the notice shows the full rejection detail. Files are limited
+to 8 MiB, 128 bodies or assembly occurrences, and 150,000 display triangles,
+enforced before full B-rep decoding, placement expansion, and mesh welding. The
+preview uses one reference color, not the file's materials.
 
 To refresh a linked SolidCraft assembly after
 saving an outline edit, see the [parametric outline exchange prototype](RFC/parametric-outline-prototype.md)

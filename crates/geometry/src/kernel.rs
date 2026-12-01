@@ -8,7 +8,7 @@ use solidcore_step::write::product::{ExportBody, ExportError, ExportProduct, Hea
 
 use crate::guard::guard;
 use crate::substrate::{BoardMesh, BoardPoint, Region, RoundDrill};
-use crate::{ErrorCode, GeometryError, NM_PER_MM, RefusedItem, Result, point_nm};
+use crate::{ErrorCode, GeometryError, NM_PER_MM, RefusedItem, Result, StepReadLimits, point_nm};
 
 /// Written into the STEP header as the originating system.
 const ORIGINATING_SYSTEM: &str = "PCBcraft";
@@ -66,11 +66,11 @@ pub(crate) fn substrate(regions: &[Region], drills: BTreeSet<RoundDrill>, thickn
     })
 }
 
-/// Tessellate in the kernel's units and refuse a partial or lenient mesh (a missing mesh face
-/// is not a board cut-out). Round positions once at the public boundary.
-pub(crate) fn substrate_mesh(body: &KernelBody, chord_nm: i64) -> Result<BoardMesh> {
-    guard("tessellate board substrate", || {
-        let (lo, hi) = body.0.bounds().map_err(|e| ops_error("board mesh bounds", e))?;
+/// Tessellate in the kernel's units and refuse a partial or lenient mesh.
+/// Round positions once at the public boundary.
+pub(crate) fn body_mesh(body: &KernelBody, chord_nm: i64) -> Result<BoardMesh> {
+    guard("tessellate body", || {
+        let (lo, hi) = body.0.bounds().map_err(|e| ops_error("body mesh bounds", e))?;
         let size = lo.into_iter().zip(hi).map(|(lo, hi)| hi - lo).fold(0.0, f64::max);
         // The mesher never plans finer than a millionth of `size`; refuse rather than coarsen.
         let chord = chord_nm as f64 / NM_PER_MM as f64;
@@ -78,19 +78,95 @@ pub(crate) fn substrate_mesh(body: &KernelBody, chord_nm: i64) -> Result<BoardMe
             let floor_nm = (size * 1e-6 * NM_PER_MM as f64).ceil();
             return Err(GeometryError::new(
                 ErrorCode::InvalidParams,
-                format!("mesh chord tolerance {chord_nm} nm is below the {floor_nm} nm the kernel supports for this board"),
+                format!("mesh chord tolerance {chord_nm} nm is below the {floor_nm} nm the kernel supports for this body"),
             ));
         }
-        let (record, _) = body.0.to_record().map_err(|e| ops_error("board mesh record", e))?;
+        let (record, _) = body.0.to_record().map_err(|e| ops_error("body mesh record", e))?;
         let tolerance = solidcore_tess::MeshTolerance::chord(chord);
         let (plan, stats) = solidcore_tess::plan(&record, &tolerance, size)
-            .map_err(|e| GeometryError::new(ErrorCode::OperationFailed, format!("plan board mesh: {e}")))?;
-        let (mesh, refused) = plan.welded().map_err(|e| GeometryError::new(ErrorCode::OperationFailed, format!("weld board mesh: {e}")))?;
+            .map_err(|e| GeometryError::new(ErrorCode::OperationFailed, format!("plan body mesh: {e}")))?;
+        let (mesh, refused) = plan.welded().map_err(|e| GeometryError::new(ErrorCode::OperationFailed, format!("weld body mesh: {e}")))?;
         if !stats.unmeshed.is_empty() || !stats.lenient.is_empty() || !refused.is_empty() || mesh.triangles.is_empty() {
-            return Err(GeometryError::new(ErrorCode::OperationFailed, "kernel could not tessellate every substrate face"));
+            return Err(GeometryError::new(ErrorCode::OperationFailed, "kernel could not tessellate every body face"));
         }
         let positions_nm = mesh.positions.into_iter().map(|p| point_nm([p.x, p.y, p.z])).collect::<Result<_>>()?;
         Ok(BoardMesh { positions_nm, triangles: mesh.triangles })
+    })
+}
+
+/// Tessellate with an explicit triangle cap checked before welding, polling `cancelled` between
+/// stages and in 1,024-vertex conversion batches. The single `solidcore_tess::plan` and
+/// `plan.welded` calls for this body run to completion before cancellation is observed.
+pub(crate) fn body_mesh_bounded(body: &KernelBody, chord_nm: i64, max_triangles: usize, cancelled: &dyn Fn() -> bool) -> Result<Option<BoardMesh>> {
+    const VERTEX_BATCH: usize = 1024;
+    guard("tessellate body", || {
+        if cancelled() {
+            return Ok(None);
+        }
+        let (lo, hi) = body.0.bounds().map_err(|e| ops_error("body mesh bounds", e))?;
+        let size = lo.into_iter().zip(hi).map(|(lo, hi)| hi - lo).fold(0.0, f64::max);
+        // The mesher never plans finer than a millionth of `size`; refuse rather than coarsen.
+        let chord = chord_nm as f64 / NM_PER_MM as f64;
+        if chord < size * 1e-6 {
+            let floor_nm = (size * 1e-6 * NM_PER_MM as f64).ceil();
+            return Err(GeometryError::new(
+                ErrorCode::InvalidParams,
+                format!("mesh chord tolerance {chord_nm} nm is below the {floor_nm} nm the kernel supports for this body"),
+            ));
+        }
+        if cancelled() {
+            return Ok(None);
+        }
+        let (record, _) = body.0.to_record().map_err(|e| ops_error("body mesh record", e))?;
+        // Every valid B-rep face produces at least one triangle; refuse over-budget bodies early.
+        if record.faces.len() > max_triangles {
+            return Err(GeometryError::new(ErrorCode::OperationFailed, format!("mesh exceeds the {max_triangles} triangle limit")));
+        }
+        if cancelled() {
+            return Ok(None);
+        }
+        let tolerance = solidcore_tess::MeshTolerance::chord(chord);
+        let (plan, stats) = solidcore_tess::plan(&record, &tolerance, size)
+            .map_err(|e| GeometryError::new(ErrorCode::OperationFailed, format!("plan body mesh: {e}")))?;
+        if cancelled() {
+            return Ok(None);
+        }
+        if !stats.unmeshed.is_empty() || !stats.lenient.is_empty() {
+            return Err(GeometryError::new(ErrorCode::OperationFailed, "kernel could not tessellate every body face"));
+        }
+        // Check the planned triangle budget before allocating and hashing welded vertices.
+        let mut planned_triangles: usize = 0;
+        for face in &plan.faces {
+            if cancelled() {
+                return Ok(None);
+            }
+            let valid = face.triangles.iter().filter(|t| t.iter().all(|&i| (i as usize) < face.uv.len())).count();
+            planned_triangles = planned_triangles.saturating_add(valid);
+            if planned_triangles > max_triangles {
+                return Err(GeometryError::new(ErrorCode::OperationFailed, format!("mesh exceeds the {max_triangles} triangle limit")));
+            }
+        }
+        if planned_triangles == 0 {
+            return Err(GeometryError::new(ErrorCode::OperationFailed, "kernel could not tessellate every body face"));
+        }
+        let (mesh, refused) = plan.welded().map_err(|e| GeometryError::new(ErrorCode::OperationFailed, format!("weld body mesh: {e}")))?;
+        if cancelled() {
+            return Ok(None);
+        }
+        if !refused.is_empty() || mesh.triangles.is_empty() {
+            return Err(GeometryError::new(ErrorCode::OperationFailed, "kernel could not tessellate every body face"));
+        }
+        if mesh.triangles.len() > max_triangles {
+            return Err(GeometryError::new(ErrorCode::OperationFailed, format!("mesh exceeds the {max_triangles} triangle limit")));
+        }
+        let mut positions_nm = Vec::with_capacity(mesh.positions.len());
+        for (index, p) in mesh.positions.into_iter().enumerate() {
+            if index.is_multiple_of(VERTEX_BATCH) && cancelled() {
+                return Ok(None);
+            }
+            positions_nm.push(point_nm([p.x, p.y, p.z])?);
+        }
+        Ok(Some(BoardMesh { positions_nm, triangles: mesh.triangles }))
     })
 }
 
@@ -230,6 +306,287 @@ pub(crate) fn read(text: &str) -> Result<Read> {
         let placements = placements(&exchange, &body_of_item, bodies.len())?;
         Ok(Read { bodies, placements, refused })
     })
+}
+
+/// Bounded and cancellable STEP read: checks body and placement limits before decoding B-reps
+/// or expanding placements, and polls `cancelled` between stages, entity/item batches, and
+/// individual bodies (`solidcore_step::p21::parse` and each body's `read_solid`/`from_record`
+/// run to completion before cancellation is observed).
+pub(crate) fn read_bounded(text: &str, limits: StepReadLimits, cancelled: &dyn Fn() -> bool) -> Result<Option<Read>> {
+    const ENTITY_BATCH: usize = 1024;
+    const ITEM_BATCH: usize = 256;
+    guard("STEP read", || {
+        if cancelled() {
+            return Ok(None);
+        }
+        let exchange = solidcore_step::p21::parse(text).map_err(|e| GeometryError::new(ErrorCode::ModelUnreadable, String::from(e)))?;
+        if cancelled() {
+            return Ok(None);
+        }
+        let mut solid_entities: Vec<u64> =
+            exchange.entities.iter().filter(|(_, e)| solidcore_step::topology::is_solid_item(e.name())).map(|(id, _)| *id).collect();
+        solid_entities.sort_unstable();
+        let mut item_parent: BTreeMap<u64, u64> = BTreeMap::new();
+        for (index, solid) in solid_entities.into_iter().enumerate() {
+            if index.is_multiple_of(ITEM_BATCH) && cancelled() {
+                return Ok(None);
+            }
+            for piece in solidcore_step::topology::items(&exchange, solid) {
+                item_parent.entry(piece).or_insert(solid);
+                if let Some(max_bodies) = limits.max_bodies
+                    && item_parent.len() > max_bodies
+                {
+                    return Err(GeometryError::new(ErrorCode::ModelUnreadable, format!("the file has more than {max_bodies} bodies")));
+                }
+            }
+        }
+        if cancelled() {
+            return Ok(None);
+        }
+        let unreadable = |e: String| GeometryError::new(ErrorCode::ModelUnreadable, format!("assembly structure: {e}"));
+        let structure = solidcore_record::step::product::read(&exchange).map_err(unreadable)?;
+        if cancelled() {
+            return Ok(None);
+        }
+        let placement_limit = limits.max_placements.map_or(MAX_PLACEMENTS, |limit| MAX_PLACEMENTS.min(limit as u64));
+        let work_limit = BASE_EXPANSION_WORK.saturating_add((exchange.entities.len() as u64).saturating_mul(WORK_PER_ENTITY));
+        // Enforce placement and work budgets before decoding any B-rep or calling `placed_bodies`.
+        let mut candidate_items: BTreeMap<u64, u64> = BTreeMap::new();
+        for representation in &structure.representations {
+            for item in representation.items.iter().filter(|i| matches!(i.kind, ItemKind::Body(_))) {
+                candidate_items.entry(item.entity).or_insert_with(|| {
+                    solidcore_step::topology::items(&exchange, item.entity).iter().filter(|id| item_parent.contains_key(id)).count() as u64
+                });
+            }
+        }
+        let candidate_of = |entity: u64| candidate_items.get(&entity).copied().unwrap_or(0);
+        let pre_cost = Expansion::new(&structure, &candidate_of, work_limit).total().map_err(unreadable)?;
+        if pre_cost.placements > placement_limit {
+            return Err(unreadable(format!("the assembly places more than {placement_limit} bodies")));
+        }
+        if pre_cost.work > work_limit {
+            return Err(unreadable(format!("the assembly takes more than {work_limit} steps to expand")));
+        }
+        if cancelled() {
+            return Ok(None);
+        }
+        let Some(index) = step_index(&exchange, ENTITY_BATCH, cancelled) else {
+            return Ok(None);
+        };
+        let mut contexts: BTreeMap<u64, solidcore_step::units::Context> = BTreeMap::new();
+        let mut bodies = Vec::with_capacity(item_parent.len());
+        let mut body_of_item = BTreeMap::new();
+        let mut refused = Vec::new();
+        let mut total_faces: usize = 0;
+        for (n, (item, parent)) in item_parent.into_iter().enumerate() {
+            if cancelled() {
+                return Ok(None);
+            }
+            if n >= solidcore_step::topology::MAX_SOLIDS {
+                refused.push(RefusedItem {
+                    entity: item,
+                    code: ErrorCode::ModelUnreadable,
+                    message: format!("more than {} solids in one file", solidcore_step::topology::MAX_SOLIDS),
+                });
+                continue;
+            }
+            let ctx_id = index.context.get(&item).or_else(|| index.context.get(&parent)).copied();
+            let context = match ctx_id {
+                Some(id) => *contexts.entry(id).or_insert_with(|| solidcore_step::units::context(&exchange, id)),
+                None => solidcore_step::units::Context::default(),
+            };
+            match solidcore_step::topology::read_solid(&exchange, item, context) {
+                Ok(mut solid) => {
+                    total_faces = total_faces.saturating_add(solid.brep.faces.len());
+                    if total_faces > solidcore_step::topology::MAX_FILE_FACES {
+                        refused.push(RefusedItem {
+                            entity: item,
+                            code: ErrorCode::ModelUnreadable,
+                            message: format!("more than {} faces in one file", solidcore_step::topology::MAX_FILE_FACES),
+                        });
+                        continue;
+                    }
+                    if cancelled() {
+                        return Ok(None);
+                    }
+                    if solid.name.is_empty()
+                        && let Some(product) = index.product.get(&item).or_else(|| index.product.get(&parent))
+                    {
+                        solid.name = product.clone();
+                    }
+                    let made = guard("STEP solid", || {
+                        solidcore_ops::Body::from_record(&solid.brep, false).map(|(body, _)| body).map_err(|e| ops_error("STEP solid", e))
+                    });
+                    match made {
+                        Ok(body) => {
+                            body_of_item.insert(item, bodies.len());
+                            bodies.push((solid.name, KernelBody(body)));
+                        }
+                        Err(e) => {
+                            let code = match e.code() {
+                                ErrorCode::KernelInternal => ErrorCode::KernelInternal,
+                                _ => ErrorCode::ModelUnsupportedEntity,
+                            };
+                            refused.push(RefusedItem { entity: item, code, message: e.message().to_string() });
+                        }
+                    }
+                }
+                Err(message) => {
+                    refused.push(RefusedItem { entity: item, code: reader_refusal(&message), message });
+                }
+            }
+        }
+        refused.sort_by_key(|r| r.entity);
+        refused.dedup_by_key(|r| r.entity);
+        if cancelled() {
+            return Ok(None);
+        }
+        let Some(placements) = placements_bounded(&exchange, &structure, &body_of_item, bodies.len(), placement_limit, work_limit, cancelled)? else {
+            return Ok(None);
+        };
+        Ok(Some(Read { bodies, placements, refused }))
+    })
+}
+
+/// Representation context and product name lookup matching `solidcore_step::topology`'s index.
+struct StepIndex {
+    context: BTreeMap<u64, u64>,
+    product: BTreeMap<u64, String>,
+}
+
+/// Extract representation items and context id from a plain or complex STEP representation.
+fn representation_items(e: &solidcore_step::p21::Entity) -> Option<(Vec<u64>, Option<u64>)> {
+    use solidcore_step::p21::Param;
+    let p = if e.is_complex() {
+        e.record("REPRESENTATION")
+            .or_else(|| e.records.iter().find(|r| r.name.ends_with("REPRESENTATION") && r.params.len() >= 3).map(|r| r.params.as_slice()))?
+    } else if e.name().ends_with("REPRESENTATION") {
+        e.params()
+    } else {
+        return None;
+    };
+    let items = p.get(1)?.as_list()?.iter().filter_map(Param::as_ref_id).collect();
+    Some((items, p.get(2).and_then(Param::as_ref_id)))
+}
+
+/// Build the unit-context and product-name index in bounded entity batches.
+fn step_index(ex: &solidcore_step::p21::Exchange, batch: usize, cancelled: &dyn Fn() -> bool) -> Option<StepIndex> {
+    use solidcore_step::p21::Param;
+    let mut ids: Vec<u64> = ex.entities.keys().copied().collect();
+    ids.sort_unstable();
+    let mut context = BTreeMap::new();
+    let mut rep_of: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut shape_of: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut links: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for (index, &id) in ids.iter().enumerate() {
+        if index.is_multiple_of(batch) && cancelled() {
+            return None;
+        }
+        let Some(e) = ex.get(id) else { continue };
+        if let Some((items, ctx)) = representation_items(e) {
+            for item in items {
+                if let Some(c) = ctx {
+                    context.entry(item).or_insert(c);
+                }
+                rep_of.entry(item).or_insert(id);
+            }
+        }
+        let p = e.params();
+        let rf = |i: usize| p.get(i).and_then(Param::as_ref_id);
+        match e.name() {
+            "SHAPE_DEFINITION_REPRESENTATION" => {
+                if let (Some(d), Some(r)) = (rf(0), rf(1)) {
+                    shape_of.entry(r).or_insert(d);
+                }
+            }
+            "SHAPE_REPRESENTATION_RELATIONSHIP" | "REPRESENTATION_RELATIONSHIP" if !e.is_complex() => {
+                if let (Some(a), Some(b)) = (rf(2), rf(3)) {
+                    links.entry(a).or_default().push(b);
+                    links.entry(b).or_default().push(a);
+                }
+            }
+            _ => {}
+        }
+    }
+    let name_of = |pds: u64| -> Option<String> {
+        let pd = ex.get(pds)?.params().get(2)?.as_ref_id()?;
+        let pdf = ex.get(pd)?.params().get(2)?.as_ref_id()?;
+        let product = ex.get(pdf)?.params().get(2)?.as_ref_id()?;
+        let p = ex.get(product)?;
+        (p.name() == "PRODUCT").then(|| p.params().get(1).or(p.params().first())).flatten()?.as_str().map(str::to_string)
+    };
+    let mut product = BTreeMap::new();
+    for (&item, &rep) in &rep_of {
+        if !ex.get(item).is_some_and(|e| solidcore_step::topology::is_solid_item(e.name())) {
+            continue;
+        }
+        let direct = shape_of.get(&rep).copied();
+        let linked = || links.get(&rep).into_iter().flatten().find_map(|r| shape_of.get(r).copied());
+        if let Some(name) = direct.or_else(linked).and_then(name_of) {
+            product.insert(item, name);
+        }
+    }
+    Some(StepIndex { context, product })
+}
+
+/// Expand placements from a pre-parsed product structure with explicit limits and cancellation.
+fn placements_bounded(
+    exchange: &solidcore_step::p21::Exchange,
+    structure: &ProductStructure,
+    body_of_item: &BTreeMap<u64, usize>,
+    count: usize,
+    placement_limit: u64,
+    work_limit: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<Vec<(usize, [[f64; 4]; 4])>>> {
+    const PLACEMENT_BATCH: usize = 256;
+    let unreadable = |e: String| GeometryError::new(ErrorCode::ModelUnreadable, format!("assembly structure: {e}"));
+    let mut bodies: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for representation in &structure.representations {
+        for item in representation.items.iter().filter(|i| matches!(i.kind, ItemKind::Body(_))) {
+            bodies.entry(item.entity).or_insert_with(|| {
+                solidcore_step::topology::items(exchange, item.entity).iter().filter_map(|i| body_of_item.get(i).copied()).collect()
+            });
+        }
+    }
+    let bodies_of = |entity: u64| bodies.get(&entity).map_or(0, |list| list.len() as u64);
+    let cost = Expansion::new(structure, &bodies_of, work_limit).total().map_err(unreadable)?;
+    if cost.placements > placement_limit {
+        return Err(unreadable(format!("the assembly places more than {placement_limit} bodies")));
+    }
+    if cost.work > work_limit {
+        return Err(unreadable(format!("the assembly takes more than {work_limit} steps to expand")));
+    }
+    if cancelled() {
+        return Ok(None);
+    }
+    let placed = solidcore_ops::placed_bodies(structure).map_err(unreadable)?;
+    let mut out = Vec::with_capacity(placed.len().max(count));
+    let mut seen = vec![false; count];
+    for (index, p) in placed.into_iter().enumerate() {
+        if index.is_multiple_of(PLACEMENT_BATCH) && cancelled() {
+            return Ok(None);
+        }
+        for &body in bodies.get(&p.entity).into_iter().flatten() {
+            out.push((body, p.transform));
+            if let Some(s) = seen.get_mut(body) {
+                *s = true;
+            }
+            if out.len() as u64 > placement_limit {
+                return Err(unreadable(format!("the assembly places more than {placement_limit} bodies")));
+            }
+        }
+    }
+    let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    for (body, placed) in seen.iter().enumerate() {
+        if !placed {
+            out.push((body, identity));
+            if out.len() as u64 > placement_limit {
+                return Err(unreadable(format!("the assembly places more than {placement_limit} bodies")));
+            }
+        }
+    }
+    Ok(Some(out))
 }
 
 /// Every use of a read body in the world frame: the product structure's, then each body it does
@@ -580,5 +937,32 @@ mod tests {
         assert_eq!(cost.placements, USES as u64);
         assert_eq!(cost.work, 4 * USES as u64);
         assert_eq!(cost.height, 0);
+    }
+
+    /// `read_step_bounded` enforces placement and body caps before decoding and respects
+    /// cancellation; `tessellate_bounded` rejects meshes above `max_triangles` before welding.
+    #[test]
+    fn bounded_step_read_and_tessellate_enforce_caps_and_cancellation() {
+        let box_body = crate::Body::cuboid("Box", [0; 3], [2_000_000; 3]).unwrap();
+        let bytes = crate::write_step("box", &[box_body]).unwrap();
+        let cancelled = crate::read_step_bounded(&bytes, StepReadLimits::default(), &|| true).unwrap();
+        assert!(cancelled.is_none());
+
+        let zero_bodies = crate::read_step_bounded(&bytes, StepReadLimits { max_bodies: Some(0), max_placements: None }, &|| false).unwrap_err();
+        assert_eq!(zero_bodies.code(), ErrorCode::ModelUnreadable);
+        assert!(zero_bodies.message().contains("more than 0 bodies"), "{zero_bodies}");
+
+        let zero_placements = crate::read_step_bounded(&bytes, StepReadLimits { max_bodies: None, max_placements: Some(0) }, &|| false).unwrap_err();
+        assert_eq!(zero_placements.code(), ErrorCode::ModelUnreadable);
+        assert!(zero_placements.message().contains("more than 0 bodies"), "{zero_placements}");
+
+        let read = crate::read_step_bounded(&bytes, StepReadLimits { max_bodies: Some(1), max_placements: Some(1) }, &|| false).unwrap().unwrap();
+        assert_eq!((read.bodies.len(), read.placements.len()), (1, 1));
+        assert!(read.bodies[0].tessellate_bounded(50_000, 12, &|| true).unwrap().is_none());
+        let over_tri = read.bodies[0].tessellate_bounded(50_000, 11, &|| false).unwrap_err();
+        assert_eq!(over_tri.code(), ErrorCode::OperationFailed);
+        assert!(over_tri.message().contains("triangle limit"), "{over_tri}");
+        let exact = read.bodies[0].tessellate_bounded(50_000, 12, &|| false).unwrap().unwrap();
+        assert_eq!(exact.triangles.len(), 12);
     }
 }

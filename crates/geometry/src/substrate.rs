@@ -24,7 +24,7 @@ pub struct RoundDrill {
     pub diameter_nm: i64,
 }
 
-/// A derived triangle mesh, in board coordinates rounded to whole nanometres.
+/// A derived triangle mesh, in the caller's frame rounded to whole nanometres.
 #[derive(Debug)]
 pub struct BoardMesh {
     pub positions_nm: Vec<[i64; 3]>,
@@ -57,7 +57,7 @@ pub fn display_board(paths: &[OutlinePath], drills: &[RoundDrill], thickness_nm:
         return Ok(mesh);
     }
     let solid = kernel::substrate(&regions, drills, thickness_nm)?;
-    let mut mesh = kernel::substrate_mesh(&solid, chord_nm)?;
+    let mut mesh = kernel::body_mesh(&solid, chord_nm)?;
     for point in &mut mesh.positions_nm {
         point[2] -= thickness_nm;
     }
@@ -205,10 +205,7 @@ fn inputs(paths: &[OutlinePath], drills: &[RoundDrill], thickness_nm: i64) -> Re
 /// silently coarsen it. Refused faces return an error instead
 /// of a partial mesh; this function never writes a file or consumes the body.
 pub fn tessellate(body: &Body, chord_nm: i64) -> Result<BoardMesh> {
-    if !(1..=MAX_LENGTH_NM).contains(&chord_nm) {
-        return Err(invalid("mesh chord tolerance must be positive and within the geometry range"));
-    }
-    kernel::substrate_mesh(&body.solid, chord_nm)
+    body.tessellate(chord_nm)
 }
 
 /// Simple contours with explicitly classified exterior/interior loops for the kernel adapter.

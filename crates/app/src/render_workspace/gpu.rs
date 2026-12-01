@@ -7,7 +7,7 @@ use std::{
 use super::scene::{self, Colors, Material, Selection};
 use eframe::egui_wgpu::{self, RenderState, wgpu};
 use egui::{Rect, Ui};
-use pcbcraft_board_solid::{Thickness, display_board};
+use pcbcraft_board_solid::{Thickness, display_board, enclosure::Preview};
 use pcbcraft_chrome::render_workspace::Visibility;
 use pcbcraft_engine::{
     Project,
@@ -32,27 +32,34 @@ pub(super) fn pipeline(rs: &RenderState) -> Pipeline {
 }
 
 /// Pack the shared board surface triangles into SolidCraft's shaded viewport buffers.
+/// Returns `Ok(None)` when `cancelled` stops the geometry pass early.
 fn scene(
     mesh: &BoardMesh,
     board: BoardView<'_>,
     thickness_nm: i64,
     selection: Selection<'_>,
     slots: &BTreeMap<uuid::Uuid, PaletteIndex>,
-) -> Result<(Bounds, GpuScene), String> {
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<(Bounds, GpuScene)>, String> {
     let mut gpu = GpuScene::default();
-    let bounds = scene::visit(mesh, board, thickness_nm, super::copper::RASTER_OFFSET_MM, selection, |material, layer, points, normals| {
-        let color = layer.and_then(|id| slots.get(&id)).map_or(PaletteIndex(material as u32), |index| {
-            PaletteIndex(index.0 + if material == Material::MaskOverCopper { slots.len() as u32 } else { 0 })
-        });
-        for (p, normal) in points.into_iter().zip(normals) {
-            gpu.tri(vector(p), vector(normal), color);
-        }
-    })?;
-    Ok((bounds, gpu))
+    let Some(bounds) =
+        scene::visit(mesh, board, thickness_nm, super::copper::RASTER_OFFSET_MM, selection, None, cancelled, |material, layer, points, normals| {
+            let color = layer.and_then(|id| slots.get(&id)).map_or(PaletteIndex(material as u32), |index| {
+                PaletteIndex(index.0 + if material == Material::MaskOverCopper { slots.len() as u32 } else { 0 })
+            });
+            for (p, normal) in points.into_iter().zip(normals) {
+                gpu.tri(vector(p), vector(normal), color);
+            }
+        })?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((bounds, gpu)))
 }
 
 /// Retain one immutable board snapshot. Copper and substrate share a pass, and each exterior
-/// face and artwork purpose has its own slot so toggling it can reuse the other surfaces.
+/// face, artwork purpose, and temporary STEP enclosure has its own slot so toggling any one
+/// reuses the other surfaces.
 pub(super) struct PreviewCache {
     project: Weak<Project>,
     target: BoardTarget,
@@ -62,6 +69,7 @@ pub(super) struct PreviewCache {
     base: Option<(u128, Visibility, Bounds, GpuScene)>,
     artwork: [Option<(ArtworkKey, Vec<u8>)>; 4],
     pours: Option<PackedPours>,
+    enclosure: Option<(Weak<Preview>, Bounds, Vec<u8>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,23 +98,30 @@ impl PreviewCache {
             base: None,
             artwork: Default::default(),
             pours: None,
+            enclosure: None,
         })
     }
 
     /// Reject cache entries after edits, project replacement, or a different board target.
-    pub(super) fn matches(&self, project: &Arc<Project>, request: super::native::Request) -> bool {
+    pub(super) fn matches(&self, project: &Arc<Project>, request: &super::native::Request) -> bool {
         self.project.as_ptr() == Arc::as_ptr(project) && self.target == request.target && self.revision == request.revision
     }
 
     /// Reuse packed triangles for unchanged passes. Every pass writes the same palette in the
     /// same order, which lets the renderer upload a single scene with shared depth.
+    /// Returns `Ok(None)` when `cancelled` stops the geometry pass early.
     pub(super) fn scene(
         &mut self,
         board: BoardView<'_>,
-        request: super::native::Request,
+        request: &super::native::Request,
         fill: Option<&pcbcraft_engine::board::fill::Fill>,
         colors: &Colors,
-    ) -> Result<(Bounds, GpuScene), String> {
+        enclosure: Option<&Arc<Preview>>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<(Bounds, GpuScene)>, String> {
+        if cancelled() {
+            return Ok(None);
+        }
         let visible = request.visible_layers;
         let visibility = Visibility { pours: false, ..request.visibility };
         let mut copper = 0;
@@ -133,14 +148,21 @@ impl PreviewCache {
         let slots = colors.0.keys().enumerate().map(|(index, &id)| (id, PaletteIndex((Material::ALL.len() + index) as u32))).collect();
         let thickness = self.thickness.nm();
         if self.base.as_ref().is_none_or(|(layers, filters, _, _)| (*layers, *filters) != (copper, visibility)) {
-            let (bounds, gpu) =
-                scene(&self.stock, board, thickness, Selection { layers: copper, visibility, fill: None, artwork_only: false }, &slots)?;
+            let Some((bounds, gpu)) =
+                scene(&self.stock, board, thickness, Selection { layers: copper, visibility, fill: None, artwork_only: false }, &slots, cancelled)?
+            else {
+                return Ok(None);
+            };
             self.base = Some((copper, visibility, bounds, gpu));
         }
-        let (_, _, bounds, base) = self.base.as_ref().ok_or("Board geometry is unavailable.")?;
+        let (_, _, base_bounds, base) = self.base.as_ref().ok_or("Board geometry is unavailable.")?;
+        let mut bounds = *base_bounds;
         let mut merged = base.clone();
         let no_copper = Visibility { substrate: false, tracks: false, pours: false, smd: false, through_hole: false, vias: false, plating: false };
         for (index, (slot, bits)) in self.artwork.iter_mut().zip(artwork).enumerate() {
+            if cancelled() {
+                return Ok(None);
+            }
             if bits == 0 {
                 continue;
             }
@@ -159,7 +181,9 @@ impl PreviewCache {
                     fill: face_fill,
                     artwork_only: true,
                 };
-                let (_, gpu) = scene(&self.stock, board, thickness, selection, &slots)?;
+                let Some((_, gpu)) = scene(&self.stock, board, thickness, selection, &slots, cancelled)? else {
+                    return Ok(None);
+                };
                 *slot = Some((key, gpu.tris));
             }
             if let Some((_, tris)) = slot {
@@ -172,6 +196,9 @@ impl PreviewCache {
             }
             if let Some(cached) = &mut self.pours {
                 for (index, layer) in super::copper::layers(board).iter().enumerate() {
+                    if cancelled() {
+                        return Ok(None);
+                    }
                     let bit = super::scene::layer_bit(index);
                     if copper & bit == 0 || !fill.zones.iter().any(|zone| zone.layer == layer.id) {
                         continue;
@@ -180,13 +207,36 @@ impl PreviewCache {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
                             let selection = Selection { layers: bit, visibility: no_copper, fill: Some(fill), artwork_only: false };
-                            let (_, gpu) = scene(&self.stock, board, thickness, selection, &slots)?;
+                            let Some((_, gpu)) = scene(&self.stock, board, thickness, selection, &slots, cancelled)? else {
+                                return Ok(None);
+                            };
                             entry.insert(gpu.tris)
                         }
                     };
                     merged.tris.extend_from_slice(tris);
                 }
             }
+        }
+        if let Some(enclosure) = enclosure {
+            if self.enclosure.as_ref().is_none_or(|(cached, _, _)| !std::ptr::eq(cached.as_ptr(), Arc::as_ptr(enclosure))) {
+                let mut gpu = GpuScene::default();
+                let color = PaletteIndex(Material::Enclosure as u32);
+                let Some(combined) = scene::visit_enclosure(&self.stock, enclosure, cancelled, |points, normals| {
+                    for (p, normal) in points.into_iter().zip(normals) {
+                        gpu.tri(vector(p), vector(normal), color);
+                    }
+                }) else {
+                    return Ok(None);
+                };
+                self.enclosure = Some((Arc::downgrade(enclosure), combined, gpu.tris));
+            }
+            if let Some((_, combined, tris)) = &self.enclosure {
+                bounds = *combined;
+                merged.tris.extend_from_slice(tris);
+            }
+        }
+        if cancelled() {
+            return Ok(None);
         }
         merged.palette = Arc::new(Palette::with_stable(
             Material::ALL
@@ -196,7 +246,7 @@ impl PreviewCache {
                 .chain(colors.0.values().copied().map(scene::mask_copper_tint))
                 .collect(),
         ));
-        Ok((*bounds, merged))
+        Ok(Some((bounds, merged)))
     }
 }
 

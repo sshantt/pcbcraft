@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 
 pub mod assembly;
+pub mod enclosure;
 
 use pcbcraft_engine::board::{
     setup::LayerPurpose,

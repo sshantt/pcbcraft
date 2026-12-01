@@ -25,7 +25,17 @@ pub(crate) fn substrate(_regions: &[Region], _drills: BTreeSet<RoundDrill>, _thi
 }
 
 /// Never called, since no [`KernelBody`] exists.
-pub(crate) fn substrate_mesh(body: &KernelBody, _chord_nm: i64) -> Result<BoardMesh> {
+pub(crate) fn body_mesh(body: &KernelBody, _chord_nm: i64) -> Result<BoardMesh> {
+    match *body {}
+}
+
+/// Never called, since no [`KernelBody`] exists.
+pub(crate) fn body_mesh_bounded(
+    body: &KernelBody,
+    _chord_nm: i64,
+    _max_triangles: usize,
+    _cancelled: &dyn Fn() -> bool,
+) -> Result<Option<BoardMesh>> {
     match *body {}
 }
 
@@ -64,6 +74,11 @@ pub(crate) struct Read {
 
 /// No STEP text can be read: always `kernel_unavailable`.
 pub(crate) fn read(_text: &str) -> Result<Read> {
+    Err(unavailable("STEP read"))
+}
+
+/// No STEP text can be read: always `kernel_unavailable`.
+pub(crate) fn read_bounded(_text: &str, _limits: crate::StepReadLimits, _cancelled: &dyn Fn() -> bool) -> Result<Option<Read>> {
     Err(unavailable("STEP read"))
 }
 

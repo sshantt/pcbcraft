@@ -3,6 +3,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod copper;
 #[cfg(not(target_arch = "wasm32"))]
+mod enclosure;
+#[cfg(not(target_arch = "wasm32"))]
 mod gpu;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
