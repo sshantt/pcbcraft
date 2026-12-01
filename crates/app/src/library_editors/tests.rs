@@ -2709,3 +2709,154 @@ fn apply_local_footprint_in_detached_window_preserves_caller_host_and_panels() {
     assert!(returned.definition.is_none());
     assert!(!h.state().library_editors.documents.contains_key(&second_doc));
 }
+
+/// Returning to a layout view that switched to Schematic while the footprint draft was open
+/// must switch back through `EditorView::switch`, restoring the parked board camera and
+/// preserving board view state such as hidden layers instead of triggering a binding reset.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn apply_local_footprint_restores_board_camera_and_hidden_layers_after_schematic_switch() {
+    let mut app = PcbApp::default();
+    let ctx = Context::default();
+    app.run("project.new", &json!({"name":"Schematic switch return test","create_board":true}));
+    app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let component = app.session.project().unwrap().components().last().unwrap().id();
+    app.run(
+        pcbcraft_engine::ASSIGN_FOOTPRINT,
+        &json!({
+            "component": component,
+            "library": "basic-components",
+            "definition": "resistor-0603",
+            "definition_revision": 4,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": app.session.revision(),
+        }),
+    );
+    app.run(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+
+    let return_view = app.views.active.id();
+    app.run_window_command(&ctx, "view.set_workspace", &json!({"view":return_view.0,"workspace":"board"})).unwrap();
+    let hidden_layer = crate::editor_view::RATSNEST_KEY.to_owned();
+    let board_center = pcbcraft_engine::Point { x_nm: 10_000_000, y_nm: -5_000_000 };
+    let board_zoom = 2.5_f32;
+    app.views.active.board.hidden_layers.insert(hidden_layer.clone());
+    app.views.active.camera.set_zoom(board_zoom);
+    app.views.active.camera.center_on(board_center);
+    let saved_center = app.views.active.camera.center();
+    let saved_zoom = app.views.active.camera.zoom();
+    assert!((saved_center.x_nm - board_center.x_nm).abs() <= 100);
+    assert!((saved_center.y_nm - board_center.y_nm).abs() <= 100);
+
+    let footprint_id = {
+        let project = app.session.project().unwrap();
+        let target = project.board_target().unwrap();
+        project.board_view(target).unwrap().footprints().next().unwrap().id
+    };
+    app.run_window_command(&ctx, "view.select_footprints", &json!({"view":return_view.0,"footprints":[footprint_id]})).unwrap();
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":return_view.0})).unwrap();
+    let doc_id = app.views.view(return_view).unwrap().definition.unwrap();
+
+    // Switch the return view to Schematic with a distinct camera while the forked draft stays open.
+    app.run_window_command(&ctx, "view.set_workspace", &json!({"view":return_view.0,"workspace":"schematic"})).unwrap();
+    assert_eq!(app.views.active.workspace, crate::Workspace::Schematic);
+    assert!(!app.views.active.auxiliary());
+    app.views.active.camera.set_zoom(0.5);
+    app.views.active.camera.center_on(pcbcraft_engine::Point { x_nm: -40_000_000, y_nm: 30_000_000 });
+    assert_ne!(app.views.active.camera.center(), saved_center);
+
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":doc_id,"expected_revision":doc_rev})).unwrap();
+
+    let returned = app.views.view(return_view).unwrap();
+    assert_eq!(returned.workspace, crate::Workspace::Board);
+    assert!(!returned.auxiliary());
+    assert!(returned.board.hidden_layers.contains(&hidden_layer));
+    assert_eq!(returned.camera.center(), saved_center);
+    assert_eq!(returned.camera.zoom().to_bits(), saved_zoom.to_bits());
+}
+
+/// Returning to a layout view that opened an auxiliary overlay (Manufacturing or 3D Render) or
+/// Home while the footprint draft was open must clear those overlays through `EditorView::switch`
+/// and show the board layout again without losing board layer visibility.
+#[test]
+fn apply_local_footprint_clears_auxiliary_overlays_on_return_view() {
+    let mut app = PcbApp::default();
+    let ctx = Context::default();
+    app.run("project.new", &json!({"name":"Auxiliary overlay return test","create_board":true}));
+    app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let component = app.session.project().unwrap().components().last().unwrap().id();
+    app.run(
+        pcbcraft_engine::ASSIGN_FOOTPRINT,
+        &json!({
+            "component": component,
+            "library": "basic-components",
+            "definition": "resistor-0603",
+            "definition_revision": 4,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": app.session.revision(),
+        }),
+    );
+    app.run(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+
+    let return_view = app.views.active.id();
+    app.run_window_command(&ctx, "view.set_workspace", &json!({"view":return_view.0,"workspace":"board"})).unwrap();
+    let hidden_layer = crate::editor_view::RATSNEST_KEY.to_owned();
+    app.views.active.board.hidden_layers.insert(hidden_layer.clone());
+
+    let footprint_id = {
+        let project = app.session.project().unwrap();
+        let target = project.board_target().unwrap();
+        project.board_view(target).unwrap().footprints().next().unwrap().id
+    };
+    app.run_window_command(&ctx, "view.select_footprints", &json!({"view":return_view.0,"footprints":[footprint_id]})).unwrap();
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":return_view.0})).unwrap();
+    let doc_id = app.views.view(return_view).unwrap().definition.unwrap();
+
+    // Open Manufacturing overlay and Home on the return view before applying the local variant.
+    app.place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    assert!(app.views.active.manufacturing.is_some());
+    assert!(app.views.active.auxiliary());
+    app.home = true;
+
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":doc_id,"expected_revision":doc_rev})).unwrap();
+
+    let returned = app.views.view(return_view).unwrap();
+    assert_eq!(returned.workspace, crate::Workspace::Board);
+    assert!(returned.manufacturing.is_none());
+    assert!(returned.render.is_none());
+    assert!(returned.library.is_none());
+    assert!(returned.definition.is_none());
+    assert!(!returned.auxiliary());
+    assert!(!app.home);
+    assert!(returned.board.hidden_layers.contains(&hidden_layer));
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.run("edit.undo", &json!({}));
+        let footprint_id = {
+            let project = app.session.project().unwrap();
+            let target = project.board_target().unwrap();
+            project.board_view(target).unwrap().footprints().next().unwrap().id
+        };
+        app.run_window_command(&ctx, "view.select_footprints", &json!({"view":return_view.0,"footprints":[footprint_id]})).unwrap();
+        app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":return_view.0})).unwrap();
+        let second_doc = app.views.view(return_view).unwrap().definition.unwrap();
+
+        app.place_render(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+        assert!(app.views.active.render.is_some());
+        assert!(app.views.active.auxiliary());
+
+        let doc_rev = app.library_editors.documents[&second_doc].session.revision();
+        app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":second_doc,"expected_revision":doc_rev})).unwrap();
+
+        let returned = app.views.view(return_view).unwrap();
+        assert_eq!(returned.workspace, crate::Workspace::Board);
+        assert!(returned.render.is_none());
+        assert!(returned.manufacturing.is_none());
+        assert!(returned.library.is_none());
+        assert!(returned.definition.is_none());
+        assert!(!returned.auxiliary());
+        assert!(returned.board.hidden_layers.contains(&hidden_layer));
+    }
+}

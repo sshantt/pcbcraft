@@ -839,10 +839,11 @@ impl PcbApp {
             self.bind_editor_host(host);
             self.activate_editor(ctx, target.return_view);
             if self.views.active.id() == target.return_view {
-                self.views.active.definition = None;
-                self.views.active.library = None;
-                self.views.active.workspace = crate::Workspace::Board;
+                self.views.active.switch(crate::Workspace::Board, &self.session);
                 self.views.active.release_input();
+            }
+            if host == self.views.main {
+                self.home = false;
             }
             self.bind_editor_host(previous);
             if host != previous {
