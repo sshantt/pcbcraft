@@ -47,10 +47,15 @@ fn gloss(session: &mut Session, tracks: &[Uuid], strength: &str, dry_run: bool) 
     result["gloss_tracks"].clone()
 }
 
-/// Per-kind violation counts from a full design check of the board.
-fn drc_counts(session: &mut Session) -> Value {
+/// DRC omits kinds without findings; malformed reports must still fail the test.
+fn assert_clearance_and_short_clean(session: &mut Session) {
     let report = session.execute(CHECK_DESIGN, &json!({"board": board(session)})).unwrap();
-    report["design_check"]["counts"].clone()
+    let counts = report["design_check"]["counts"].as_object().expect("design check must report counts");
+    for kind in ["clearance", "short"] {
+        if let Some(count) = counts.get(kind) {
+            assert_eq!(count.as_u64(), Some(0), "expected no {kind} findings: {counts:?}");
+        }
+    }
 }
 
 /// Done test: pull-tight gloss shortens a U-shaped detour fixture built through shared
@@ -89,9 +94,7 @@ fn gloss_reduces_length_on_detour_fixture_and_keeps_drc_clean() {
     assert_eq!(after_tracks[0].id, tracks[0], "lowest UUID survives");
     assert!(Posture::Diagonal.allows(after_tracks[0].start, after_tracks[0].end));
 
-    let counts = drc_counts(&mut s);
-    assert_eq!(counts["clearance"], 0, "gloss must keep clearance DRC clean: {counts}");
-    assert_eq!(counts["short"], 0, "gloss must not create shorts: {counts}");
+    assert_clearance_and_short_clean(&mut s);
 
     // Idempotence: glossing a second time changes nothing and leaves revision intact.
     let rev_glossed = s.revision();
@@ -149,9 +152,7 @@ fn gloss_stays_in_same_homotopy_class_around_obstacle_via() {
     assert!(max_y > 11_500_000, "route must stay on the upper side of the obstacle via: {after:?}");
     assert!(after.iter().all(|t| Posture::Diagonal.allows(t.start, t.end)), "all glossed segments keep 45° posture: {after:?}");
 
-    let counts = drc_counts(&mut s);
-    assert_eq!(counts["clearance"], 0, "DRC clearance clean: {counts}");
-    assert_eq!(counts["short"], 0, "DRC short clean: {counts}");
+    assert_clearance_and_short_clean(&mut s);
 }
 
 /// Strength levels: `off` merges collinear segments without moving corners; `weak` smooths
@@ -328,9 +329,7 @@ fn gloss_nested_detours_shorten_in_one_call_and_repeat_is_noop() {
         assert_eq!(first["corners_after"], 0);
         let remaining = all_tracks(&s);
         assert_eq!(remaining, vec![Uuid::from_u128(0x6100_0000), Uuid::from_u128(0x6200_0000)]);
-        let counts = drc_counts(&mut s);
-        assert_eq!(counts["clearance"], 0, "DRC clearance clean: {counts}");
-        assert_eq!(counts["short"], 0, "DRC short clean: {counts}");
+        assert_clearance_and_short_clean(&mut s);
 
         let revision = s.revision();
         let second = gloss(&mut s, &remaining, "strong", false);
