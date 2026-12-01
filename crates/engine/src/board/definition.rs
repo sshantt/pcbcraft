@@ -246,7 +246,7 @@ pub struct FootprintDefinition {
     /// Optional local displacement of the default reference from the automatic anchor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_offset: Option<Point>,
-    /// Optional assembly orientation statement. Formats 7 and 14 can carry it; older formats
+    /// Optional assembly orientation statement. Formats 7, 8, 9 and 14 can carry it; older formats
     /// read without one keep their format and bytes.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "orientation_object")]
     pub orientation: Option<Orientation>,

@@ -849,6 +849,41 @@
           "type": "array",
           "minItems": 1,
           "maxItems": 3,
+          "allOf": [
+            {
+              "contains": {
+                "properties": {
+                  "purpose": {
+                    "const": "component_side"
+                  }
+                }
+              },
+              "minContains": 0,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "properties": {
+                  "purpose": {
+                    "const": "inner"
+                  }
+                }
+              },
+              "minContains": 0,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "properties": {
+                  "purpose": {
+                    "const": "opposite_side"
+                  }
+                }
+              },
+              "minContains": 0,
+              "maxContains": 1
+            }
+          ],
           "items": {
             "type": "object",
             "additionalProperties": false,
@@ -992,6 +1027,27 @@
           },
           "then": {
             "properties": {
+              "lands": {
+                "properties": {
+                  "inner": {
+                    "const": "none"
+                  },
+                  "opposite_side": {
+                    "const": "none"
+                  }
+                },
+                "not": {
+                  "required": [
+                    "inner_by_index"
+                  ]
+                }
+              },
+              "unconnected_inner": {
+                "enum": [
+                  "same",
+                  "none"
+                ]
+              },
               "mask": {
                 "properties": {
                   "component_side": {
@@ -1028,7 +1084,238 @@
                   }
                 }
               }
+            },
+            "if": {
+              "required": [
+                "thermal"
+              ]
+            },
+            "then": {
+              "properties": {
+                "lands": {
+                  "properties": {
+                    "component_side": {
+                      "type": "object"
+                    }
+                  }
+                },
+                "thermal": {
+                  "items": {
+                    "properties": {
+                      "purpose": {
+                        "const": "component_side"
+                      }
+                    }
+                  }
+                }
+              }
             }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "hole"
+            ],
+            "properties": {
+              "hole": {
+                "properties": {
+                  "plating": {
+                    "const": "non_plated"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "lands": {
+                "properties": {
+                  "component_side": {
+                    "const": "none"
+                  },
+                  "inner": {
+                    "const": "none"
+                  },
+                  "opposite_side": {
+                    "const": "none"
+                  },
+                  "inner_by_index": {
+                    "items": {
+                      "properties": {
+                        "land": {
+                          "const": "none"
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "unconnected_inner": {
+                "enum": [
+                  "same",
+                  "none"
+                ]
+              }
+            },
+            "not": {
+              "required": [
+                "thermal"
+              ]
+            }
+          },
+          "else": {
+            "anyOf": [
+              {
+                "properties": {
+                  "lands": {
+                    "properties": {
+                      "component_side": {
+                        "type": "object"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "lands": {
+                    "properties": {
+                      "inner": {
+                        "type": "object"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "lands": {
+                    "properties": {
+                      "opposite_side": {
+                        "type": "object"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "lands": {
+                    "required": [
+                      "inner_by_index"
+                    ],
+                    "properties": {
+                      "inner_by_index": {
+                        "contains": {
+                          "properties": {
+                            "land": {
+                              "type": "object"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "required": [
+                  "mask"
+                ],
+                "properties": {
+                  "mask": {
+                    "required": [
+                      "component_side"
+                    ],
+                    "properties": {
+                      "component_side": {
+                        "required": [
+                          "mode"
+                        ],
+                        "properties": {
+                          "mode": {
+                            "const": "shapes"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "required": [
+                  "mask"
+                ],
+                "properties": {
+                  "mask": {
+                    "required": [
+                      "opposite_side"
+                    ],
+                    "properties": {
+                      "opposite_side": {
+                        "required": [
+                          "mode"
+                        ],
+                        "properties": {
+                          "mode": {
+                            "const": "shapes"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "required": [
+                  "paste"
+                ],
+                "properties": {
+                  "paste": {
+                    "required": [
+                      "component_side"
+                    ],
+                    "properties": {
+                      "component_side": {
+                        "required": [
+                          "mode"
+                        ],
+                        "properties": {
+                          "mode": {
+                            "const": "shapes"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "required": [
+                  "paste"
+                ],
+                "properties": {
+                  "paste": {
+                    "required": [
+                      "opposite_side"
+                    ],
+                    "properties": {
+                      "opposite_side": {
+                        "required": [
+                          "mode"
+                        ],
+                        "properties": {
+                          "mode": {
+                            "const": "shapes"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
           }
         }
       ]
@@ -1050,7 +1337,49 @@
         "stack": {
           "$ref": "#/$defs/pad_stack"
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "number"
+            ]
+          },
+          "then": {
+            "properties": {
+              "stack": {
+                "properties": {
+                  "hole": {
+                    "properties": {
+                      "plating": {
+                        "const": "plated"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "stack": {
+                "required": [
+                  "hole"
+                ],
+                "properties": {
+                  "hole": {
+                    "properties": {
+                      "plating": {
+                        "const": "non_plated"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }

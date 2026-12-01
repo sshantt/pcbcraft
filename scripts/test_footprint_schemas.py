@@ -103,18 +103,37 @@ class FootprintSchemaTests(unittest.TestCase):
         surface = {"number": "5", "center": {"x_nm": 0, "y_nm": 0}, "stack": {
             "lands": {"component_side": rect_land, "inner": "none", "opposite_side": "none"}}}
 
+        no_lands = {"component_side": "none", "inner": "none", "opposite_side": "none"}
+        explicit_shapes = {"mode": "shapes", "shapes": [rect_land]}
+
         # Valid conditional forms: antipad-only thermal, non-plated with explicit false flags,
-        # chamfered_rect, omitted opening mode, and surface pad mask from="pad".
+        # chamfered_rect, omitted opening mode, surface pad mask from="pad", component-side
+        # surface thermal, explicit mask/paste openings without copper, indexed-only copper,
+        # and rule-only unconnected_inner or none-only inner_by_index on mechanical holes.
         valid_stacks = (
             [dict(through, stack=dict(through["stack"], thermal=[{"purpose": "inner", "antipad_clearance_nm": 300000}]))],
             [dict(mechanical, stack=dict(mechanical["stack"],
                   hole=dict(mechanical["stack"]["hole"], press_fit=False, castellated=False)))],
+            [dict(mechanical, stack=dict(mechanical["stack"], unconnected_inner="same"))],
+            [dict(mechanical, stack=dict(mechanical["stack"], unconnected_inner="none",
+                  lands=dict(no_lands, inner_by_index=[{"index": 1, "land": "none"}]),
+                  mask={"component_side": {"mode": "expansion", "expansion_nm": 50000, "from": "hole"}}))],
             [dict(through, stack=dict(through["stack"], lands=dict(through["stack"]["lands"], component_side={
                 "shape": "chamfered_rect", "size_x_nm": 1400000, "size_y_nm": 2200000,
                 "chamfer_nm": 200000, "chamfered_corners": ["top_left"]})))],
+            [dict(through, stack={"hole": circle_hole,
+                  "lands": dict(no_lands, inner_by_index=[{"index": 2, "land": rect_land}])})],
+            [dict(through, stack={"hole": circle_hole, "lands": no_lands,
+                  "mask": {"opposite_side": explicit_shapes}})],
             [dict(surface, stack=dict(surface["stack"], mask={"component_side": {}}))],
             [dict(surface, stack=dict(surface["stack"],
                   mask={"component_side": {"mode": "expansion", "expansion_nm": 50000, "from": "pad"}}))],
+            [dict(surface, stack=dict(surface["stack"], unconnected_inner="none",
+                  thermal=[{"purpose": "component_side", "connect": "direct"}]))],
+            [{"number": "6", "center": {"x_nm": 0, "y_nm": 0}, "stack": {
+                "lands": no_lands, "mask": {"component_side": explicit_shapes}}}],
+            [{"number": "7", "center": {"x_nm": 0, "y_nm": 0}, "stack": {
+                "lands": no_lands, "paste": {"opposite_side": explicit_shapes}}}],
         )
         for valid in valid_stacks:
             stacks.validate(dict(value, pad_stacks=valid))
@@ -125,6 +144,12 @@ class FootprintSchemaTests(unittest.TestCase):
         def with_land(shape):
             return [dict(through, stack=dict(through["stack"],
                          lands=dict(through["stack"]["lands"], component_side=shape)))]
+
+        def with_surface(**overrides):
+            return [dict(surface, stack=dict(surface["stack"], **overrides))]
+
+        def with_mechanical(**overrides):
+            return [dict(mechanical, stack=dict(mechanical["stack"], **overrides))]
 
         invalid_stacks = (
             [], None, [dict(through, colour="red")],
@@ -139,10 +164,46 @@ class FootprintSchemaTests(unittest.TestCase):
             with_stack(hole=dict(hole, countersink=csink)),
             with_stack(hole=dict(rect_hole, counterbore=cbore)),
             with_stack(hole=dict(rect_hole, countersink=csink)),
-            [dict(mechanical, stack=dict(mechanical["stack"],
-                  hole=dict(mechanical["stack"]["hole"], press_fit=True)))],
-            [dict(mechanical, stack=dict(mechanical["stack"],
-                  hole=dict(mechanical["stack"]["hole"], castellated=True)))],
+            with_mechanical(hole=dict(mechanical["stack"]["hole"], press_fit=True)),
+            with_mechanical(hole=dict(mechanical["stack"]["hole"], castellated=True)),
+            # Stacked pad / PadStack::validate number, plating, lands, thermal and opening parity
+            [dict(mechanical, number="1")],
+            with_stack(hole=mechanical["stack"]["hole"]),
+            [{"center": {"x_nm": 0, "y_nm": 0}, "stack": through["stack"]}],
+            [{"center": {"x_nm": 0, "y_nm": 0}, "stack": {"hole": circle_hole, "lands": no_lands}}],
+            [{"center": {"x_nm": 0, "y_nm": 0}, "stack": surface["stack"]}],
+            [{"center": {"x_nm": 0, "y_nm": 0}, "stack": {"lands": no_lands, "mask": {"component_side": explicit_shapes}}}],
+            with_mechanical(lands=dict(no_lands, component_side=rect_land)),
+            with_mechanical(lands=dict(no_lands, inner="same")),
+            with_mechanical(lands=dict(no_lands, inner=rect_land)),
+            with_mechanical(lands=dict(no_lands, opposite_side="same")),
+            with_mechanical(lands=dict(no_lands, opposite_side=rect_land)),
+            with_mechanical(lands=dict(no_lands, inner_by_index=[{"index": 1, "land": "same"}])),
+            with_mechanical(lands=dict(no_lands, inner_by_index=[{"index": 1, "land": rect_land}])),
+            with_mechanical(unconnected_inner=rect_land),
+            with_mechanical(thermal=[{"purpose": "component_side", "connect": "direct"}]),
+            with_surface(lands=dict(surface["stack"]["lands"], inner="same")),
+            with_surface(lands=dict(surface["stack"]["lands"], inner=rect_land)),
+            with_surface(lands=dict(surface["stack"]["lands"], opposite_side="same")),
+            with_surface(lands=dict(surface["stack"]["lands"], opposite_side=rect_land)),
+            with_surface(lands=dict(surface["stack"]["lands"], inner_by_index=[{"index": 1, "land": "none"}])),
+            with_surface(lands=dict(surface["stack"]["lands"], inner_by_index=[{"index": 1, "land": rect_land}])),
+            with_surface(unconnected_inner=rect_land),
+            with_surface(thermal=[{"purpose": "inner", "connect": "direct"}]),
+            with_surface(thermal=[{"purpose": "opposite_side", "connect": "direct"}]),
+            [{"number": "5", "center": {"x_nm": 0, "y_nm": 0}, "stack": {
+                "lands": no_lands, "mask": {"component_side": explicit_shapes},
+                "thermal": [{"purpose": "component_side", "connect": "direct"}]}}],
+            [{"number": "5", "center": {"x_nm": 0, "y_nm": 0}, "stack": {"lands": no_lands}}],
+            [{"number": "5", "center": {"x_nm": 0, "y_nm": 0}, "stack": {
+                "lands": no_lands, "mask": {"component_side": {"mode": "expansion", "expansion_nm": 50000, "from": "pad"}}}}],
+            [{"number": "3", "center": {"x_nm": 0, "y_nm": 0}, "stack": {"hole": circle_hole, "lands": no_lands}}],
+            [{"number": "3", "center": {"x_nm": 0, "y_nm": 0}, "stack": {
+                "hole": circle_hole, "lands": {"component_side": "none", "inner": "same", "opposite_side": "same"}}}],
+            [{"number": "3", "center": {"x_nm": 0, "y_nm": 0}, "stack": {
+                "hole": circle_hole, "lands": dict(no_lands, inner_by_index=[{"index": 1, "land": "same"}])}}],
+            [{"number": "3", "center": {"x_nm": 0, "y_nm": 0}, "stack": {
+                "hole": circle_hole, "lands": no_lands, "unconnected_inner": rect_land}}],
             # Land shape conditional constraints
             with_land({"shape": "roundrect", "size_x_nm": 1000000, "size_y_nm": 1000000}),
             with_land({"shape": "roundrect", "size_x_nm": 1000000, "size_y_nm": 1000000,
@@ -182,6 +243,7 @@ class FootprintSchemaTests(unittest.TestCase):
             with_stack(thermal=[{"purpose": "inner", "connect": "direct", "spokes": 4}]),
             with_stack(thermal=[{"purpose": "inner", "connect": "none", "gap_nm": 250000}]),
             with_stack(thermal=[{"purpose": "inner", "antipad_clearance_nm": 300000, "angle_mdeg": 45000}]),
+            with_stack(thermal=[{"purpose": "inner", "connect": "direct"}, {"purpose": "inner", "connect": "none"}]),
         )
         for invalid in invalid_stacks:
             self.assertFalse(stacks.is_valid(dict(value, pad_stacks=invalid)), invalid)
