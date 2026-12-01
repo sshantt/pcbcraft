@@ -189,7 +189,9 @@ copper on individual layers and define separate mask and paste openings.
 The connector's barrel still spans the board when an inner land is omitted.
 Format 14 library definitions can also describe pads and holes as
 [explicit pad stacks](footprint-schema.md#pad-stacks-and-the-hole-record).
-Projects, boards and the footprint editor refuse explicit format-14 stacks for now.
+Projects and boards accept centered, numbered single-land surface stacks with
+`rule` or pad-edge `expansion` on the component side; other explicit stacks remain library-only.
+The footprint editor and `library.check` still refuse explicit format-14 stacks.
 Non-plated slots and custom board pad contours remain unsupported. Fabrication export refuses a board with a plated slot rather than
 omitting the machining operation. A footprint can have at most 1,024 pads and stacks combined,
 and formats 4, 6, 7 and 14 also support footprints made only of mechanical holes.

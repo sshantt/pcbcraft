@@ -61,8 +61,8 @@ impl Package {
         if terminals != self.mapping.keys().collect() {
             return Err("Package must map every symbol terminal exactly once.".into());
         }
-        let assigned: BTreeSet<_> = self.mapping.values().flatten().chain(&self.unconnected_pads).collect();
-        if assigned != footprint.pads.iter().map(|pad| &pad.number).collect() {
+        let assigned: BTreeSet<_> = self.mapping.values().flatten().chain(&self.unconnected_pads).map(String::as_str).collect();
+        if assigned != footprint.pad_centers().map(|(number, _)| number).collect() {
             return Err("Package must account for every footprint pad, mapped or explicitly unconnected.".into());
         }
         Ok(())

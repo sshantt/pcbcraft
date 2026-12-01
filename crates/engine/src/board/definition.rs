@@ -397,7 +397,7 @@ impl RectPad {
     /// drill becomes a plated circular hole and a slot a plated obround one. Any format-8
     /// opposite-face override or format-9 per-layer pad stack is reflected in the lands and
     /// mask/paste openings.
-    fn stacked(&self) -> StackedPad {
+    pub(super) fn stacked(&self) -> StackedPad {
         use super::padstack::{CopperSelector, LandGeometry, LayerFeature};
         use pad_stack::{Hole, HoleShape, IndexedLand, Land, LandKind, LandRule, LandShape, Lands, Opening, OpeningMode, Openings, Plating};
         let to_shape = |geometry: LandGeometry, offset: Point| {
@@ -480,7 +480,7 @@ impl FootprintDefinition {
     /// Resolve generated reference strokes in local coordinates for editing and fabrication.
     /// Apply both the library default and the placement displacement before clipping to copper.
     pub fn reference_paths(&self, text: &str, style: super::silkscreen::Settings, offset: Point) -> Vec<Vec<Point>> {
-        self.reference_paths_with(text, style, offset, None, self.pads.iter())
+        self.reference_paths_with(text, style, offset, None, self.mounting_pads().iter())
     }
 
     /// Apply local print overrides at the reference anchor before footprint mirroring and rotation.
@@ -501,7 +501,8 @@ impl FootprintDefinition {
     /// the full text stays visible while it is positioned. Also report whether `style`'s pad
     /// clearance would trim part of a stroke (#613); fabrication output keeps the clipped paths.
     pub fn reference_preview(&self, text: &str, style: super::silkscreen::Settings, offset: Point) -> (Vec<Vec<Point>>, bool) {
-        let (paths, style) = self.reference_layout(text, style, offset, None, self.pads.iter());
+        let pads = self.mounting_pads();
+        let (paths, style) = self.reference_layout(text, style, offset, None, pads.iter());
         let length = |paths: &[Vec<Point>]| -> f64 {
             paths
                 .iter()
@@ -511,7 +512,7 @@ impl FootprintDefinition {
         };
         let full = length(&paths);
         // Clipping only removes ink; a shortfall beyond rounding means a stroke was trimmed.
-        let trimmed = full - length(&super::silkscreen::clipped(paths.clone(), self.pads.iter(), style)) > 1.;
+        let trimmed = full - length(&super::silkscreen::clipped(paths.clone(), pads.iter(), style)) > 1.;
         (paths, trimmed)
     }
 
@@ -631,10 +632,36 @@ impl FootprintDefinition {
         found
     }
 
-    /// Refuse explicit pad stacks outside libraries while projects, boards and the editor
-    /// still use legacy pad geometry.
-    pub(crate) fn check_project_use(&self) -> Result<(), String> {
+    /// Electrical pad identities and anchors in their stored order, for both record forms.
+    pub fn pad_centers(&self) -> impl Iterator<Item = (&str, Point)> {
+        self.pads
+            .iter()
+            .map(|pad| (pad.number.as_str(), pad.center))
+            .chain(self.pad_stacks.iter().filter_map(|pad| Some((pad.number.as_deref()?, pad.center))))
+    }
+
+    /// Physical copper in stored order. Explicit stacks appear only when their complete
+    /// surface-land geometry is supported; callers using library data must still check usability.
+    pub fn board_pads(&self) -> impl Iterator<Item = (&str, std::borrow::Cow<'_, RectPad>)> {
+        use std::borrow::Cow;
+        self.pads
+            .iter()
+            .map(|pad| (pad.number.as_str(), Cow::Borrowed(pad)))
+            .chain(self.pad_stacks.iter().filter_map(|pad| Some((pad.number.as_deref()?, Cow::Owned(pad.surface_land()?)))))
+    }
+
+    /// Mounting-side outlines for callers that clip graphics against the complete pad list.
+    pub(super) fn mounting_pads(&self) -> std::borrow::Cow<'_, [RectPad]> {
         if self.pad_stacks.is_empty() {
+            std::borrow::Cow::Borrowed(&self.pads)
+        } else {
+            std::borrow::Cow::Owned(self.board_pads().map(|(_, pad)| pad.into_owned()).collect())
+        }
+    }
+
+    /// Accept only stack types whose complete working geometry the board can represent.
+    pub(crate) fn check_project_use(&self) -> Result<(), String> {
+        if self.pad_stacks.iter().all(|pad| pad.surface_land().is_some()) {
             Ok(())
         } else {
             Err(format!("footprint {} uses pad stacks, which cannot be used in projects or boards yet", self.id))

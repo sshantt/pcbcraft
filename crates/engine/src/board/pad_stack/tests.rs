@@ -535,14 +535,15 @@ fn failing_drilled_size_still_loads_and_keeps_bytes() {
     );
 }
 
-/// Projects, boards and the footprint editor refuse pad stacks until they can use them.
+/// Projects and boards refuse unsupported stacks. The footprint editor refuses any stack it
+/// cannot round-trip.
 #[test]
 fn projects_and_editor_refuse_pad_stacks() {
     use crate::{ASSIGN_FOOTPRINT, PLACE_SYMBOL, Session};
     let value = full_definition();
     let definition = read(&value).unwrap();
     let error = crate::authoring::Item::from_footprint(&definition).unwrap_err();
-    assert!(error.contains("cannot be used in projects or boards yet"), "{error}");
+    assert!(error.contains("cannot be edited here yet"), "{error}");
 
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
@@ -596,6 +597,35 @@ fn land_size(land: &Land) -> Option<(LandKind, Option<i64>, Option<i64>)> {
     match land {
         Land::Shape(shape) => Some((shape.shape, shape.size_x_nm, shape.size_y_nm)),
         Land::Rule(_) => None,
+    }
+}
+
+/// The board admits only the supported single-land subset, while the editor still protects
+/// every explicit stack from a lossy open/edit. These records remain valid library data.
+#[test]
+fn single_land_project_use_refuses_unimplemented_stack_features() {
+    let mut value = first_fixtures();
+    value["pad_stacks"].as_array_mut().unwrap().truncate(1);
+    let supported = read(&value).unwrap();
+    supported.check_project_use().unwrap();
+    assert_eq!(supported.board_pads().count(), 1);
+    assert!(crate::authoring::Item::from_footprint(&supported).unwrap_err().contains("cannot be edited here yet"));
+    let rejected: [fn(&mut Value); 7] = [
+        |stack| stack["lands"]["component_side"]["offset_x_nm"] = json!(1),
+        |stack| stack["lands"]["component_side"]["rotation_mdeg"] = json!(1),
+        |stack| stack["mask"]["opposite_side"] = json!({"mode":"expansion","expansion_nm":1}),
+        |stack| stack["lands"]["component_side"] = polygon(3),
+        |stack| stack["template"] = json!({"library":"local","id":"plain","revision":1}),
+        |stack| stack["unconnected_inner"] = json!("none"),
+        |stack| stack["thermal"] = json!([{"purpose":"component_side","connect":"direct"}]),
+    ];
+    for change in rejected {
+        let mut unsupported = value.clone();
+        change(&mut unsupported["pad_stacks"][0]["stack"]);
+        let definition = read(&unsupported).unwrap();
+        let error = definition.check_project_use().unwrap_err();
+        assert!(error.contains("cannot be used in projects or boards yet"), "{error}");
+        assert_eq!(definition.board_pads().count(), 0);
     }
 }
 

@@ -987,7 +987,10 @@ with `pcb.set_placement_origin` (see [MCP](automation/board-commands.md#placemen
 are exact nanometres; Excellon coordinates are rounded to 0.001 mm with halves going up,
 so both shift exactly when the origin moves by a whole micrometre. Mask openings use
 pads on the corresponding outer copper layer; paste includes only surface-mount pads,
-not through-hole pads. Neither adds process expansion. Vias receive no automatic mask
+not through-hole pads. Default rule-mode openings follow pad copper with no global
+process expansion, while supported single-land surface pad stacks can expand or shrink
+mask and paste independently from the copper edge (closing an opening at or below zero
+without changing copper). Vias receive no automatic mask
 opening, but authored mask artwork can open them. The shape approximations below also
 apply to these openings. Generation needs a board setup and a resolvable origin. Including Board Outline
 requires at least one closed loop. Each closed path, including a

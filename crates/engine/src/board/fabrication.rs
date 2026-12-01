@@ -11,7 +11,7 @@
 //! outline contours and the board's overall dimensions. Every coordinate
 //! is written in the board's output frame: measured from its placement origin with Y up, seen
 //! from the top.
-//! Openings use the pad exporter without process expansion: mask includes pads on the outer
+//! Single-land surface stacks may expand mask or paste from their copper edges. Otherwise mask includes pads on the outer
 //! copper layer, while paste excludes through-hole pads. Rounded pad macros use circular
 //! primitives; exceptional snapped contours and obround strokes retain their existing fallbacks.
 //! Vias receive no automatic mask opening; authored mask artwork can still open them.
@@ -25,6 +25,7 @@
 mod drill_chart;
 mod object_attributes;
 mod outline_view;
+pub(crate) mod pad_openings;
 mod pours;
 
 pub use self::drill_chart::{DrillChart, DrillChartRow};
@@ -266,6 +267,33 @@ struct Gerber {
 }
 
 impl Gerber {
+    /// Render a supported explicit stack through the same signed-edge projection as revision preview.
+    fn stack_opening(
+        &mut self,
+        pad: &super::view::PadView,
+        placement: &super::Footprint,
+        authored: &super::definition::RectPad,
+        stack: &super::pad_stack::PadStack,
+        side: Side,
+        mask: bool,
+    ) -> Result<(), String> {
+        use pad_openings::ResolvedOpening;
+        let opening = pad_openings::resolve(pad, placement, Some((authored, stack)), side, mask)?;
+        let pad = match &opening {
+            ResolvedOpening::Closed => return Ok(()),
+            ResolvedOpening::Expanded(expanded) if expanded.shape == PadShape::Circle => {
+                self.flash(expanded.center, Aperture::Circle(expanded.size_nm.0), ApertureFunction::Material);
+                return Ok(());
+            }
+            ResolvedOpening::Expanded(expanded) => expanded.as_ref(),
+            ResolvedOpening::Default(pad) => *pad,
+        };
+        if let Some(land) = pad.default_copper_land() {
+            self.pad(land, placement.rotation.is_multiple_of(90) && land.cardinal, ApertureFunction::Material)?;
+        }
+        Ok(())
+    }
+
     fn new(frame: Frame) -> Self {
         Self { apertures: BTreeMap::new(), body: String::new(), current: None, frame }
     }
@@ -801,13 +829,20 @@ impl BoardView<'_> {
             .flat_map(|footprint| {
                 let placement = self.placement(&footprint.id);
                 let unconnected: BTreeSet<_> = placement.into_iter().flat_map(|placed| &placed.unconnected_pads).map(String::as_str).collect();
+                let mut stacks: BTreeMap<_, _> = placement
+                    .into_iter()
+                    .flat_map(|placed| self.project().board.definition_for(placed))
+                    .flat_map(|definition| &definition.pad_stacks)
+                    .filter_map(|entry| Some((entry.number.as_deref()?, (placement?, entry.surface_land()?, &entry.stack))))
+                    .collect();
                 let reference = placement.and_then(super::Footprint::schematic_owner).map(|_| footprint.reference);
                 let placed_cardinal = footprint.rotation.is_multiple_of(90);
                 footprint.pads.into_iter().filter_map(move |pad| {
                     pad.copper?;
                     let has_pin = !unconnected.contains(pad.number.as_str());
                     let net = nets.pad_name(&footprint.id, &pad.number);
-                    Some((pad, placed_cardinal, reference.clone(), has_pin, net))
+                    let stack = stacks.remove(pad.number.as_str());
+                    Some((pad, placed_cardinal, reference.clone(), has_pin, net, stack))
                 })
             })
             .collect();
@@ -820,7 +855,7 @@ impl BoardView<'_> {
             let Some(layer) = copper.iter().find(|layer| layer.id == *layer_id) else { continue };
             let mut gerber = Gerber::new(frame);
             let outer = index == 0 || index + 1 == order.len();
-            for (pad, placed_cardinal, reference, has_pin, net) in &pads {
+            for (pad, placed_cardinal, reference, has_pin, net, _) in &pads {
                 let Some(land) = pad.copper_land_on(layer.id) else { continue };
                 // Plated through-hole lands keep their function on inner copper, but .P describes
                 // part pins on outer copper, not inner plated lands (§5.6.14). The pad-derived
@@ -862,7 +897,13 @@ impl BoardView<'_> {
                 continue;
             }
             let mut gerber = Gerber::new(frame);
-            for (pad, placed_cardinal, ..) in &pads {
+            for (pad, placed_cardinal, _, _, _, stack) in &pads {
+                if let Some((placement, land, stack)) = stack {
+                    if layer.and_then(|id| pad.copper_land_on(id)).is_some() {
+                        gerber.stack_opening(pad, placement, land, stack, surface, true)?;
+                    }
+                    continue;
+                }
                 let inherited = || layer.and_then(|layer| pad.copper_land_on(layer));
                 if let Some(land) = pad.aperture_override(surface, false).unwrap_or_else(inherited) {
                     gerber.pad(land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
@@ -877,7 +918,13 @@ impl BoardView<'_> {
                 continue;
             }
             let mut gerber = Gerber::new(frame);
-            for (pad, placed_cardinal, ..) in &pads {
+            for (pad, placed_cardinal, _, _, _, stack) in &pads {
+                if let Some((placement, land, stack)) = stack {
+                    if layer.and_then(|id| pad.copper_land_on(id)).is_some() {
+                        gerber.stack_opening(pad, placement, land, stack, surface, false)?;
+                    }
+                    continue;
+                }
                 let inherited = || layer.filter(|_| !pad.through_hole).and_then(|layer| pad.copper_land_on(layer));
                 if let Some(land) = pad.aperture_override(surface, true).unwrap_or_else(inherited) {
                     gerber.pad(land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;

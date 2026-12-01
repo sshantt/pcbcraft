@@ -54,8 +54,10 @@ rectangles retain resolved regions; other obrounds retain approximate round-ende
 or equal-sided C flashes. Rounded rectangles that qualify for aperture macros flash with
 circular corners; others use polygon regions. If a macro core needs a fill but its outline
 could self-intersect and no exact fill is supported, export stops without a file set.
-A collapsed tiny rectangle can emit a retraced path with zero area. Mask uses outer-layer pads without process
-expansion; paste excludes through-hole pads. Persistent layer/width/via controls stay visible across PCB tabs, with
+A collapsed tiny rectangle can emit a retraced path with zero area. Mask uses outer-layer pads;
+paste excludes through-hole pads. A supported single-land surface pad can grow or shrink its
+mask and paste openings independently from the copper edge. A shrink to zero closes the
+opening without changing copper. Persistent layer/width/via controls stay visible across PCB tabs, with
 routing in Layout and alignment in its Modify menu.
 
 [Output recipes](../formats/native-project-storage.md#authored-output-recipes) can be saved,

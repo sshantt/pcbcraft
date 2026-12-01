@@ -217,9 +217,13 @@ lexical order, with `before` and `after` land geometry and board positions, thei
 change flags, and `center_shift_nm` for a same-number pair. An added or removed
 land has one absent side. Renumbering appears as an addition and removal; the
 query does not pair them or resolve the pad map. `delta.pad_numbers_changed`
-reports whether the complete number sets differ. The mask/paste fields describe
-nominal pad openings (native lands have no independent process expansions), not
-separate technical-layer artwork. A geometry-identical revision has no pad rows.
+reports whether the complete number sets differ. `mask_openings` and
+`paste_openings` list the pad-derived openings on each physical side using the
+same geometry as Gerber export, before separate technical-layer artwork. Each
+entry gives its side, shape, width, height and corner radius in the pad's axes.
+`mask_sides` and `paste_sides` list only sides with an open aperture. A signed
+expansion that closes the aperture contributes no entry. An explicit zero
+expansion and the equivalent land-sized default do not flag a material change.
 
 A `loose_ends` row means an existing straight track cap or through via touches
 the old pad on shared copper but would no longer touch its same-number
@@ -260,7 +264,9 @@ candidate package declaration. Changes to the symbol, category or fixed values,
 other package variants, and existing manufacturer selections require separate
 review and are refused by this command.
 
-After a project edit or source reload, preview again. A locked footprint or
+After a project edit or source reload, preview again. Reopening a saved version
+with different pinned footprint content also invalidates acceptance, even if it
+produces the same displayed geometry. A locked footprint or
 one with a different pending package choice cannot be changed here. Apply pins
 the exact new package for this one instance, retains its placement and leaves
 tracks and vias where they are. Clear any pad test-point marks on this footprint
@@ -430,7 +436,7 @@ Footprint formats `pcbcraft-footprint/1`, `/4`, `/5`, `/6`, `/7`, `/8`, `/9` and
 (`pcbcraft-footprint/8`) and per-layer pad stacks (`pcbcraft-footprint/9`),
 except that `pcbcraft-footprint/14` footprints carrying explicit `pad_stacks`
 (whether transported or catalog-referenced) are refused with `invalid_params`
-until board pad-stack support lands. Format `pcbcraft-footprint/7` and later
+because library checks currently capture only flat pad records. Format `pcbcraft-footprint/7` and later
 accept any supported mix of holes and optional orientation metadata;
 `pcbcraft-footprint/6` refuses orientation metadata, formats 8 and 9 must match
 their authored pad-stack fields, and only `pcbcraft-footprint/14` accepts

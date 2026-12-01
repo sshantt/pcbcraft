@@ -2,14 +2,19 @@
 use super::{
     Board, Footprint,
     clearance::index::Tree,
-    definition::{CopperBinding, FootprintDefinition, RectPad},
+    definition::{FootprintDefinition, PadShape, RectPad},
+    fabrication::pad_openings::{self, ResolvedOpening},
     geometry::Contour,
+    pad_stack::PadStack,
     setup::{BoardSetup, Side},
-    view::{CopperLayers, rectangle_points},
+    view::{CopperLayers, PadView},
 };
 use crate::{CommandError, schematic::Point};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 use uuid::Uuid;
 
 // This is a reply budget, not a board capacity. Each compact endpoint row uses less than
@@ -51,34 +56,72 @@ enum Change {
 
 #[derive(Serialize)]
 struct Land<'a> {
-    geometry: &'a RectPad,
+    geometry: Cow<'a, RectPad>,
     board_center: Point,
     copper_layers: CopperLayers,
-    mask_sides: &'static [Side],
-    paste_sides: &'static [Side],
+    mask_sides: Vec<Side>,
+    paste_sides: Vec<Side>,
+    mask_openings: Vec<MaterialAperture>,
+    paste_openings: Vec<MaterialAperture>,
     #[serde(skip)]
     contour: Contour,
 }
 
-impl<'a> Land<'a> {
-    /// Project the copper outline by the board's existing mirroring and rotation rules.
-    /// Mask and paste describe nominal pad openings, not user artwork or process expansion.
-    fn new(pad: &'a RectPad, placement: &Footprint, setup: Option<&BoardSetup>) -> Self {
-        let center = placement.point(pad.center);
-        let corners = rectangle_points(placement, pad.center, pad.width_nm, pad.height_nm, pad.rotation);
-        let mounting: &[Side] = if placement.bottom { &[Side::Back] } else { &[Side::Front] };
-        let (mask_sides, paste_sides): (&[Side], &[Side]) = match pad.copper {
-            CopperBinding::ComponentSide => (mounting, mounting),
-            CopperBinding::AllCopper => (&[Side::Front, Side::Back], &[]),
-        };
-        Self {
-            geometry: pad,
-            board_center: center,
-            copper_layers: CopperLayers::resolve(setup, pad.copper, placement.bottom),
-            mask_sides,
-            paste_sides,
-            contour: Contour::pad(center, corners, pad.shape, pad.corner_radius_nm, (pad.width_nm, pad.height_nm)),
+#[derive(Serialize)]
+struct MaterialAperture {
+    side: Side,
+    shape: PadShape,
+    width_nm: i64,
+    height_nm: i64,
+    corner_radius_nm: i64,
+    #[serde(skip)]
+    contour: Contour,
+}
+
+impl MaterialAperture {
+    /// Use the resolved land, omitting closed openings entirely. Dimensions are in pad axes.
+    fn on_sides(view: &PadView, placement: &Footprint, stack: Option<(&RectPad, &PadStack)>, mask: bool) -> Result<Vec<Self>, CommandError> {
+        let mut sides = Vec::new();
+        for side in [Side::Front, Side::Back] {
+            let opening = pad_openings::resolve(view, placement, stack, side, mask).map_err(CommandError::InvalidParams)?;
+            let view = match &opening {
+                ResolvedOpening::Default(pad) => *pad,
+                ResolvedOpening::Expanded(pad) => pad.as_ref(),
+                ResolvedOpening::Closed => continue,
+            };
+            let (width_nm, height_nm) = view.size_nm;
+            sides.push(Self { side, shape: view.shape, width_nm, height_nm, corner_radius_nm: view.corner_radius_nm, contour: land_contour(view)? });
         }
+        Ok(sides)
+    }
+}
+
+/// Use board-coordinate outlines for comparison, keeping odd edges and symmetric rotations consistent.
+fn land_contour(pad: &PadView) -> Result<Contour, CommandError> {
+    let corners = pad.copper.ok_or_else(|| CommandError::InvalidParams("Preview requires a physical pad land".into()))?;
+    Ok(Contour::pad(pad.center, corners, pad.shape, pad.corner_radius_nm, pad.size_nm))
+}
+
+impl<'a> Land<'a> {
+    /// Project the copper outline with the board transform and resolve pad-derived materials
+    /// through the fabrication resolver, without adding separate technical artwork.
+    fn new(pad: Cow<'a, RectPad>, stack: Option<&PadStack>, placement: &Footprint, setup: Option<&BoardSetup>) -> Result<Self, CommandError> {
+        let view = PadView::land(&pad, placement, placement.point(pad.center), setup, None);
+        let stack = stack.map(|stack| (pad.as_ref(), stack));
+        let mask_openings = MaterialAperture::on_sides(&view, placement, stack, true)?;
+        let paste_openings = MaterialAperture::on_sides(&view, placement, stack, false)?;
+        let contour = land_contour(&view)?;
+        let copper_layers = view.copper_layers.ok_or_else(|| CommandError::InvalidParams("Preview requires a physical pad land".into()))?;
+        Ok(Self {
+            board_center: view.center,
+            copper_layers,
+            mask_sides: mask_openings.iter().map(|opening| opening.side).collect(),
+            paste_sides: paste_openings.iter().map(|opening| opening.side).collect(),
+            mask_openings,
+            paste_openings,
+            contour,
+            geometry: pad,
+        })
     }
 
     /// A through via spans all configured copper, while a track end requires its own layer.
@@ -177,8 +220,10 @@ pub(crate) fn compare<'a>(
     if pinned.has_padstacks() || candidate.has_padstacks() {
         return Err(CommandError::Unavailable("Footprint replacement review does not yet support layer-specific plated pads.".into()));
     }
-    let old: BTreeMap<_, _> = pinned.pads.iter().map(|pad| (pad.number.as_str(), pad)).collect();
-    let new: BTreeMap<_, _> = candidate.pads.iter().map(|pad| (pad.number.as_str(), pad)).collect();
+    let mut old: BTreeMap<_, _> = pinned.board_pads().collect();
+    let mut new: BTreeMap<_, _> = candidate.board_pads().collect();
+    let old_stacks: BTreeMap<_, _> = pinned.pad_stacks.iter().filter_map(|pad| Some((pad.number.as_deref()?, &pad.stack))).collect();
+    let new_stacks: BTreeMap<_, _> = candidate.pad_stacks.iter().filter_map(|pad| Some((pad.number.as_deref()?, &pad.stack))).collect();
     let pad_numbers_changed = old.keys().ne(new.keys());
     let numbers: BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
     if pad_filter.is_some_and(|pad| !numbers.contains(pad)) {
@@ -189,14 +234,19 @@ pub(crate) fn compare<'a>(
     let mut count = 0;
     let mut pads = Vec::new();
     for number in numbers.into_iter().filter(|&number| pad_filter.is_none_or(|pad| pad == number)) {
-        let old_pad = old.get(number).copied();
-        let new_pad = new.get(number).copied();
-        if old_pad == new_pad {
+        let old_pad = old.remove(number);
+        let new_pad = new.remove(number);
+        let old_stack = old_stacks.get(number).copied();
+        let new_stack = new_stacks.get(number).copied();
+        if old_pad == new_pad && old_stack == new_stack {
             continue;
         }
-        let before = old_pad.map(|pad| Land::new(pad, placement, setup));
-        let after = new_pad.map(|pad| Land::new(pad, placement, setup));
+        let before = old_pad.map(|pad| Land::new(pad, old_stack, placement, setup)).transpose()?;
+        let after = new_pad.map(|pad| Land::new(pad, new_stack, placement, setup)).transpose()?;
         let (changes, center_shift_nm, check_contact) = describe(before.as_ref(), after.as_ref());
+        if changes.is_empty() {
+            continue;
+        }
         let mut loose_ends = Vec::new();
         if let Some(before) = before.as_ref().filter(|_| check_contact && setup.is_some()) {
             let ends = ends.get_or_insert_with(|| Ends::new(board));
@@ -233,14 +283,18 @@ fn same_outline(a: &Contour, b: &Contour) -> bool {
     a.radius.to_bits() == b.radius.to_bits() && corners(a) == corners(b)
 }
 
-/// Distinguish copper-affecting edits from drill-only edits, and report changes in the nominal
-/// apertures. Native pads do not have independent mask or paste adjustments.
+/// Compare open material outlines by physical side, not by the source fields that produced them.
+fn same_openings(a: &[MaterialAperture], b: &[MaterialAperture]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.side == b.side && same_outline(&a.contour, &b.contour))
+}
+
+/// Distinguish copper-affecting edits from drill-only and resolved aperture changes.
 fn describe(before: Option<&Land<'_>>, after: Option<&Land<'_>>) -> (Vec<Change>, Option<f64>, bool) {
     let (Some(before), Some(after)) = (before, after) else {
         return if before.is_some() { (vec![Change::Removed], None, true) } else { (vec![Change::Added], None, false) };
     };
-    let a = before.geometry;
-    let b = after.geometry;
+    let a = &before.geometry;
+    let b = &after.geometry;
     let moved = a.center != b.center;
     let resized = (a.width_nm, a.height_nm) != (b.width_nm, b.height_nm);
     let rotated = a.rotation != b.rotation;
@@ -249,8 +303,8 @@ fn describe(before: Option<&Land<'_>>, after: Option<&Land<'_>>) -> (Vec<Change>
     // symmetric angle. The projected contour is also the one used for contact tests.
     let profile = !same_outline(&before.contour, &after.contour);
     let layers = a.copper != b.copper;
-    let mask = profile || before.mask_sides != after.mask_sides;
-    let paste = (profile && (!before.paste_sides.is_empty() || !after.paste_sides.is_empty())) || before.paste_sides != after.paste_sides;
+    let mask = !same_openings(&before.mask_openings, &after.mask_openings);
+    let paste = !same_openings(&before.paste_openings, &after.paste_openings);
     let changes = [
         (moved, Change::Moved),
         (resized, Change::Resized),

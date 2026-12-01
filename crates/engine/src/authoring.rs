@@ -659,7 +659,9 @@ impl Item {
     /// Refuses a definition with an orientation statement, which the editor cannot keep yet.
     /// Footprints with explicit pad stacks are refused until the editor can keep them.
     fn read_footprint(definition: &footprint::FootprintDefinition) -> Result<Self, String> {
-        definition.check_project_use()?;
+        if !definition.pad_stacks.is_empty() {
+            return Err("This footprint uses pad stacks and cannot be edited here yet.".into());
+        }
         // The editor cannot carry an orientation statement yet; refuse rather than drop it.
         if definition.orientation.is_some() {
             return Err("This footprint states an assembly orientation, which the editor cannot keep yet.".into());

@@ -58,8 +58,11 @@ impl Frame {
     /// twice that centroid is then an integer point. Return none when it is not, because no
     /// such rotation can exist and the copper alone already shows the orientation.
     fn new(definition: &FootprintDefinition) -> Option<Self> {
-        let n = i128::try_from(definition.pads.len()).ok().filter(|n| *n > 0)?;
-        let (sx, sy) = definition.pads.iter().fold((0i128, 0i128), |(x, y), pad| (x + i128::from(pad.center.x_nm), y + i128::from(pad.center.y_nm)));
+        let (n, sx, sy) =
+            definition.pad_centers().fold((0i128, 0i128, 0i128), |(n, x, y), (_, at)| (n + 1, x + i128::from(at.x_nm), y + i128::from(at.y_nm)));
+        if n == 0 {
+            return None;
+        }
         ((2 * sx) % n == 0 && (2 * sy) % n == 0).then(|| Self { pivot: (2 * sx / n, 2 * sy / n) })
     }
 
@@ -78,9 +81,8 @@ impl Frame {
     /// The definition's lands scaled into the doubled frame, for clipping in that frame.
     fn pads(&self, definition: &FootprintDefinition) -> Vec<RectPad> {
         definition
-            .pads
-            .iter()
-            .map(|pad| RectPad { center: self.local(pad.center), width_nm: 2 * pad.width_nm, height_nm: 2 * pad.height_nm, ..pad.clone() })
+            .board_pads()
+            .map(|(_, pad)| RectPad { center: self.local(pad.center), width_nm: 2 * pad.width_nm, height_nm: 2 * pad.height_nm, ..pad.into_owned() })
             .collect()
     }
 }
@@ -120,9 +122,8 @@ type PadForm = (Doubled, u8, u8, Option<OpeningForm>, i64, (i64, i64, u32));
 /// and ignore rotation; other shapes add the turn.
 fn pad_forms<'d>(definition: &'d FootprintDefinition, frame: &Frame, q: u8) -> Vec<(PadForm, &'d str)> {
     let mut forms: Vec<_> = definition
-        .pads
-        .iter()
-        .map(|pad| {
+        .board_pads()
+        .map(|(number, pad)| {
             const CIRCULAR: u8 = 2;
             let shape = match pad.shape {
                 PadShape::Rectangle => 0,
@@ -152,7 +153,7 @@ fn pad_forms<'d>(definition: &'d FootprintDefinition, frame: &Frame, q: u8) -> V
                 pad.corner_radius_nm,
                 rectangle_form(pad.width_nm, pad.height_nm, rotation),
             );
-            (form, pad.number.as_str())
+            (form, number)
         })
         .collect();
     forms.sort();
@@ -371,7 +372,7 @@ fn marks(definition: &FootprintDefinition, frame: &Frame, q: u8, style: Settings
 ///
 /// A definition without pads or using unsupported explicit stacks is not marked.
 pub fn orientation_marked(definition: &FootprintDefinition, silkscreen: Settings) -> bool {
-    if definition.pads.is_empty() || definition.check_project_use().is_err() {
+    if definition.pad_centers().next().is_none() || definition.check_project_use().is_err() {
         return false;
     }
     let Some(frame) = Frame::new(definition) else { return true };

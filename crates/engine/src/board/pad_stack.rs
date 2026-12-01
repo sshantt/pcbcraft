@@ -813,6 +813,68 @@ pub struct StackedPad {
     pub stack: PadStack,
 }
 
+impl StackedPad {
+    /// Project the centred, single-land SMD subset onto the board's existing copper model.
+    /// Other geometry and process modes remain library-only rather than being silently ignored.
+    pub(super) fn surface_land(&self) -> Option<super::definition::RectPad> {
+        use super::definition::{CopperBinding, PadShape, RectPad};
+        let number = self.number.as_ref()?;
+        let stack = &self.stack;
+        let supported = |opening: &Opening| match opening.mode {
+            OpeningMode::Rule => true,
+            OpeningMode::Expansion => opening.from != Some(Edge::Hole),
+            OpeningMode::None | OpeningMode::Shapes => false,
+        };
+        if stack.hole.is_some()
+            || !stack.lands.inner.is_none()
+            || !stack.lands.opposite_side.is_none()
+            || !stack.lands.inner_by_index.is_empty()
+            || stack.unconnected_inner != Land::default()
+            || !stack.thermal.is_empty()
+            || stack.template.is_some()
+            || !supported(&stack.mask.component_side)
+            || !supported(&stack.paste.component_side)
+            || stack.mask.opposite_side != Opening::default()
+            || stack.paste.opposite_side != Opening::default()
+        {
+            return None;
+        }
+        let Land::Shape(shape) = &stack.lands.component_side else { return None };
+        let (width_nm, height_nm) = (shape.size_x_nm?, shape.size_y_nm?);
+        if shape.offset_x_nm != 0 || shape.offset_y_nm != 0 || !shape.rotation_mdeg.is_multiple_of(1000) {
+            return None;
+        }
+        let outline = match shape.shape {
+            LandKind::Circle => PadShape::Circle,
+            LandKind::Rect => PadShape::Rectangle,
+            LandKind::Roundrect => PadShape::RoundedRectangle,
+            LandKind::Oval => PadShape::Oval,
+            LandKind::ChamferedRect | LandKind::Polygon => return None,
+        };
+        // Keep a positive proportional corner rounded on the integer board grid. A land
+        // narrower than 2 nm cannot represent any positive radius and pad.valid() refuses it.
+        let corner_radius_nm = shape
+            .radius_nm
+            .or_else(|| shape.radius_ratio_ppm.map(|ratio| (width_nm.min(height_nm) * i64::from(ratio) / 1_000_000).max(1)))
+            .unwrap_or(0);
+        let pad = RectPad {
+            number: number.clone(),
+            center: self.center,
+            width_nm,
+            height_nm,
+            rotation: u16::try_from(shape.rotation_mdeg / 1000).ok()?,
+            shape: outline,
+            copper: CopperBinding::ComponentSide,
+            corner_radius_nm,
+            drill_nm: None,
+            plated_slot: None,
+            opposite_copper: None,
+            pad_stack: None,
+        };
+        pad.valid().then_some(pad)
+    }
+}
+
 /// Read a list that is present only when it has entries. An absent field is the only encoding
 /// of an empty list, so a saved record keeps its bytes and matches the schema's `minItems: 1`.
 fn nonempty<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Vec<T>, D::Error> {

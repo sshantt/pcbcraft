@@ -584,7 +584,7 @@ fn decode_footprint(path: &str, text: &str) -> Result<FootprintDefinition, Check
     if !definition.has_valid_identity() {
         return Err(CheckError::Malformed { file: path.into(), reason: "invalid footprint identity".into() });
     }
-    definition.check_project_use().map_err(|reason| CheckError::Malformed { file: path.into(), reason })?;
+    check_flat_capture(&definition, path)?;
     // Leave oversized footprints to the existing capture limit instead of scanning their pads.
     if definition.pads.len() <= MAX_PADS
         && let Some(index) = definition.pads.iter().position(|pad| crate::schematic::PinNumber::new(&pad.number).is_none())
@@ -592,6 +592,16 @@ fn decode_footprint(path: &str, text: &str) -> Result<FootprintDefinition, Check
         return Err(CheckError::Malformed { file: path.into(), reason: format!("invalid footprint pad number at pads[{index}].number") });
     }
     Ok(definition)
+}
+
+/// The independent library-check capture iterates flat pad records. Refuse explicit stacks
+/// until the checker can retain all their findings instead of silently dropping pads.
+fn check_flat_capture(definition: &FootprintDefinition, file: &str) -> Result<(), CheckError> {
+    if definition.pad_stacks.is_empty() {
+        Ok(())
+    } else {
+        Err(CheckError::Malformed { file: file.into(), reason: "library.check does not yet capture explicit pad stacks".into() })
+    }
 }
 
 /// Decode a transported part with native format and header checks but without strict package-map validation.
@@ -802,7 +812,7 @@ impl Capture {
                     let definition = catalog
                         .footprint(&target.library, &target.id, target.revision)
                         .ok_or_else(|| CheckError::Unresolved { kind: "footprint", reference: target.clone() })?;
-                    definition.check_project_use().map_err(|reason| CheckError::Malformed { file: file.into(), reason })?;
+                    check_flat_capture(&definition, file)?;
                     let pads = definition.pads.iter().enumerate().map(|(index, pad)| (u64::try_from(index).unwrap_or(u64::MAX), pad));
                     let footprint = capture_footprint(target.clone(), CaptureSource::Catalog, pads, work)?;
                     entry.insert(footprint);

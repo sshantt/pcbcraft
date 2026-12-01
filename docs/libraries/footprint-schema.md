@@ -245,10 +245,27 @@ either rule string adds no copper.
 Every reader sees older pads and holes in the same record: a surface pad has no
 inner or opposite-side copper, a through-hole pad repeats its land on every layer
 around a plated circular or obround hole, and a circular non-plated hole is an
-unnumbered stack. Pad stacks are kept in libraries but cannot be used in
-projects, boards, library checks or the footprint editor yet. Assigning, adopting
-or updating such a footprint, pinning it in a project, using it in a part's
-package, running `library.check` on it and opening it for editing are refused.
+unnumbered stack. A project can use a numbered surface stack with one centered
+component-side land: rectangle, rounded rectangle, circle or oval, rotated in
+whole degrees. For a proportional roundrect, board projection rounds the radius
+down to whole nanometers, with a minimum of 1 nm. A 1 nm short side cannot
+hold that radius and remains library-only; a 2 nm short side can hold it. The
+native ratio stays unchanged. A project-usable stack must have no hole, other
+land, non-default unconnected-inner rule, thermal override or template. Use
+`rule` or `expansion` from the pad edge on the component side and leave the
+opposite side at its default.
+
+Mask and paste expand independently by the signed nanometers on each edge.
+Positive grows, negative shrinks, and a dimension at or below zero closes the
+opening. The land's center and orientation are unchanged. The component side
+follows the physical placement side when flipped. `rule` retains the existing
+land-sized opening; no global process default is introduced here. Copper and
+legacy output bytes do not change. The pinned footprint retains the original
+stack record, not a second copy of the copper geometry.
+
+Other explicit stacks remain library-only: the board refuses them rather than
+losing their geometry or opening settings. The footprint editor also refuses
+explicit stacks rather than losing fields during an edit.
 
 ## Coordinates and generated reference
 

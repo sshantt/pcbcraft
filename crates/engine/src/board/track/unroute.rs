@@ -274,7 +274,7 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
             return Err(CommandError::Unavailable("Unroute connection does not yet support layer-specific plated pads.".into()));
         }
         let id = format!("footprint-{}", footprint.id);
-        for pad in &definition.pads {
+        for (_, pad) in definition.board_pads() {
             yield_unit().await;
             let Some(number) = crate::schematic::PinNumber::new(&pad.number) else { continue };
             let number = number.as_str();

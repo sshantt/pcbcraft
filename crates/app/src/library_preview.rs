@@ -109,9 +109,8 @@ impl FootprintProjection {
 /// Fit all physical features while retaining the existing margins on pads and artwork.
 fn footprint_projection(rect: egui::Rect, definition: &FootprintDefinition, zoom: f32, pan: egui::Vec2) -> FootprintProjection {
     let mut extent = definition
-        .pads
-        .iter()
-        .map(|p| (p.center, p.width_nm, p.height_nm))
+        .board_pads()
+        .map(|(_, p)| (p.center, p.width_nm, p.height_nm))
         .chain(definition.graphics.iter().map(|g| (g.center, g.width_nm, g.height_nm)))
         .fold(1_000_000.0_f32, |extent, (p, w, h)| extent.max(p.x_nm.abs().max(p.y_nm.abs()) as f32 + w.max(h) as f32));
     for artwork in &definition.artwork {
@@ -138,9 +137,8 @@ fn paint_footprint(painter: &egui::Painter, rect: egui::Rect, definition: &Footp
         })
     };
     let pads: Vec<_> = definition
-        .pads
-        .iter()
-        .map(|pad| board::PadDrawing {
+        .board_pads()
+        .map(|(_, pad)| board::PadDrawing {
             number: pad.number.clone(),
             center: at(pad.center),
             copper: Some(if pad.plated_slot.is_some() {
@@ -296,7 +294,7 @@ pub(super) fn part_symbol(ui: &mut egui::Ui, definition: &pcbcraft_engine::schem
 pub(super) fn part_footprint(ui: &mut egui::Ui, definition: &FootprintDefinition, pad: Option<&str>, camera: &mut Camera) {
     workspace_geometry(ui, "Footprint preview", true, camera, None, |painter, rect, camera| {
         let projection = paint_footprint(painter, rect, definition, camera.zoom, camera.pan);
-        if let Some(pad) = pad.and_then(|number| definition.pads.iter().find(|pad| pad.number == number)) {
+        if let Some(pad) = pad.and_then(|number| definition.board_pads().find_map(|(name, pad)| (name == number).then_some(pad))) {
             painter.circle_stroke(
                 projection.at(pad.center),
                 (pad.width_nm.max(pad.height_nm) as f32 * projection.scale * 0.6).max(5.),

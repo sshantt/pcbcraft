@@ -271,7 +271,7 @@ fn changes(
         .collect();
     for footprint in project.board.footprints() {
         if let Some(definition) = project.board.definition_for(footprint) {
-            for pad in &definition.pads {
+            for (_, pad) in definition.board_pads() {
                 if let Some((_, _, previous, next)) =
                     spans.iter().find(|(binding, bottom, _, _)| *binding == pad.copper && *bottom == footprint.bottom)
                     && previous != next

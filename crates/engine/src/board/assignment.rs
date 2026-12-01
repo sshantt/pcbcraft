@@ -263,7 +263,7 @@ impl Project {
             self.footprint_catalog()
                 .iter()
                 .map(|d| {
-                    let mut pads: Vec<&str> = d.pads.iter().map(|pad| pad.number.as_str()).collect();
+                    let mut pads: Vec<&str> = d.pad_centers().map(|(number, _)| number).collect();
                     pads.sort_by(|a, b| crate::authoring::natural_cmp(a, b));
                     json!({
                         "library": d.library, "id": d.id, "revision": d.revision,

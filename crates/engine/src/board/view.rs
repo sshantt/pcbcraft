@@ -219,6 +219,33 @@ impl PadView {
         self.copper.map(|corners| super::geometry::Contour::pad(self.center, corners, self.shape, self.corner_radius_nm, self.size_nm))
     }
 
+    /// Project a physical land with the same integer transforms for display, export and preview.
+    pub(super) fn land(
+        pad: &super::definition::RectPad,
+        placement: &super::Footprint,
+        center: Point,
+        setup: Option<&super::setup::BoardSetup>,
+        net: Option<String>,
+    ) -> Self {
+        let layers = CopperLayers::resolve(setup, pad.copper, placement.bottom);
+        Self {
+            stack: resolve_pad_stack(placement, pad, &layers).map(Box::new),
+            cardinal: pad.rotation.is_multiple_of(90),
+            net_membership: None,
+            number: pad.number.clone(),
+            center,
+            copper: Some(rectangle_points(placement, pad.center, pad.width_nm, pad.height_nm, pad.rotation)),
+            size_nm: (pad.width_nm, pad.height_nm),
+            copper_layers: Some(layers),
+            shape: pad.shape,
+            corner_radius_nm: pad.corner_radius_nm,
+            drill_nm: pad.drill_nm,
+            plated_slot: pad.plated_slot.and_then(|slot| slot.resolve(center, placement.rotation, placement.bottom)),
+            through_hole: pad.copper == super::definition::CopperBinding::AllCopper,
+            net,
+        }
+    }
+
     /// Test actual copper, including rotated round/oval/rounded corners. Legacy markers
     /// have no physical land and are inspected separately by their displayed center.
     /// Queries outside supported board coordinates return false.
@@ -479,6 +506,7 @@ impl<'a> BoardView<'a> {
                 pads: footprint
                     .projected_pads(definition)
                     .map(|(pad, center, physical)| {
+                        let physical = physical.as_deref();
                         let copper = physical.map(|p| rectangle_points(footprint, p.center, p.width_nm, p.height_nm, p.rotation));
                         let copper_layers = physical.map(|pad| CopperLayers::resolve(self.setup(), pad.copper, footprint.bottom));
                         let stack = physical.and_then(|pad| resolve_pad_stack(footprint, pad, copper_layers.as_ref()?)).map(Box::new);
@@ -674,6 +702,7 @@ fn graphics(project: &Project, footprint: &super::Footprint, reference: &str) ->
 fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &str) -> Vec<GraphicView> {
     let Some(definition) = project.board.definition_for(footprint) else { return Vec::new() };
     let style = project.board.silkscreen.unwrap_or_default();
+    let pads = definition.mounting_pads();
     let side = if footprint.bottom { super::setup::Side::Back } else { super::setup::Side::Front };
     let mut result: Vec<_> = definition
         .graphics
@@ -688,7 +717,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
             reference: false,
         })
         .collect();
-    let pads = || definition.pads.iter().map(|pad| footprint.pad_overrides.get(&pad.number).unwrap_or(pad));
+    let pads = || pads.iter().map(|pad| footprint.pad_overrides.get(&pad.number).unwrap_or(pad));
     for artwork in &definition.artwork {
         for mut points in artwork.graphic.paths() {
             if artwork.graphic.closed()
@@ -761,7 +790,7 @@ fn reference_graphics(project: &Project, footprint: &super::Footprint, reference
             style,
             offset,
             footprint.reference_text.as_ref(),
-            definition.pads.iter().map(|pad| footprint.pad_overrides.get(&pad.number).unwrap_or(pad)),
+            definition.mounting_pads().iter().map(|pad| footprint.pad_overrides.get(&pad.number).unwrap_or(pad)),
         )
         .into_iter()
         .map(|path| GraphicView {
