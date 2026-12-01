@@ -2562,3 +2562,150 @@ fn apply_local_footprint_notice_uses_live_reference_after_rename() {
     let applied = assignments.iter().find(|a| a["component"] == component).unwrap();
     assert!(applied["library"].as_str().unwrap().starts_with("project-"));
 }
+
+/// Applying a layout-forked footprint from a detached board window via live MCP or from another
+/// window's Footprint Editor frame must restore the caller's bound host and panels while returning
+/// the detached view to its board layout and focusing its viewport.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn apply_local_footprint_in_detached_window_preserves_caller_host_and_panels() {
+    let mut app = PcbApp::default();
+    let ctx = Context::default();
+    app.run("project.new", &json!({"name":"Detached local footprint test","create_board":true}));
+    app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let component = app.session.project().unwrap().components().last().unwrap().id();
+    app.run(
+        pcbcraft_engine::ASSIGN_FOOTPRINT,
+        &json!({
+            "component": component,
+            "library": "basic-components",
+            "definition": "resistor-0603",
+            "definition_revision": 4,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": app.session.revision(),
+        }),
+    );
+    app.run(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+
+    // Keep the main window on Schematic with distinctive panel state, and detach a board view.
+    let main_host = app.views.main;
+    let main_view = app.views.active.id();
+    assert_eq!(app.views.active.workspace, crate::Workspace::Schematic);
+    app.properties_open = true;
+    app.ribbon_tab = 2;
+
+    let detached_view = app.views.open_beside(main_view).unwrap();
+    app.run_window_command(&ctx, "view.detach", &json!({"view":detached_view.0})).unwrap();
+    let detached_host = app.views.owner(detached_view).unwrap();
+    assert_ne!(detached_host, main_host);
+    assert_eq!(app.views.host, main_host);
+
+    app.run_window_command(&ctx, "view.set_workspace", &json!({"view":detached_view.0,"workspace":"board"})).unwrap();
+    let footprint_id = {
+        let project = app.session.project().unwrap();
+        let target = project.board_target().unwrap();
+        project.board_view(target).unwrap().footprints().next().unwrap().id
+    };
+    app.run_window_command(&ctx, "view.select_footprints", &json!({"view":detached_view.0,"footprints":[footprint_id]})).unwrap();
+
+    // Fork from the detached board view; main host remains bound and intact.
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":detached_view.0})).unwrap();
+    assert_eq!(app.views.host, main_host);
+    assert_eq!(app.views.active.id(), main_view);
+    let doc_id = app.views.view(detached_view).unwrap().definition.unwrap();
+    assert_eq!(app.library_editors.documents[&doc_id].local_target.as_ref().unwrap().return_view, detached_view);
+
+    // Edit pad "1" width inside the forked footprint document.
+    let (pad_obj, mut pad) = app.library_editors.documents[&doc_id]
+        .session
+        .snapshot()
+        .objects
+        .iter()
+        .find_map(|(&id, primitive)| match primitive {
+            pcbcraft_engine::authoring::Primitive::Pad { pad } if pad.number == "1" => Some((id, pad.clone())),
+            _ => None,
+        })
+        .unwrap();
+    let original_width = pad.width_nm;
+    pad.width_nm += 400_000;
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    app.run_window_command(
+        &ctx,
+        "app.library_edit",
+        &json!({
+            "document": doc_id,
+            "expected_revision": doc_rev,
+            "action": Action::Replace { object: pad_obj, primitive: pcbcraft_engine::authoring::Primitive::Pad { pad } },
+        }),
+    )
+    .unwrap();
+
+    // Apply via live MCP while main_host is bound (detached return_view lives in detached_host).
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    let mut apply_result = None;
+    let output = ctx.run(egui::RawInput::default(), |ctx| {
+        apply_result =
+            Some(app.run_window_command(ctx, "app.library_apply_local_footprint", &json!({"document":doc_id,"expected_revision":doc_rev})));
+    });
+    apply_result.unwrap().unwrap();
+
+    // Main host, its active view, and its panels must remain intact without leaking detached_host.
+    assert_eq!(app.views.host, main_host);
+    assert_eq!(app.views.active.id(), main_view);
+    assert_eq!(app.views.active.workspace, crate::Workspace::Schematic);
+    assert!(app.properties_open);
+    assert_eq!(app.ribbon_tab, 2);
+
+    // Detached return_view returned to Board without a definition binding and received Focus.
+    let returned = app.views.view(detached_view).unwrap();
+    assert_eq!(returned.workspace, crate::Workspace::Board);
+    assert!(returned.definition.is_none());
+    assert!(returned.library.is_none());
+    assert_eq!(app.views.hosts[&detached_host].focused, detached_view);
+    assert!(
+        output
+            .viewport_output
+            .get(&crate::editor_windows::viewport(detached_host))
+            .is_some_and(|vp| vp.commands.contains(&egui::ViewportCommand::Focus)),
+        "expected Focus viewport command for detached host"
+    );
+    assert!(!app.library_editors.documents.contains_key(&doc_id));
+    let project = app.session.project().unwrap();
+    let assignments = project.footprint_assignments();
+    let applied = assignments.iter().find(|a| a["component"] == component).unwrap();
+    assert!(applied["library"].as_str().unwrap().starts_with("project-"));
+    let local_def = project.footprint_catalog().into_iter().find(|d| d.library == applied["library"] && d.id == applied["definition"]).unwrap();
+    assert_eq!(local_def.pads.iter().find(|p| p.number == "1").unwrap().width_nm, original_width + 400_000);
+
+    // Also verify applying from a different host's live Footprint Editor frame (main window showing
+    // a draft forked from detached_view) keeps the rendering host bound throughout the frame.
+    app.run("edit.undo", &json!({}));
+    let footprint_id = {
+        let project = app.session.project().unwrap();
+        let target = project.board_target().unwrap();
+        project.board_view(target).unwrap().footprints().next().unwrap().id
+    };
+    app.run_window_command(&ctx, "view.select_footprints", &json!({"view":detached_view.0,"footprints":[footprint_id]})).unwrap();
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":detached_view.0})).unwrap();
+    let second_doc = app.views.view(detached_view).unwrap().definition.unwrap();
+    app.place_library_document(&ctx, second_doc, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    assert_eq!(app.views.active.id(), main_view);
+    assert_eq!(app.views.active.definition, Some(second_doc));
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.get_by_role_and_label(egui::Role::Button, "Library").click();
+    h.run();
+    crate::tests::click(&mut h, "Apply to part instance");
+    h.run();
+
+    assert_eq!(h.state().views.host, main_host);
+    assert_eq!(h.state().views.active.id(), main_view);
+    assert!(h.state().views.active.definition.is_none());
+    assert!(h.state().properties_open);
+    assert_eq!(h.state().ribbon_tab, 2);
+    let returned = h.state().views.view(detached_view).unwrap();
+    assert_eq!(returned.workspace, crate::Workspace::Board);
+    assert!(returned.definition.is_none());
+    assert!(!h.state().library_editors.documents.contains_key(&second_doc));
+}

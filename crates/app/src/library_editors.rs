@@ -835,20 +835,25 @@ impl PcbApp {
         let _ = self.library_editors.close(id, true);
         self.library_editors.notice = None;
         if let Some(host) = self.views.owner(target.return_view) {
+            let previous = self.views.host;
             self.bind_editor_host(host);
             self.activate_editor(ctx, target.return_view);
-        }
-        if self.views.active.id() == target.return_view {
-            self.views.active.definition = None;
-            self.views.active.library = None;
-            self.views.active.workspace = crate::Workspace::Board;
-            self.views.active.release_input();
+            if self.views.active.id() == target.return_view {
+                self.views.active.definition = None;
+                self.views.active.library = None;
+                self.views.active.workspace = crate::Workspace::Board;
+                self.views.active.release_input();
+            }
+            self.bind_editor_host(previous);
+            if host != previous {
+                ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
+            }
         }
         self.views.sync(&self.session);
         self.sync_library_focus();
         self.sync_library_bindings();
         self.message = Some(format!("Applied project-local footprint variant to {reference}."));
-        ctx.request_repaint();
+        self.repaint_editors(ctx);
         Ok(())
     }
     /// Draw authoring chrome for the focused definition and share the host's mixed pane layout.

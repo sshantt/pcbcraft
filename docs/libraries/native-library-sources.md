@@ -294,7 +294,7 @@ under **Project-only** in the Library browser, survive offline folder and archiv
 round trips, and cannot be published back to external `project-*` destinations.
 An independent **Edit copy** inside the Footprint Editor clears the local target
 so ordinary external publishing stays separate. Locked placements, footprints with
-pad test-point marks, and placements whose pinned package or terminal map disagrees
+pad test-point marks or board-local pad overrides, and placements whose pinned package or terminal map disagrees
 with the current assignment or accepted baseline must be unlocked, cleared, or
 reconciled before previewing or applying a local variant.
 
