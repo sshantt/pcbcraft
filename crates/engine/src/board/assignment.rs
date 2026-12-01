@@ -342,6 +342,7 @@ impl Session {
         assignment: Assignment,
         definition: Arc<definition::FootprintDefinition>,
     ) -> Result<(), CommandError> {
+        definition.check_project_use().map_err(CommandError::InvalidParams)?;
         let project = self.open_project()?;
         let component = assignment.component;
         let key = assignment.key();

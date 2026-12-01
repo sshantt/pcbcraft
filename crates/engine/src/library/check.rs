@@ -584,6 +584,7 @@ fn decode_footprint(path: &str, text: &str) -> Result<FootprintDefinition, Check
     if !definition.has_valid_identity() {
         return Err(CheckError::Malformed { file: path.into(), reason: "invalid footprint identity".into() });
     }
+    definition.check_project_use().map_err(|reason| CheckError::Malformed { file: path.into(), reason })?;
     // Leave oversized footprints to the existing capture limit instead of scanning their pads.
     if definition.pads.len() <= MAX_PADS
         && let Some(index) = definition.pads.iter().position(|pad| crate::schematic::PinNumber::new(&pad.number).is_none())
@@ -801,6 +802,7 @@ impl Capture {
                     let definition = catalog
                         .footprint(&target.library, &target.id, target.revision)
                         .ok_or_else(|| CheckError::Unresolved { kind: "footprint", reference: target.clone() })?;
+                    definition.check_project_use().map_err(|reason| CheckError::Malformed { file: file.into(), reason })?;
                     let pads = definition.pads.iter().enumerate().map(|(index, pad)| (u64::try_from(index).unwrap_or(u64::MAX), pad));
                     let footprint = capture_footprint(target.clone(), CaptureSource::Catalog, pads, work)?;
                     entry.insert(footprint);

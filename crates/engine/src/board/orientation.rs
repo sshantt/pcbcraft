@@ -369,9 +369,9 @@ fn marks(definition: &FootprintDefinition, frame: &Frame, q: u8, style: Settings
 /// Silkscreen counts as the board prints it with `silkscreen`, its effective settings: a
 /// stroke that pad clearance clips away does not mark the part.
 ///
-/// A definition without pads shows nothing and is not marked.
+/// A definition without pads or using unsupported explicit stacks is not marked.
 pub fn orientation_marked(definition: &FootprintDefinition, silkscreen: Settings) -> bool {
-    if definition.pads.is_empty() {
+    if definition.pads.is_empty() || definition.check_project_use().is_err() {
         return false;
     }
     let Some(frame) = Frame::new(definition) else { return true };
@@ -408,6 +408,9 @@ impl BoardView<'_> {
         }
         let mut findings = Vec::new();
         for ((library, id, revision), (definition, placements)) in packages {
+            if definition.check_project_use().is_err() {
+                continue;
+            }
             let Some(orientation) = definition.orientation.as_ref() else { continue };
             if !orientation.polarized || orientation.zero.is_some() || orientation_marked(definition, silkscreen) {
                 continue;

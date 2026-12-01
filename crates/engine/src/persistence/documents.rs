@@ -1582,9 +1582,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::LAYER_PADSTACK_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::CURRENT_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
+                definition.check_project_use().map_err(|e| format!("{path}: {e}"))?;
                 if definition.key() != key {
                     return Err(format!("{path}: footprint identity does not match its file name"));
                 }

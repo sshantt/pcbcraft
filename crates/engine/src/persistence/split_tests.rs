@@ -549,7 +549,7 @@ fn newer_document_formats_are_refused_as_newer() {
         path if path.ends_with("/board.json") => super::documents::FILLED_DRAWING_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::SHEET_PIN_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V8,
-        path if path.starts_with("library/footprints/") => crate::board::definition::LAYER_PADSTACK_FORMAT,
+        path if path.starts_with("library/footprints/") => crate::board::definition::CURRENT_FORMAT,
         path => panic!("unexpected versioned document {path}"),
     };
     // Collect every refusal before comparing, so one run reports each document kind.
@@ -1311,6 +1311,8 @@ fn no_pairs_cold_save_step_256_is_linear_and_byte_exact() {
     );
 }
 
+/// Verify a board pass scans each shared footprint definition for pad-stack fields once
+/// regardless of how many placements reference it.
 #[test]
 fn shared_definition_padstack_scan_runs_once_per_board_pass() {
     use crate::board::{
@@ -1351,6 +1353,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
         source: Source { kind: "standard".into(), reference: "IPC-7351B".into(), locator: "BGA1024".into() },
         pads: ordinary_pads,
         non_plated_holes: Vec::new(),
+        pad_stacks: Vec::new(),
         graphics: Vec::new(),
         artwork: Vec::new(),
         silkscreen: Vec::new(),
@@ -1416,6 +1419,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
             },
         ],
         non_plated_holes: Vec::new(),
+        pad_stacks: Vec::new(),
         graphics: Vec::new(),
         artwork: Vec::new(),
         silkscreen: Vec::new(),

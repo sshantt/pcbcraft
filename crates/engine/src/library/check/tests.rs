@@ -490,19 +490,21 @@ fn unsupported_or_mismatched_format_is_an_error() {
     }
 }
 
-/// The current footprint format accepts an orientation statement; historical format 6
-/// remains readable without one but cannot carry it.
+/// The current footprint format and historical format 7 accept an orientation statement;
+/// historical format 6 remains readable without one but cannot carry it.
 #[test]
 fn transported_footprint_orientation_follows_native_format() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::board::definition::MIXED_HOLES_FORMAT;
+    use crate::board::definition::{MIXED_HOLES_FORMAT, ORIENTATION_FORMAT};
 
     let mut fixture = fixture();
     let mut definition: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
-    definition["format"] = json!(CURRENT_FORMAT);
     definition["orientation"] = json!({"polarized":true,"pin_1":"1","zero":"ipc-7351"});
-    let current = edited(&fixture, |_| definition.to_string());
-    let report = fixture.session.execute(CHECK, &json!({"documents":current}))?;
-    assert_eq!(report["findings"], json!([]));
+    for format in [ORIENTATION_FORMAT, CURRENT_FORMAT] {
+        definition["format"] = json!(format);
+        let docs = edited(&fixture, |_| definition.to_string());
+        let report = fixture.session.execute(CHECK, &json!({"documents":docs}))?;
+        assert_eq!(report["findings"], json!([]), "{format}");
+    }
 
     definition["format"] = json!(MIXED_HOLES_FORMAT);
     let invalid = edited(&fixture, |_| definition.to_string());
@@ -515,6 +517,44 @@ fn transported_footprint_orientation_follows_native_format() -> Result<(), Box<d
     let historical = edited(&fixture, |_| definition.to_string());
     let capture = Capture::from_documents(&historical, &catalog).map_err(|error| error.to_string())?;
     assert!(check(&capture).is_clean());
+    Ok(())
+}
+
+/// Format 14 footprints with explicit `pad_stacks` are refused by `library.check`, both as
+/// transported documents and when resolved from a loaded library catalog, instead of being
+/// silently ignored.
+#[test]
+fn explicit_pad_stacks_are_refused_by_library_check() -> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = fixture();
+    let mut definition: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    definition["format"] = json!(CURRENT_FORMAT);
+    definition["pad_stacks"] = json!([{
+        "number": "4",
+        "center": {"x_nm": 4_000_000, "y_nm": 0},
+        "stack": {
+            "lands": {
+                "component_side": {"shape": "circle", "size_x_nm": 1_000_000, "size_y_nm": 1_000_000},
+                "inner": "none",
+                "opposite_side": "none"
+            }
+        }
+    }]);
+    let with_stacks = edited(&fixture, |_| definition.to_string());
+    let err = Capture::from_documents(&with_stacks, &Catalog::default()).unwrap_err();
+    assert!(
+        matches!(&err, CheckError::Malformed { file, reason } if file == &fixture.footprint_path && reason.contains("pad stacks")),
+        "expected pad_stacks refusal, got {err:?}"
+    );
+    let cmd_err = fixture.session.execute(CHECK, &json!({"documents":with_stacks})).unwrap_err();
+    assert!(matches!(&cmd_err, crate::CommandError::InvalidParams(reason) if reason.contains("pad stacks")), "{cmd_err:?}");
+
+    let mut stacked_session = Session::default();
+    stacked_session.execute(LOAD, &json!({"source":"stacked-fixture","documents":with_stacks}))?;
+    let catalog_err = Capture::from_part_record(fixture.part_editor.record(), &Documents::new(), stacked_session.libraries()).unwrap_err();
+    assert!(
+        matches!(&catalog_err, CheckError::Malformed { file, reason } if file == "record" && reason.contains("pad stacks")),
+        "expected catalog pad_stacks refusal, got {catalog_err:?}"
+    );
     Ok(())
 }
 

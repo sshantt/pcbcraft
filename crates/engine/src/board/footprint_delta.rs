@@ -172,6 +172,8 @@ pub(crate) fn compare<'a>(
     candidate: &'a FootprintDefinition,
     pad_filter: Option<&str>,
 ) -> Result<Delta<'a>, CommandError> {
+    pinned.check_project_use().map_err(CommandError::InvalidParams)?;
+    candidate.check_project_use().map_err(CommandError::InvalidParams)?;
     if pinned.has_padstacks() || candidate.has_padstacks() {
         return Err(CommandError::Unavailable("Footprint replacement review does not yet support layer-specific plated pads.".into()));
     }

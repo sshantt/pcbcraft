@@ -498,3 +498,56 @@ fn footprint_preview_refuses_unknown_targets_offline_and_conflicting_sources() {
     assert!(session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap_err().to_string().contains("Conflict"));
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
+
+/// Rewrite a saved footprint's pads as surface pad stacks with the same numbers and centres.
+fn stack_pads(native: &mut Value) {
+    let stacks: Vec<Value> = native["pads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pad| {
+            json!({"number":pad["number"],"center":pad["center"],"stack":{"lands":{
+                "component_side":{"shape":"rect","size_x_nm":pad["width_nm"],"size_y_nm":pad["height_nm"]},"inner":"none","opposite_side":"none"}}})
+        })
+        .collect();
+    native["format"] = json!(crate::board::definition::CURRENT_FORMAT);
+    native["pads"] = json!([]);
+    native["pad_stacks"] = json!(stacks);
+}
+
+/// A newer revision saved with pad stacks is refused rather than compared by its older pads.
+#[test]
+fn footprint_preview_refuses_a_pad_stack_candidate() {
+    let (mut session, mut documents, params) = fixture(|pad| pad.center.x_nm += 200_000, false);
+    let before = session.snapshot().unwrap();
+    let second = documents
+        .values_mut()
+        .find(|text| {
+            let native: Value = serde_json::from_str(text).unwrap();
+            native["format"] == CURRENT_FORMAT && native["revision"] == 2
+        })
+        .unwrap();
+    let mut native: Value = serde_json::from_str(second).unwrap();
+    stack_pads(&mut native);
+    *second = native.to_string();
+    session.execute(REMOVE, &json!({"source":"test"})).unwrap();
+    load(&mut session, &documents);
+    let error = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap_err();
+    assert!(error.to_string().contains("cannot be used in projects or boards yet"), "{error}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// A project whose pinned footprint copy was replaced by a pad-stack definition does not open.
+#[test]
+fn project_with_a_pinned_pad_stack_footprint_does_not_open() {
+    let (session, _, _) = fixture(|_| {}, false);
+    let mut documents = encode_documents(session.snapshot().unwrap()).unwrap();
+    crate::persistence::decode_documents(&documents).unwrap();
+    let (path, bytes) = documents.iter_mut().find(|(path, _)| path.contains("library/footprints/") && path.ends_with(".r1.json")).unwrap();
+    let mut native: Value = serde_json::from_slice(bytes).unwrap();
+    stack_pads(&mut native);
+    *bytes = serde_json::to_vec(&native).unwrap();
+    let path = path.clone();
+    let error = crate::persistence::decode_documents(&documents).unwrap_err();
+    assert!(error.contains(&path) && error.contains("cannot be used in projects or boards yet"), "{error}");
+}

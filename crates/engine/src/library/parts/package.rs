@@ -53,6 +53,7 @@ impl Package {
     /// Require the exact footprint, every logical terminal and every physical pad, without inference.
     pub fn validate_definitions(&self, symbol: &SymbolDefinition, footprint: &crate::board::definition::FootprintDefinition) -> Result<(), String> {
         self.validate()?;
+        footprint.check_project_use()?;
         if self.footprint != (Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision: footprint.revision }) {
             return Err("Package footprint identity/revision does not match.".into());
         }

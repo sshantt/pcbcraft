@@ -103,6 +103,7 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
             },
             pads: Vec::new(),
             non_plated_holes: Vec::new(),
+            pad_stacks: Vec::new(),
             graphics: Vec::new(),
             artwork: Vec::new(),
             silkscreen: Vec::new(),
