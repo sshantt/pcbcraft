@@ -94,12 +94,94 @@ class FootprintSchemaTests(unittest.TestCase):
         self.assertFalse(stacks.is_valid(dict(empty, pads=[])))
         self.assertFalse(stacks.is_valid(dict(value, orientation={"pin_1": "3"})))
         hole = through["stack"]["hole"]
+        circle_hole = {"shape": "circle", "width_nm": 1000000, "plating": "plated"}
+        rect_hole = {"shape": "rect", "width_nm": 800000, "length_nm": 1600000, "plating": "plated"}
+        tol = {"plus_nm": 50000, "minus_nm": 50000}
+        cbore = [{"side": "component_side", "diameter_nm": 1400000, "depth_nm": 300000}]
+        csink = [{"side": "component_side", "diameter_nm": 1500000, "angle_mdeg": 90000}]
+        rect_land = {"shape": "rect", "size_x_nm": 1400000, "size_y_nm": 2200000}
+        surface = {"number": "5", "center": {"x_nm": 0, "y_nm": 0}, "stack": {
+            "lands": {"component_side": rect_land, "inner": "none", "opposite_side": "none"}}}
+
+        # Valid conditional forms: antipad-only thermal, non-plated with explicit false flags,
+        # chamfered_rect, omitted opening mode, and surface pad mask from="pad".
+        valid_stacks = (
+            [dict(through, stack=dict(through["stack"], thermal=[{"purpose": "inner", "antipad_clearance_nm": 300000}]))],
+            [dict(mechanical, stack=dict(mechanical["stack"],
+                  hole=dict(mechanical["stack"]["hole"], press_fit=False, castellated=False)))],
+            [dict(through, stack=dict(through["stack"], lands=dict(through["stack"]["lands"], component_side={
+                "shape": "chamfered_rect", "size_x_nm": 1400000, "size_y_nm": 2200000,
+                "chamfer_nm": 200000, "chamfered_corners": ["top_left"]})))],
+            [dict(surface, stack=dict(surface["stack"], mask={"component_side": {}}))],
+            [dict(surface, stack=dict(surface["stack"],
+                  mask={"component_side": {"mode": "expansion", "expansion_nm": 50000, "from": "pad"}}))],
+        )
+        for valid in valid_stacks:
+            stacks.validate(dict(value, pad_stacks=valid))
+
+        def with_stack(**overrides):
+            return [dict(through, stack=dict(through["stack"], **overrides))]
+
+        def with_land(shape):
+            return [dict(through, stack=dict(through["stack"],
+                         lands=dict(through["stack"]["lands"], component_side=shape)))]
+
         invalid_stacks = (
             [], None, [dict(through, colour="red")],
-            [dict(through, stack=dict(through["stack"], hole=dict(hole, drill_nm=1)))],
-            [dict(through, stack=dict(through["stack"], hole=dict(hole, shape="circle")))],
-            [dict(through, stack=dict(through["stack"], lands=dict(through["stack"]["lands"], inner="half")))],
+            with_stack(hole=dict(hole, drill_nm=1)),
+            with_stack(hole=dict(hole, shape="circle")),
+            with_stack(lands=dict(through["stack"]["lands"], inner="half")),
+            with_stack(lands=dict(through["stack"]["lands"], component_side="same")),
             [dict(mechanical, number="1\n")],
+            # Hole conditional constraints
+            with_stack(hole=dict(circle_hole, length_tolerance=tol)),
+            with_stack(hole=dict(hole, counterbore=cbore)),
+            with_stack(hole=dict(hole, countersink=csink)),
+            with_stack(hole=dict(rect_hole, counterbore=cbore)),
+            with_stack(hole=dict(rect_hole, countersink=csink)),
+            [dict(mechanical, stack=dict(mechanical["stack"],
+                  hole=dict(mechanical["stack"]["hole"], press_fit=True)))],
+            [dict(mechanical, stack=dict(mechanical["stack"],
+                  hole=dict(mechanical["stack"]["hole"], castellated=True)))],
+            # Land shape conditional constraints
+            with_land({"shape": "roundrect", "size_x_nm": 1000000, "size_y_nm": 1000000}),
+            with_land({"shape": "roundrect", "size_x_nm": 1000000, "size_y_nm": 1000000,
+                       "radius_nm": 100000, "radius_ratio_ppm": 250000}),
+            with_land({"shape": "roundrect", "size_x_nm": 1000000, "size_y_nm": 1000000,
+                       "radius_nm": 100000, "chamfer_nm": 100000}),
+            with_land({"shape": "chamfered_rect", "size_x_nm": 1000000, "size_y_nm": 1000000,
+                       "chamfer_nm": 100000}),
+            with_land({"shape": "chamfered_rect", "size_x_nm": 1000000, "size_y_nm": 1000000,
+                       "chamfered_corners": ["top_left"]}),
+            with_land({"shape": "chamfered_rect", "size_x_nm": 1000000, "size_y_nm": 1000000,
+                       "chamfer_nm": 100000, "chamfer_ratio_ppm": 100000, "chamfered_corners": ["top_left"]}),
+            with_land({"shape": "chamfered_rect", "size_x_nm": 1000000, "size_y_nm": 1000000,
+                       "chamfer_nm": 100000, "chamfered_corners": ["top_left"], "radius_nm": 100000}),
+            with_land(dict(rect_land, radius_nm=100000)),
+            with_land({"shape": "circle", "size_x_nm": 1000000, "size_y_nm": 1000000, "chamfer_nm": 100000}),
+            with_land({"shape": "oval", "size_x_nm": 1000000, "size_y_nm": 1500000, "radius_ratio_ppm": 200000}),
+            with_land({"shape": "polygon", "vertices": [{"x_nm": 0, "y_nm": 0}, {"x_nm": 100, "y_nm": 0}, {"x_nm": 0, "y_nm": 100}],
+                       "chamfered_corners": ["top_left"]}),
+            # Opening mode conditional constraints
+            with_stack(mask={"component_side": {"expansion_nm": 50000}}),
+            with_stack(mask={"component_side": {"from": "pad"}}),
+            with_stack(mask={"component_side": {"shapes": [rect_land]}}),
+            with_stack(mask={"component_side": {"mode": "rule", "expansion_nm": 50000}}),
+            with_stack(mask={"component_side": {"mode": "none", "from": "pad"}}),
+            with_stack(mask={"component_side": {"mode": "none", "shapes": [rect_land]}}),
+            with_stack(mask={"component_side": {"mode": "expansion"}}),
+            with_stack(mask={"component_side": {"mode": "expansion", "expansion_nm": 50000, "shapes": [rect_land]}}),
+            with_stack(mask={"component_side": {"mode": "shapes"}}),
+            with_stack(mask={"component_side": {"mode": "shapes", "shapes": [rect_land], "expansion_nm": 0}}),
+            with_stack(mask={"component_side": {"mode": "shapes", "shapes": [rect_land], "from": "pad"}}),
+            [dict(surface, stack=dict(surface["stack"],
+                  mask={"component_side": {"mode": "expansion", "expansion_nm": 50000, "from": "hole"}}))],
+            # Thermal conditional constraints
+            with_stack(thermal=[{"purpose": "inner"}]),
+            with_stack(thermal=[{"purpose": "inner", "connect": "relief", "spokes": 4}]),
+            with_stack(thermal=[{"purpose": "inner", "connect": "direct", "spokes": 4}]),
+            with_stack(thermal=[{"purpose": "inner", "connect": "none", "gap_nm": 250000}]),
+            with_stack(thermal=[{"purpose": "inner", "antipad_clearance_nm": 300000, "angle_mdeg": 45000}]),
         )
         for invalid in invalid_stacks:
             self.assertFalse(stacks.is_valid(dict(value, pad_stacks=invalid)), invalid)

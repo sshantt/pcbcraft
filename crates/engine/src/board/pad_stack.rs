@@ -357,7 +357,10 @@ impl Hole {
         if let Some(tool) = self.tool
             && self.shape != HoleShape::Circle
         {
-            let cut = self.drilled.map_or(self.width_nm, |drilled| drilled.width_nm);
+            let cut = match self.drilled {
+                Some(drilled) => drilled.length_nm.map_or(drilled.width_nm, |length| drilled.width_nm.min(length)),
+                None => self.length_nm.map_or(self.width_nm, |length| self.width_nm.min(length)),
+            };
             if cut > 0 && tool.size_nm > cut {
                 report(
                     finding::SLOT_TOOL_WIDER_THAN_CUT,
@@ -737,8 +740,9 @@ pub struct PadStack {
 impl PadStack {
     /// Check the record on its own. `numbered` says whether it is an electrical pad.
     ///
-    /// A numbered stack has a component-side land shape. Without a hole it is a surface pad
-    /// with no inner or opposite-side copper or plane overrides; with one, the hole must be plated, because a
+    /// A numbered stack cannot set `component_side` to `"same"` and must carry copper or an
+    /// explicit mask/paste opening. Without a hole it is a surface pad with no inner or
+    /// opposite-side copper or plane overrides; with one, the hole must be plated, because a
     /// non-plated hole never joins a net. An unnumbered stack is a free mechanical hole: a
     /// non-plated hole with no lands and no plane connections.
     pub fn validate(&self, numbered: bool) -> Result<(), String> {
@@ -767,15 +771,20 @@ impl PadStack {
         }
         let plating = self.hole.as_ref().map(|hole| hole.plating);
         let has_unconnected_inner_shape = matches!(self.unconnected_inner, Land::Shape(_));
+        let has_copper = self.lands.all().any(|land| matches!(land, Land::Shape(_)));
+        let has_explicit_opening = [&self.mask.component_side, &self.mask.opposite_side, &self.paste.component_side, &self.paste.opposite_side]
+            .into_iter()
+            .any(|opening| opening.mode == OpeningMode::Shapes);
         let valid = if numbered {
-            matches!(self.lands.component_side, Land::Shape(_))
+            !matches!(self.lands.component_side, Land::Rule(LandRule::Same))
+                && (has_copper || has_explicit_opening)
                 && match plating {
                     None => {
                         self.lands.inner.is_none()
                             && self.lands.opposite_side.is_none()
                             && self.lands.inner_by_index.is_empty()
                             && !has_unconnected_inner_shape
-                            && self.thermal.iter().all(|entry| entry.purpose == Purpose::ComponentSide)
+                            && self.thermal.iter().all(|entry| entry.purpose == Purpose::ComponentSide && !self.lands.component_side.is_none())
                     }
                     Some(plating) => plating == Plating::Plated,
                 }
@@ -784,7 +793,7 @@ impl PadStack {
         };
         if !valid {
             return Err(if numbered {
-                "a pad has a component-side land; a surface pad has no other copper, and a pad's hole is plated".into()
+                "a pad needs copper or an explicit opening (and component_side cannot be same); a surface pad has no other copper, and a pad's hole is plated".into()
             } else {
                 "a mechanical hole without a pad number is non-plated and has no copper".into()
             });

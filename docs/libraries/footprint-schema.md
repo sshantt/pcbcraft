@@ -101,8 +101,8 @@ also accept `null` for some optional Rust fields as a compatibility input.
 | `revision` | Integer 1…4,294,967,295 | Immutable content revision |
 | `name`, `license` | Nonempty trimmed strings, at most 200 UTF-8 bytes each | Display name and license declaration |
 | `source` | Required `kind`, `reference`, `locator` strings | Provenance, preserved when pinned |
-| `pads` | Up to 1,024 distinct numbered pads. May be empty in formats 4, 6, 7 and 14 if there is at least one non-plated hole or an explicit stack (format 14 only) | Physical lands with optional plated circular or obround holes |
-| `non_plated_holes` | 1…128 entries when present. Required in format 4, optional in formats 5, 6, 7 and 14, forbidden in format 1 | Circular mechanical holes with a local `center` and positive finished `diameter_nm` |
+| `pads` | Up to 1,024 distinct numbered pads. May be empty in formats 4, 6, 7 and 14 with at least one non-plated hole, in formats 7 and 14 with artwork or silkscreen, or in format 14 with explicit pad stacks | Physical lands with optional plated circular or obround holes |
+| `non_plated_holes` | 1…128 entries when present. Required in format 4, optional in formats 5, 6, 7, 8, 9 and 14, forbidden in format 1 | Circular mechanical holes with a local `center` and positive finished `diameter_nm` |
 | `pad_stacks` | 1…1,024 entries when present, allowed only in format 14 | Pads and mechanical holes in the shared hole and pad-stack record; see [Pad stacks and the hole record](#pad-stacks-and-the-hole-record) |
 | `graphics` | 0…64 rectangles | Fabrication, silkscreen or courtyard geometry |
 | `artwork` | Optional 1…256 parameterized objects | Lines, rectangles, circles, arcs, polylines or stroke text |
@@ -119,7 +119,7 @@ Pad numbers and mapping identifiers retain their spelling, including `01`.
 They contain 1…8 ASCII letters, digits, `+`, `-` or `_`. The
 [footprint guide](footprint-library.md#definition-and-placement-contract)
 defines the existing land shapes, copper bindings and drill relationships.
-In formats 5, 6, 7 and 14 a pad may use `plated_slot` in place of `drill_nm`, only with
+In formats 5, 6, 7, 8, 9 and 14 a pad may use `plated_slot` in place of `drill_nm`, only with
 `copper: "all_copper"`. Its anchor is the pad centre. `width_nm` is the finished
 opening width and `length_nm` is the full end-to-end length, including both
 round caps. Both use the existing footprint dimension bounds and length must be
@@ -207,7 +207,7 @@ definition holding an inconsistent value still opens and keeps its bytes:
 | `hole.drilled_length_below_width` | Blocking | An obround hole's drilled length is below its drilled width |
 | `hole.drilled_below_finished` | Blocking | A plated hole is drilled smaller than its finished size; equal is allowed |
 | `hole.drilled_not_equal_finished` | Blocking | A non-plated hole states a drilled size other than its finished size |
-| `hole.slot_tool_wider_than_cut` | Warning | A slot's tool is wider than the drilled width, or the finished width without one |
+| `hole.slot_tool_wider_than_cut` | Warning | A slot's tool is wider than the shorter drilled side, or the shorter finished side without one |
 
 `lands` gives the copper of each layer purpose: `component_side`, `inner` and
 `opposite_side`, each `"same"` (repeat the component-side land), `"none"` or a
@@ -424,7 +424,7 @@ change an existing adoption.
 
 IPC-7351 section 7.3.1 asks that a device's orientation and polarity be defined in
 the CAD data, and section 16 defines placement rotations from the library's zero
-component orientation. Format 7 or 14 can state both in `orientation`:
+component orientation. Formats 7, 8, 9 and 14 can state both in `orientation`:
 
 | Field | Type and constraint | Meaning |
 | --- | --- | --- |

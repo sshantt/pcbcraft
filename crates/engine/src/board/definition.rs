@@ -419,7 +419,15 @@ impl RectPad {
             }
             (None, None) => None,
         };
-        let other = Land::Rule(if self.copper == CopperBinding::AllCopper { LandRule::Same } else { LandRule::None });
+        let mounting_overridden =
+            self.pad_stack.as_ref().is_some_and(|stack| stack.copper.iter().any(|entry| entry.layer == CopperSelector::Mounting));
+        let other = if self.copper == CopperBinding::AllCopper {
+            if mounting_overridden { Land::Shape(Box::new(land.clone())) } else { Land::Rule(LandRule::Same) }
+        } else {
+            Land::Rule(LandRule::None)
+        };
+        let unconnected_inner =
+            if self.copper == CopperBinding::AllCopper && mounting_overridden { Land::Shape(Box::new(land.clone())) } else { Land::default() };
         let mut lands = Lands { component_side: Land::Shape(Box::new(land)), inner: other.clone(), opposite_side: other, inner_by_index: Vec::new() };
         if let Some(opposite) = self.opposite_copper {
             lands.opposite_side = Land::Shape(Box::new(to_shape(opposite, Point { x_nm: 0, y_nm: 0 })));
@@ -445,7 +453,7 @@ impl RectPad {
         StackedPad {
             number: Some(self.number.clone()),
             center: self.center,
-            stack: pad_stack::PadStack { hole, lands, unconnected_inner: Land::default(), thermal: Vec::new(), mask, paste, template: None },
+            stack: pad_stack::PadStack { hole, lands, unconnected_inner, thermal: Vec::new(), mask, paste, template: None },
         }
     }
 

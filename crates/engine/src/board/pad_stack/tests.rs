@@ -461,6 +461,18 @@ fn drilled(shape: HoleShape, plating: Plating, drilled: Option<DrilledSize>, too
 #[test]
 fn hole_findings_name_every_case() {
     let size = |width_nm, length_nm| Some(DrilledSize { width_nm, length_nm, tolerance: None });
+    let wide_rect = Hole {
+        shape: HoleShape::Rect,
+        width_nm: 2_000_000,
+        length_nm: Some(1_000_000),
+        tool: Some(ToolSize { size_nm: 1_000_001 }),
+        ..Hole::circle(2_000_000, Plating::Plated)
+    };
+    let wide_rect_drilled = Hole {
+        drilled: Some(DrilledSize { width_nm: 2_100_000, length_nm: Some(1_100_000), tolerance: None }),
+        tool: Some(ToolSize { size_nm: 1_100_001 }),
+        ..wide_rect.clone()
+    };
     let cases = [
         (drilled(HoleShape::Circle, Plating::Plated, None, Some(0)), finding::EXTRA_SIZE_NOT_POSITIVE),
         (drilled(HoleShape::Circle, Plating::Plated, size(-1, None), None), finding::EXTRA_SIZE_NOT_POSITIVE),
@@ -482,6 +494,8 @@ fn hole_findings_name_every_case() {
         (drilled(HoleShape::Circle, Plating::NonPlated, size(1_000_001, None), None), finding::DRILLED_NOT_EQUAL_FINISHED),
         (drilled(HoleShape::Obround, Plating::NonPlated, size(1_000_000, Some(2_000_001)), None), finding::DRILLED_NOT_EQUAL_FINISHED),
         (drilled(HoleShape::Obround, Plating::Plated, None, Some(1_000_001)), finding::SLOT_TOOL_WIDER_THAN_CUT),
+        (wide_rect, finding::SLOT_TOOL_WIDER_THAN_CUT),
+        (wide_rect_drilled, finding::SLOT_TOOL_WIDER_THAN_CUT),
     ];
     for (hole, code) in cases {
         hole.validate().unwrap();
@@ -662,13 +676,43 @@ fn empty_nested_lists_are_refused() {
 /// through `pad_stacks()`.
 #[test]
 fn formats_eight_nine_and_fourteen_coexist() {
-    use crate::board::definition::{LAYER_PADSTACK_FORMAT, PADSTACK_FORMAT};
+    use crate::board::definition::{LAYER_PADSTACK_FORMAT, MIXED_HOLES_FORMAT, NPTH_FORMAT, ORIENTATION_FORMAT, PADSTACK_FORMAT, SLOT_FORMAT};
+
+    let validate_all = |definition: &FootprintDefinition| {
+        for stacked in definition.pad_stacks() {
+            stacked.stack.validate(stacked.number.is_some()).unwrap();
+        }
+    };
+
+    // Formats 4, 5, 6 and 7 all project valid stacks too.
+    let hole = json!({"center": {"x_nm": 0, "y_nm": 4_000_000}, "diameter_nm": 2_000_000});
+    let mut v4: Value = serde_json::from_str(HEADER).unwrap();
+    v4["format"] = json!(NPTH_FORMAT);
+    v4["non_plated_holes"] = json!([hole]);
+    validate_all(&read(&v4).unwrap());
+
+    let mut v5: Value = serde_json::from_str(HEADER).unwrap();
+    v5["format"] = json!(SLOT_FORMAT);
+    v5["pads"][0].as_object_mut().unwrap().remove("drill_nm");
+    v5["pads"][0]["plated_slot"] = json!({"width_nm": 600_000, "length_nm": 1_200_000, "rotation_mdeg": 0});
+    validate_all(&read(&v5).unwrap());
+
+    let mut v6 = v5.clone();
+    v6["format"] = json!(MIXED_HOLES_FORMAT);
+    v6["non_plated_holes"] = json!([hole]);
+    validate_all(&read(&v6).unwrap());
+
+    let mut v7 = v6.clone();
+    v7["format"] = json!(ORIENTATION_FORMAT);
+    v7["orientation"] = json!({"polarized": true, "pin_1": "1"});
+    validate_all(&read(&v7).unwrap());
 
     let opposite = json!({"width_nm":2_500_000,"height_nm":2_500_000,"rotation":25,"shape":"rectangle"});
     let mut v8: Value = serde_json::from_str(HEADER).unwrap();
     v8["format"] = json!(PADSTACK_FORMAT);
     v8["pads"][0]["opposite_copper"] = opposite.clone();
     let def8 = read(&v8).unwrap();
+    validate_all(&def8);
     assert_eq!(land_size(&def8.pad_stacks()[0].stack.lands.opposite_side), Some((LandKind::Rect, Some(2_500_000), Some(2_500_000))));
     let mut v8_with_stacks = v8.clone();
     v8_with_stacks["pad_stacks"] = full_stacks();
@@ -684,9 +728,75 @@ fn formats_eight_nine_and_fourteen_coexist() {
         "opposite_mask": {"kind": "omitted"}
     });
     let def9 = read(&v9).unwrap();
+    validate_all(&def9);
     let projected = &def9.pad_stacks()[0].stack;
     assert_eq!(projected.lands.inner_by_index, [IndexedLand { index: 2, land: Land::Rule(LandRule::None) }]);
     assert_eq!(projected.mask.opposite_side.mode, OpeningMode::None);
+
+    // Format 9 mounting override preserves the shared base land on unlisted inner/opposite layers.
+    let mut v9_mount_shape: Value = serde_json::from_str(HEADER).unwrap();
+    v9_mount_shape["format"] = json!(LAYER_PADSTACK_FORMAT);
+    v9_mount_shape["pads"][0]["pad_stack"] = json!({
+        "copper": [{
+            "layer": {"side": "mounting"},
+            "feature": {"kind": "shape", "land": {
+                "geometry": {"width_nm": 2_200_000, "height_nm": 2_000_000, "rotation": 0, "shape": "rectangle"},
+                "offset": {"x_nm": 0, "y_nm": 0}
+            }}
+        }]
+    });
+    let def9_mount_shape = read(&v9_mount_shape).unwrap();
+    validate_all(&def9_mount_shape);
+    let stack_ms = &def9_mount_shape.pad_stacks()[0].stack;
+    assert_eq!(land_size(&stack_ms.lands.component_side), Some((LandKind::Rect, Some(2_200_000), Some(2_000_000))));
+    assert_eq!(land_size(&stack_ms.lands.inner), Some((LandKind::Rect, Some(1_700_000), Some(1_700_000))));
+    assert_eq!(land_size(&stack_ms.lands.opposite_side), Some((LandKind::Rect, Some(1_700_000), Some(1_700_000))));
+    assert_eq!(land_size(&stack_ms.unconnected_inner), Some((LandKind::Rect, Some(1_700_000), Some(1_700_000))));
+
+    // Format 9 mounting omission on a plated through-hole pad keeps base land on unlisted layers
+    // and projects a valid numbered PadStack.
+    let mut v9_mount_omit_th: Value = serde_json::from_str(HEADER).unwrap();
+    v9_mount_omit_th["format"] = json!(LAYER_PADSTACK_FORMAT);
+    v9_mount_omit_th["pads"][0]["pad_stack"] = json!({
+        "copper": [{"layer": {"side": "mounting"}, "feature": {"kind": "omitted"}}]
+    });
+    let def9_mount_omit_th = read(&v9_mount_omit_th).unwrap();
+    validate_all(&def9_mount_omit_th);
+    let stack_th = &def9_mount_omit_th.pad_stacks()[0].stack;
+    assert_eq!(stack_th.lands.component_side, Land::Rule(LandRule::None));
+    assert_eq!(land_size(&stack_th.lands.inner), Some((LandKind::Rect, Some(1_700_000), Some(1_700_000))));
+    assert_eq!(land_size(&stack_th.lands.opposite_side), Some((LandKind::Rect, Some(1_700_000), Some(1_700_000))));
+
+    // Format 9 mounting omission on a surface pad with an explicit mask shape projects validly.
+    let mut v9_mount_omit_smd: Value = serde_json::from_str(RESISTOR).unwrap();
+    v9_mount_omit_smd["format"] = json!(LAYER_PADSTACK_FORMAT);
+    v9_mount_omit_smd["pads"][0]["pad_stack"] = json!({
+        "copper": [{"layer": {"side": "mounting"}, "feature": {"kind": "omitted"}}],
+        "mounting_mask": {"kind": "shape", "land": {
+            "geometry": {"width_nm": 600_000, "height_nm": 600_000, "rotation": 0, "shape": "rectangle"},
+            "offset": {"x_nm": 0, "y_nm": 0}
+        }}
+    });
+    let def9_mount_omit_smd = read(&v9_mount_omit_smd).unwrap();
+    validate_all(&def9_mount_omit_smd);
+    let stack_smd = &def9_mount_omit_smd.pad_stacks()[0].stack;
+    assert_eq!(stack_smd.lands.component_side, Land::Rule(LandRule::None));
+    assert_eq!(stack_smd.mask.component_side.mode, OpeningMode::Shapes);
+
+    // Self-referential component_side="same" and bare copper-less surface pads remain refused.
+    assert!(with(|s| s["lands"]["component_side"] = json!("same"), true).unwrap_err().contains("component_side cannot be same"));
+    assert!(
+        with(
+            |s| {
+                s.as_object_mut().unwrap().remove("hole");
+                s["lands"] = json!({"component_side": "none", "inner": "none", "opposite_side": "none"});
+            },
+            true
+        )
+        .unwrap_err()
+        .contains("a pad needs copper or an explicit opening")
+    );
+
     let mut v9_with_stacks = v9.clone();
     v9_with_stacks["pad_stacks"] = full_stacks();
     assert!(read(&v9_with_stacks).unwrap_err().contains("pad stacks need the pad-stack footprint format"));

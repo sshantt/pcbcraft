@@ -295,6 +295,11 @@
                   "required": [
                     "corner_radius_nm"
                   ]
+                },
+                {
+                  "required": [
+                    "length_tolerance"
+                  ]
                 }
               ]
             }
@@ -302,7 +307,21 @@
           "else": {
             "required": [
               "length_nm"
-            ]
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "counterbore"
+                  ]
+                },
+                {
+                  "required": [
+                    "countersink"
+                  ]
+                }
+              ]
+            }
           }
         },
         {
@@ -318,6 +337,25 @@
               "required": [
                 "corner_radius_nm"
               ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "plating": {
+                "const": "non_plated"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "press_fit": {
+                "const": false
+              },
+              "castellated": {
+                "const": false
+              }
             }
           }
         }
@@ -461,6 +499,133 @@
               ]
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "shape": {
+                "const": "roundrect"
+              }
+            }
+          },
+          "then": {
+            "oneOf": [
+              {
+                "required": [
+                  "radius_nm"
+                ]
+              },
+              {
+                "required": [
+                  "radius_ratio_ppm"
+                ]
+              }
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "chamfer_nm"
+                  ]
+                },
+                {
+                  "required": [
+                    "chamfer_ratio_ppm"
+                  ]
+                },
+                {
+                  "required": [
+                    "chamfered_corners"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "shape": {
+                "const": "chamfered_rect"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "chamfered_corners"
+            ],
+            "oneOf": [
+              {
+                "required": [
+                  "chamfer_nm"
+                ]
+              },
+              {
+                "required": [
+                  "chamfer_ratio_ppm"
+                ]
+              }
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "radius_nm"
+                  ]
+                },
+                {
+                  "required": [
+                    "radius_ratio_ppm"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "shape": {
+                "enum": [
+                  "circle",
+                  "rect",
+                  "oval",
+                  "polygon"
+                ]
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "radius_nm"
+                  ]
+                },
+                {
+                  "required": [
+                    "radius_ratio_ppm"
+                  ]
+                },
+                {
+                  "required": [
+                    "chamfer_nm"
+                  ]
+                },
+                {
+                  "required": [
+                    "chamfer_ratio_ppm"
+                  ]
+                },
+                {
+                  "required": [
+                    "chamfered_corners"
+                  ]
+                }
+              ]
+            }
+          }
         }
       ]
     },
@@ -509,7 +674,100 @@
             "$ref": "#/$defs/land_shape"
           }
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "const": "expansion"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "expansion_nm"
+            ],
+            "not": {
+              "required": [
+                "shapes"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "const": "shapes"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "shapes"
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "expansion_nm"
+                  ]
+                },
+                {
+                  "required": [
+                    "from"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "not": {
+              "required": [
+                "mode"
+              ],
+              "properties": {
+                "mode": {
+                  "enum": [
+                    "expansion",
+                    "shapes"
+                  ]
+                }
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "expansion_nm"
+                  ]
+                },
+                {
+                  "required": [
+                    "from"
+                  ]
+                },
+                {
+                  "required": [
+                    "shapes"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
     },
     "openings": {
       "type": "object",
@@ -544,7 +802,14 @@
           ],
           "properties": {
             "component_side": {
-              "$ref": "#/$defs/land"
+              "oneOf": [
+                {
+                  "const": "none"
+                },
+                {
+                  "$ref": "#/$defs/land_shape"
+                }
+              ]
             },
             "inner": {
               "$ref": "#/$defs/land"
@@ -626,7 +891,67 @@
                 "minimum": 0,
                 "maximum": 100000000
               }
-            }
+            },
+            "anyOf": [
+              {
+                "required": [
+                  "connect"
+                ]
+              },
+              {
+                "required": [
+                  "antipad_clearance_nm"
+                ]
+              }
+            ],
+            "allOf": [
+              {
+                "if": {
+                  "required": [
+                    "connect"
+                  ],
+                  "properties": {
+                    "connect": {
+                      "const": "relief"
+                    }
+                  }
+                },
+                "then": {
+                  "required": [
+                    "spokes",
+                    "spoke_width_nm",
+                    "gap_nm",
+                    "angle_mdeg"
+                  ]
+                },
+                "else": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "required": [
+                          "spokes"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "spoke_width_nm"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "gap_nm"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "angle_mdeg"
+                        ]
+                      }
+                    ]
+                  }
+                }
+              }
+            ]
           }
         },
         "mask": {
@@ -655,7 +980,58 @@
             }
           }
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "not": {
+              "required": [
+                "hole"
+              ]
+            }
+          },
+          "then": {
+            "properties": {
+              "mask": {
+                "properties": {
+                  "component_side": {
+                    "properties": {
+                      "from": {
+                        "const": "pad"
+                      }
+                    }
+                  },
+                  "opposite_side": {
+                    "properties": {
+                      "from": {
+                        "const": "pad"
+                      }
+                    }
+                  }
+                }
+              },
+              "paste": {
+                "properties": {
+                  "component_side": {
+                    "properties": {
+                      "from": {
+                        "const": "pad"
+                      }
+                    }
+                  },
+                  "opposite_side": {
+                    "properties": {
+                      "from": {
+                        "const": "pad"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
     },
     "stacked_pad": {
       "type": "object",
