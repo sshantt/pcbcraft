@@ -93,7 +93,18 @@ Minimum-area removal reports affected pad islands in DRC. **Remove unconnected
 islands** in zone Properties also removes any island that touches no pad, via or
 track of the zone's net, whatever its size; it is off by default. Fill inspection
 lists every removed island with its reason (`minimum_area` or `unconnected`),
-area and bounds. Retired or ambiguous
+area and bounds. An optional minimum neck width (`min_neck_width_nm`) trims
+narrow necks and slivers from the fill. The fill is eroded and grown back by the
+same radius, then clipped to the original, so no copper is added. For
+whole-nanometre strip widths, strips below the minimum lose their core, while
+strips at or above the minimum retain a core. The radius is one-quarter
+nanometre below half the minimum so an equal-width core does not collapse to a
+line. Convex corners round off, and removing a neck can split an island in two. Each removed
+piece is reported with the reason `narrow_neck`, its area and bounds. For thermal
+connections the width may not exceed the spoke width, so every spoke survives.
+An island too complex to open whole is opened in overlapping windows with the
+same result; a calculation that still fails leaves the fill unavailable.
+Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
 
 Connectivity and airwires use actual retained islands, so disconnected pieces of
@@ -199,9 +210,10 @@ snapshot and history unchanged.
 
 Options contain `priority`, optional `clearance_nm`, `thermal_gap_nm`,
 `spoke_width_nm`, `connection` (`thermal`, `solid`, `none`),
-`min_island_area_nm2` and optional `remove_unconnected_islands`. Omitted options
-on creation use priority 0, inherited clearance, 0.3 mm gap/spoke width, thermal
-connections, zero minimum area and no unconnected island removal.
+`min_island_area_nm2`, optional `remove_unconnected_islands` and optional
+`min_neck_width_nm` (10000–10000000 nm). Omitted options on creation use
+priority 0, inherited clearance, 0.3 mm gap/spoke width, thermal connections,
+zero minimum area, no unconnected island removal and no neck removal.
 An omitted `clearance_nm` within a replacement options object restores inherited
 clearance. Explicit stored null is not an alternate encoding.
 
@@ -225,10 +237,12 @@ is a polygon in board coordinates. Pass an empty array to clear existing holes.
 
 ## Storage and limits
 
-Current board files use [format 59](../formats/native-project-storage.md#current-board-records).
-Each zone is one JSON line in UUID order and contains only authored intent,
-including whether to remove unconnected islands. Older boards load with that
-option off.
+Current board files use [format 59](../formats/native-project-storage.md#current-board-records),
+and boards whose zones set a [minimum neck width](../formats/native-project-storage.md#zone-neck-removal)
+use format 74. Each zone is one JSON line in UUID order and contains only authored
+intent, including whether to remove unconnected islands and any minimum neck width.
+Format 59, 60, 61, 62, 63 and 64 boards load without a neck width and refuse `min_neck_width_nm`;
+format 43 and earlier boards also load with island removal off.
 Removing the final zone omits the array. Historical format 20 requires a
 nonempty `zones` array. Folder and archive codecs, recovery, and Undo/Redo
 use the authored records. Fill and preview are derived in memory.
@@ -236,7 +250,9 @@ use the authored records. Fill and preview are derived in memory.
 A board allows 256 zones and 8,192 total vertices, with 3–256 distinct bounded
 vertices per zone. Closure is implicit, area must be nonzero and edges must not
 self-intersect or touch. Priority is 0–1000. Clearance overrides, thermal gaps
-and spoke widths are 10 µm–10 mm, and minimum island area is 0–1 m². Layer UUIDs
-must name copper on the owning board, and net UUIDs must exist in its registry.
+and spoke widths are 10 µm–10 mm, minimum neck widths are 10 µm–10 mm and no
+wider than the spoke width for thermal connections, and minimum island area is
+0–1 m². Layer UUIDs must name copper on the owning board, and net UUIDs must
+exist in its registry.
 Zone clipboard copying and duplication remain outside this slice; a selection
 containing zones is refused as a whole rather than copying or cutting a subset.

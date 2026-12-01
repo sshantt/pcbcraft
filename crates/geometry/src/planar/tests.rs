@@ -504,3 +504,35 @@ fn worker_rejects_a_stale_kernel_pin() {
     assert!(Regions::from_worker_bytes(&stale).is_err());
     assert_eq!(Regions::from_worker_bytes(&bytes).unwrap(), stock);
 }
+
+/// Complete inward collapse of a single region returns proved empty material, while in a
+/// multi-region set only the collapsing regions disappear and wider regions survive unchanged.
+/// Outward offset failures continue to return `operation_failed`.
+#[test]
+fn complete_inward_collapse_returns_empty_and_preserves_surviving_regions() {
+    let sliver = rectangle(0, 0, 100_000, 4 * MM);
+    assert!(sliver.offset(-75_000).unwrap().is_empty());
+    assert!(sliver.offset_distance(-74_999.5).unwrap().is_empty());
+
+    let small_circle = Regions::circle([0, 0], 100_000).unwrap();
+    assert!(small_circle.offset(-75_000).unwrap().is_empty());
+    let exact_circle = Regions::circle([0, 0], 150_000).unwrap();
+    assert!(exact_circle.offset(-75_000).unwrap().is_empty());
+
+    let outer = Regions::circle([0, 0], 2 * MM).unwrap();
+    let hole = Regions::circle([0, 0], 1_800_000).unwrap();
+    let thin_ring = outer.boolean(&hole, Operation::Difference).unwrap();
+    assert!(thin_ring.offset(-75_000).unwrap().is_empty());
+
+    let wide = rectangle(5 * MM, 0, 4 * MM, 4 * MM);
+    let mixed = Regions::union_all(&[sliver, wide]).unwrap();
+    assert_eq!(mixed.region_count(), 2);
+    let eroded = mixed.offset(-75_000).unwrap();
+    assert_eq!(eroded.region_count(), 1);
+    area_is(&eroded, 3.85 * 3.85);
+    assert_eq!(eroded.contains([50_000, 2 * MM]).unwrap(), Some(false));
+    assert_eq!(eroded.contains([7 * MM, 2 * MM]).unwrap(), Some(true));
+
+    let overflow = rectangle(MAX_LENGTH_NM - MM, 0, MM, MM);
+    assert_eq!(overflow.offset(MM).unwrap_err().code(), ErrorCode::OperationFailed);
+}

@@ -48,6 +48,14 @@ pub struct Options {
     /// Remove filled islands that touch no pad, via or track of the zone's net.
     #[serde(default)]
     pub remove_unconnected_islands: bool,
+    /// Remove fill necks, slivers and corners narrower than this width by opening the fill
+    /// (erode, then grow back). Omitted when off. See `fill::neck_erosion_nm` for the exact band.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "neck_width")]
+    pub min_neck_width_nm: Option<i64>,
+}
+/// Omission turns neck removal off; explicit stored null is refused.
+fn neck_width<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<i64>, D::Error> {
+    i64::deserialize(de).map(Some)
 }
 /// Omission inherits board clearance; explicit stored null is refused.
 fn clearance<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<i64>, D::Error> {
@@ -63,6 +71,7 @@ impl Default for Options {
             connection: Connection::Thermal,
             min_island_area_nm2: 0,
             remove_unconnected_islands: false,
+            min_neck_width_nm: None,
         }
     }
 }
@@ -75,8 +84,12 @@ impl Options {
             || !dimension(self.thermal_gap_nm)
             || !dimension(self.spoke_width_nm)
             || self.min_island_area_nm2 > MAX_ISLAND_AREA_NM2
+            || self.min_neck_width_nm.is_some_and(|n| !dimension(n))
         {
             return Err("Zone settings need priority 0–1000, dimensions 10000–10000000 nm, and island area at most 1 m².".into());
+        }
+        if self.connection == Connection::Thermal && self.min_neck_width_nm.is_some_and(|n| n > self.spoke_width_nm) {
+            return Err("The minimum neck width cannot exceed the spoke width, or neck removal would cut the thermal spokes.".into());
         }
         Ok(())
     }
@@ -385,7 +398,7 @@ impl Session {
 /// Shared command schema for complete settings; runtime validation enforces the same bounds.
 pub(crate) fn options_schema() -> Value {
     let dimension = json!({"type":"integer","minimum":super::track::MIN_WIDTH_NM,"maximum":super::track::MAX_WIDTH_NM});
-    json!({"type":"object","additionalProperties":false,"required":["priority","thermal_gap_nm","spoke_width_nm","connection","min_island_area_nm2"],"properties":{"priority":{"type":"integer","minimum":0,"maximum":1000},"clearance_nm":dimension,"thermal_gap_nm":dimension,"spoke_width_nm":dimension,"connection":{"enum":["thermal","solid","none"]},"min_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"remove_unconnected_islands":{"type":"boolean"}}})
+    json!({"type":"object","additionalProperties":false,"required":["priority","thermal_gap_nm","spoke_width_nm","connection","min_island_area_nm2"],"properties":{"priority":{"type":"integer","minimum":0,"maximum":1000},"clearance_nm":dimension,"thermal_gap_nm":dimension,"spoke_width_nm":dimension,"connection":{"enum":["thermal","solid","none"]},"min_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"remove_unconnected_islands":{"type":"boolean"},"min_neck_width_nm":dimension}})
 }
 
 #[cfg(test)]

@@ -126,6 +126,8 @@ pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
 pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
 pub(crate) const ZONE_HOLES_BOARD_FORMAT: &str = "pcbcraft-board/63";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
+/// Optional zone minimum neck widths require a reader that understands `min_neck_width_nm`.
+pub(crate) const NECK_WIDTH_BOARD_FORMAT: &str = "pcbcraft-board/74";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -1125,16 +1127,21 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let supports_pour_keepouts = board.format == POUR_KEEPOUT_BOARD_FORMAT;
-    if supports_pour_keepouts != board.pour_keepouts.as_ref().is_some_and(|areas| !areas.is_empty())
+    let supports_neck_width = board.format == NECK_WIDTH_BOARD_FORMAT;
+    let pour_keepout_format = board.format == POUR_KEEPOUT_BOARD_FORMAT;
+    let supports_pour_keepouts = supports_neck_width || pour_keepout_format;
+    let has_pour_keepouts = board.pour_keepouts.as_ref().is_some_and(|areas| !areas.is_empty());
+    if (has_pour_keepouts && !supports_pour_keepouts)
+        || (pour_keepout_format && !has_pour_keepouts)
         || board.pour_keepouts.as_ref().is_some_and(Vec::is_empty)
     {
         return Err("board.json: a nonempty pour_keepouts array requires board format 64, and format 64 requires a pour keepout".into());
     }
     let supports_zone_holes = supports_pour_keepouts || board.format == ZONE_HOLES_BOARD_FORMAT;
-    let supports_filled = supports_zone_holes || board.format == FILLED_DRAWING_BOARD_FORMAT;
+    let filled_format = board.format == FILLED_DRAWING_BOARD_FORMAT;
+    let supports_filled = supports_zone_holes || filled_format;
     let has_filled = board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled));
-    if (has_filled && !supports_filled) || (board.format == FILLED_DRAWING_BOARD_FORMAT && !has_filled) {
+    if (has_filled && !supports_filled) || (filled_format && !has_filled) {
         return Err("board.json: filled drawings require format 62, and format 62 requires a filled drawing".into());
     }
     let supports_board_only = supports_filled || board.format == BOARD_ONLY_FORMAT;
@@ -1458,7 +1465,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            POUR_KEEPOUT_BOARD_FORMAT
+            NECK_WIDTH_BOARD_FORMAT
+            | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
             | FILLED_DRAWING_BOARD_FORMAT
             | BOARD_ONLY_FORMAT
@@ -1470,7 +1478,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            POUR_KEEPOUT_BOARD_FORMAT
+            NECK_WIDTH_BOARD_FORMAT
+            | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
             | FILLED_DRAWING_BOARD_FORMAT
             | BOARD_ONLY_FORMAT
@@ -1808,7 +1817,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         .zones
         .unwrap_or_default()
         .iter()
-        .map(|zone| decode_zone(zone, has_island_policy, supports_zone_holes))
+        .map(|zone| decode_zone(zone, has_island_policy, supports_zone_holes, supports_neck_width))
         .collect::<Result<Vec<_>, _>>()?;
     if board.format == ZONE_HOLES_BOARD_FORMAT && zones.iter().all(|zone| zone.holes.is_empty()) {
         return Err("board.json: board format 63 requires an authored zone hole".into());
@@ -1825,8 +1834,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 }
 
 /// Check the stored field's presence before decoding the shared command/model record,
-/// whose default intentionally accepts omitted options from older boards and commands.
-fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool, supports_zone_holes: bool) -> Result<crate::board::zones::Zone, String> {
+/// whose default intentionally accepts omitted options from older boards and commands. The
+/// island policy is required from format 59; zone holes require format 63 or later and must
+/// be omitted when empty; the neck width is optional in, and only in, format 74, where
+/// omission means off and an explicit null is refused.
+fn decode_zone(
+    raw: &serde_json::value::RawValue,
+    has_island_policy: bool,
+    supports_zone_holes: bool,
+    supports_neck_width: bool,
+) -> Result<crate::board::zones::Zone, String> {
     #[derive(Deserialize)]
     struct ZonePolicy {
         #[serde(default, deserialize_with = "present")]
@@ -1837,6 +1854,8 @@ fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool, suppo
     struct Policy {
         #[serde(default, deserialize_with = "present")]
         remove_unconnected_islands: Option<bool>,
+        #[serde(default, deserialize_with = "present")]
+        min_neck_width_nm: Option<serde::de::IgnoredAny>,
     }
     let policy: ZonePolicy = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
     if policy.holes.as_ref().is_some_and(|holes| !supports_zone_holes || holes.is_empty()) {
@@ -1846,6 +1865,9 @@ fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool, suppo
         return Err(format!(
             "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT} zone options and forbidden in earlier formats"
         ));
+    }
+    if !supports_neck_width && policy.options.min_neck_width_nm.is_some() {
+        return Err(format!("board.json: min_neck_width_nm requires board format {NECK_WIDTH_BOARD_FORMAT} and is forbidden in earlier formats"));
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
 }
@@ -1953,7 +1975,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = POUR_KEEPOUT_BOARD_FORMAT;
+    const NEWEST: &'static str = NECK_WIDTH_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3176,6 +3198,8 @@ struct BoardChecks {
     copper_order: Option<Vec<uuid::Uuid>>,
     definition_cursor: Option<crate::board::definition::Key>,
     padstack_definitions: BTreeSet<crate::board::definition::Key>,
+    has_neck_width: bool,
+    has_zone_holes: bool,
     has_board_only: bool,
     has_pad_overrides: bool,
 }
@@ -3194,6 +3218,8 @@ impl BoardChecks {
             1 => {
                 if let Some(zone) = board.zones.get(self.index) {
                     self.zones.row(project, zone)?;
+                    self.has_neck_width |= zone.options.min_neck_width_nm.is_some();
+                    self.has_zone_holes |= !zone.holes.is_empty();
                     self.index += 1;
                 } else {
                     if board.arcs.len() > crate::board::arc::MAX_ARCS {
@@ -3304,11 +3330,13 @@ impl BoardChecks {
         Ok(false)
     }
 
-    /// Select the board write format from the metered footprint pass without rescanning placements.
+    /// Select the board write format from the metered zone and footprint passes without rescanning.
     fn board_format(&self, board: &crate::board::Board) -> &'static str {
-        if !board.pour_keepouts.is_empty() {
+        if self.has_neck_width {
+            NECK_WIDTH_BOARD_FORMAT
+        } else if !board.pour_keepouts.is_empty() {
             POUR_KEEPOUT_BOARD_FORMAT
-        } else if board.zones.iter().any(|zone| !zone.holes.is_empty()) {
+        } else if self.has_zone_holes {
             ZONE_HOLES_BOARD_FORMAT
         } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled)) {
             FILLED_DRAWING_BOARD_FORMAT

@@ -80,6 +80,8 @@ pub enum RemovalReason {
     MinimumArea,
     /// Touches no pad, via or track of the zone's net.
     Unconnected,
+    /// A neck, sliver or corner narrower than the zone's minimum neck width.
+    NarrowNeck,
 }
 
 /// One island a zone policy removed, reported so the removal can be reviewed.
@@ -99,7 +101,7 @@ pub struct ZoneFill {
     pub net: Uuid,
     pub layer: Uuid,
     pub islands: Vec<Island>,
-    /// The number of removed islands, equal to the length of `removed`.
+    /// The number of removed islands and narrow pieces, equal to the length of `removed`.
     pub dropped: usize,
     pub removed: Vec<RemovedIsland>,
     pub clearance_nm: i64,
@@ -325,10 +327,24 @@ fn zone_fill(
             Cuts::new(cuts.into_iter().map(|cut| cut.region).collect())
         }
     };
-    let material = cuts.subtract_zone_clearances(base, canceled).map_err(|err| format!("subtract clearances: {err}"))?;
     let mut result =
         ZoneFill { id: zone.id, net: zone.net, layer: zone.layer, islands: Vec::new(), dropped: 0, removed: Vec::new(), clearance_nm: clearance };
-    for island in material.islands() {
+    let islands = match zone.options.min_neck_width_nm {
+        Some(width) => {
+            let material = cuts.subtract_zone_clearances(base.clone(), canceled).map_err(|err| format!("subtract clearances: {err}"))?;
+            let opened = open_fill(&base, &cuts, material, width, 0, canceled)?;
+            for piece in &opened.lost {
+                check_cancel(canceled)?;
+                let bounds_nm = piece.bounds_nm().ok_or("Removed neck has no bounds.")?;
+                let area_nm2 = piece.area().map_err(|e| e.to_string())?.value_nm2;
+                result.dropped += 1;
+                result.removed.push(RemovedIsland { reason: RemovalReason::NarrowNeck, area_nm2, bounds_nm });
+            }
+            opened.islands
+        }
+        None => cuts.subtract_zone_clearances(base, canceled).map_err(|err| format!("subtract clearances: {err}"))?.islands().collect(),
+    };
+    for island in islands {
         check_cancel(canceled)?;
         let mut contacts = Vec::new();
         let bounds = island.bounds_nm().ok_or("Retained island has no bounds.")?;
@@ -372,6 +388,142 @@ fn zone_fill(
         }
     }
     Ok(result)
+}
+
+/// A window the kernel refuses splits into quadrants at most this many times.
+const NECK_WINDOW_DEPTH: u32 = 5;
+
+/// Work halfway between the last rejected integer-nm width and the first accepted one.
+/// This gives an equal-width strip a 0.5 nm core instead of an unrepresentable line, and
+/// gives a strip one nanometre below the minimum no core. The same radius is used in both
+/// directions: over-regrowing would let the fill bridge a pinch that erosion separated.
+fn neck_erosion_nm(width_nm: i64) -> f64 {
+    (width_nm as f64 - 0.5) / 2.
+}
+
+/// Material kept and removed by neck removal: kept islands and removed pieces.
+struct Opened {
+    islands: Vec<Regions>,
+    lost: Vec<Regions>,
+}
+
+/// Morphological opening of the fill: erode each island, expand by the same radius, and keep
+/// only the original material it covers. Necks, slivers and corners narrower than the width are
+/// removed. An island the kernel cannot open whole (for example over its segment budget) is opened
+/// in windows; `split` forces that many window levels for tests. Every kernel refusal at the
+/// deepest window is returned, never a partial fill.
+fn open_fill(base: &Regions, cuts: &Cuts, material: Regions, width_nm: i64, split: u32, canceled: Option<&AtomicBool>) -> Result<Opened, String> {
+    let r = neck_erosion_nm(width_nm);
+    let mut islands = Vec::new();
+    let mut lost = Vec::new();
+    let mut windowed = false;
+    for island in material.islands() {
+        check_cancel(canceled)?;
+        // A refusal of the whole island is retried in windows, whose own refusals are returned.
+        if split == 0
+            && let Ok(grown) = regrown(&island, r)
+            && let Ok(opened) = clip(&grown, &island, Operation::Intersection)
+            && let Ok(removed) = clip(&island, &grown, Operation::Difference)
+        {
+            islands.extend(opened.islands());
+            lost.extend(removed.islands());
+            continue;
+        }
+        windowed = true;
+        let b = island.bounds_nm().ok_or("Zone fill island has no bounds.")?;
+        let window = [b[0].floor() as i64 - 1, b[1].floor() as i64 - 1, b[2].ceil() as i64 + 1, b[3].ceil() as i64 + 1];
+        let mut pieces = Vec::new();
+        windowed_lost(&island, r, window, 0, split, &mut pieces, canceled)?;
+        lost.extend(merge_pieces(pieces, canceled)?);
+    }
+    if windowed {
+        // Subtract the removed pieces with the zone's own cuts, through the same assembled
+        // path as the fill itself, whose result may exceed a single Boolean's budget.
+        let mut shapes = cuts.shapes.clone();
+        shapes.extend(lost.iter().cloned());
+        islands = Cuts::new(shapes)
+            .subtract_zone_clearances(base.clone(), canceled)
+            .map_err(|err| format!("subtract clearances: {err}"))?
+            .islands()
+            .collect();
+    }
+    Ok(Opened { islands, lost })
+}
+
+/// Erode and regrow by the same radius, naming the failing stage.
+fn regrown(material: &Regions, r: f64) -> Result<Regions, String> {
+    let eroded = material.offset_distance(-r).map_err(|e| format!("Neck removal could not erode the fill: {e}"))?;
+    eroded.offset_distance(r).map_err(|e| format!("Neck removal could not regrow the fill: {e}"))
+}
+
+/// Collect the removed pieces of `island` inside `window`. A window the kernel refuses splits into
+/// quadrants until `NECK_WINDOW_DEPTH`; levels below `split` split without trying.
+fn windowed_lost(
+    island: &Regions,
+    r: f64,
+    window: [i64; 4],
+    depth: u32,
+    split: u32,
+    out: &mut Vec<Regions>,
+    canceled: Option<&AtomicBool>,
+) -> Result<(), String> {
+    check_cancel(canceled)?;
+    let [x0, y0, x1, y1] = window;
+    let divisible = depth < NECK_WINDOW_DEPTH && x1 - x0 >= 2 && y1 - y0 >= 2;
+    if depth >= split || !divisible {
+        match window_lost(island, r, window) {
+            Ok(pieces) => {
+                out.extend(pieces);
+                return Ok(());
+            }
+            Err(error) if !divisible => return Err(error),
+            Err(_) => {}
+        }
+    }
+    let (xm, ym) = (x0 + (x1 - x0) / 2, y0 + (y1 - y0) / 2);
+    for quadrant in [[x0, y0, xm, ym], [xm, y0, x1, ym], [x0, ym, xm, y1], [xm, ym, x1, y1]] {
+        windowed_lost(island, r, quadrant, depth + 1, split, out, canceled)?;
+    }
+    Ok(())
+}
+
+/// The removed pieces of `island` inside one window. Opening depends on material within `2r`:
+/// the window margin rounds that distance up with one additional nanometre for the kernel.
+fn window_lost(island: &Regions, r: f64, [x0, y0, x1, y1]: [i64; 4]) -> Result<Vec<Regions>, String> {
+    let margin = (2. * r).ceil() as i64 + 1;
+    let near = rect([x0 - margin, y0 - margin, x1 + margin, y1 + margin])?;
+    let local = clip(island, &near, Operation::Intersection).map_err(|e| format!("Neck removal could not cut a fill window: {e}"))?;
+    if local.is_empty() {
+        return Ok(Vec::new());
+    }
+    let grown = regrown(&local, r)?;
+    let removed = clip(&local, &grown, Operation::Difference).map_err(|e| format!("Neck removal could not separate removed necks: {e}"))?;
+    let inside = clip(&removed, &rect([x0, y0, x1, y1])?, Operation::Intersection)
+        .map_err(|e| format!("Neck removal could not cut removed necks to their window: {e}"))?;
+    Ok(inside.islands().collect())
+}
+
+/// Unite window pieces that meet across window seams, so each removed piece is reported once.
+fn merge_pieces(pieces: Vec<Regions>, canceled: Option<&AtomicBool>) -> Result<Vec<Regions>, String> {
+    let (pieces, bounds): (Vec<_>, Vec<_>) = pieces.into_iter().filter_map(|piece| piece.bounds_nm().map(|b| (piece, b))).unzip();
+    let tree = super::clearance::index::Tree::new(bounds.clone());
+    let all: Vec<_> = (0..pieces.len()).collect();
+    let mut merged = Vec::new();
+    for group in cuts::components(&tree, &bounds, &all, canceled)? {
+        check_cancel(canceled)?;
+        let shapes: Vec<_> = group.into_iter().map(|index| pieces[index].clone()).collect();
+        let united = match shapes.as_slice() {
+            [only] => only.clone(),
+            _ => Regions::union_all(&shapes).map_err(|e| format!("Neck removal could not join removed necks across windows: {e}"))?,
+        };
+        merged.extend(united.islands());
+    }
+    Ok(merged)
+}
+
+/// An axis-aligned rectangle with integer corners.
+fn rect([x0, y0, x1, y1]: [i64; 4]) -> Result<Regions, String> {
+    Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).map_err(|e| e.to_string())
 }
 
 /// Compute from one immutable snapshot. The scheduled job calls this outside the UI thread;

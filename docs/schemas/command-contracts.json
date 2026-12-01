@@ -3424,6 +3424,11 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "min_neck_width_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              },
               "priority": {
                 "maximum": 1000,
                 "minimum": 0,
@@ -10919,6 +10924,11 @@
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,
                 "minimum": 0,
+                "type": "integer"
+              },
+              "min_neck_width_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
                 "type": "integer"
               },
               "priority": {

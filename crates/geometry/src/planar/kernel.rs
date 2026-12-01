@@ -1,14 +1,20 @@
-//! Kernel call recipes adapted from `solidcore-ops/src/prism.rs` at the workspace pin
+//! Kernel call recipes adapted from `solidcore-ops/src/prism.rs` and
+//! `solidcore/src/primitive/primitive_creation/p1/offset_profile.rs` at the workspace pin
 //! (Apache-2.0, solidcore contributors). No clipping or offset algorithm is reimplemented.
 //! Each call owns its kernel, avoiding the ops process-global session and fix configuration.
-//! Unlike the pinned ops reader, the adapter handles a proved faceless result as empty
-//! before calling the public face query, which deliberately refuses empty lists.
+//! Unlike the pinned ops reader and `offset_profile`, the adapter handles a proved faceless
+//! or empty-inward-offset result as empty before calling the public face query or face
+//! builder, which deliberately refuse empty lists.
 
 use solidcore::{
-    Brep, Result, SolidError,
+    Brep, FaceId, Result, SolidError,
     boolean::api_brep::{Boolean2dOutcome, boolean_2d},
+    curve::curve::Curve,
     kernel::{Kernel, KernelOptions, Tolerances},
-    primitive::{api_trim_ops::create_planar_faces, primitive_creation::Boolean2d},
+    primitive::{
+        api_trim_ops::create_planar_faces,
+        primitive_creation::{Boolean2d, p1::offset_profile},
+    },
     prism::{profile, sheet},
     topology::{brep, face, loopuse, vertex, vertexuse},
 };
@@ -274,6 +280,111 @@ pub(super) fn union(kernel: &mut Kernel, regions: &[Region2]) -> crate::Result<R
         Some(body) => finish(kernel, body),
         None => Ok(Regions::default()),
     }
+}
+
+/// Offset one planar region's closed curves by signed `distance_mm`, returning `Ok(None)` when
+/// an inward offset (`distance_mm < 0.0`) proves the region collapses completely to empty
+/// material. Outward offsets delegate directly to SolidCore's `offset_profile`; every genuine
+/// kernel failure and every outward offset failure propagates unchanged.
+pub(super) fn offset_region(kernel: &mut Kernel, curves: &[Curve], distance_mm: f64) -> Result<Option<Brep>> {
+    if distance_mm > 0.0 {
+        return offset_profile(kernel, curves, TOLERANCE_MM, distance_mm, 2, true, false).map(Some);
+    }
+    let doing_boolean = kernel.context.doing_boolean();
+    kernel.context.set_doing_boolean(true);
+    let result = inset_region(kernel, curves, -distance_mm);
+    kernel.context.set_doing_boolean(doing_boolean);
+    result
+}
+
+/// Inward rounded offset of one planar region's closed curves by positive `distance_mm`,
+/// mirroring SolidCore's `offset_profile` left-offset path while accepting a proved-empty
+/// offset-curve set before `create_planar_faces_with_3d_curves`, which refuses `&[]`.
+fn inset_region(kernel: &mut Kernel, curves: &[Curve], distance_mm: f64) -> Result<Option<Brep>> {
+    use solidcore::{
+        curve::composite_curve::{CompositeCurve, OffsetCornerType, OffsetParams},
+        error::curve::CurveFailure,
+        geom::{tol::USE_DEFAULT, vector3d::Vec3},
+        nurbs::knots::Side,
+        topology::{
+            brep::p3::new_brep,
+            face::{p2::uv_domain, p3::create_composites},
+        },
+    };
+
+    let mut source = new_brep(kernel, USE_DEFAULT, USE_DEFAULT)?;
+    source.set_editing_enabled(true);
+    let faces = build_planar_faces(kernel, &mut source, curves, TOLERANCE_MM)?;
+
+    let mut orients = Vec::new();
+    let mut all_composites = Vec::new();
+    let mut plane_z = Vec3::UNDEF;
+    for &face in &faces {
+        let domain = uv_domain(&source, face)?;
+        plane_z = source.face(face)?.surface.as_ref().ok_or_else(|| refused("planar face has no surface"))?.evaluate_normal(
+            kernel,
+            domain.evaluate(0.5, 0.5),
+            Side::Left,
+            Side::Left,
+        )?;
+        let composites = create_composites(kernel, &mut source, face)?;
+        orients.resize(orients.len() + composites.len(), 1);
+        all_composites.extend(composites);
+    }
+    if all_composites.is_empty() {
+        return Err(refused("planar face has no boundary loops"));
+    }
+
+    let params = OffsetParams {
+        xsect_tol_3d: TOLERANCE_MM,
+        approx_tol_3d: TOLERANCE_MM / 4.0,
+        plane_normal: plane_z,
+        corner: OffsetCornerType::FilletCorner,
+        trim_results: true,
+        offset_distance: distance_mm,
+        match_parameterization: false,
+    };
+    let composites: Vec<&CompositeCurve> = all_composites.iter().collect();
+    let offset_curves: Vec<Curve> = match CompositeCurve::create_offsets_of_many_curves(kernel, &composites, &orients, &params) {
+        Ok(offsets) => offsets.offsets.into_iter().map(|piece| piece.curve).collect(),
+        // SolidCore discards degenerate raw offset curves (such as a circle whose radius equals
+        // the erosion distance) before trimming and returns `NoOffsetCurve` when no
+        // non-degenerate raw offset curve remains for the non-empty input loops.
+        Err(err) if err.curve_failure() == Some(&CurveFailure::NoOffsetCurve) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if offset_curves.is_empty() {
+        return Ok(None);
+    }
+
+    let mut output = new_brep(kernel, USE_DEFAULT, USE_DEFAULT)?;
+    let editing = output.editing_enabled();
+    output.set_editing_enabled(true);
+    build_planar_faces(kernel, &mut output, &offset_curves, 0.0)?;
+    output.set_editing_enabled(editing);
+    Ok(Some(output))
+}
+
+/// Build planar faces in `body`'s infinite region from closed coplanar 3D curves.
+fn build_planar_faces(kernel: &mut Kernel, body: &mut Brep, curves: &[Curve], tol_3d: f64) -> Result<Vec<FaceId>> {
+    use solidcore::{
+        error::EntityRef,
+        topology::{
+            brep::{
+                p2::ArenaNotifyState,
+                p8::{FaceBuildEnv, create_planar_faces_with_3d_curves},
+            },
+            loopuse::notify_ref,
+            topology_traverser::Marks,
+        },
+    };
+    let region = body.infinite_region();
+    let mut notify = ArenaNotifyState::new(body);
+    let mut env = notify.env(None);
+    let mut marks = Marks::default();
+    let this_face = |face: FaceId| notify_ref(EntityRef::Face(face));
+    let mut fenv = FaceBuildEnv { env: &mut env, marks: &mut marks, this_face: &this_face };
+    create_planar_faces_with_3d_curves(kernel, body, region, curves, tol_3d, &mut fenv)
 }
 
 /// Consume two complete temporary sheets and retain only a successfully assigned result.

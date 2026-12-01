@@ -6,7 +6,7 @@
 //! Operations return a complete replacement or an error without changing either operand.
 
 use pcbcraft_units::{MAX_LENGTH_NM, NM_PER_MM};
-use solidcore::{primitive::primitive_creation::p1::offset_profile, prism::profile};
+use solidcore::prism::profile;
 use solidcore_record::{Loop2, Plane, Region2, Vec2};
 use std::sync::{Arc, OnceLock};
 
@@ -582,19 +582,20 @@ impl Regions {
     /// corners. Hole boundaries move in the opposite sense to outer boundaries. A fresh kernel
     /// owns all temporary B-reps, so a failed operation cannot poison a later offset or operand.
     ///
-    /// The pinned kernel may refuse degenerate/collapsed offsets or profiles it cannot read
-    /// back. Such a refusal is `operation_failed`, not an empty-fill or successful-clearance
-    /// claim. Callers must keep that result unavailable until a complete calculation succeeds.
+    /// Complete inward collapse of a region — when erosion removes all of its material and
+    /// SolidCore proves zero trimmed offset curves remain — produces empty material for that
+    /// region. Any other kernel failure, including outward offset failures or unreadable output
+    /// profiles, is returned as `operation_failed` rather than treated as empty material.
     pub fn offset(&self, distance_nm: i64) -> Result<Self> {
-        if distance_nm.unsigned_abs() > MAX_LENGTH_NM as u64 {
-            return Err(invalid("offset exceeds the supported range"));
-        }
         self.offset_distance(distance_nm as f64)
     }
 
-    /// Preserve fractional physical pad radii at the kernel boundary; authored dimensions
-    /// continue to use the public whole-nanometre offset entry point.
-    fn offset_distance(&self, distance_nm: f64) -> Result<Self> {
+    /// Same rounded offset as [`Self::offset`], allowing a computed fractional distance at
+    /// the kernel boundary. Non-finite or out-of-range distances are rejected.
+    pub fn offset_distance(&self, distance_nm: f64) -> Result<Self> {
+        if !distance_nm.is_finite() || distance_nm.abs() > MAX_LENGTH_NM as f64 {
+            return Err(invalid("offset exceeds the supported range"));
+        }
         if self.is_empty() || distance_nm == 0. {
             return Ok(self.clone());
         }
@@ -611,20 +612,12 @@ impl Regions {
                     .map(|seg| profile::curve_on_frame(&kernel, &frame, 0., seg))
                     .collect::<solidcore::Result<Vec<_>>>()
                     .map_err(kernel_error)?;
-                let body = offset_profile(
-                    &mut kernel,
-                    &curves,
-                    TOLERANCE_MM,
-                    distance_nm.abs() / NM_PER_MM as f64,
-                    if distance_nm < 0. { 1 } else { 2 },
-                    true,
-                    false,
-                )
-                .map_err(kernel_error)?;
-                if self.region_count() == 1 {
-                    return kernel::finish(&kernel, body);
+                if let Some(body) = kernel::offset_region(&mut kernel, &curves, distance_nm / NM_PER_MM as f64).map_err(kernel_error)? {
+                    if self.region_count() == 1 {
+                        return kernel::finish(&kernel, body);
+                    }
+                    regions.extend(kernel::read(&kernel, &body).map_err(kernel_error)?);
                 }
-                regions.extend(kernel::read(&kernel, &body).map_err(kernel_error)?);
             }
             let expanded = checked(regions)?;
             kernel::union(&mut kernel, &expanded.regions)

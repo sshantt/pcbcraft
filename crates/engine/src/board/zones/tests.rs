@@ -238,6 +238,12 @@ fn rejected_zones_preserve_everything() {
     let mut bad = valid.clone();
     bad["options"] = json!(Options { thermal_gap_nm: 0, ..Default::default() });
     cases.push(bad);
+    // A neck width below the dimension range, or wider than the thermal spokes it would cut.
+    for width in [9_999, Options::default().spoke_width_nm + 1] {
+        let mut bad = valid.clone();
+        bad["options"] = json!(Options { min_neck_width_nm: Some(width), ..Default::default() });
+        cases.push(bad);
+    }
     let mut bad = valid.clone();
     bad["target"]["anchor"]["project"] = json!(crate::fresh_id().unwrap());
     cases.push(bad);

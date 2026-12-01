@@ -1103,3 +1103,526 @@ fn stricter_zone_clearance_reports_curved_copper_in_native_and_worker_checks() {
     assert!(arc_zone_clearance(report), "{report:#}");
     assert_eq!(json!(job.take_report().unwrap()), *report);
 }
+
+/// Two 10 mm squares joined by a 0.1 mm neck, as one solid zone on an empty Board Outline
+/// rectangle beside the fixture, with an optional minimum neck width.
+fn necked(min_neck_width_nm: Option<i64>) -> Session {
+    let mut s = routed_fixture();
+    super::super::drc::tests::outline(&mut s);
+    let outline = view(&s).layers().into_iter().find(|layer| layer.purpose == super::super::setup::LayerPurpose::Outline).unwrap().id;
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({"layer":outline,"points":[p(35_000_000,-5_000_000),p(65_000_000,-5_000_000),p(65_000_000,35_000_000),p(35_000_000,35_000_000)],"closed":true,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let pad = {
+        let line = view(&s).ratsnest().unwrap().lines[0].clone();
+        format!("{}:{}", line.from.footprint, line.from.pad.number.as_str())
+    };
+    let target = view(&s).net_class_target_for_copper(&pad).unwrap().unwrap();
+    let layer = copper_layers(&s)[0];
+    let points = [
+        [36_000_000, 0],
+        [46_000_000, 0],
+        [46_000_000, 4_950_000],
+        [50_000_000, 4_950_000],
+        [50_000_000, 0],
+        [60_000_000, 0],
+        [60_000_000, 10_000_000],
+        [50_000_000, 10_000_000],
+        [50_000_000, 5_050_000],
+        [46_000_000, 5_050_000],
+        [46_000_000, 10_000_000],
+        [36_000_000, 10_000_000],
+    ]
+    .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let options = Options { connection: Connection::Solid, min_neck_width_nm, ..Options::default() };
+    s.apply(ADD_ZONE, &json!({"layer":layer,"target":target,"points":points,"options":options,"expected_revision":s.revision()})).unwrap();
+    s
+}
+
+/// The parts left after eroding all of a zone's filled material by `distance_nm`.
+fn parts_after_erosion(zone: &ZoneFill, distance_nm: i64) -> usize {
+    let regions: Vec<_> = zone.islands.iter().map(|island| island.region.clone()).collect();
+    Regions::union_all(&regions).unwrap().offset(-distance_nm).unwrap().region_count()
+}
+
+/// A 0.1 mm neck disappears with a 0.15 mm minimum neck width and splits the fill in two. The
+/// erosion used by neck removal keeps every remaining part, while the same erosion of the fill
+/// without the option splits it. Removed pieces are reported, also by the refill command.
+#[test]
+fn a_neck_narrower_than_the_minimum_width_is_removed_and_reported() {
+    // Just under half the 150 µm width, independent of the implementation's erosion distance.
+    let erosion = 74_999;
+    let kept = compute(view(&necked(None))).unwrap();
+    let zone = &kept.zones[0];
+    assert_eq!(zone.islands.len(), 1);
+    assert!(zone.removed.is_empty());
+    assert_eq!(parts_after_erosion(zone, erosion), 2);
+
+    let filled = compute(view(&necked(Some(150_000)))).unwrap();
+    let zone = &filled.zones[0];
+    assert_eq!(zone.islands.len(), 2);
+    assert_eq!(parts_after_erosion(zone, erosion), zone.islands.len());
+    for island in &zone.islands {
+        let bounds = island.region.bounds_nm().unwrap();
+        assert!(bounds[2] - bounds[0] < 10_100_000.0 && bounds[3] - bounds[1] < 10_100_000.0, "{bounds:?}");
+    }
+    assert!(!zone.removed.is_empty());
+    assert_eq!(zone.removed.len(), zone.dropped);
+    assert!(zone.removed.iter().all(|removed| removed.reason == RemovalReason::NarrowNeck));
+    let neck = zone.removed.iter().find(|removed| removed.bounds_nm[0] < 46_100_000.0 && removed.bounds_nm[2] > 49_900_000.0);
+    assert!(neck.is_some_and(|neck| neck.bounds_nm[1] >= 4_949_000.0 && neck.bounds_nm[3] <= 5_051_000.0), "{:?}", zone.removed);
+    let removed_area: f64 = zone.removed.iter().map(|removed| removed.area_nm2).sum();
+    assert!(removed_area >= 4_000_000.0 * 100_000.0 * 0.99, "{removed_area}");
+    let kept_area: f64 = zone.islands.iter().map(|island| island.region.area().unwrap().value_nm2).sum();
+    let plain_area = kept.zones[0].islands[0].region.area().unwrap().value_nm2;
+    assert!(same_area(kept_area + removed_area, plain_area), "{kept_area} + {removed_area} != {plain_area}");
+
+    let mut s = necked(Some(150_000));
+    let target = view(&s).target;
+    let inspected = s.execute(super::REFILL_ZONES, &json!({"board":target.board})).unwrap();
+    let report = &inspected["zone_fill"]["result"]["zones"][0];
+    assert_eq!(report["islands"], 2);
+    assert_eq!(report["dropped"], zone.dropped);
+    assert!(report["removed"].as_array().unwrap().iter().all(|removed| removed["reason"] == "narrow_neck"));
+}
+
+/// A standalone narrow sliver island collapses completely under neck removal without failing
+/// the fill: alone in a zone it leaves zero islands and one `narrow_neck` removal, and beside
+/// a wider island only the sliver is removed while the wide island survives.
+#[test]
+fn standalone_narrow_sliver_islands_are_removed_without_failing_the_fill() {
+    let build = |outlines: &[[i64; 4]], zone_box: [i64; 4], min_neck_width_nm: Option<i64>| {
+        let mut s = routed_fixture();
+        super::super::drc::tests::outline(&mut s);
+        let outline = view(&s).layers().into_iter().find(|layer| layer.purpose == super::super::setup::LayerPurpose::Outline).unwrap().id;
+        let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+        for &[x0, y0, x1, y1] in outlines {
+            s.apply(
+                crate::ADD_DRAWING,
+                &json!({"layer":outline,"points":[p(x0,y0),p(x1,y0),p(x1,y1),p(x0,y1)],"closed":true,"expected_revision":s.revision()}),
+            )
+            .unwrap();
+        }
+        let pad = {
+            let line = view(&s).ratsnest().unwrap().lines[0].clone();
+            format!("{}:{}", line.from.footprint, line.from.pad.number.as_str())
+        };
+        let target = view(&s).net_class_target_for_copper(&pad).unwrap().unwrap();
+        let layer = copper_layers(&s)[0];
+        let [x0, y0, x1, y1] = zone_box;
+        let points = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        let options = Options { connection: Connection::Solid, min_neck_width_nm, ..Options::default() };
+        s.apply(ADD_ZONE, &json!({"layer":layer,"target":target,"points":points,"options":options,"expected_revision":s.revision()})).unwrap();
+        s
+    };
+
+    // Standalone 0.1 mm x 4 mm sliver alone in a zone.
+    let single_outline = [[35_000_000, -5_000_000, 65_000_000, 35_000_000]];
+    let sliver_box = [36_000_000, 0, 36_100_000, 4_000_000];
+    let plain = compute(view(&build(&single_outline, sliver_box, None))).unwrap();
+    assert_eq!(plain.zones[0].islands.len(), 1);
+    let mut only_sliver = build(&single_outline, sliver_box, Some(150_000));
+    let filled = compute(view(&only_sliver)).unwrap();
+    let zone = &filled.zones[0];
+    assert!(zone.islands.is_empty());
+    assert_eq!(zone.dropped, 1);
+    assert_eq!(zone.removed.len(), 1);
+    assert_eq!(zone.removed[0].reason, RemovalReason::NarrowNeck);
+    assert!(same_area(zone.removed[0].area_nm2, 4_000_000.0 * 100_000.0), "{:?}", zone.removed[0]);
+    let target = view(&only_sliver).target;
+    let inspected = only_sliver.execute(super::REFILL_ZONES, &json!({"board":target.board})).unwrap();
+    let report = &inspected["zone_fill"]["result"]["zones"][0];
+    assert_eq!(report["islands"], 0);
+    assert_eq!(report["dropped"], 1);
+    assert_eq!(report["removed"][0]["reason"], "narrow_neck");
+
+    // One zone producing both a wide island and a standalone 0.1 mm x 4 mm sliver island.
+    let edge_inset = view(&only_sliver).effective_rules().values.edge_clearance_nm + super::CLEARANCE_RESERVE_NM;
+    let split_outlines = [[35_000_000, -5_000_000, 47_000_000, 15_000_000], [50_000_000, -5_000_000, 65_000_000, 15_000_000]];
+    let combined_box = [36_000_000, 0, 50_000_000 + edge_inset + 100_000, 4_000_000];
+    let plain_both = compute(view(&build(&split_outlines, combined_box, None))).unwrap();
+    assert_eq!(plain_both.zones[0].islands.len(), 2);
+    let plain_area: f64 = plain_both.zones[0].islands.iter().map(|island| island.region.area().unwrap().value_nm2).sum();
+    let mut mixed = build(&split_outlines, combined_box, Some(150_000));
+    let filled_both = compute(view(&mixed)).unwrap();
+    let zone = &filled_both.zones[0];
+    assert_eq!(zone.islands.len(), 1);
+    assert_eq!(zone.islands[0].region.contains([40_000_000, 2_000_000]).unwrap(), Some(true));
+    assert_eq!(zone.dropped, zone.removed.len());
+    assert!(zone.removed.iter().all(|removed| removed.reason == RemovalReason::NarrowNeck));
+    let sliver_removed = zone.removed.iter().find(|removed| removed.bounds_nm[0] >= 49_999_000.0);
+    assert!(sliver_removed.is_some_and(|removed| same_area(removed.area_nm2, 4_000_000.0 * 100_000.0)), "{:?}", zone.removed);
+    let kept_area: f64 = zone.islands.iter().map(|island| island.region.area().unwrap().value_nm2).sum();
+    let removed_area: f64 = zone.removed.iter().map(|removed| removed.area_nm2).sum();
+    assert!(same_area(kept_area + removed_area, plain_area), "{kept_area} + {removed_area} != {plain_area}");
+    let target = view(&mixed).target;
+    let inspected = mixed.execute(super::REFILL_ZONES, &json!({"board":target.board})).unwrap();
+    let report = &inspected["zone_fill"]["result"]["zones"][0];
+    assert_eq!(report["islands"], 1);
+    assert_eq!(report["dropped"], zone.dropped);
+    assert!(report["removed"].as_array().unwrap().iter().all(|removed| removed["reason"] == "narrow_neck"));
+}
+
+/// The opening keeps material exactly as wide as the minimum width: with the width equal to the
+/// spoke width, every thermal spoke survives, the fill touches the same copper and connects
+/// exactly what it did without the option, before and after a save and reopen. Only corners
+/// narrower than the width are removed, and they are reported with their area.
+#[test]
+fn a_neck_width_equal_to_the_spoke_width_keeps_every_thermal_connection() {
+    let plain = fixture(Connection::Thermal, 0);
+    let v = view(&plain);
+    let plain_fill = compute(v).unwrap();
+    let without = v.ratsnest_with_copper(&plain_fill.copper).unwrap().lines;
+    assert!(without.len() < v.ratsnest().unwrap().lines.len());
+    let touched = |fill: &Fill| fill.zones[0].islands.iter().flat_map(|island| island.contacts.iter().copied()).collect::<BTreeSet<_>>();
+    let area = |fill: &Fill| fill.zones[0].islands.iter().map(|island| island.region.area().unwrap().value_nm2).sum::<f64>();
+
+    let mut s = fixture(Connection::Thermal, 0);
+    let zone = view(&s).zones()[0].clone();
+    let spoke = zone.options.spoke_width_nm;
+    let options = Options { min_neck_width_nm: Some(spoke), ..zone.options };
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).unwrap();
+    let v = view(&s);
+    let filled = compute(v).unwrap();
+    assert!(filled.problems.is_empty(), "{:?}", filled.problems);
+    assert_eq!(v.ratsnest_with_copper(&filled.copper).unwrap().lines, without);
+    assert_eq!(touched(&filled), touched(&plain_fill));
+    let removed = &filled.zones[0].removed;
+    assert_eq!(removed.len(), filled.zones[0].dropped);
+    assert!(removed.iter().all(|piece| piece.reason == RemovalReason::NarrowNeck && piece.area_nm2 > 0.0), "{removed:?}");
+    let removed_area: f64 = removed.iter().map(|piece| piece.area_nm2).sum();
+    assert!(area(&filled) < area(&plain_fill));
+    assert!(same_area(area(&filled) + removed_area, area(&plain_fill)), "{removed_area}");
+
+    let target = v.target;
+    let inspected = s.execute(super::REFILL_ZONES, &json!({"board":target.board})).unwrap();
+    let report = &inspected["zone_fill"]["result"]["zones"][0];
+    assert_eq!(report["islands"], filled.zones[0].islands.len());
+    assert_eq!(report["dropped"], removed.len());
+
+    let saved = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = crate::persistence::decode_documents(&saved).unwrap();
+    assert_eq!(reopened.board.zones[0].options.min_neck_width_nm, Some(spoke));
+    let target = reopened.board_target().unwrap();
+    let v = reopened.board_view(target).unwrap();
+    let again = compute(v).unwrap();
+    assert_eq!(v.ratsnest_with_copper(&again.copper).unwrap().lines, without);
+    assert_eq!(&again.zones[0].removed, removed);
+}
+
+/// A 10 mm square with strips of up to eight widths on its right side, each 4 mm long and more
+/// than 0.8 mm apart, in order from the bottom.
+fn combed(widths: &[i64]) -> Regions {
+    let rect = |x0: i64, y0: i64, x1: i64, y1: i64| Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap();
+    let mut parts = vec![rect(0, 0, 10_000_000, 10_000_000)];
+    for (index, width) in widths.iter().enumerate() {
+        let y = STRIP_Y[index];
+        parts.push(rect(10_000_000, y, 14_000_000, y + width));
+    }
+    Regions::union_all(&parts).unwrap()
+}
+/// Strip positions of `combed`, off the window seams of a two-level split of its bounds.
+const STRIP_Y: [i64; 8] = [600_000, 1_600_000, 3_000_000, 4_000_000, 5_400_000, 6_400_000, 8_000_000, 9_000_000];
+
+/// Cover distinctly narrow strips and both sides of the authored integer-nm threshold.
+fn boundary_widths(width: i64) -> [i64; 5] {
+    [width * 2 / 3, width - 1_000, width - 1, width, width + 1]
+}
+
+/// The total area of some regions.
+fn total_area(regions: &[Regions]) -> f64 {
+    regions.iter().map(|region| region.area().unwrap().value_nm2).sum()
+}
+
+/// Areas equal within the kernel's accumulated boundary error, far below any strip's area.
+fn same_area(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1.0e-6 * a.abs().max(b.abs())
+}
+
+/// Test the authored threshold at even, odd and minimum widths without deriving expectations
+/// from the implementation radius. Preserve the original flush 149 µm sliver regression.
+#[test]
+fn opening_removes_only_material_narrower_than_the_width() {
+    let min = super::super::track::MIN_WIDTH_NM;
+    for width in [150_000, 150_001, min, min + 1] {
+        let widths = boundary_widths(width);
+        let material = combed(&widths);
+        let opened = super::open_fill(&material, &Cuts::new(Vec::new()), material.clone(), width, 0, None).unwrap();
+        assert_eq!(opened.islands.len(), 1, "{width}");
+        let kept = &opened.islands[0];
+        assert!(clip(kept, &material, Operation::Difference).unwrap().is_empty(), "{width}: added copper");
+        for (index, strip) in widths.iter().enumerate() {
+            let middle = [12_000_000, STRIP_Y[index] + strip / 2];
+            let in_kept = kept.contains(middle).unwrap() == Some(true);
+            let removed = opened.lost.iter().any(|piece| piece.contains(middle).unwrap() == Some(true));
+            assert_ne!(in_kept, removed, "{width}: strip {strip} kept {in_kept} removed {removed}");
+            assert_eq!(in_kept, *strip >= width, "{width}: strip {strip}");
+        }
+        let total = total_area(&opened.islands) + total_area(&opened.lost);
+        assert!(same_area(total, material.area().unwrap().value_nm2), "{width}: {total}");
+    }
+
+    let rect = |x0: i64, y0: i64, x1: i64, y1: i64| Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap();
+    let square = rect(0, 0, 10_000_000, 10_000_000);
+    let sliver = rect(10_000_000, 0, 14_000_000, 149_000);
+    let strip = rect(10_000_000, 5_000_000, 14_000_000, 5_150_000);
+    let material = Regions::union_all(&[square, sliver, strip]).unwrap();
+    let opened = super::open_fill(&material, &Cuts::new(Vec::new()), material.clone(), 150_000, 0, None).unwrap();
+    assert_eq!(opened.islands.len(), 1);
+    assert!(clip(&opened.islands[0], &material, Operation::Difference).unwrap().is_empty());
+    assert_eq!(opened.islands[0].contains([13_900_000, 5_075_000]).unwrap(), Some(true));
+    assert_eq!(opened.islands[0].contains([13_900_000, 74_000]).unwrap(), Some(false));
+    assert!(opened.lost.iter().any(|piece| piece.contains([13_900_000, 74_000]).unwrap() == Some(true)));
+    let total = total_area(&opened.islands) + total_area(&opened.lost);
+    assert!(same_area(total, material.area().unwrap().value_nm2), "{total}");
+}
+
+/// A pinch much narrower than the width splits the fill even when it is far shorter than the
+/// width: two squares 1.5 µm apart, joined by a 10 µm wide bridge, open into two islands at a
+/// 150 µm width, and the bridge is reported removed.
+#[test]
+fn a_short_pinch_narrower_than_the_width_splits_the_fill() {
+    let rect = |x0: i64, y0: i64, x1: i64, y1: i64| Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap();
+    for gap in [1_500, 15_000] {
+        let left = rect(0, 0, 10_000_000, 10_000_000);
+        let right = rect(10_000_000 + gap, 0, 20_000_000 + gap, 10_000_000);
+        let bridge = rect(9_999_000, 5_000_000, 10_001_000 + gap, 5_010_000);
+        let material = Regions::union_all(&[left, right, bridge]).unwrap();
+        assert_eq!(material.region_count(), 1);
+        let opened = super::open_fill(&material, &Cuts::new(Vec::new()), material.clone(), 150_000, 0, None).unwrap();
+        assert_eq!(opened.islands.len(), 2, "{gap}");
+        let middle = [10_000_000 + gap / 2, 5_005_000];
+        assert!(opened.islands.iter().all(|island| island.contains(middle).unwrap() == Some(false)), "{gap}");
+        assert!(opened.lost.iter().any(|piece| piece.contains(middle).unwrap() == Some(true)), "{gap}");
+        for island in &opened.islands {
+            assert!(clip(island, &material, Operation::Difference).unwrap().is_empty(), "{gap}: added copper");
+        }
+        let total = total_area(&opened.islands) + total_area(&opened.lost);
+        assert!(same_area(total, material.area().unwrap().value_nm2), "{gap}: {total}");
+    }
+}
+
+/// Opening in windows, as for an island over the kernel's budget, gives the same kept and
+/// removed material as opening the island whole, with each removed piece reported once.
+#[test]
+fn windowed_opening_matches_the_whole_island() {
+    let width = 150_000;
+    let material = combed(&boundary_widths(width));
+    let cuts = Cuts::new(Vec::new());
+    let whole = super::open_fill(&material, &cuts, material.clone(), width, 0, None).unwrap();
+    let windowed = super::open_fill(&material, &cuts, material.clone(), width, 2, None).unwrap();
+    assert_eq!(windowed.islands.len(), whole.islands.len());
+    assert_eq!(windowed.lost.len(), whole.lost.len());
+    assert!(same_area(total_area(&windowed.islands), total_area(&whole.islands)));
+    assert!(same_area(total_area(&windowed.lost), total_area(&whole.lost)));
+    assert!(clip(&windowed.islands[0], &material, Operation::Difference).unwrap().is_empty());
+    let canceled = AtomicBool::new(true);
+    assert!(super::open_fill(&material, &cuts, material.clone(), width, 2, Some(&canceled)).is_err());
+}
+
+/// The neck width is saved only while a zone uses it, raising the board header lazily to
+/// `pcbcraft-board/74`; boards without a neck width keep `pcbcraft-board/59`, omission means
+/// off, and an explicit null is refused. It reopens exactly, with the island policy or alone,
+/// returns to format 59 when cleared, and is refused in every earlier format.
+#[test]
+fn neck_width_storage_round_trips_and_is_validated() {
+    use crate::persistence::{decode_documents, encode_documents, test_board_path};
+    let plain = encode_documents(necked(None).snapshot().unwrap()).unwrap();
+    let plain_path = test_board_path(&plain);
+    let plain_board: serde_json::Value = serde_json::from_slice(&plain[&plain_path]).unwrap();
+    assert_eq!(plain_board["format"], "pcbcraft-board/59");
+    assert!(plain_board["zones"][0]["options"].get("min_neck_width_nm").is_none());
+    let reopened = decode_documents(&plain).unwrap();
+    assert_eq!(reopened.board.zones[0].options.min_neck_width_nm, None);
+    assert_eq!(encode_documents(reopened).unwrap(), plain);
+
+    let mut s = necked(Some(150_000));
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = test_board_path(&saved);
+    let board: serde_json::Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/74");
+    assert_eq!(board["zones"][0]["options"]["min_neck_width_nm"], 150_000);
+    assert_eq!(board["zones"][0]["options"]["remove_unconnected_islands"], false);
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.board.zones[0].options.min_neck_width_nm, Some(150_000));
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    let zone = view(&s).zones()[0].clone();
+    let options = Options { remove_unconnected_islands: true, ..zone.options };
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).unwrap();
+    let both = encode_documents(s.snapshot().unwrap()).unwrap();
+    let both_path = test_board_path(&both);
+    let both_board: serde_json::Value = serde_json::from_slice(&both[&both_path]).unwrap();
+    assert_eq!(both_board["format"], "pcbcraft-board/74");
+    assert_eq!(both_board["zones"][0]["options"]["min_neck_width_nm"], 150_000);
+    assert_eq!(both_board["zones"][0]["options"]["remove_unconnected_islands"], true);
+    let reopened = decode_documents(&both).unwrap();
+    assert_eq!(reopened.board.zones[0].options, options);
+    assert_eq!(encode_documents(reopened).unwrap(), both);
+
+    // Clearing the last neck width returns the saved header to format 59.
+    let cleared = Options { min_neck_width_nm: None, ..options };
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":cleared,"expected_revision":s.revision()})).unwrap();
+    let after_clear = encode_documents(s.snapshot().unwrap()).unwrap();
+    let after_clear_board: serde_json::Value = serde_json::from_slice(&after_clear[&test_board_path(&after_clear)]).unwrap();
+    assert_eq!(after_clear_board["format"], "pcbcraft-board/59");
+    assert!(after_clear_board["zones"][0]["options"].get("min_neck_width_nm").is_none());
+
+    // Filled silkscreen drawings (format 62) and neck widths (format 74) coexist cleanly:
+    // format 74 retains filled drawings, format 62 still refuses min_neck_width_nm, and
+    // clearing the last neck width returns the saved header to format 62.
+    let mut filled = necked(Some(150_000));
+    let silk = view(&filled)
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == super::super::setup::LayerPurpose::Silkscreen && layer.side == Some(super::super::setup::Side::Front))
+        .unwrap()
+        .id;
+    let silk_poly = [[0, 0], [2_000_000, 0], [2_000_000, 2_000_000], [0, 2_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    filled
+        .apply(crate::ADD_DRAWING, &json!({"layer":silk,"points":silk_poly,"closed":true,"filled":true,"expected_revision":filled.revision()}))
+        .unwrap();
+    let filled_74 = encode_documents(filled.snapshot().unwrap()).unwrap();
+    let filled_path = test_board_path(&filled_74);
+    let mut filled_board: serde_json::Value = serde_json::from_slice(&filled_74[&filled_path]).unwrap();
+    assert_eq!(filled_board["format"], "pcbcraft-board/74");
+    assert_eq!(encode_documents(decode_documents(&filled_74).unwrap()).unwrap(), filled_74);
+    filled_board["format"] = json!("pcbcraft-board/62");
+    let mut filled_62 = filled_74.clone();
+    filled_62.insert(filled_path, serde_json::to_vec(&filled_board).unwrap());
+    assert!(decode_documents(&filled_62).unwrap_err().contains("min_neck_width_nm requires board format pcbcraft-board/74"));
+    let filled_zone = view(&filled).zones()[0].clone();
+    let filled_cleared = Options { min_neck_width_nm: None, ..filled_zone.options };
+    filled
+        .apply(super::super::zones::SET_ZONE, &json!({"zone":filled_zone.id,"options":filled_cleared,"expected_revision":filled.revision()}))
+        .unwrap();
+    let back_to_62 = encode_documents(filled.snapshot().unwrap()).unwrap();
+    let back_to_62_board: serde_json::Value = serde_json::from_slice(&back_to_62[&test_board_path(&back_to_62)]).unwrap();
+    assert_eq!(back_to_62_board["format"], "pcbcraft-board/62");
+    assert_eq!(encode_documents(decode_documents(&back_to_62).unwrap()).unwrap(), back_to_62);
+
+    // Authored zone holes (format 63) and neck widths (format 74) coexist cleanly:
+    // format 74 retains nonempty holes and refuses empty holes, format 63 refuses
+    // min_neck_width_nm and requires a zone hole, and clearing the last neck width
+    // returns the saved header to format 63.
+    let mut holed = necked(Some(150_000));
+    let holed_zone = view(&holed).zones()[0].clone();
+    let hole =
+        [[38_000_000, 2_000_000], [42_000_000, 2_000_000], [42_000_000, 6_000_000], [38_000_000, 6_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    holed.apply(super::super::zones::SET_ZONE, &json!({"zone":holed_zone.id,"holes":[hole],"expected_revision":holed.revision()})).unwrap();
+    let holed_74 = encode_documents(holed.snapshot().unwrap()).unwrap();
+    let holed_path = test_board_path(&holed_74);
+    let mut holed_board: serde_json::Value = serde_json::from_slice(&holed_74[&holed_path]).unwrap();
+    assert_eq!(holed_board["format"], "pcbcraft-board/74");
+    assert_eq!(encode_documents(decode_documents(&holed_74).unwrap()).unwrap(), holed_74);
+    let mut empty_holes_74 = holed_74.clone();
+    let mut empty_holes_board = holed_board.clone();
+    empty_holes_board["zones"][0]["holes"] = json!([]);
+    empty_holes_74.insert(holed_path.clone(), serde_json::to_vec(&empty_holes_board).unwrap());
+    assert!(decode_documents(&empty_holes_74).unwrap_err().contains("zone holes require board format 63"));
+    holed_board["format"] = json!("pcbcraft-board/63");
+    let mut holed_63 = holed_74.clone();
+    holed_63.insert(holed_path, serde_json::to_vec(&holed_board).unwrap());
+    assert!(decode_documents(&holed_63).unwrap_err().contains("min_neck_width_nm requires board format pcbcraft-board/74"));
+    let holed_cleared = Options { min_neck_width_nm: None, ..holed_zone.options };
+    holed.apply(super::super::zones::SET_ZONE, &json!({"zone":holed_zone.id,"options":holed_cleared,"expected_revision":holed.revision()})).unwrap();
+    let back_to_63 = encode_documents(holed.snapshot().unwrap()).unwrap();
+    let back_to_63_board: serde_json::Value = serde_json::from_slice(&back_to_63[&test_board_path(&back_to_63)]).unwrap();
+    assert_eq!(back_to_63_board["format"], "pcbcraft-board/63");
+    assert_eq!(encode_documents(decode_documents(&back_to_63).unwrap()).unwrap(), back_to_63);
+    let mut plain_63 = plain.clone();
+    let mut plain_63_board = plain_board.clone();
+    plain_63_board["format"] = json!("pcbcraft-board/63");
+    plain_63.insert(plain_path.clone(), serde_json::to_vec(&plain_63_board).unwrap());
+    assert!(decode_documents(&plain_63).unwrap_err().contains("board format 63 requires an authored zone hole"));
+
+    // Copper-pour keepouts (format 64) and neck widths (format 74) coexist cleanly:
+    // format 74 retains nonempty pour_keepouts and refuses empty pour_keepouts, format 64
+    // refuses min_neck_width_nm and requires a pour keepout, and clearing the last neck width
+    // returns the saved header to format 64.
+    let mut keepout_project = (*necked(Some(150_000)).snapshot().unwrap()).clone();
+    let keepout_layer = keepout_project.board.zones[0].layer;
+    std::sync::Arc::make_mut(&mut keepout_project.board).pour_keepouts.push(super::super::zones::PourKeepout {
+        name: "antenna-clear".into(),
+        layers: vec![keepout_layer],
+        points: [[38_000_000, 2_000_000], [42_000_000, 2_000_000], [42_000_000, 6_000_000], [38_000_000, 6_000_000]]
+            .map(|[x_nm, y_nm]| Point { x_nm, y_nm })
+            .to_vec(),
+        holes: Vec::new(),
+    });
+    let keepout_74 = encode_documents(std::sync::Arc::new(keepout_project.clone())).unwrap();
+    let keepout_path = test_board_path(&keepout_74);
+    let mut keepout_board: serde_json::Value = serde_json::from_slice(&keepout_74[&keepout_path]).unwrap();
+    assert_eq!(keepout_board["format"], "pcbcraft-board/74");
+    assert_eq!(encode_documents(decode_documents(&keepout_74).unwrap()).unwrap(), keepout_74);
+    let mut empty_keepout_74 = keepout_74.clone();
+    let mut empty_keepout_board = keepout_board.clone();
+    empty_keepout_board["pour_keepouts"] = json!([]);
+    empty_keepout_74.insert(keepout_path.clone(), serde_json::to_vec(&empty_keepout_board).unwrap());
+    assert!(decode_documents(&empty_keepout_74).unwrap_err().contains("nonempty pour_keepouts array"));
+    keepout_board["format"] = json!("pcbcraft-board/64");
+    let mut keepout_64 = keepout_74.clone();
+    keepout_64.insert(keepout_path, serde_json::to_vec(&keepout_board).unwrap());
+    assert!(decode_documents(&keepout_64).unwrap_err().contains("min_neck_width_nm requires board format pcbcraft-board/74"));
+    std::sync::Arc::make_mut(&mut keepout_project.board).zones[0].options.min_neck_width_nm = None;
+    let back_to_64 = encode_documents(std::sync::Arc::new(keepout_project)).unwrap();
+    let back_to_64_board: serde_json::Value = serde_json::from_slice(&back_to_64[&test_board_path(&back_to_64)]).unwrap();
+    assert_eq!(back_to_64_board["format"], "pcbcraft-board/64");
+    assert_eq!(encode_documents(decode_documents(&back_to_64).unwrap()).unwrap(), back_to_64);
+    let mut plain_64 = plain.clone();
+    let mut plain_64_board = plain_board.clone();
+    plain_64_board["format"] = json!("pcbcraft-board/64");
+    plain_64.insert(plain_path.clone(), serde_json::to_vec(&plain_64_board).unwrap());
+    assert!(decode_documents(&plain_64).unwrap_err().contains("format 64 requires a pour keepout"));
+
+    for format in ["pcbcraft-board/61", "pcbcraft-board/60", "pcbcraft-board/59", "pcbcraft-board/43"] {
+        let mut older = saved.clone();
+        let mut older_board = board.clone();
+        older_board["format"] = json!(format);
+        older.insert(path.clone(), serde_json::to_vec(&older_board).unwrap());
+        assert!(decode_documents(&older).unwrap_err().contains("forbidden in earlier formats"), "{format}");
+    }
+    for format in ["pcbcraft-board/61", "pcbcraft-board/60", "pcbcraft-board/59"] {
+        let mut older = saved.clone();
+        let mut older_board = board.clone();
+        older_board["format"] = json!(format);
+        older.insert(path.clone(), serde_json::to_vec(&older_board).unwrap());
+        assert!(decode_documents(&older).unwrap_err().contains("min_neck_width_nm requires board format pcbcraft-board/74"), "{format}");
+    }
+
+    // Format 74 still requires the explicit island policy field.
+    let mut missing_island = saved.clone();
+    let mut missing_island_board = board.clone();
+    missing_island_board["zones"][0]["options"].as_object_mut().unwrap().remove("remove_unconnected_islands");
+    missing_island.insert(path.clone(), serde_json::to_vec(&missing_island_board).unwrap());
+    assert!(decode_documents(&missing_island).unwrap_err().contains("required in pcbcraft-board/59"));
+
+    // A format 74 board with no neck width opens cleanly and saves back as format 59.
+    let mut raised = plain.clone();
+    let mut raised_board = plain_board;
+    raised_board["format"] = json!("pcbcraft-board/74");
+    raised.insert(plain_path, serde_json::to_vec(&raised_board).unwrap());
+    let reopened = decode_documents(&raised).unwrap();
+    assert_eq!(reopened.board.zones[0].options.min_neck_width_nm, None);
+    assert_eq!(encode_documents(reopened).unwrap(), plain);
+
+    let mut null = saved.clone();
+    let mut null_board = board.clone();
+    null_board["zones"][0]["options"]["min_neck_width_nm"] = serde_json::Value::Null;
+    null.insert(path.clone(), serde_json::to_vec(&null_board).unwrap());
+    assert!(decode_documents(&null).is_err());
+    let mut narrow = saved;
+    let mut narrow_board = board;
+    narrow_board["zones"][0]["options"]["min_neck_width_nm"] = json!(9_999);
+    narrow.insert(path, serde_json::to_vec(&narrow_board).unwrap());
+    assert!(decode_documents(&narrow).is_err());
+
+    let defaults = Options::default();
+    assert!(Options { min_neck_width_nm: Some(9_999), ..defaults.clone() }.validate().is_err());
+    assert!(Options { min_neck_width_nm: Some(defaults.spoke_width_nm + 1), ..defaults.clone() }.validate().is_err());
+    assert!(Options { min_neck_width_nm: Some(defaults.spoke_width_nm), ..defaults.clone() }.validate().is_ok());
+    assert!(Options { connection: Connection::Solid, min_neck_width_nm: Some(1_000_000), ..defaults }.validate().is_ok());
+}
