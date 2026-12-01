@@ -136,15 +136,22 @@ a legacy pin can also gain a lead through Properties → Add pin lead → Apply.
 Both editors draw lines, rectangles, circles, parameterized arcs, polylines and
 stroke text. A two-click arc starts as a semicircle; Properties sets its exact
 start/sweep angles. Polyline clicks add vertices; Enter/double-click finishes an
-open path and clicking the first vertex closes it. Symbol bodies support no fill,
-solid fill or canvas-background fill (filled polygons must be convex). Footprint
+open path and clicking the first vertex closes it. Symbol drawings support no
+fill, solid fill or background fill (filled polygons must be convex). Background
+fill is meant for symbol bodies: the Symbol Editor and the schematic paint it in a
+shared symbol-body colour for the theme, and PDF export prints it opaque white.
+Solid fill uses the drawing ink, for small marks such as arrows and dots; pin
+names, numbers and other lettering use the surface colour where a Solid fill
+is visible (white in PDF). Rectangles clip the lettering at their edges, and
+circles and filled polygons choose the lettering colour at its anchor. Footprint
 artwork carries fabrication, silkscreen or courtyard purpose and physical stroke
 width; footprint fills are not supported. Text retains editable content, size,
 alignment and rotation rather than becoming anonymous line segments.
 
 Footprint **Definition** properties can enable a generated silkscreen reference
-and set its default X/Y offset. The editor shows `REF` at that position, and the
-native definition retains the offset when exported or forked.
+and set its default X/Y offset. The editor shows the whole `REF` at that position
+and warns below the offset fields while the default pad clearance would clip it.
+The native definition retains the offset when exported or forked.
 
 Footprints support SMD/plated through-hole rectangular, rounded, circular and oval
 pads. Pad numbers accept the same 1–8 alphanumeric/`+`/`-`/`_` spelling as terminal

@@ -122,6 +122,12 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         .apply(crate::net_labels::ADD, &json!({"name":"REVIEW","style":"global","x_nm":-90_000_000,"y_nm":0,"expected_revision":editor.revision()}))
         .unwrap();
     editor.apply(ADD_DRAWING, &json!({"layer":edge,"points":[{"x_nm":-20_000_000,"y_nm":-20_000_000},{"x_nm":20_000_000,"y_nm":-20_000_000},{"x_nm":20_000_000,"y_nm":20_000_000},{"x_nm":-20_000_000,"y_nm":20_000_000}],"closed":true,"expected_revision":editor.revision()})).unwrap();
+    editor
+        .apply(
+            crate::net_labels::ADD,
+            &json!({"name":"REVIEW[0..1]","style":"bus","x_nm":0,"y_nm":-90_000_000,"expected_revision":editor.revision()}),
+        )
+        .unwrap();
     // A free jogged wire far from the fixture's parts gives the cleanup preview work to report.
     let far = |x: i64, y: i64| json!({"x_nm":x * crate::schematic::GRID_NM,"y_nm":y * crate::schematic::GRID_NM});
     editor
@@ -154,6 +160,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         let params = match id {
             netlist::EXPORT_BOARD_NETLIST | CHECK_ASSEMBLY | board::fill::INSPECT_FILL => json!({"board":board}),
             netlist::COMPARE_NETLIST => json!({"netlist":netlist_text}),
+            crate::net_labels::bus::INSPECT => json!({"id":project.net_labels().last().unwrap().object_id()}),
             no_connect::CHECK
             | sheets::page::LIST_TEMPLATES
             | netlist::EXPORT_NETLIST
@@ -237,6 +244,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             sources::PREPARE_PART_PUBLICATION => part_publication.clone(),
             sources::PREPARE_PUBLICATION => item_publication.clone(),
+            check::CHECK => json!({"documents":part_publication["documents"],"record":part_publication["record"]}),
             sources::lifecycle::LOOKUP => json!({"library":"parts-demo","assertion":"resistor-assessment","assertion_revision":1}),
             _ => {
                 let invalid = json!({"expected_revision":revision + 1,"extra":true});
@@ -378,6 +386,35 @@ fn read_only_sessions_compare_a_netlist_without_changing_the_project() {
     assert!(result["comparison"].get("files").is_none());
     assert_eq!(reader.apply(netlist::COMPARE_NETLIST, &params).unwrap(), revision);
 
+    assert_eq!(reader.revision(), revision);
+    assert_eq!(reader.inspect(), before);
+    assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
+    assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), documents);
+}
+
+/// Library checks only report findings, so a read-only session runs them like an unrestricted
+/// one: the report agrees, carries no documents to write and leaves the project untouched.
+#[test]
+fn library_check_runs_read_only_without_changing_the_session() {
+    let project = fixture().snapshot().unwrap();
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(project.clone());
+    let mut control = Session::default();
+    control.open_snapshot(project.clone());
+    let (_, mut publication) = publication_requests();
+    let mapping = publication["record"]["packages"]["header"]["mapping"].as_object_mut().unwrap();
+    assert!(mapping.remove("2").is_some());
+    let params = json!({"documents":publication["documents"],"record":publication["record"]});
+    let before = reader.inspect();
+    let documents = encode_documents(project.clone()).unwrap();
+    let revision = reader.revision();
+
+    let report = reader.execute(check::CHECK, &params).unwrap();
+    assert_eq!(report, control.execute(check::CHECK, &params).unwrap());
+    let rules: Vec<_> = report["findings"].as_array().unwrap().iter().map(|finding| finding["rule"].as_str().unwrap()).collect();
+    assert_eq!(rules, ["package.terminal.unmapped", "package.pad.unaccounted"]);
+    assert!(report.get("documents").is_none(), "a check never returns documents to write");
+    assert_eq!(reader.apply(check::CHECK, &params).unwrap(), revision);
     assert_eq!(reader.revision(), revision);
     assert_eq!(reader.inspect(), before);
     assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));

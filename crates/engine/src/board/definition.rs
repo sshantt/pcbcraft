@@ -4,6 +4,16 @@ use crate::schematic::{Point, TextAlign};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc};
 
+#[cfg(test)]
+thread_local! {
+    static PADSTACK_SCAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_padstack_scan_visits() -> usize {
+    PADSTACK_SCAN_VISITS.replace(0)
+}
+
 /// Stable identity of an immutable library item revision; paths and labels are only locators.
 pub(crate) type Key = (String, String, u32);
 pub(crate) const MAX_OFFSET_NM: i64 = 100_000_000;
@@ -13,17 +23,20 @@ pub(crate) const MAX_PADS: usize = 1024;
 pub(crate) const MAX_ARTWORK: usize = 256;
 pub(crate) const LEGACY_FORMAT: &str = "pcbcraft-footprint/1";
 pub(crate) const NPTH_FORMAT: &str = "pcbcraft-footprint/4";
-const SLOT_FORMAT: &str = "pcbcraft-footprint/5";
+pub(crate) const SLOT_FORMAT: &str = "pcbcraft-footprint/5";
 /// Historical format for any supported mix of holes, without an orientation statement.
 pub(crate) const MIXED_HOLES_FORMAT: &str = "pcbcraft-footprint/6";
 /// Historical format for any supported mix of holes, with optional assembly orientation.
-const ORIENTATION_FORMAT: &str = "pcbcraft-footprint/7";
+pub(crate) const ORIENTATION_FORMAT: &str = "pcbcraft-footprint/7";
 /// Format for definitions with at least one distinct opposite-side copper land.
 pub(crate) const PADSTACK_FORMAT: &str = "pcbcraft-footprint/8";
 /// General per-layer copper lands and independent process apertures.
 pub(crate) const LAYER_PADSTACK_FORMAT: &str = "pcbcraft-footprint/9";
 /// Native format for all newly authored footprints: format 7 plus optional explicit pad stacks.
 pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/14";
+/// Every native footprint format this build reads, oldest first.
+pub(crate) const FORMATS: [&str; 8] =
+    [LEGACY_FORMAT, NPTH_FORMAT, SLOT_FORMAT, MIXED_HOLES_FORMAT, ORIENTATION_FORMAT, PADSTACK_FORMAT, LAYER_PADSTACK_FORMAT, CURRENT_FORMAT];
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "resistor-0402",
@@ -480,22 +493,54 @@ impl FootprintDefinition {
         appearance: Option<&super::reference::Text>,
         pads: impl Iterator<Item = &'a RectPad> + Clone,
     ) -> Vec<Vec<Point>> {
+        let (paths, style) = self.reference_layout(text, style, offset, appearance, pads.clone());
+        super::silkscreen::clipped(paths, pads, style)
+    }
+
+    /// Resolve the generated reference for the editor preview without clipping it to copper, so
+    /// the full text stays visible while it is positioned. Also report whether `style`'s pad
+    /// clearance would trim part of a stroke (#613); fabrication output keeps the clipped paths.
+    pub fn reference_preview(&self, text: &str, style: super::silkscreen::Settings, offset: Point) -> (Vec<Vec<Point>>, bool) {
+        let (paths, style) = self.reference_layout(text, style, offset, None, self.pads.iter());
+        let length = |paths: &[Vec<Point>]| -> f64 {
+            paths
+                .iter()
+                .flat_map(|path| path.windows(2))
+                .map(|pair| ((pair[1].x_nm - pair[0].x_nm) as f64).hypot((pair[1].y_nm - pair[0].y_nm) as f64))
+                .sum()
+        };
+        let full = length(&paths);
+        // Clipping only removes ink; a shortfall beyond rounding means a stroke was trimmed.
+        let trimmed = full - length(&super::silkscreen::clipped(paths.clone(), self.pads.iter(), style)) > 1.;
+        (paths, trimmed)
+    }
+
+    /// Lay out the generated reference in local coordinates before copper clipping, returning the
+    /// paths with the stroke style resolved for the reference text. Hidden text or an invalid
+    /// offset yields no paths.
+    fn reference_layout<'a>(
+        &self,
+        text: &str,
+        style: super::silkscreen::Settings,
+        offset: Point,
+        appearance: Option<&super::reference::Text>,
+        pads: impl Iterator<Item = &'a RectPad>,
+    ) -> (Vec<Vec<Point>>, super::silkscreen::Settings) {
         let appearance = super::reference::Resolved::new(Some(self), text, style, appearance);
         if !appearance.visible {
-            return Vec::new();
+            return (Vec::new(), style);
         }
         let outline_stroke_nm = style.stroke_width_nm;
         let style =
             super::silkscreen::Settings { text_height_nm: appearance.size.height_nm, stroke_width_nm: appearance.size.stroke_width_nm, ..style };
         if !super::valid_reference_offset(offset) {
-            return Vec::new();
+            return (Vec::new(), style);
         }
         let default = self.reference_offset.unwrap_or(super::DEFAULT_REFERENCE_OFFSET);
         if !super::valid_reference_offset(default) {
-            return Vec::new();
+            return (Vec::new(), style);
         }
         let top_pad = pads
-            .clone()
             .filter_map(|pad| {
                 let land = pad.mounting_land()?;
                 Some(land.center(pad.center)?.y_nm - land.geometry.width_nm.max(land.geometry.height_nm) / 2)
@@ -517,12 +562,17 @@ impl FootprintDefinition {
             point.x_nm = x + default.x_nm + offset.x_nm;
             point.y_nm = local_y + default.y_nm + y + offset.y_nm;
         }
-        super::silkscreen::clipped(paths, pads, style)
+        (paths, style)
     }
 
     /// Return the exact identity used by placements and pinned project copies.
     pub(crate) fn key(&self) -> Key {
         (self.library.clone(), self.id.clone(), self.revision)
+    }
+
+    /// Check the exact library/item/revision identity independently of metadata and geometry.
+    pub(crate) fn has_valid_identity(&self) -> bool {
+        valid_id(&self.library) && valid_id(&self.id) && self.revision != 0
     }
 
     /// Report actual slot geometry for fabrication and clipboard feature checks.
@@ -532,7 +582,11 @@ impl FootprintDefinition {
 
     /// Whether any physical pad has a distinct opposite-face land or per-layer pad stack.
     pub fn has_padstacks(&self) -> bool {
-        self.pads.iter().any(|pad| pad.opposite_copper.is_some() || pad.pad_stack.is_some())
+        self.pads.iter().any(|pad| {
+            #[cfg(test)]
+            PADSTACK_SCAN_VISITS.set(PADSTACK_SCAN_VISITS.get() + 1);
+            pad.opposite_copper.is_some() || pad.pad_stack.is_some()
+        })
     }
 
     /// Every pad and mechanical hole as a pad stack: legacy pads first, then circular
@@ -591,7 +645,7 @@ impl FootprintDefinition {
     /// formats 7, 8, 9 and 14 can carry an orientation statement. Format 8 is used only when a pad
     /// has distinct opposite copper and format 9 only when a pad has a per-layer pad stack.
     /// Pad and hole dimensions are validated separately.
-    fn validate_format(&self) -> Result<(), String> {
+    pub(crate) fn validate_format(&self) -> Result<(), String> {
         let has_legacy_stack = self.pads.iter().any(|pad| pad.opposite_copper.is_some());
         let has_layer_stack = self.pads.iter().any(|pad| pad.pad_stack.is_some());
         if (self.format == PADSTACK_FORMAT) != has_legacy_stack || (self.format == LAYER_PADSTACK_FORMAT) != has_layer_stack {
@@ -659,9 +713,7 @@ impl FootprintDefinition {
         if self.orientation.as_ref().and_then(|o| o.pin_1.as_deref()).is_some_and(|pin| !numbers.contains(pin)) {
             return Err("orientation pin_1 names no pad of this footprint".into());
         }
-        if !valid_id(&self.library)
-            || !valid_id(&self.id)
-            || self.revision == 0
+        if !self.has_valid_identity()
             || !text(&self.name, 200)
             || !text(&self.license, 200)
             || !text(&self.source.kind, 64)

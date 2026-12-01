@@ -209,11 +209,12 @@ definition holding an inconsistent value still opens and keeps its bytes:
 | `hole.drilled_not_equal_finished` | Blocking | A non-plated hole states a drilled size other than its finished size |
 | `hole.slot_tool_wider_than_cut` | Warning | A slot's tool is wider than the shorter drilled side, or the shorter finished side without one |
 
-`lands` gives the copper of each layer purpose: `component_side`, `inner` and
-`opposite_side`, each `"same"` (repeat the component-side land), `"none"` or a
-shape. `inner_by_index` overrides single inner layers, counted 1…62 from the
-component side, and is used only when inner lands differ. `unconnected_inner`
-is the land of an inner layer where nothing connects, `"same"` by default.
+`lands` gives the copper of each layer purpose: `component_side` is `"none"` or
+a shape (never `"same"`), while `inner` and `opposite_side` are each `"same"`
+(repeat the component-side land), `"none"` or a shape. `inner_by_index`
+overrides single inner layers, counted 1…62 from the component side, and is used
+only when inner lands differ. `unconnected_inner` is the land of an inner layer
+where nothing connects, `"same"` by default.
 
 A land shape is `circle`, `rect`, `roundrect`, `chamfered_rect`, `oval` or
 `polygon`. All but a polygon have `size_x_nm` and `size_y_nm`; a circle has equal
@@ -232,19 +233,22 @@ give each side a `mode`: `rule` (the default), `expansion` with a signed
 1…64 explicit shapes. `template` records the `library`, `id` and `revision` of
 the stack it was copied from; the stack is always stored in full.
 
-A numbered stack has a component-side land shape. Without a hole it is a surface
-pad with no other copper or plane overrides outside the component side; its hole,
-if any, is plated. An unnumbered stack has a non-plated hole and no lands or plane
-connections. Neither a surface pad nor an unnumbered stack may set an explicit
-`unconnected_inner` shape; the default or either rule string adds no copper.
+A numbered stack cannot set `component_side` to `"same"` and must carry copper on
+at least one layer or an explicit mask or paste shape opening. Without a hole it
+is a surface pad with no inner or opposite-side copper and no plane overrides
+outside the component side (a component-side plane override requires a
+component-side land shape); its hole, if any, is plated. An unnumbered stack has
+a non-plated hole and no lands or plane connections. Neither a surface pad nor an
+unnumbered stack may set an explicit `unconnected_inner` shape; the default or
+either rule string adds no copper.
 
 Every reader sees older pads and holes in the same record: a surface pad has no
 inner or opposite-side copper, a through-hole pad repeats its land on every layer
 around a plated circular or obround hole, and a circular non-plated hole is an
 unnumbered stack. Pad stacks are kept in libraries but cannot be used in
-projects, boards or the footprint editor yet. Assigning, adopting or updating
-such a footprint, pinning it in a project, using it in a part's package and
-opening it for editing are refused.
+projects, boards, library checks or the footprint editor yet. Assigning, adopting
+or updating such a footprint, pinning it in a project, using it in a part's
+package, running `library.check` on it and opening it for editing are refused.
 
 ## Coordinates and generated reference
 
@@ -479,7 +483,12 @@ JSON Schema checks object shapes, required fields, enumerations and numeric
 bounds. Implementations must additionally check relationships that depend on
 other fields or project state.
 
-- Pad numbers are distinct. A rounded corner is at most half the shorter land
+- A transported footprint passed to `library.check` must have the same valid
+  library ID, item ID and nonzero revision required by the strict reader.
+  The check does not require the footprint to be ready for publication.
+- Pad numbers are distinct; `library.check` reports each repeated number with
+  its authored occurrences (see
+  [check library items](native-library-sources.md#check-library-items)). A rounded corner is at most half the shorter land
   dimension, a circular land has equal dimensions, and a plated drill is smaller
   than both land dimensions. A plated slot must have copper around its entire
   outline, including both ends; the board annular-ring rule checks the minimum
