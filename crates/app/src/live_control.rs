@@ -278,6 +278,13 @@ pub(super) struct RemoteCheck {
     ticketed: Option<design_check::TicketedCheck>,
 }
 
+#[cfg(test)]
+impl RemoteCheck {
+    pub(super) fn idle(&self) -> bool {
+        self.ticketed.is_none() && self.request.is_none() && !self.queue.busy()
+    }
+}
+
 /// One deferred mutation shares the checker worker limit and retains an authenticated lease.
 #[derive(Debug, Default)]
 pub(super) struct RemoteCopper {
