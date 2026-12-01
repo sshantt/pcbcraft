@@ -160,7 +160,8 @@ electrical numbers in row order. The whole operation is one validated undo step.
 Duplicate and paste have a cancellable placement preview. The internal clipboard
 works between documents of the same kind. Pin/pad repeat placement inherits the
 selected prototype's dimensions, type and orientation while allocating an unused
-number. Selected pin names remain unchanged so users can name related signals.
+number; in a multi-unit symbol that is a number no unit uses yet. Selected pin names
+remain unchanged so users can name related signals.
 
 Fields accept explicit mm, mil or inch lengths and store integer nanometres.
 Drawing and movement snap to the editor grid; symbol attachment points retain the
@@ -169,6 +170,11 @@ native 1.27 mm grid and ±12.7 mm limit. Non-electrical symbol drawing may exten
 subject to the same validation. The origin remains visible on the canvas.
 M starts a move, R/Shift+R rotates, P places a pin/pad, L draws a line, T places
 text, E/double-click opens expanded properties and Escape cancels a gesture.
+A single selected rectangle or circle shows drag handles: corners and edge
+midpoints resize a rectangle, and four points on a circle set its radius. A drag
+snaps to the grid, previews live and commits one undoable edit on release;
+Escape or a right click cancels it, and a zero width, height or radius is refused.
+Courtyard outlines keep their own vertex handles.
 Ctrl/Cmd+A/C/V/D select all, copy, paste and duplicate in the focused canvas.
 Schema validation checks geometry, unique numbers and valid drills/annuli; it does
 not perform manufacturing DRC. Drafts can temporarily have no terminals or pads

@@ -656,3 +656,50 @@ fn empty_nested_lists_are_refused() {
     value["pad_stacks"][1]["stack"]["thermal"] = json!([]);
     assert!(read(&value).unwrap_err().contains(omit));
 }
+
+/// Format 14 coexists with formats 8 and 9: each keeps its own pad-stack encoding, format 14
+/// allows artwork-only footprints just like format 7, and legacy format 8/9 overrides project
+/// through `pad_stacks()`.
+#[test]
+fn formats_eight_nine_and_fourteen_coexist() {
+    use crate::board::definition::{LAYER_PADSTACK_FORMAT, PADSTACK_FORMAT};
+
+    let opposite = json!({"width_nm":2_500_000,"height_nm":2_500_000,"rotation":25,"shape":"rectangle"});
+    let mut v8: Value = serde_json::from_str(HEADER).unwrap();
+    v8["format"] = json!(PADSTACK_FORMAT);
+    v8["pads"][0]["opposite_copper"] = opposite.clone();
+    let def8 = read(&v8).unwrap();
+    assert_eq!(land_size(&def8.pad_stacks()[0].stack.lands.opposite_side), Some((LandKind::Rect, Some(2_500_000), Some(2_500_000))));
+    let mut v8_with_stacks = v8.clone();
+    v8_with_stacks["pad_stacks"] = full_stacks();
+    assert!(read(&v8_with_stacks).unwrap_err().contains("pad stacks need the pad-stack footprint format"));
+    let mut v14_with_v8 = v8.clone();
+    v14_with_v8["format"] = json!(CURRENT_FORMAT);
+    assert!(read(&v14_with_v8).unwrap_err().contains("footprint format does not match its authored pad stack"));
+
+    let mut v9: Value = serde_json::from_str(HEADER).unwrap();
+    v9["format"] = json!(LAYER_PADSTACK_FORMAT);
+    v9["pads"][0]["pad_stack"] = json!({
+        "copper": [{"layer": {"side": "inner", "index": 2}, "feature": {"kind": "omitted"}}],
+        "opposite_mask": {"kind": "omitted"}
+    });
+    let def9 = read(&v9).unwrap();
+    let projected = &def9.pad_stacks()[0].stack;
+    assert_eq!(projected.lands.inner_by_index, [IndexedLand { index: 2, land: Land::Rule(LandRule::None) }]);
+    assert_eq!(projected.mask.opposite_side.mode, OpeningMode::None);
+    let mut v9_with_stacks = v9.clone();
+    v9_with_stacks["pad_stacks"] = full_stacks();
+    assert!(read(&v9_with_stacks).unwrap_err().contains("pad stacks need the pad-stack footprint format"));
+    let mut v14_with_v9 = v9.clone();
+    v14_with_v9["format"] = json!(CURRENT_FORMAT);
+    assert!(read(&v14_with_v9).unwrap_err().contains("footprint format does not match its authored pad stack"));
+
+    let mut artwork_only: Value = serde_json::from_str(RESISTOR).unwrap();
+    artwork_only["format"] = json!(CURRENT_FORMAT);
+    artwork_only["pads"] = json!([]);
+    read(&artwork_only).unwrap();
+    let mut empty = artwork_only.clone();
+    empty.as_object_mut().unwrap().remove("silkscreen");
+    empty.as_object_mut().unwrap().remove("artwork");
+    assert!(read(&empty).unwrap_err().contains("invalid footprint identity, metadata, pad identities or rectangle geometry"));
+}

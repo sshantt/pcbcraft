@@ -19,6 +19,8 @@
   "anyOf": [
     { "required": ["non_plated_holes"] },
     { "required": ["pad_stacks"] },
+    { "required": ["artwork"], "properties": { "artwork": { "minItems": 1 } } },
+    { "required": ["silkscreen"], "properties": { "silkscreen": { "minItems": 1 } } },
     { "properties": { "pads": { "minItems": 1 } } }
   ],
   "dependentRequired": {
