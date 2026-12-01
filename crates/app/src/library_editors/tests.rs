@@ -2481,3 +2481,84 @@ fn fork_and_apply_local_footprint_returns_to_layout_and_preserves_siblings() {
     let restored = assignments.iter().find(|a| a["component"] == footprints[0].1).unwrap();
     assert_eq!(restored["library"], "basic-components");
 }
+
+/// Renaming the part instance after forking a footprint from the layout still reports
+/// the live reference in the desktop status notice when the local variant is applied.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn apply_local_footprint_notice_uses_live_reference_after_rename() {
+    let mut app = PcbApp::default();
+    let ctx = Context::default();
+    app.run("project.new", &json!({"name":"Local footprint rename test","create_board":true}));
+    app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let (component, symbol_id) = {
+        let project = app.session.project().unwrap();
+        let component = project.components().last().unwrap().id();
+        let symbol_id = project.symbols().last().unwrap().id();
+        (component, symbol_id)
+    };
+    app.run(
+        pcbcraft_engine::ASSIGN_FOOTPRINT,
+        &json!({
+            "component": component,
+            "library": "basic-components",
+            "definition": "resistor-0603",
+            "definition_revision": 4,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": app.session.revision(),
+        }),
+    );
+    app.run(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "view.set_workspace", &json!({"view":view.0,"workspace":"board"})).unwrap();
+    let footprint_id = {
+        let project = app.session.project().unwrap();
+        let target = project.board_target().unwrap();
+        project.board_view(target).unwrap().footprints().next().unwrap().id
+    };
+    app.run_window_command(&ctx, "view.select_footprints", &json!({"view":view.0,"footprints":[footprint_id]})).unwrap();
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":view.0})).unwrap();
+    let doc_id = app.library_editors.active.unwrap();
+    assert_eq!(app.library_editors.documents[&doc_id].local_target.as_ref().unwrap().reference, "R1");
+
+    // Edit pad "1" width inside the Footprint Editor, then rename the part instance before applying.
+    let (pad_obj, mut pad) = app.library_editors.documents[&doc_id]
+        .session
+        .snapshot()
+        .objects
+        .iter()
+        .find_map(|(&id, primitive)| match primitive {
+            pcbcraft_engine::authoring::Primitive::Pad { pad } if pad.number == "1" => Some((id, pad.clone())),
+            _ => None,
+        })
+        .unwrap();
+    pad.width_nm += 250_000;
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    app.run_window_command(
+        &ctx,
+        "app.library_edit",
+        &json!({
+            "document": doc_id,
+            "expected_revision": doc_rev,
+            "action": Action::Replace { object: pad_obj, primitive: pcbcraft_engine::authoring::Primitive::Pad { pad } },
+        }),
+    )
+    .unwrap();
+    app.run(
+        pcbcraft_engine::SET_SYMBOL_FIELDS,
+        &json!({
+            "symbol": symbol_id,
+            "reference": "R42",
+            "value": "10k",
+            "expected_revision": app.session.revision(),
+        }),
+    );
+    assert_eq!(app.session.project().unwrap().components().last().unwrap().reference(), "R42");
+
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":doc_id,"expected_revision":doc_rev})).unwrap();
+    assert_eq!(app.message.as_deref(), Some("Applied project-local footprint variant to R42."));
+    let assignments = app.session.project().unwrap().footprint_assignments();
+    let applied = assignments.iter().find(|a| a["component"] == component).unwrap();
+    assert!(applied["library"].as_str().unwrap().starts_with("project-"));
+}

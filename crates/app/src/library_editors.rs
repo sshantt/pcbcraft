@@ -830,7 +830,8 @@ impl PcbApp {
             "item": item,
             "expected_revision": self.session.revision(),
         });
-        self.session.execute(pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT, &params).map_err(|error| error.to_string())?;
+        let applied = self.session.execute(pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT, &params).map_err(|error| error.to_string())?;
+        let reference = applied["reference"].as_str().unwrap_or(&target.reference);
         let _ = self.library_editors.close(id, true);
         self.library_editors.notice = None;
         if let Some(host) = self.views.owner(target.return_view) {
@@ -846,7 +847,7 @@ impl PcbApp {
         self.views.sync(&self.session);
         self.sync_library_focus();
         self.sync_library_bindings();
-        self.message = Some(format!("Applied project-local footprint variant to {}.", target.reference));
+        self.message = Some(format!("Applied project-local footprint variant to {reference}."));
         ctx.request_repaint();
         Ok(())
     }
