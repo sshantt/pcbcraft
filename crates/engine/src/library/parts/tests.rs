@@ -194,7 +194,7 @@ fn catalog_refuses_a_pad_stack_package_without_a_symbol() -> Result<(), String> 
     docs.insert("parts/resistor.json".into(), part.encode()?);
     let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
     let mut legacy_catalog = Catalog::default();
-    legacy_catalog.install("demo", Arc::new(NativeSource::load(&docs)?))?;
+    legacy_catalog.install("demo", Arc::new(NativeSource::load(&docs)?)).map_err(|error| error.to_string())?;
     let resolved = legacy_catalog.resolve_part(&reference)?;
     assert!(resolved.symbol.is_none() && resolved.footprints.contains_key("0603"));
 
@@ -202,7 +202,7 @@ fn catalog_refuses_a_pad_stack_package_without_a_symbol() -> Result<(), String> 
     let native = resistor_with_pad_stacks(&docs[path])?;
     docs.insert(path.into(), native);
     let mut pad_stack_catalog = Catalog::default();
-    pad_stack_catalog.install("demo", Arc::new(NativeSource::load(&docs)?))?;
+    pad_stack_catalog.install("demo", Arc::new(NativeSource::load(&docs)?)).map_err(|error| error.to_string())?;
     let error = pad_stack_catalog.resolve_part(&reference).unwrap_err();
     assert!(error.starts_with("Package 0603:") && error.contains("cannot be used in projects or boards yet"), "{error}");
     Ok(())

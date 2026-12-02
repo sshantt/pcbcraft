@@ -671,12 +671,14 @@ fn empty_nested_lists_are_refused() {
     assert!(read(&value).unwrap_err().contains(omit));
 }
 
-/// Format 14 coexists with formats 8 and 9: each keeps its own pad-stack encoding, format 14
-/// allows artwork-only footprints just like format 7, and legacy format 8/9 overrides project
-/// through `pad_stacks()`.
+/// Format 14 coexists with formats 8, 9 and 10: each keeps its own pad/pad-stack encoding,
+/// format 14 allows artwork-only footprints just like format 7, and legacy format 8/9/10 pads
+/// project through `pad_stacks()`.
 #[test]
 fn formats_eight_nine_and_fourteen_coexist() {
-    use crate::board::definition::{LAYER_PADSTACK_FORMAT, MIXED_HOLES_FORMAT, NPTH_FORMAT, ORIENTATION_FORMAT, PADSTACK_FORMAT, SLOT_FORMAT};
+    use crate::board::definition::{
+        LAYER_PADSTACK_FORMAT, MIXED_HOLES_FORMAT, NPTH_FORMAT, ORIENTATION_FORMAT, PADSTACK_FORMAT, POLYGON_PAD_FORMAT, SLOT_FORMAT,
+    };
 
     let validate_all = |definition: &FootprintDefinition| {
         for stacked in definition.pad_stacks() {
@@ -803,6 +805,38 @@ fn formats_eight_nine_and_fourteen_coexist() {
     let mut v14_with_v9 = v9.clone();
     v14_with_v9["format"] = json!(CURRENT_FORMAT);
     assert!(read(&v14_with_v9).unwrap_err().contains("footprint format does not match its authored pad stack"));
+
+    // Format 10 polygon pads project through pad_stacks() as LandKind::Polygon and cannot mix
+    // with explicit pad_stacks; format 14 refuses legacy polygon pads.
+    let mut v10: Value = serde_json::from_str(RESISTOR).unwrap();
+    v10["format"] = json!(POLYGON_PAD_FORMAT);
+    v10["pads"][0].as_object_mut().unwrap().remove("corner_radius_nm");
+    v10["pads"][0]["rotation"] = json!(30);
+    v10["pads"][0]["shape"] = json!({
+        "polygon": {
+            "points": [{"x_nm": -300_000, "y_nm": -250_000}, {"x_nm": 300_000, "y_nm": -250_000}, {"x_nm": 0, "y_nm": 250_000}],
+            "stroke_nm": 0
+        }
+    });
+    let def10 = read(&v10).unwrap();
+    validate_all(&def10);
+    let Land::Shape(poly_land) = &def10.pad_stacks()[0].stack.lands.component_side else { panic!("a polygon pad projects a land shape") };
+    assert_eq!(poly_land.shape, LandKind::Polygon);
+    assert_eq!((poly_land.size_x_nm, poly_land.size_y_nm, poly_land.rotation_mdeg), (None, None, 30_000));
+    assert_eq!(
+        poly_land.vertices,
+        [
+            Vertex { x_nm: -300_000, y_nm: -250_000, arc_mdeg: 0 },
+            Vertex { x_nm: 300_000, y_nm: -250_000, arc_mdeg: 0 },
+            Vertex { x_nm: 0, y_nm: 250_000, arc_mdeg: 0 },
+        ]
+    );
+    let mut v10_with_stacks = v10.clone();
+    v10_with_stacks["pad_stacks"] = full_stacks();
+    assert!(read(&v10_with_stacks).unwrap_err().contains("pad stacks need the pad-stack footprint format"));
+    let mut v14_with_v10 = v10;
+    v14_with_v10["format"] = json!(CURRENT_FORMAT);
+    assert!(read(&v14_with_v10).unwrap_err().contains("footprint format does not match its polygon pad geometry"));
 
     let mut artwork_only: Value = serde_json::from_str(RESISTOR).unwrap();
     artwork_only["format"] = json!(CURRENT_FORMAT);

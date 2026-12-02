@@ -67,9 +67,9 @@ class FootprintSchemaTests(unittest.TestCase):
 
     def test_pad_stacks_require_their_format_and_a_closed_record(self):
         """Accept stacked pads and holes only in the pad-stack format, with every record closed."""
-        schemas = [json.loads((ROOT / "docs/schemas" / f"footprint-v{n}.schema.json").read_text()) for n in (1, 4, 5, 6, 7, 8, 9, 14)]
+        schemas = [json.loads((ROOT / "docs/schemas" / f"footprint-v{n}.schema.json").read_text()) for n in (1, 4, 5, 6, 7, 8, 9, 10, 14)]
         registry = Registry().with_resources((schema["$id"], Resource.from_contents(schema)) for schema in schemas)
-        oriented, padstack, layer_padstack, stacks = (Draft202012Validator(schema, registry=registry) for schema in schemas[-4:])
+        oriented, padstack, layer_padstack, polygon_pad, stacks = (Draft202012Validator(schema, registry=registry) for schema in schemas[-5:])
         through = {"number": "3", "center": {"x_nm": 0, "y_nm": 2540000}, "stack": {
             "hole": {"shape": "obround", "width_nm": 800000, "length_nm": 1600000, "rotation_mdeg": 90000, "plating": "plated",
                      "drilled": {"width_nm": 900000, "length_nm": 1700000}, "tool": {"size_nm": 900000}},
@@ -87,6 +87,12 @@ class FootprintSchemaTests(unittest.TestCase):
         self.assertFalse(oriented.is_valid(dict(value, format="pcbcraft-footprint/7")))
         self.assertFalse(padstack.is_valid(dict(value, format="pcbcraft-footprint/8")))
         self.assertFalse(layer_padstack.is_valid(dict(value, format="pcbcraft-footprint/9")))
+        poly_pad = {k: v for k, v in self.definition["pads"][0].items() if k != "corner_radius_nm"}
+        poly_pad["shape"] = {"polygon": {"points": [{"x_nm": -300000, "y_nm": -250000}, {"x_nm": 300000, "y_nm": -250000}, {"x_nm": 0, "y_nm": 250000}], "stroke_nm": 0}}
+        v10_valid = dict(self.definition, format="pcbcraft-footprint/10", pads=[poly_pad, self.definition["pads"][1]])
+        polygon_pad.validate(v10_valid)
+        self.assertFalse(polygon_pad.is_valid(dict(v10_valid, pad_stacks=[through])))
+        self.assertFalse(stacks.is_valid(dict(v10_valid, format="pcbcraft-footprint/14")))
         plain = dict(self.definition, format="pcbcraft-footprint/14")
         stacks.validate(plain)
         stacks.validate(dict(plain, pads=[]))

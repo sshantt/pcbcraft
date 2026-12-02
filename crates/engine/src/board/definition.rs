@@ -593,14 +593,8 @@ impl RectPad {
                 }
             }
             lands.inner_by_index.sort_by_key(|entry| entry.index);
-            mask = Openings {
-                component_side: to_opening(stack.mounting_mask.as_ref()),
-                opposite_side: to_opening(stack.opposite_mask.as_ref()),
-            };
-            paste = Openings {
-                component_side: to_opening(stack.mounting_paste.as_ref()),
-                opposite_side: to_opening(stack.opposite_paste.as_ref()),
-            };
+            mask = Openings { component_side: to_opening(stack.mounting_mask.as_ref()), opposite_side: to_opening(stack.opposite_mask.as_ref()) };
+            paste = Openings { component_side: to_opening(stack.mounting_paste.as_ref()), opposite_side: to_opening(stack.opposite_paste.as_ref()) };
         }
         StackedPad {
             number: Some(self.number.clone()),

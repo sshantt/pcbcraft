@@ -163,8 +163,9 @@ machine-readable schemas for canonical definitions and physical placements.
 
 New editor exports use `pcbcraft-footprint/14` for ordinary footprints (supporting
 all of the pad and hole types below, optional pad stacks and optional assembly
-orientation), `pcbcraft-footprint/8` for legacy opposite-face lands, and
-`pcbcraft-footprint/9` for per-layer copper or process openings. Use the
+orientation), `pcbcraft-footprint/8` for legacy opposite-face lands,
+`pcbcraft-footprint/9` for per-layer copper or process openings, and
+`pcbcraft-footprint/10` for polygon pads. Use the
 document's `format` field to select its schema. A native footprint document has `library`, `id`, positive `revision`, `name`,
 `license`, `source`, `pads` and `graphics`. `source` records `kind: "original"`,
 `reference` and `locator`; it describes provenance and is never fetched on load.
@@ -202,7 +203,7 @@ In the Footprint Editor, choose **Draw → Non-plated hole**, place the center,
 then edit its center and finished diameter in Properties. The shared editor
 accepts the same `non_plated_hole` primitive through `app.library_edit`. These
 holes belong to the footprint and carry no schematic terminal mapping. Formats
-7, 8, 9 and 14 can carry an assembly orientation statement. When
+7, 8, 9, 10 and 14 can carry an assembly orientation statement. When
 placed, holes follow rotation, side changes and movement. Board inspection lists their
 transformed centers and diameters, separately from pads. Routing and design
 checks treat the circle as a mechanical obstacle without adding a net.

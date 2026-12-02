@@ -425,17 +425,18 @@ of `categories/*.json`, `manufacturer-parts/*.json`, `models/*.json` or
 `lifecycle-assertions/*.json`. A clean report does not
 validate those files; use `library.load_source` to validate the whole source.
 
-Footprint formats `pcbcraft-footprint/1`, `/4`, `/5`, `/6`, `/7`, `/8`, `/9` and
-`/14` are accepted, including footprints with plated slots, opposite-side copper
-(`pcbcraft-footprint/8`) and per-layer pad stacks (`pcbcraft-footprint/9`),
-except that `pcbcraft-footprint/14` footprints carrying explicit `pad_stacks`
+Footprint formats `pcbcraft-footprint/1`, `/4`, `/5`, `/6`, `/7`, `/8`, `/9`,
+`/10` and `/14` are accepted, including footprints with plated slots,
+opposite-side copper (`pcbcraft-footprint/8`), per-layer pad stacks
+(`pcbcraft-footprint/9`) and polygon pads (`pcbcraft-footprint/10`), except
+that `pcbcraft-footprint/14` footprints carrying explicit `pad_stacks`
 (whether transported or catalog-referenced) are refused with `invalid_params`
 until board pad-stack support lands. Format `pcbcraft-footprint/7` and later
 accept any supported mix of holes and optional orientation metadata;
 `pcbcraft-footprint/6` refuses orientation metadata, formats 8 and 9 must match
-their authored pad-stack fields, and only `pcbcraft-footprint/14` accepts
-explicit `pad_stacks`. An older format must match the authored holes. Part
-documents and
+their authored pad-stack fields, format 10 must match its polygon pad geometry,
+and only `pcbcraft-footprint/14` accepts explicit `pad_stacks`. An older format
+must match the authored holes. Part documents and
 drafts must meet the [native format requirements](part-schema.md#native-format-requirements),
 including the format-specific rules for symbols, ratings and descriptive metadata.
 A part that uses a supported format but has invalid values, such as a description
