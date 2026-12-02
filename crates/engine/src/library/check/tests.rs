@@ -2362,7 +2362,7 @@ fn ring_of_forty_microns_and_area_ratio_of_one_half_are_flagged_with_values() {
 /// across its shorter side. Paste equality fails for a square and a circle; one nanometre
 /// larger passes even though the reported ratio would still floor to 660. Rounding the corners
 /// of a just-below square makes it pass because it loses less wall than area. Through-hole
-/// lands have no paste rule.
+/// pads have no default paste aperture; an explicit format-9 paste shape on either side is measured.
 #[test]
 fn geometry_limits_are_exact_at_the_boundary() {
     let rounded = |pad: RectPad| RectPad { corner_radius_nm: 75_000, ..pad };
