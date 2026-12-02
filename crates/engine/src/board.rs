@@ -595,7 +595,7 @@ impl Board {
         }
         if owner.is_none() {
             let definition = self.definition_for(&footprint).ok_or("missing board-only footprint definition")?;
-            let expected: BTreeSet<_> = definition.pads.iter().map(|pad| pad.number.as_str()).collect();
+            let expected: BTreeSet<_> = definition.pad_centers().map(|(number, _)| number).collect();
             let unconnected: BTreeSet<_> = footprint.unconnected_pads.iter().map(String::as_str).collect();
             if expected != unconnected || unconnected.len() != footprint.unconnected_pads.len() {
                 return Err("board-only footprint pads must all be explicitly unconnected");

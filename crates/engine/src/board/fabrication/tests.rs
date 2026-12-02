@@ -1157,6 +1157,49 @@ fn single_land_openings_keep_geometry_after_native_reopen() {
     }
 }
 
+/// Board-only placements declare all electrical pads, whether stored as flat pads or explicit stacks.
+#[test]
+fn board_only_single_land_reopen_requires_the_complete_pad_inventory() {
+    use crate::persistence::{decode_documents, encode_documents};
+    use std::sync::Arc;
+
+    let session = material_fixture(PadShape::Rectangle, Some((Some(50_000), Some(-50_000))), 0, false);
+    for mixed in [false, true] {
+        let mut project = session.snapshot().unwrap();
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+        let placement = &mut board.footprints_mut()[0];
+        placement.component = 0;
+        placement.board_reference = Some("FID1".into());
+        placement.mapping = Some(Default::default());
+        placement.unconnected_pads = vec!["1".into(), "2".into()];
+        let key = placement.key().unwrap();
+        board.reindex_footprints();
+        if mixed {
+            let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+            let first = definition.pad_stacks.remove(0).surface_land().unwrap();
+            definition.pads.push(first);
+        }
+        let path = project.board_document_path().unwrap();
+        let docs = encode_documents(project).unwrap();
+        let reopened = decode_documents(&docs).unwrap();
+        let definition = &reopened.board.definitions[&key];
+        assert_eq!((definition.pads.len(), definition.pad_stacks.len()), if mixed { (1, 1) } else { (0, 2) });
+        let placement = &reopened.board.footprints()[0];
+        assert_eq!(placement.board_reference.as_deref(), Some("FID1"));
+        assert_eq!(placement.unconnected_pads, ["1", "2"]);
+        assert_eq!(encode_documents(reopened).unwrap(), docs);
+
+        for wrong in [json!([]), json!(["1"]), json!(["2"]), json!(["1", "2", "2"]), json!(["1", "3"])] {
+            let mut invalid = docs.clone();
+            let mut saved: serde_json::Value = serde_json::from_slice(&invalid[&path]).unwrap();
+            saved["footprints"][0]["unconnected_pads"] = wrong;
+            invalid.insert(path.clone(), serde_json::to_vec(&saved).unwrap());
+            let error = decode_documents(&invalid).unwrap_err();
+            assert!(error.contains("board-only footprint pads must all be explicitly unconnected"), "{error}");
+        }
+    }
+}
+
 /// Default-rule stacks and explicit zero keep the equivalent legacy outputs byte-for-byte.
 #[test]
 fn single_land_default_and_zero_preserve_legacy_fabrication_bytes() {
