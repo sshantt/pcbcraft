@@ -3,9 +3,9 @@
 //! Strict loaders, editors and publication keep refusing every structural defect reported here.
 //! The check only explains one: it decodes the transported documents structurally, keeps every
 //! authored pad in its authored order without deduplication, and reports each defect with its
-//! measured value, limit and basis. Annular-ring and paste area-ratio rules measure pads the
-//! native format accepts and cite the standard clause their limit comes from. It writes no file,
-//! changes no project and records no history step.
+//! measured value, limit and basis. Geometry and footprint rules measure pads, courtyards,
+//! silkscreen and orientation marks that the native format accepts and cite the standard clause
+//! their limit comes from. It writes no file, changes no project and records no history step.
 mod assignments;
 mod budget;
 mod listing;
@@ -19,11 +19,12 @@ use crate::CommandError;
 use crate::{
     authoring::{Item, Kind, Primitive},
     board::{
-        definition::{CircularNpth, CopperBinding, FootprintDefinition, MAX_MECHANICAL_HOLES, MAX_OFFSET_NM, PadShape, RectPad},
+        definition::{Artwork, GraphicPurpose, GraphicRect, SilkPath, MAX_ARTWORK as NATIVE_MAX_ARTWORK, CircularNpth, CopperBinding, FootprintDefinition, MAX_MECHANICAL_HOLES, MAX_OFFSET_NM, PadShape, RectPad},
         fabrication::pad_openings::{ResolvedLandOpening, resolve_surface_opening},
         geometry::Contour,
         padstack::{LandGeometry, LayerFeature},
     },
+    library_graphics::{Fill, Geometry},
     part_authoring::Record,
     persistence::reject_duplicate_json_keys,
     schematic::Point,
@@ -51,6 +52,12 @@ pub const MAX_PACKAGES: usize = 64;
 pub const MAX_PACKAGE_TERMINALS: usize = super::MAX_TERMINALS;
 /// Non-plated holes in one captured footprint, the native format's own limit.
 pub const MAX_HOLES: usize = MAX_MECHANICAL_HOLES;
+/// Technical graphic rectangles in one captured footprint, the native format's own limit.
+pub const MAX_GRAPHICS: usize = 64;
+/// Parameterized artwork objects in one captured footprint, the native format's own limit.
+pub const MAX_ARTWORK: usize = NATIVE_MAX_ARTWORK;
+/// Silkscreen centerline paths in one captured footprint, the native format's own limit.
+pub const MAX_SILKSCREEN: usize = 64;
 /// Minimum external annular ring of a supported (plated) hole: IPC-2221A (2003) 9.1.2, Table 9-2.
 pub const MIN_PLATED_RING_NM: i64 = 50_000;
 /// Minimum external annular ring of an unsupported (non-plated) hole: IPC-2221A (2003) 9.1.2,
@@ -62,6 +69,15 @@ pub const MIN_AREA_RATIO_PER_MILLE: i64 = 660;
 /// Stencil foil the area ratio is measured on: 0.125 mm, inside the IPC-7525 (May 2000) Table 1
 /// thickness ranges for 0.5 mm pitch QFP, 0402, 0201 and fine-pitch BGA apertures.
 pub const STENCIL_FOIL_NM: i64 = 125_000;
+/// Default silkscreen ink width when a footprint graphic carries only a centreline, matching
+/// `board::silkscreen::Settings::default().stroke_width_nm` (0.15 mm).
+pub const DEFAULT_SILK_STROKE_NM: i64 = 150_000;
+/// Minimum signed courtyard enclosure margin around all lands and fabrication body outlines:
+/// IPC-7351 (2005) 3.1.5.4 requires the courtyard to enclose both without protrusion.
+pub const MIN_COURTYARD_ENCLOSURE_NM: i64 = 0;
+/// Minimum ink-to-land clearance for silkscreen markings: IPC-2221A (2003) 4.6 keeps marking ink
+/// off solderable copper lands.
+pub const MIN_SILK_PAD_CLEARANCE_NM: i64 = 0;
 
 /// Where a captured footprint or package came from. It never names a host path.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -109,7 +125,7 @@ pub struct HoleOccurrence {
     pub hole: CircularNpth,
 }
 
-/// The pads and non-plated holes of one exact footprint revision.
+/// The pads, holes and technical graphics of one exact footprint revision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FootprintCapture {
     pub reference: Reference,
@@ -117,6 +133,12 @@ pub struct FootprintCapture {
     pub pads: Vec<PadOccurrence>,
     /// Non-plated holes in authored order; a land around one has an unsupported annular ring.
     pub holes: Vec<HoleOccurrence>,
+    /// Technical rectangles (fabrication, silkscreen, courtyard) in authored order.
+    pub graphics: Vec<GraphicRect>,
+    /// Parameterized artwork (fabrication, silkscreen, courtyard) in authored order.
+    pub artwork: Vec<Artwork>,
+    /// Silkscreen centreline paths in authored order.
+    pub silkscreen: Vec<SilkPath>,
 }
 
 /// One package of a part with the terminals of its exact resolved symbol, kept as authored.
@@ -214,6 +236,18 @@ pub enum RuleId {
     /// A surface land's resolved paste aperture is too small for its stencil walls to release paste.
     #[serde(rename = "pad.paste.area_ratio")]
     PadPasteAreaRatio,
+    /// A footprint defines no courtyard outline.
+    #[serde(rename = "footprint.courtyard.missing")]
+    FootprintCourtyardMissing,
+    /// A footprint's courtyard does not enclose every land and fabrication outline.
+    #[serde(rename = "footprint.courtyard.enclosure")]
+    FootprintCourtyardEnclosure,
+    /// Silkscreen ink overlaps a solderable copper land.
+    #[serde(rename = "pad.silkscreen.overlap")]
+    PadSilkscreenOverlap,
+    /// A multi-pad footprint has neither a distinct pin-1 land nor an orientation mark near pin 1.
+    #[serde(rename = "footprint.pin1.missing")]
+    FootprintPin1Missing,
 }
 
 impl RuleId {
@@ -228,6 +262,10 @@ impl RuleId {
             Self::PadAnnularRingPlated => "pad.annular_ring.plated",
             Self::HoleAnnularRingNonPlated => "hole.annular_ring.non_plated",
             Self::PadPasteAreaRatio => "pad.paste.area_ratio",
+            Self::FootprintCourtyardMissing => "footprint.courtyard.missing",
+            Self::FootprintCourtyardEnclosure => "footprint.courtyard.enclosure",
+            Self::PadSilkscreenOverlap => "pad.silkscreen.overlap",
+            Self::FootprintPin1Missing => "footprint.pin1.missing",
         }
     }
 
@@ -236,10 +274,16 @@ impl RuleId {
     fn limit(self) -> Limit {
         let (value, unit, comparator) = match self {
             Self::PadNumberRepeated | Self::PackagePadRepeated => (1, Unit::Count, Comparator::Max),
-            Self::PackageTerminalUnmapped | Self::PackagePadUnaccounted | Self::PackagePadNotInFootprint => (1, Unit::Count, Comparator::Min),
+            Self::PackageTerminalUnmapped
+            | Self::PackagePadUnaccounted
+            | Self::PackagePadNotInFootprint
+            | Self::FootprintCourtyardMissing
+            | Self::FootprintPin1Missing => (1, Unit::Count, Comparator::Min),
             Self::PadAnnularRingPlated => (MIN_PLATED_RING_NM, Unit::Nm, Comparator::Min),
             Self::HoleAnnularRingNonPlated => (MIN_NON_PLATED_RING_NM, Unit::Nm, Comparator::Min),
             Self::PadPasteAreaRatio => (MIN_AREA_RATIO_PER_MILLE, Unit::PerMille, Comparator::ExclusiveMin),
+            Self::FootprintCourtyardEnclosure => (MIN_COURTYARD_ENCLOSURE_NM, Unit::Nm, Comparator::Min),
+            Self::PadSilkscreenOverlap => (MIN_SILK_PAD_CLEARANCE_NM, Unit::Nm, Comparator::Min),
         };
         Limit { value, unit, comparator }
     }
@@ -271,6 +315,30 @@ impl RuleId {
                 clause: "3.2.1.1",
                 table: None,
                 condition: "resolved paste aperture on a 0.125 mm foil (Table 1 thickness range)",
+            },
+            Self::FootprintCourtyardMissing => {
+                Basis::Standard { doc: "IPC-7351", edition: "2005", clause: "3.1.5.4", table: None, condition: "every land pattern has a courtyard" }
+            }
+            Self::FootprintCourtyardEnclosure => Basis::Standard {
+                doc: "IPC-7351",
+                edition: "2005",
+                clause: "3.1.5.4",
+                table: None,
+                condition: "courtyard encloses all lands and component body outlines",
+            },
+            Self::PadSilkscreenOverlap => Basis::Standard {
+                doc: "IPC-2221A",
+                edition: "2003",
+                clause: "4.6",
+                table: None,
+                condition: "marking ink off solderable copper lands (0.15 mm default stroke where unstated)",
+            },
+            Self::FootprintPin1Missing => Basis::Standard {
+                doc: "IPC-2221A",
+                edition: "2003",
+                clause: "10.2.4",
+                table: None,
+                condition: "multi-pad footprint (3 or more pads) has a distinct pin-1 land shape or an unambiguous orientation mark near pin 1",
             },
         }
     }
@@ -416,6 +484,7 @@ pub enum Subject {
     Terminal { part: Reference, package: String, terminal: String, source: CaptureSource },
     PackagePad { part: Reference, package: String, number: String, source: CaptureSource },
     Hole { footprint: Reference, hole: u64, source: CaptureSource },
+    Footprint { footprint: Reference, source: CaptureSource },
 }
 
 /// One authored pad occurrence named by a finding.
@@ -758,12 +827,24 @@ fn validate_part_format(file: &str, part: &PartDefinition) -> Result<(), CheckEr
     })
 }
 
-/// Keep every pad and non-plated hole in authored order and number same-number pad occurrences.
-fn capture_footprint(
+struct FootprintGraphics<'a, R, A, S>
+where
+    R: Iterator<Item = &'a GraphicRect>,
+    A: Iterator<Item = &'a Artwork>,
+    S: Iterator<Item = &'a SilkPath>,
+{
+    graphics: R,
+    artwork: A,
+    silkscreen: S,
+}
+
+/// Keep every pad, non-plated hole and graphic in authored order and number same-number pads.
+fn capture_footprint<'a>(
     reference: Reference,
     source: CaptureSource,
     pads: impl Iterator<Item = (u64, RectPad, Option<PasteAperture>)>,
     holes: impl Iterator<Item = (u64, CircularNpth)>,
+    graphic_input: FootprintGraphics<'a, impl Iterator<Item = &'a GraphicRect>, impl Iterator<Item = &'a Artwork>, impl Iterator<Item = &'a SilkPath>>,
     work: &mut Budget,
 ) -> Result<FootprintCapture, CheckError> {
     work.charge(128)?;
@@ -782,15 +863,44 @@ fn capture_footprint(
         *ordinal = ordinal.saturating_add(1);
         occurrences.push(PadOccurrence { index, ordinal: *ordinal, number: pad.number.clone(), pad, paste });
     }
-    let mut captured = Vec::new();
+    let mut captured_holes = Vec::new();
     for (index, hole) in holes {
-        if captured.len() == MAX_HOLES {
+        if captured_holes.len() == MAX_HOLES {
             return Err(CheckError::TooLarge { what: what("Non-plated holes"), limit: MAX_HOLES });
         }
         work.charge(64)?;
-        captured.push(HoleOccurrence { index, hole });
+        captured_holes.push(HoleOccurrence { index, hole });
     }
-    Ok(FootprintCapture { reference, source, pads: occurrences, holes: captured })
+    let mut captured_graphics = Vec::new();
+    for graphic in graphic_input.graphics {
+        if captured_graphics.len() == MAX_GRAPHICS {
+            return Err(CheckError::TooLarge { what: what("Graphics"), limit: MAX_GRAPHICS });
+        }
+        captured_graphics.push(graphic.clone());
+    }
+    let mut captured_artwork = Vec::new();
+    for item in graphic_input.artwork {
+        if captured_artwork.len() == MAX_ARTWORK {
+            return Err(CheckError::TooLarge { what: what("Artwork"), limit: MAX_ARTWORK });
+        }
+        captured_artwork.push(item.clone());
+    }
+    let mut captured_silkscreen = Vec::new();
+    for path in graphic_input.silkscreen {
+        if captured_silkscreen.len() == MAX_SILKSCREEN {
+            return Err(CheckError::TooLarge { what: what("Silkscreen paths"), limit: MAX_SILKSCREEN });
+        }
+        captured_silkscreen.push(path.clone());
+    }
+    Ok(FootprintCapture {
+        reference,
+        source,
+        pads: occurrences,
+        holes: captured_holes,
+        graphics: captured_graphics,
+        artwork: captured_artwork,
+        silkscreen: captured_silkscreen,
+    })
 }
 
 /// Capture a decoded native definition, indexing pads (then supported single-land `pad_stacks`)
@@ -823,10 +933,10 @@ fn capture_definition(
     }
     let pads = definition.pads.iter().enumerate().map(|(position, pad)| (index(position), pad.clone(), None)).chain(stacked);
     let holes = definition.non_plated_holes.iter().enumerate().map(|(position, hole)| (index(position), *hole));
-    capture_footprint(reference, source, pads, holes, work)
+    capture_footprint(reference, source, pads, holes, FootprintGraphics { graphics: definition.graphics.iter(), artwork: definition.artwork.iter(), silkscreen: definition.silkscreen.iter() }, work)
 }
 
-/// Capture the pads and non-plated holes of a footprint authoring draft. Holes are not pads.
+/// Capture the pads, non-plated holes and graphics of a footprint authoring draft.
 fn draft_footprint(item: &Item, work: &mut Budget) -> Result<FootprintCapture, CheckError> {
     if item.kind != Kind::Footprint {
         return Err(CheckError::Malformed { file: "item".into(), reason: "Only footprint drafts carry pad occurrences".into() });
@@ -842,8 +952,20 @@ fn draft_footprint(item: &Item, work: &mut Budget) -> Result<FootprintCapture, C
         Primitive::NonPlatedHole { hole } => Some((*id, *hole)),
         _ => None,
     });
+    let graphics = item.objects.values().filter_map(|primitive| match primitive {
+        Primitive::Outline { graphic } => Some(graphic),
+        _ => None,
+    });
+    let artwork = item.objects.values().filter_map(|primitive| match primitive {
+        Primitive::Artwork { artwork } => Some(artwork),
+        _ => None,
+    });
+    let silkscreen = item.objects.values().filter_map(|primitive| match primitive {
+        Primitive::Silkscreen { path } => Some(path),
+        _ => None,
+    });
     let reference = Reference { library: item.library.clone(), id: item.id.clone(), revision: item.revision };
-    capture_footprint(reference, CaptureSource::Draft, pads, holes, work)
+    capture_footprint(reference, CaptureSource::Draft, pads, holes, FootprintGraphics { graphics, artwork, silkscreen }, work)
 }
 
 /// Refuse an oversized package, and charge all map entries before copying the map. Repeated
@@ -931,7 +1053,7 @@ impl Capture {
         Self::new(documents, None, None, catalog)
     }
 
-    /// Capture the pads of one footprint authoring draft.
+    /// Capture the pads, non-plated holes and technical graphics of one footprint authoring draft.
     pub fn from_item(item: &Item) -> Result<Self, CheckError> {
         Self::new(&Documents::new(), Some(item), None, &Catalog::default())
     }
@@ -1155,7 +1277,7 @@ fn undersized_plated_ring_nm(pad: &RectPad, land: &Contour) -> Option<i64> {
 
 /// Annular-ring and paste area-ratio findings for one footprint, offered directly into `listing`
 /// under the work cancellation checkpoints and report byte budget.
-fn geometry_findings(footprint: &FootprintCapture, work: &Budget, listing: &mut Listing<'_>) -> Result<(), CheckError> {
+fn geometry_findings(footprint: &FootprintCapture, work: &mut Budget, listing: &mut Listing<'_>) -> Result<(), CheckError> {
     let valid_holes: Vec<_> = footprint.holes.iter().filter(|hole| hole.hole.valid()).collect();
     let holes_envelope = (!valid_holes.is_empty()).then(|| {
         valid_holes.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |[min_x, min_y, max_x, max_y], hole| {
@@ -1223,7 +1345,836 @@ fn geometry_findings(footprint: &FootprintCapture, work: &Budget, listing: &mut 
             }
         }
     }
-    Ok(())
+    courtyard_findings(footprint, work, listing)?;
+    silkscreen_findings(footprint, work, listing)?;
+    pin1_findings(footprint, work, listing)
+}
+
+/// Exact cosine and sine for quarter turns, avoiding trig drift at 0/90/180/270 degrees.
+fn cos_sin_deg(degrees: u16) -> (f64, f64) {
+    match degrees % 360 {
+        0 => (1., 0.),
+        90 => (0., 1.),
+        180 => (-1., 0.),
+        270 => (0., -1.),
+        other => {
+            let angle = f64::from(other).to_radians();
+            (angle.cos(), angle.sin())
+        }
+    }
+}
+
+/// Rotate a local offset into footprint coordinates, matching `board::rotate` in floating point.
+fn rotate_f64(x: f64, y: f64, degrees: u16) -> (f64, f64) {
+    let (cos, sin) = cos_sin_deg(degrees);
+    (x * cos + y * sin, y * cos - x * sin)
+}
+
+/// Undo `board::rotate` so a point moves from footprint coordinates into a rotated local frame.
+fn unrotate_f64(x: f64, y: f64, degrees: u16) -> (f64, f64) {
+    let (cos, sin) = cos_sin_deg(degrees);
+    (x * cos - y * sin, x * sin + y * cos)
+}
+
+/// The four footprint-local corners of a technical rectangle, in perimeter order.
+fn rect_corners(rect: &GraphicRect) -> [(f64, f64); 4] {
+    let (cx, cy) = (rect.center.x_nm as f64, rect.center.y_nm as f64);
+    let (hw, hh) = (rect.width_nm as f64 / 2., rect.height_nm as f64 / 2.);
+    let corner = |lx: f64, ly: f64| {
+        let (rx, ry) = rotate_f64(lx, ly, rect.rotation);
+        (cx + rx, cy + ry)
+    };
+    [corner(-hw, -hh), corner(hw, -hh), corner(hw, hh), corner(-hw, hh)]
+}
+
+/// A footprint-local line segment between two floating-point endpoints.
+type Edge = ((f64, f64), (f64, f64));
+
+/// Closed positive-area 2D region used for courtyard enclosure and filled silkscreen overlap.
+enum ClosedRegion {
+    Rect { center: (f64, f64), half_w: f64, half_h: f64, rotation: u16 },
+    Circle { center: (f64, f64), radius: f64 },
+    Polygon(Vec<(f64, f64)>),
+}
+
+impl ClosedRegion {
+    /// Extract a closed, positive-area region from parameterized artwork geometry, returning `None`
+    /// for open strokes, text or degenerate zero-area shapes.
+    fn from_geometry(geometry: &Geometry) -> Option<Self> {
+        match geometry {
+            Geometry::Rectangle { min, max } if max.x_nm > min.x_nm && max.y_nm > min.y_nm => Some(Self::Rect {
+                center: ((min.x_nm as f64 + max.x_nm as f64) / 2., (min.y_nm as f64 + max.y_nm as f64) / 2.),
+                half_w: (max.x_nm as f64 - min.x_nm as f64) / 2.,
+                half_h: (max.y_nm as f64 - min.y_nm as f64) / 2.,
+                rotation: 0,
+            }),
+            Geometry::Circle { center, radius_nm } if *radius_nm > 0 => {
+                Some(Self::Circle { center: (center.x_nm as f64, center.y_nm as f64), radius: *radius_nm as f64 })
+            }
+            Geometry::Polyline { points, closed: true } if polygon_area_twice(points) > 0. => {
+                Some(Self::Polygon(points.iter().map(|p| (p.x_nm as f64, p.y_nm as f64)).collect()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Signed margin from `point` inward from the region boundary (positive inside, negative outside).
+    fn signed_margin(&self, point: (f64, f64)) -> f64 {
+        match self {
+            Self::Rect { center, half_w, half_h, rotation } => {
+                let (lx, ly) = unrotate_f64(point.0 - center.0, point.1 - center.1, *rotation);
+                (half_w - lx.abs()).min(half_h - ly.abs())
+            }
+            Self::Circle { center, radius } => radius - (point.0 - center.0).hypot(point.1 - center.1),
+            Self::Polygon(vertices) => polygon_signed_margin(vertices, point),
+        }
+    }
+
+    /// Exact signed margin of a measurable land inside a single rectangle courtyard using the
+    /// exact support function of a rounded rectangle along the courtyard axes.
+    fn rect_pad_margin(center: (f64, f64), half_w: f64, half_h: f64, rotation: u16, pad: &RectPad) -> f64 {
+        let (lx, ly) = unrotate_f64(pad.center.x_nm as f64 - center.0, pad.center.y_nm as f64 - center.1, rotation);
+        let rel_deg = (360 + i32::from(pad.rotation % 360) - i32::from(rotation % 360)).rem_euclid(360) as u16;
+        let (cos, sin) = cos_sin_deg(rel_deg);
+        let (cos, sin) = (cos.abs(), sin.abs());
+        let radius = corner_radius_nm(pad);
+        let inner_w = pad.width_nm as f64 / 2. - radius;
+        let inner_h = pad.height_nm as f64 / 2. - radius;
+        let extent_x = inner_w * cos + inner_h * sin + radius;
+        let extent_y = inner_w * sin + inner_h * cos + radius;
+        (half_w - (lx.abs() + extent_x)).min(half_h - (ly.abs() + extent_y))
+    }
+
+    /// Exact signed margin of a measurable land inside a single circular courtyard: circle radius
+    /// minus the exact distance to the farthest point of the rounded-rectangle land.
+    fn circle_pad_margin(center: (f64, f64), radius: f64, pad: &RectPad) -> f64 {
+        let (lx, ly) = unrotate_f64(center.0 - pad.center.x_nm as f64, center.1 - pad.center.y_nm as f64, pad.rotation);
+        let pad_radius = corner_radius_nm(pad);
+        let inner_w = pad.width_nm as f64 / 2. - pad_radius;
+        let inner_h = pad.height_nm as f64 / 2. - pad_radius;
+        radius - ((lx.abs() + inner_w).hypot(ly.abs() + inner_h) + pad_radius)
+    }
+
+    /// Boundary segments of this closed region in footprint coordinates.
+    fn edges(&self) -> Vec<Edge> {
+        match self {
+            Self::Rect { center, half_w, half_h, rotation } => {
+                let corner = |lx: f64, ly: f64| {
+                    let (rx, ry) = rotate_f64(lx, ly, *rotation);
+                    (center.0 + rx, center.1 + ry)
+                };
+                let [c0, c1, c2, c3] = [corner(-*half_w, -*half_h), corner(*half_w, -*half_h), corner(*half_w, *half_h), corner(-*half_w, *half_h)];
+                vec![(c0, c1), (c1, c2), (c2, c3), (c3, c0)]
+            }
+            Self::Circle { center, radius } => {
+                let pts: Vec<(f64, f64)> = (0..CIRCLE_SAMPLES)
+                    .map(|i| {
+                        let a = (i as f64) * std::f64::consts::TAU / (CIRCLE_SAMPLES as f64);
+                        (center.0 + *radius * a.cos(), center.1 + *radius * a.sin())
+                    })
+                    .collect();
+                polygon_edges(&pts)
+            }
+            Self::Polygon(vertices) => polygon_edges(vertices),
+        }
+    }
+
+    /// Exact signed margin of a measurable land inside this single closed region.
+    fn pad_margin(&self, pad: &RectPad) -> f64 {
+        match self {
+            Self::Rect { center, half_w, half_h, rotation } => Self::rect_pad_margin(*center, *half_w, *half_h, *rotation, pad),
+            Self::Circle { center, radius } => Self::circle_pad_margin(*center, *radius, pad),
+            Self::Polygon(vertices) => {
+                let edge_min = polygon_edges(vertices).into_iter().map(|(a, b)| signed_dist_segment_to_pad(a, b, pad)).fold(f64::INFINITY, f64::min);
+                let center_margin = polygon_signed_margin(vertices, (pad.center.x_nm as f64, pad.center.y_nm as f64));
+                if center_margin >= 0. && edge_min >= 0. {
+                    edge_min
+                } else {
+                    let sample_min = pad_boundary_points(pad).into_iter().map(|pt| polygon_signed_margin(vertices, pt)).fold(f64::INFINITY, f64::min);
+                    edge_min.min(center_margin).min(sample_min)
+                }
+            }
+        }
+    }
+}
+
+/// Directed boundary edges of a closed polygon vertex ring.
+fn polygon_edges(vertices: &[(f64, f64)]) -> Vec<Edge> {
+    let Some(mut prev) = vertices.last().copied() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(vertices.len());
+    for &curr in vertices {
+        out.push((prev, curr));
+        prev = curr;
+    }
+    out
+}
+
+/// Twice the unsigned area of a closed polygon via the shoelace formula; zero for degenerate shapes.
+fn polygon_area_twice(points: &[Point]) -> f64 {
+    if points.len() < 3 {
+        return 0.;
+    }
+    let Some(mut prev) = points.last().copied() else {
+        return 0.;
+    };
+    let mut sum = 0.;
+    for &curr in points {
+        sum += prev.x_nm as f64 * curr.y_nm as f64 - curr.x_nm as f64 * prev.y_nm as f64;
+        prev = curr;
+    }
+    sum.abs()
+}
+
+/// Distance from `point` to the finite line segment `(a, b)`.
+fn point_to_segment_dist(point: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0. { (((point.0 - a.0) * dx + (point.1 - a.1) * dy) / len2).clamp(0., 1.) } else { 0. };
+    (point.0 - (a.0 + t * dx)).hypot(point.1 - (a.1 + t * dy))
+}
+
+/// Signed margin of `point` inside a closed polygon (positive inside, negative outside).
+fn polygon_signed_margin(vertices: &[(f64, f64)], point: (f64, f64)) -> f64 {
+    let Some(last) = vertices.last().copied() else {
+        return f64::NEG_INFINITY;
+    };
+    let mut inside = false;
+    let mut best_dist = f64::INFINITY;
+    let mut prev = last;
+    for &curr in vertices {
+        best_dist = best_dist.min(point_to_segment_dist(point, prev, curr));
+        let crosses = (curr.1 > point.1) != (prev.1 > point.1);
+        if crosses && point.0 < prev.0 + (point.1 - prev.1) * (curr.0 - prev.0) / (curr.1 - prev.1) {
+            inside = !inside;
+        }
+        prev = curr;
+    }
+    if inside { best_dist } else { -best_dist }
+}
+
+/// Collect closed, positive-area courtyard shapes from `graphics` and `artwork`.
+fn courtyard_shapes(footprint: &FootprintCapture) -> Vec<ClosedRegion> {
+    let mut shapes = Vec::new();
+    for rect in &footprint.graphics {
+        if rect.purpose == GraphicPurpose::Courtyard && rect.width_nm > 0 && rect.height_nm > 0 {
+            shapes.push(ClosedRegion::Rect {
+                center: (rect.center.x_nm as f64, rect.center.y_nm as f64),
+                half_w: rect.width_nm as f64 / 2.,
+                half_h: rect.height_nm as f64 / 2.,
+                rotation: rect.rotation,
+            });
+        }
+    }
+    for artwork in &footprint.artwork {
+        if artwork.purpose == GraphicPurpose::Courtyard
+            && let Some(region) = ClosedRegion::from_geometry(&artwork.graphic.geometry)
+        {
+            shapes.push(region);
+        }
+    }
+    shapes
+}
+
+/// Boundary sample points of a measurable land in footprint coordinates, used for non-rectangular
+/// or multi-shape courtyards.
+fn pad_boundary_points(pad: &RectPad) -> Vec<(f64, f64)> {
+    let (cx, cy) = (pad.center.x_nm as f64, pad.center.y_nm as f64);
+    let (hw, hh) = (pad.width_nm as f64 / 2., pad.height_nm as f64 / 2.);
+    let radius = corner_radius_nm(pad);
+    let (iw, ih) = (hw - radius, hh - radius);
+    let mut points = Vec::new();
+    let to_world = |lx: f64, ly: f64| {
+        let (rx, ry) = rotate_f64(lx, ly, pad.rotation);
+        (cx + rx, cy + ry)
+    };
+    if radius <= 0. {
+        points.extend([to_world(-hw, -hh), to_world(hw, -hh), to_world(hw, hh), to_world(-hw, hh)]);
+    } else {
+        for step in 0..16_u32 {
+            let angle = f64::from(step) * std::f64::consts::TAU / 16.;
+            let (dx, dy) = (angle.cos(), angle.sin());
+            let lx = iw.copysign(dx) + radius * dx;
+            let ly = ih.copysign(dy) + radius * dy;
+            points.push(to_world(lx, ly));
+        }
+    }
+    points
+}
+
+/// Signed margin of `point` inside the union of closed courtyard regions.
+fn union_courtyard_margin(shapes: &[ClosedRegion], point: (f64, f64)) -> f64 {
+    shapes.iter().map(|shape| shape.signed_margin(point)).fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// Base angular subdivision count for circular courtyard boundaries (`2*pi/96` = 3.75 deg).
+const CIRCLE_SAMPLES: usize = 96;
+
+/// One exposed piece of the outer or notch boundary of a multi-shape courtyard union.
+#[derive(Clone, Copy)]
+enum ExposedBoundary {
+    Segment(Edge),
+    Arc { center: (f64, f64), radius: f64, theta0: f64, theta1: f64 },
+}
+
+/// Exact intersection parameters `t` in `(0, 1)` where segment `(a, b)` crosses circle
+/// `(center, radius)`.
+fn segment_circle_crossings(a: (f64, f64), b: (f64, f64), center: (f64, f64), radius: f64, out: &mut Vec<f64>) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let (fx, fy) = (a.0 - center.0, a.1 - center.1);
+    let qa = dx * dx + dy * dy;
+    if qa <= 1e-18 {
+        return;
+    }
+    let qb = 2. * (fx * dx + fy * dy);
+    let qc = fx * fx + fy * fy - radius * radius;
+    let disc = qb * qb - 4. * qa * qc;
+    if disc < 0. {
+        return;
+    }
+    let s = disc.sqrt();
+    for t in [(-qb - s) / (2. * qa), (-qb + s) / (2. * qa)] {
+        if t > 0. && t < 1. {
+            out.push(t);
+        }
+    }
+}
+
+/// Exact crossing angles on circle `(c1, r1)` where it intersects circle `(c2, r2)`.
+fn circle_circle_crossings(c1: (f64, f64), r1: f64, c2: (f64, f64), r2: f64, out: &mut Vec<f64>) {
+    let (dx, dy) = (c2.0 - c1.0, c2.1 - c1.1);
+    let d = dx.hypot(dy);
+    if d <= 1e-9 || d >= r1 + r2 || d <= (r1 - r2).abs() {
+        return;
+    }
+    let base = dy.atan2(dx);
+    let cos_a = ((r1 * r1 + d * d - r2 * r2) / (2. * r1 * d)).clamp(-1., 1.);
+    let delta = cos_a.acos();
+    out.push((base - delta).rem_euclid(std::f64::consts::TAU));
+    out.push((base + delta).rem_euclid(std::f64::consts::TAU));
+}
+
+/// Split every shape's exact boundary at crossings and collinear vertices of other shapes,
+/// keeping only sub-segments and circular arcs that lie on the outer or notch boundary of the
+/// union (where at least one side of the boundary lies outside the union).
+fn exposed_union_boundaries(shapes: &[ClosedRegion], shape_edges: &[Vec<Edge>]) -> Vec<ExposedBoundary> {
+    let mut exposed = Vec::new();
+    for (i, shape) in shapes.iter().enumerate() {
+        if let ClosedRegion::Circle { center, radius } = *shape {
+            let mut angles = Vec::with_capacity(CIRCLE_SAMPLES + 1);
+            for k in 0..=CIRCLE_SAMPLES {
+                angles.push(std::f64::consts::TAU * (k as f64) / (CIRCLE_SAMPLES as f64));
+            }
+            for (j, other) in shapes.iter().enumerate() {
+                if j == i {
+                    continue;
+                }
+                if let ClosedRegion::Circle { center: c2, radius: r2 } = *other {
+                    circle_circle_crossings(center, radius, c2, r2, &mut angles);
+                } else if let Some(other_edges) = shape_edges.get(j) {
+                    let mut seg_ts = Vec::new();
+                    for &(c, d) in other_edges {
+                        seg_ts.clear();
+                        segment_circle_crossings(c, d, center, radius, &mut seg_ts);
+                        for &t in &seg_ts {
+                            let p = (c.0 + t * (d.0 - c.0), c.1 + t * (d.1 - c.1));
+                            angles.push((p.1 - center.1).atan2(p.0 - center.0).rem_euclid(std::f64::consts::TAU));
+                        }
+                        for p in [c, d] {
+                            if ((p.0 - center.0).hypot(p.1 - center.1) - radius).abs() <= 1e-6 {
+                                angles.push((p.1 - center.1).atan2(p.0 - center.0).rem_euclid(std::f64::consts::TAU));
+                            }
+                        }
+                    }
+                }
+            }
+            angles.sort_by(f64::total_cmp);
+            for pair in angles.windows(2) {
+                if let [t0, t1] = pair
+                    && (t1 - t0) * radius > 1e-6
+                {
+                    let mid = (t0 + t1) / 2.;
+                    let (ux, uy) = (mid.cos(), mid.sin());
+                    let eps = 0.25_f64.min((t1 - t0) * radius / 4.);
+                    let outside = (center.0 + (radius + eps) * ux, center.1 + (radius + eps) * uy);
+                    let covered_by_other = shapes.iter().enumerate().any(|(j, other)| j != i && other.signed_margin(outside) > 0.);
+                    if !covered_by_other {
+                        exposed.push(ExposedBoundary::Arc { center, radius, theta0: *t0, theta1: *t1 });
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(edges) = shape_edges.get(i) else {
+            continue;
+        };
+        for &(a, b) in edges {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let len = dx.hypot(dy);
+            if len <= 1e-9 {
+                continue;
+            }
+            let (nx, ny) = (-dy / len, dx / len);
+            let len2 = len * len;
+            let mut ts = vec![0., 1.];
+            let project_if_on = |p: (f64, f64), out: &mut Vec<f64>| {
+                let t = ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2;
+                if t > 0. && t < 1. && (p.0 - (a.0 + t * dx)).hypot(p.1 - (a.1 + t * dy)) <= 1e-6 {
+                    out.push(t);
+                }
+            };
+            for (j, other) in shapes.iter().enumerate() {
+                if j == i {
+                    continue;
+                }
+                if let ClosedRegion::Circle { center, radius } = *other {
+                    segment_circle_crossings(a, b, center, radius, &mut ts);
+                } else if let Some(other_edges) = shape_edges.get(j) {
+                    for &(c, d) in other_edges {
+                        if let Some(t) = segment_crossing_t(a, b, c, d) {
+                            ts.push(t);
+                        }
+                        project_if_on(c, &mut ts);
+                        project_if_on(d, &mut ts);
+                    }
+                }
+            }
+            ts.sort_by(f64::total_cmp);
+            let at = |t: f64| (a.0 + t * dx, a.1 + t * dy);
+            for pair in ts.windows(2) {
+                if let [t0, t1] = pair
+                    && (t1 - t0) * len > 1e-6
+                {
+                    let mid = at((t0 + t1) / 2.);
+                    let eps = 0.25_f64.min((t1 - t0) * len / 4.);
+                    let pos_in = union_courtyard_margin(shapes, (mid.0 + eps * nx, mid.1 + eps * ny)) > 0.;
+                    let neg_in = union_courtyard_margin(shapes, (mid.0 - eps * nx, mid.1 - eps * ny)) > 0.;
+                    if !(pos_in && neg_in) {
+                        exposed.push(ExposedBoundary::Segment((at(*t0), at(*t1))));
+                    }
+                }
+            }
+        }
+    }
+    exposed
+}
+
+/// Exact signed distance from a footprint-local point to a measurable rounded-rectangle land
+/// (negative inside copper, zero on the outline, positive outside).
+fn signed_dist_point_to_pad(point: (f64, f64), pad: &RectPad) -> f64 {
+    let (x, y) = unrotate_f64(point.0 - pad.center.x_nm as f64, point.1 - pad.center.y_nm as f64, pad.rotation);
+    let radius = corner_radius_nm(pad);
+    let iw = pad.width_nm as f64 / 2. - radius;
+    let ih = pad.height_nm as f64 / 2. - radius;
+    let (qx, qy) = (x.abs() - iw, y.abs() - ih);
+    if qx > 0. || qy > 0. { qx.max(0.).hypot(qy.max(0.)) - radius } else { qx.max(qy) - radius }
+}
+
+/// Minimum signed distance from an exposed circular arc `[theta0, theta1]` (at most `2*pi/96`
+/// wide) to a measurable land, refined to sub-nanometre precision by golden-section search.
+fn signed_dist_arc_to_pad(center: (f64, f64), radius: f64, theta0: f64, theta1: f64, pad: &RectPad) -> f64 {
+    let eval = |theta: f64| signed_dist_point_to_pad((center.0 + radius * theta.cos(), center.1 + radius * theta.sin()), pad);
+    let phi = 0.5 * (5_f64.sqrt() - 1.);
+    let (mut lo, mut hi) = (theta0, theta1);
+    let mut x1 = hi - phi * (hi - lo);
+    let mut x2 = lo + phi * (hi - lo);
+    let mut f1 = eval(x1);
+    let mut f2 = eval(x2);
+    for _ in 0..40 {
+        if f1 < f2 {
+            hi = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = hi - phi * (hi - lo);
+            f1 = eval(x1);
+        } else {
+            lo = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = lo + phi * (hi - lo);
+            f2 = eval(x2);
+        }
+    }
+    eval(theta0).min(eval(theta1)).min(f1).min(f2).min(eval((lo + hi) / 2.))
+}
+
+/// Signed margin of a measurable land inside the union of closed courtyard regions. Single
+/// rectangles, circles and closed polylines are checked analytically; multi-shape unions test
+/// every exposed boundary segment and circular arc of the union against the land.
+fn union_pad_margin(shapes: &[ClosedRegion], exposed: &[ExposedBoundary], pad: &RectPad) -> f64 {
+    if let [single] = shapes {
+        return single.pad_margin(pad);
+    }
+    let edge_min = exposed
+        .iter()
+        .map(|boundary| match *boundary {
+            ExposedBoundary::Segment((a, b)) => signed_dist_segment_to_pad(a, b, pad),
+            ExposedBoundary::Arc { center, radius, theta0, theta1 } => signed_dist_arc_to_pad(center, radius, theta0, theta1, pad),
+        })
+        .fold(f64::INFINITY, f64::min);
+    let center = (pad.center.x_nm as f64, pad.center.y_nm as f64);
+    let center_margin = union_courtyard_margin(shapes, center);
+    if center_margin >= 0. && edge_min >= 0. {
+        edge_min
+    } else {
+        let sample_min = pad_boundary_points(pad).into_iter().map(|pt| union_courtyard_margin(shapes, pt)).fold(f64::INFINITY, f64::min);
+        edge_min.min(center_margin).min(sample_min)
+    }
+}
+
+/// Intersection parameter `t` in `(0, 1)` along segment `(a, b)` where it crosses `(c, d)`, if any.
+fn segment_crossing_t(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> Option<f64> {
+    let (rx, ry) = (b.0 - a.0, b.1 - a.1);
+    let (sx, sy) = (d.0 - c.0, d.1 - c.1);
+    let denom = rx * sy - ry * sx;
+    if denom.abs() <= 1e-9 {
+        return None;
+    }
+    let (qx, qy) = (c.0 - a.0, c.1 - a.1);
+    let t = (qx * sy - qy * sx) / denom;
+    let u = (qx * ry - qy * rx) / denom;
+    (t > 0. && t < 1. && (0. ..=1.).contains(&u)).then_some(t)
+}
+
+/// Minimum signed courtyard margin along a finite fabrication segment `(a, b)`, evaluating both
+/// endpoints and the midpoint of every sub-segment split by courtyard boundary crossings.
+fn segment_courtyard_margin(shapes: &[ClosedRegion], exposed: &[ExposedBoundary], a: (f64, f64), b: (f64, f64)) -> f64 {
+    let mut ts = vec![0., 1.];
+    for boundary in exposed {
+        match *boundary {
+            ExposedBoundary::Segment((c, d)) => {
+                if let Some(t) = segment_crossing_t(a, b, c, d) {
+                    ts.push(t);
+                }
+            }
+            ExposedBoundary::Arc { center, radius, .. } => segment_circle_crossings(a, b, center, radius, &mut ts),
+        }
+    }
+    ts.sort_by(f64::total_cmp);
+    let at = |t: f64| (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1));
+    let mut worst = union_courtyard_margin(shapes, a).min(union_courtyard_margin(shapes, b));
+    for pair in ts.windows(2) {
+        if let [t0, t1] = pair
+            && t1 - t0 > 0.
+        {
+            worst = worst.min(union_courtyard_margin(shapes, at((t0 + t1) / 2.)));
+        }
+    }
+    worst
+}
+
+/// Courtyard presence and enclosure findings for one footprint.
+fn courtyard_findings(footprint: &FootprintCapture, findings: &mut Vec<Finding>) {
+    let subject = Subject::Footprint { footprint: footprint.reference.clone(), source: footprint.source.clone() };
+    let shapes = courtyard_shapes(footprint);
+    if shapes.is_empty() {
+        findings.push(Finding::measured(RuleId::FootprintCourtyardMissing, subject, 0, Vec::new()));
+        return;
+    }
+    let shape_edges: Vec<Vec<Edge>> = shapes.iter().map(ClosedRegion::edges).collect();
+    let exposed: Vec<ExposedBoundary> = if shapes.len() > 1 {
+        exposed_union_boundaries(&shapes, &shape_edges)
+    } else {
+        match shapes.first() {
+            Some(&ClosedRegion::Circle { center, radius }) => {
+                vec![ExposedBoundary::Arc { center, radius, theta0: 0., theta1: std::f64::consts::TAU }]
+            }
+            _ => shape_edges.iter().flatten().copied().map(ExposedBoundary::Segment).collect(),
+        }
+    };
+    let mut worst_margin: Option<f64> = None;
+    let mut protruding_pads = Vec::new();
+    for occurrence in &footprint.pads {
+        if !measurable(&occurrence.pad) {
+            continue;
+        }
+        let margin = union_pad_margin(&shapes, &exposed, &occurrence.pad);
+        if (margin.floor() as i64) < MIN_COURTYARD_ENCLOSURE_NM {
+            protruding_pads.push(PadOccurrenceRef { index: occurrence.index, ordinal: occurrence.ordinal });
+        }
+        worst_margin = Some(worst_margin.map_or(margin, |current| current.min(margin)));
+    }
+    for rect in &footprint.graphics {
+        if rect.purpose == GraphicPurpose::Fabrication && rect.width_nm > 0 && rect.height_nm > 0 {
+            let [c0, c1, c2, c3] = rect_corners(rect);
+            for (a, b) in [(c0, c1), (c1, c2), (c2, c3), (c3, c0)] {
+                let margin = segment_courtyard_margin(&shapes, &exposed, a, b);
+                worst_margin = Some(worst_margin.map_or(margin, |current| current.min(margin)));
+            }
+        }
+    }
+    for artwork in &footprint.artwork {
+        if artwork.purpose == GraphicPurpose::Fabrication {
+            let closed = matches!(artwork.graphic.geometry, Geometry::Rectangle { .. } | Geometry::Polyline { closed: true, .. });
+            for path in artwork.graphic.paths() {
+                if let [only] = path.as_slice() {
+                    let margin = union_courtyard_margin(&shapes, (only.x_nm as f64, only.y_nm as f64));
+                    worst_margin = Some(worst_margin.map_or(margin, |current| current.min(margin)));
+                }
+                for pair in path.windows(2) {
+                    if let [a, b] = pair {
+                        let margin = segment_courtyard_margin(&shapes, &exposed, (a.x_nm as f64, a.y_nm as f64), (b.x_nm as f64, b.y_nm as f64));
+                        worst_margin = Some(worst_margin.map_or(margin, |current| current.min(margin)));
+                    }
+                }
+                if closed
+                    && path.len() >= 2
+                    && let (Some(last), Some(first)) = (path.last(), path.first())
+                {
+                    let margin =
+                        segment_courtyard_margin(&shapes, &exposed, (last.x_nm as f64, last.y_nm as f64), (first.x_nm as f64, first.y_nm as f64));
+                    worst_margin = Some(worst_margin.map_or(margin, |current| current.min(margin)));
+                }
+            }
+        }
+    }
+    if let Some(margin) = worst_margin {
+        let measured = margin.floor() as i64;
+        if RuleId::FootprintCourtyardEnclosure.limit().broken_by(measured) {
+            findings.push(Finding::measured(RuleId::FootprintCourtyardEnclosure, subject, measured, protruding_pads));
+        }
+    }
+}
+
+/// Closest signed distance from a footprint-local line segment to a measurable rounded-rectangle
+/// land and the segment parameter `t` in `[0, 1]` where that distance is attained.
+fn closest_segment_to_pad(a: (f64, f64), b: (f64, f64), pad: &RectPad) -> (f64, f64) {
+    let (cx, cy) = (pad.center.x_nm as f64, pad.center.y_nm as f64);
+    let p0 = unrotate_f64(a.0 - cx, a.1 - cy, pad.rotation);
+    let p1 = unrotate_f64(b.0 - cx, b.1 - cy, pad.rotation);
+    let (dx, dy) = (p1.0 - p0.0, p1.1 - p0.1);
+    let len2 = dx * dx + dy * dy;
+    let radius = corner_radius_nm(pad);
+    let iw = pad.width_nm as f64 / 2. - radius;
+    let ih = pad.height_nm as f64 / 2. - radius;
+    let eval = |t: f64| {
+        let t = t.clamp(0., 1.);
+        let (x, y) = (p0.0 + t * dx, p0.1 + t * dy);
+        let (qx, qy) = (x.abs() - iw, y.abs() - ih);
+        let dist = if qx > 0. || qy > 0. { qx.max(0.).hypot(qy.max(0.)) - radius } else { qx.max(qy) - radius };
+        (dist, t)
+    };
+    let mut best = eval(0.);
+    let mut consider = |t: f64| {
+        let candidate = eval(t);
+        if candidate.0 < best.0 {
+            best = candidate;
+        }
+    };
+    consider(1.);
+    if len2 > 0. {
+        for (sx, sy) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
+            consider(((sx * iw - p0.0) * dx + (sy * ih - p0.1) * dy) / len2);
+            let denom = sx * dx - sy * dy;
+            if denom.abs() > 0. {
+                consider(((iw - ih) - (sx * p0.0 - sy * p0.1)) / denom);
+            }
+        }
+        if dx.abs() > 0. {
+            for target in [0., iw, -iw] {
+                consider((target - p0.0) / dx);
+            }
+        }
+        if dy.abs() > 0. {
+            for target in [0., ih, -ih] {
+                consider((target - p0.1) / dy);
+            }
+        }
+    }
+    best
+}
+
+/// Exact signed distance from a footprint-local line segment to a measurable rounded-rectangle
+/// land (negative when the segment enters the copper, zero on the outline, positive outside).
+fn signed_dist_segment_to_pad(a: (f64, f64), b: (f64, f64), pad: &RectPad) -> f64 {
+    closest_segment_to_pad(a, b, pad).0
+}
+
+/// One silkscreen centerline segment paired with its half-stroke width in nanometres.
+#[derive(Clone, Copy)]
+struct SilkSegment {
+    a: (f64, f64),
+    b: (f64, f64),
+    half_stroke_nm: f64,
+}
+
+/// Push the line segments of a polyline (with optional closing edge) paired with `half_stroke_nm`.
+fn push_polyline_segments(points: &[Point], closed: bool, half_stroke_nm: f64, out: &mut Vec<SilkSegment>) {
+    for pair in points.windows(2) {
+        if let [a, b] = pair {
+            out.push(SilkSegment { a: (a.x_nm as f64, a.y_nm as f64), b: (b.x_nm as f64, b.y_nm as f64), half_stroke_nm });
+        }
+    }
+    if closed
+        && points.len() >= 2
+        && let (Some(last), Some(first)) = (points.last(), points.first())
+    {
+        out.push(SilkSegment { a: (last.x_nm as f64, last.y_nm as f64), b: (first.x_nm as f64, first.y_nm as f64), half_stroke_nm });
+    }
+}
+
+/// Silkscreen-over-pad findings for one footprint.
+fn silkscreen_findings(footprint: &FootprintCapture, findings: &mut Vec<Finding>) {
+    let default_half = DEFAULT_SILK_STROKE_NM as f64 / 2.;
+    let mut segments: Vec<SilkSegment> = Vec::new();
+    let mut filled_regions: Vec<ClosedRegion> = Vec::new();
+    for path in &footprint.silkscreen {
+        push_polyline_segments(&path.points, path.closed, default_half, &mut segments);
+    }
+    for rect in &footprint.graphics {
+        if rect.purpose == GraphicPurpose::Silkscreen && rect.width_nm > 0 && rect.height_nm > 0 {
+            let [c0, c1, c2, c3] = rect_corners(rect);
+            segments.extend([
+                SilkSegment { a: c0, b: c1, half_stroke_nm: default_half },
+                SilkSegment { a: c1, b: c2, half_stroke_nm: default_half },
+                SilkSegment { a: c2, b: c3, half_stroke_nm: default_half },
+                SilkSegment { a: c3, b: c0, half_stroke_nm: default_half },
+            ]);
+        }
+    }
+    for artwork in &footprint.artwork {
+        if artwork.purpose == GraphicPurpose::Silkscreen {
+            let half = artwork.graphic.stroke_nm.max(0) as f64 / 2.;
+            let closed = matches!(artwork.graphic.geometry, Geometry::Rectangle { .. } | Geometry::Polyline { closed: true, .. });
+            for path in artwork.graphic.paths() {
+                push_polyline_segments(&path, closed, half, &mut segments);
+            }
+            if artwork.graphic.fill != Fill::None
+                && let Some(region) = ClosedRegion::from_geometry(&artwork.graphic.geometry)
+            {
+                filled_regions.push(region);
+            }
+        }
+    }
+    if segments.is_empty() && filled_regions.is_empty() {
+        return;
+    }
+    for occurrence in &footprint.pads {
+        if !measurable(&occurrence.pad) {
+            continue;
+        }
+        let mut worst: Option<f64> = None;
+        for segment in &segments {
+            let clearance = signed_dist_segment_to_pad(segment.a, segment.b, &occurrence.pad) - segment.half_stroke_nm;
+            worst = Some(worst.map_or(clearance, |current| current.min(clearance)));
+        }
+        if !filled_regions.is_empty() {
+            let center = (occurrence.pad.center.x_nm as f64, occurrence.pad.center.y_nm as f64);
+            let points = pad_boundary_points(&occurrence.pad);
+            for region in &filled_regions {
+                let inside_margin =
+                    std::iter::once(center).chain(points.iter().copied()).map(|pt| region.signed_margin(pt)).fold(f64::NEG_INFINITY, f64::max);
+                if inside_margin > 0. {
+                    let clearance = -inside_margin;
+                    worst = Some(worst.map_or(clearance, |current| current.min(clearance)));
+                }
+            }
+        }
+        if let Some(clearance) = worst {
+            let measured = clearance.floor() as i64;
+            if RuleId::PadSilkscreenOverlap.limit().broken_by(measured) {
+                let subject =
+                    Subject::Pad { footprint: footprint.reference.clone(), number: occurrence.number.clone(), source: footprint.source.clone() };
+                let occurrences = vec![PadOccurrenceRef { index: occurrence.index, ordinal: occurrence.ordinal }];
+                findings.push(Finding::measured(RuleId::PadSilkscreenOverlap, subject, measured, occurrences));
+            }
+        }
+    }
+}
+
+/// Axis-aligned bounding box of a set of footprint-local points.
+fn point_bounds(points: impl Iterator<Item = (f64, f64)>) -> Option<(f64, f64, f64, f64)> {
+    let mut bounds: Option<(f64, f64, f64, f64)> = None;
+    for (x, y) in points {
+        bounds = Some(match bounds {
+            Some((min_x, max_x, min_y, max_y)) => (min_x.min(x), max_x.max(x), min_y.min(y), max_y.max(y)),
+            None => (x, x, y, y),
+        });
+    }
+    bounds
+}
+
+/// Pin-1 marker finding for a multi-pad footprint (3 or more pads with a unique pin `"1"` or `"A1"`).
+fn pin1_findings(footprint: &FootprintCapture, findings: &mut Vec<Finding>) {
+    if footprint.pads.len() < 3 {
+        return;
+    }
+    let find_unique = |target: &str| {
+        let mut matches = footprint.pads.iter().enumerate().filter(|(_, pad)| pad.number == target);
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    };
+    let Some((pin1_pos, pin1)) = find_unique("1").or_else(|| find_unique("A1")) else {
+        return;
+    };
+    let pin1_style = (pin1.pad.shape, pin1.pad.corner_radius_nm);
+    let distinct_land =
+        footprint.pads.iter().enumerate().all(|(pos, pad)| pos == pin1_pos || (pad.pad.shape, pad.pad.corner_radius_nm) != pin1_style);
+    if distinct_land {
+        return;
+    }
+    let count = footprint.pads.len() as f64;
+    let centroid = (
+        footprint.pads.iter().map(|p| p.pad.center.x_nm as f64).sum::<f64>() / count,
+        footprint.pads.iter().map(|p| p.pad.center.y_nm as f64).sum::<f64>() / count,
+    );
+    let mut candidate_bounds = Vec::new();
+    for path in &footprint.silkscreen {
+        if let Some(bounds) = point_bounds(path.points.iter().map(|p| (p.x_nm as f64, p.y_nm as f64))) {
+            candidate_bounds.push(bounds);
+        }
+    }
+    for rect in &footprint.graphics {
+        if matches!(rect.purpose, GraphicPurpose::Silkscreen | GraphicPurpose::Fabrication)
+            && rect.width_nm > 0
+            && rect.height_nm > 0
+            && let Some(bounds) = point_bounds(rect_corners(rect).into_iter())
+        {
+            candidate_bounds.push(bounds);
+        }
+    }
+    for artwork in &footprint.artwork {
+        if matches!(artwork.purpose, GraphicPurpose::Silkscreen | GraphicPurpose::Fabrication)
+            && let Some(bounds) = point_bounds(artwork.graphic.paths().iter().flatten().map(|p| (p.x_nm as f64, p.y_nm as f64)))
+        {
+            candidate_bounds.push(bounds);
+        }
+    }
+    let mut local_marks = vec![0_usize; footprint.pads.len()];
+    for (min_x, max_x, min_y, max_y) in candidate_bounds {
+        if min_x <= centroid.0 && centroid.0 <= max_x && min_y <= centroid.1 && centroid.1 <= max_y {
+            continue;
+        }
+        let mid = ((min_x + max_x) / 2., (min_y + max_y) / 2.);
+        let mut nearest: Option<(usize, f64)> = None;
+        let mut second_dist = f64::INFINITY;
+        for (pos, pad) in footprint.pads.iter().enumerate() {
+            let dist = (mid.0 - pad.pad.center.x_nm as f64).hypot(mid.1 - pad.pad.center.y_nm as f64);
+            match nearest {
+                None => nearest = Some((pos, dist)),
+                Some((_, best)) if dist < best => {
+                    second_dist = best;
+                    nearest = Some((pos, dist));
+                }
+                Some(_) if dist < second_dist => second_dist = dist,
+                Some(_) => {}
+            }
+        }
+        if let Some((pos, best)) = nearest
+            && second_dist - best > 1.
+            && let Some(slot) = local_marks.get_mut(pos)
+        {
+            *slot += 1;
+        }
+    }
+    let pin1_marks = local_marks.get(pin1_pos).copied().unwrap_or(0);
+    let max_other = local_marks.iter().enumerate().filter(|&(pos, _)| pos != pin1_pos).map(|(_, &c)| c).max().unwrap_or(0);
+    if pin1_marks == 0 || pin1_marks <= max_other {
+        let subject = Subject::Footprint { footprint: footprint.reference.clone(), source: footprint.source.clone() };
+        let occurrences = vec![PadOccurrenceRef { index: pin1.index, ordinal: pin1.ordinal }];
+        findings.push(Finding::measured(RuleId::FootprintPin1Missing, subject, 0, occurrences));
+    }
 }
 
 /// The one checker with the built-in rules at the edit stage and their default severities.

@@ -2,11 +2,12 @@ use super::*;
 use crate::{
     Session,
     authoring::{Action, publishing},
-    board::definition::{CURRENT_FORMAT, CircularNpth, CopperBinding, PadShape},
+    board::definition::{CURRENT_FORMAT, CircularNpth, CopperBinding, GraphicPurpose, GraphicRect, PadShape, SilkPath},
     library::{
         parts::{CURRENT_PART_FORMAT, LEGACY_PART_FORMAT, MAX_DESCRIPTION_CHARS, METADATA_PART_FORMAT, PART_FORMAT, RATED_PART_FORMAT},
         sources::{LOAD, NativeSource, PREPARE_PUBLICATION},
     },
+    library_graphics::{Fill, Geometry, Graphic},
     part_authoring::{self, ReferenceField},
     schematic::Point,
 };
@@ -38,13 +39,24 @@ fn publish(session: &mut Session, item: &Item, manifest: &str, base: Option<u32>
     (reference, path.clone(), text.as_str().unwrap().to_owned())
 }
 
-/// Draw a footprint with pads 1, 2 and 3 through ordinary editor transactions.
+/// Draw a clean footprint with pads 1, 2 and 3, an enclosing courtyard and a pin-1 silkscreen
+/// mark through ordinary editor transactions. Pad 3 is inserted first so its primitive ID stays 4.
 fn footprint_editor() -> crate::authoring::Session {
     let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
     let Primitive::Pad { mut pad } = editor.snapshot().objects[&1].clone() else { panic!("pad expected") };
     pad.number = "3".into();
     pad.center.x_nm = 1_500_000;
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
+    let courtyard = GraphicRect {
+        purpose: GraphicPurpose::Courtyard,
+        center: Point { x_nm: 6_000_000, y_nm: 0 },
+        width_nm: 16_000_000,
+        height_nm: 4_000_000,
+        rotation: 0,
+    };
+    editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Outline { graphic: courtyard } }).unwrap();
+    let pin1_mark = SilkPath { points: vec![Point { x_nm: -1_200_000, y_nm: -300_000 }, Point { x_nm: -1_200_000, y_nm: 300_000 }], closed: false };
+    editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Silkscreen { path: pin1_mark } }).unwrap();
     editor
 }
 
@@ -2613,4 +2625,540 @@ fn geometry_findings_truncate_cleanly_within_report_budget() {
     assert_eq!(report.counts().warning, 100);
     assert!(!report.blocks_publish());
     assert!(serde_json::to_vec(&report).unwrap().len() <= 16 * 1024);
+}
+
+/// Done test: a footprint without a courtyard and with a silkscreen line across pad 1 is built
+/// through ordinary editor transactions and published through the shared preparation command.
+/// Checking it through the shared read-only command gives exactly two findings (`footprint.courtyard.missing`
+/// and `pad.silkscreen.overlap`) with measured values, limits and standard clauses, leaves the
+/// session revision and undo history untouched, and matches the draft check.
+#[test]
+fn missing_courtyard_and_silkscreen_on_pad_give_two_findings() {
+    let mut session = Session::default();
+    let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    let over_pad_one = SilkPath { points: vec![Point { x_nm: -500_000, y_nm: -400_000 }, Point { x_nm: -500_000, y_nm: 400_000 }], closed: false };
+    editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Silkscreen { path: over_pad_one } }).unwrap();
+    let item = editor.snapshot();
+    let manifest = publishing::new_library(LIBRARY, "Check workshop", &item.license).unwrap();
+    let (footprint, path, text) = publish(&mut session, &item, &manifest, None);
+    let documents = Documents::from([("library.json".into(), manifest), (path.clone(), text)]);
+    let revision = session.revision();
+    let editor_before = (editor.revision(), editor.can_undo(), editor.can_redo());
+
+    let report = session.execute(CHECK, &json!({"documents":documents})).unwrap();
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2, "{report}");
+    let source = json!({"kind":"document","path":path});
+    assert_eq!(findings[0]["rule"], "footprint.courtyard.missing");
+    assert_eq!(findings[0]["subject"], json!({"kind":"footprint","footprint":footprint,"source":source}));
+    assert_eq!(findings[0]["measured"], json!({"value":0,"unit":"count"}));
+    assert_eq!(findings[0]["limit"], json!({"value":1,"unit":"count","comparator":"min"}));
+    assert_eq!(findings[0]["basis"]["doc"], "IPC-7351");
+    assert_eq!(findings[0]["basis"]["clause"], "3.1.5.4");
+    assert_eq!(findings[1]["rule"], "pad.silkscreen.overlap");
+    assert_eq!(findings[1]["subject"], json!({"kind":"pad","footprint":footprint,"number":"1","source":source}));
+    assert_eq!(findings[1]["measured"], json!({"value":-325_000,"unit":"nm"}));
+    assert_eq!(findings[1]["limit"], json!({"value":0,"unit":"nm","comparator":"min"}));
+    assert_eq!(findings[1]["basis"]["doc"], "IPC-2221A");
+    assert_eq!(findings[1]["basis"]["clause"], "4.6");
+    assert_eq!(session.revision(), revision, "the check records no step");
+    assert_eq!((editor.revision(), editor.can_undo(), editor.can_redo()), editor_before);
+
+    let draft = check(&Capture::from_item(&item).unwrap());
+    assert_eq!(rules(&draft), [RuleId::FootprintCourtyardMissing, RuleId::PadSilkscreenOverlap]);
+    assert_eq!(draft.findings()[1].measured.value, -325_000);
+}
+
+/// Courtyard enclosure is exact at the zero-protrusion boundary: touching the outermost land and
+/// fabrication edge is clean (0 nm), one nanometre shy reports `-1 nm` with the protruding pad
+/// occurrence, a fabrication outline extending beyond the courtyard reports with empty pad
+/// occurrences, and rotated or artwork courtyards follow the same limit.
+#[test]
+fn courtyard_enclosure_is_exact_at_the_boundary() {
+    let base_item = || crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    // Default two-pad footprint: pads span X in [-750_000, 750_000], Y in [-300_000, 300_000];
+    // fabrication outline spans X in [-800_000, 800_000], Y in [-400_000, 400_000].
+    let mut exact = base_item();
+    let fit =
+        GraphicRect { purpose: GraphicPurpose::Courtyard, center: Point { x_nm: 0, y_nm: 0 }, width_nm: 1_600_000, height_nm: 800_000, rotation: 0 };
+    exact.execute(exact.revision(), Action::Insert { primitive: Primitive::Outline { graphic: fit } }).unwrap();
+    assert!(check(&Capture::from_item(&exact.snapshot()).unwrap()).is_clean());
+
+    // Shrink by 2 nm in X so fabrication protrudes by 1 nm on each side (pads still enclosed).
+    let mut fab_protrudes = base_item();
+    let tight_fab =
+        GraphicRect { purpose: GraphicPurpose::Courtyard, center: Point { x_nm: 0, y_nm: 0 }, width_nm: 1_599_998, height_nm: 800_000, rotation: 0 };
+    fab_protrudes.execute(fab_protrudes.revision(), Action::Insert { primitive: Primitive::Outline { graphic: tight_fab } }).unwrap();
+    let report = check(&Capture::from_item(&fab_protrudes.snapshot()).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(report.findings()[0].measured, Quantity { value: -1, unit: Unit::Nm });
+    assert!(report.findings()[0].occurrences.is_empty(), "only the fabrication outline protrudes");
+
+    // Shrink further so pad 2 protrudes outside a shifted courtyard while pad 1 stays inside.
+    let mut pad_protrudes = base_item();
+    let shifted = GraphicRect {
+        purpose: GraphicPurpose::Courtyard,
+        center: Point { x_nm: -200_000, y_nm: 0 },
+        width_nm: 1_400_000,
+        height_nm: 1_000_000,
+        rotation: 0,
+    };
+    pad_protrudes.execute(pad_protrudes.revision(), Action::Insert { primitive: Primitive::Outline { graphic: shifted } }).unwrap();
+    let report = check(&Capture::from_item(&pad_protrudes.snapshot()).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(report.findings()[0].measured.value, -300_000);
+    assert_eq!(report.findings()[0].occurrences.len(), 1, "only pad 2 protrudes: {:?}", report.findings()[0].occurrences);
+
+    // A 90-degree rotated courtyard of 800_000 x 1_600_000 encloses the same 1_600_000 x 800_000 bounds cleanly.
+    let mut rotated = base_item();
+    let rot_cy =
+        GraphicRect { purpose: GraphicPurpose::Courtyard, center: Point { x_nm: 0, y_nm: 0 }, width_nm: 800_000, height_nm: 1_600_000, rotation: 90 };
+    rotated.execute(rotated.revision(), Action::Insert { primitive: Primitive::Outline { graphic: rot_cy } }).unwrap();
+    assert!(check(&Capture::from_item(&rotated.snapshot()).unwrap()).is_clean());
+
+    // A circular artwork courtyard enclosing radius 1_000_000 nm is clean (corners are at hypot(800k, 400k) ≈ 894k).
+    let mut circle_cy = base_item();
+    let circle = Artwork {
+        purpose: GraphicPurpose::Courtyard,
+        graphic: Graphic {
+            geometry: Geometry::Circle { center: Point { x_nm: 0, y_nm: 0 }, radius_nm: 1_000_000 },
+            stroke_nm: 50_000,
+            fill: Fill::None,
+        },
+    };
+    circle_cy.execute(circle_cy.revision(), Action::Insert { primitive: Primitive::Artwork { artwork: circle } }).unwrap();
+    assert!(check(&Capture::from_item(&circle_cy.snapshot()).unwrap()).is_clean());
+}
+
+/// Silkscreen-to-pad clearance is exact at the ink edge: a `SilkPath` uses the 0.15 mm default
+/// stroke (half-width 75 000 nm), so a centreline 75 000 nm outside a land is clean and 74 999 nm
+/// is measured `-1 nm`. Silkscreen `Artwork` uses its own `stroke_nm`, and `GraphicRect` outlines
+/// on silkscreen are checked the same way.
+#[test]
+fn silkscreen_pad_clearance_is_exact_at_the_boundary() {
+    let with_courtyard = || {
+        let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        let cy = GraphicRect {
+            purpose: GraphicPurpose::Courtyard,
+            center: Point { x_nm: 0, y_nm: 0 },
+            width_nm: 4_000_000,
+            height_nm: 2_000_000,
+            rotation: 0,
+        };
+        editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Outline { graphic: cy } }).unwrap();
+        editor
+    };
+    // Pad 1 left edge is at x = -750_000. Half default stroke is 75_000 -> x = -825_000 is clean.
+    let mut clean = with_courtyard();
+    let touch_ok = SilkPath { points: vec![Point { x_nm: -825_000, y_nm: -200_000 }, Point { x_nm: -825_000, y_nm: 200_000 }], closed: false };
+    clean.execute(clean.revision(), Action::Insert { primitive: Primitive::Silkscreen { path: touch_ok } }).unwrap();
+    assert!(check(&Capture::from_item(&clean.snapshot()).unwrap()).is_clean());
+
+    let mut one_nm_in = with_courtyard();
+    let touch_bad = SilkPath { points: vec![Point { x_nm: -824_999, y_nm: -200_000 }, Point { x_nm: -824_999, y_nm: 200_000 }], closed: false };
+    one_nm_in.execute(one_nm_in.revision(), Action::Insert { primitive: Primitive::Silkscreen { path: touch_bad } }).unwrap();
+    let report = check(&Capture::from_item(&one_nm_in.snapshot()).unwrap());
+    assert_eq!(measured(&report, RuleId::PadSilkscreenOverlap), [("1".into(), -1)]);
+
+    // Artwork silkscreen with stroke_nm = 200_000 (half-width 100_000): clean at -850_000, -1 nm at -849_999.
+    let art_line = |x_nm| Artwork {
+        purpose: GraphicPurpose::Silkscreen,
+        graphic: Graphic {
+            geometry: Geometry::Line { from: Point { x_nm, y_nm: -200_000 }, to: Point { x_nm, y_nm: 200_000 } },
+            stroke_nm: 200_000,
+            fill: Fill::None,
+        },
+    };
+    let mut art_clean = with_courtyard();
+    art_clean.execute(art_clean.revision(), Action::Insert { primitive: Primitive::Artwork { artwork: art_line(-850_000) } }).unwrap();
+    assert!(check(&Capture::from_item(&art_clean.snapshot()).unwrap()).is_clean());
+
+    let mut art_bad = with_courtyard();
+    art_bad.execute(art_bad.revision(), Action::Insert { primitive: Primitive::Artwork { artwork: art_line(-849_999) } }).unwrap();
+    let report = check(&Capture::from_item(&art_bad.snapshot()).unwrap());
+    assert_eq!(measured(&report, RuleId::PadSilkscreenOverlap), [("1".into(), -1)]);
+
+    // A silkscreen GraphicRect crossing pad 2 is also flagged.
+    let mut rect_silk = with_courtyard();
+    let silk_box = GraphicRect {
+        purpose: GraphicPurpose::Silkscreen,
+        center: Point { x_nm: 500_000, y_nm: 0 },
+        width_nm: 200_000,
+        height_nm: 200_000,
+        rotation: 0,
+    };
+    rect_silk.execute(rect_silk.revision(), Action::Insert { primitive: Primitive::Outline { graphic: silk_box } }).unwrap();
+    let report = check(&Capture::from_item(&rect_silk.snapshot()).unwrap());
+    assert_eq!(rules(&report), [RuleId::PadSilkscreenOverlap]);
+    assert!(matches!(&report.findings()[0].subject, Subject::Pad { number, .. } if number == "2"));
+}
+
+/// Multi-pad footprints (3 or more pads with pin 1) require either a distinct pin-1 land shape
+/// or an unambiguous local orientation mark near pin 1. Symmetric bars on opposite pads do not
+/// identify pin 1, while a single local tick, artwork dot or distinct pad-1 shape clears the rule.
+#[test]
+fn pin_one_marker_requires_distinct_land_or_unambiguous_mark_on_multi_pad_footprints() {
+    let unmarked_three_pad = || {
+        let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        let Primitive::Pad { mut pad } = editor.snapshot().objects[&1].clone() else { panic!("pad expected") };
+        pad.number = "3".into();
+        pad.center = Point { x_nm: 0, y_nm: 1_200_000 };
+        editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
+        let cy = GraphicRect {
+            purpose: GraphicPurpose::Courtyard,
+            center: Point { x_nm: 0, y_nm: 500_000 },
+            width_nm: 3_000_000,
+            height_nm: 3_000_000,
+            rotation: 0,
+        };
+        editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Outline { graphic: cy } }).unwrap();
+        editor
+    };
+
+    // Unmarked 3-pad footprint is flagged with IPC-2221A 10.2.4.
+    let unmarked = unmarked_three_pad();
+    let report = check(&Capture::from_item(&unmarked.snapshot()).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintPin1Missing]);
+    assert_eq!(report.findings()[0].measured, Quantity { value: 0, unit: Unit::Count });
+    assert_eq!(report.findings()[0].limit, Limit { value: 1, unit: Unit::Count, comparator: Comparator::Min });
+    assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 1, ordinal: 1 }]);
+    assert!(matches!(report.findings()[0].basis, Basis::Standard { doc: "IPC-2221A", clause: "10.2.4", .. }));
+
+    // Symmetric left and right silkscreen bars near pad 1 and pad 2 remain ambiguous.
+    let mut symmetric = unmarked_three_pad();
+    let left_bar = SilkPath { points: vec![Point { x_nm: -1_100_000, y_nm: -200_000 }, Point { x_nm: -1_100_000, y_nm: 200_000 }], closed: false };
+    let right_bar = SilkPath { points: vec![Point { x_nm: 1_100_000, y_nm: -200_000 }, Point { x_nm: 1_100_000, y_nm: 200_000 }], closed: false };
+    symmetric.execute(symmetric.revision(), Action::Insert { primitive: Primitive::Silkscreen { path: left_bar } }).unwrap();
+    symmetric.execute(symmetric.revision(), Action::Insert { primitive: Primitive::Silkscreen { path: right_bar } }).unwrap();
+    assert_eq!(rules(&check(&Capture::from_item(&symmetric.snapshot()).unwrap())), [RuleId::FootprintPin1Missing]);
+
+    // Adding a silkscreen artwork dot near pad 1 breaks the symmetry and clears the finding.
+    let dot = Artwork {
+        purpose: GraphicPurpose::Silkscreen,
+        graphic: Graphic {
+            geometry: Geometry::Circle { center: Point { x_nm: -1_050_000, y_nm: -550_000 }, radius_nm: 100_000 },
+            stroke_nm: 100_000,
+            fill: Fill::None,
+        },
+    };
+    symmetric.execute(symmetric.revision(), Action::Insert { primitive: Primitive::Artwork { artwork: dot } }).unwrap();
+    assert!(check(&Capture::from_item(&symmetric.snapshot()).unwrap()).is_clean());
+
+    // A distinct pad-1 shape (Rectangle vs RoundedRectangle on pads 2 and 3) also satisfies pin 1.
+    let mut distinct_land = unmarked_three_pad();
+    let Primitive::Pad { mut pad } = distinct_land.snapshot().objects[&1].clone() else { panic!("pad expected") };
+    pad.shape = PadShape::Rectangle;
+    pad.corner_radius_nm = 0;
+    distinct_land.execute(distinct_land.revision(), Action::Replace { object: 1, primitive: Primitive::Pad { pad } }).unwrap();
+    assert!(check(&Capture::from_item(&distinct_land.snapshot()).unwrap()).is_clean());
+}
+
+/// Exceeding the native format limits for graphics, artwork or silkscreen is a capture error.
+#[test]
+fn oversized_graphics_artwork_or_silkscreen_is_an_error() {
+    let fixture = fixture();
+    let over_graphics = edited(&fixture, |text| {
+        let mut value: Value = serde_json::from_str(text).unwrap();
+        let rect = value["graphics"][0].clone();
+        value["graphics"] = Value::Array(vec![rect; MAX_GRAPHICS + 1]);
+        value.to_string()
+    });
+    let error = Capture::from_documents(&over_graphics, &Catalog::default()).unwrap_err();
+    assert!(matches!(error, CheckError::TooLarge { limit: MAX_GRAPHICS, .. }), "{error}");
+
+    let over_artwork = edited(&fixture, |text| {
+        let mut value: Value = serde_json::from_str(text).unwrap();
+        let art = json!({
+            "purpose": "silkscreen",
+            "graphic": { "geometry": { "type": "line", "from": {"x_nm": -1_000_000, "y_nm": 0}, "to": {"x_nm": -900_000, "y_nm": 0} }, "stroke_nm": 150_000, "fill": "none" }
+        });
+        value["artwork"] = Value::Array(vec![art; MAX_ARTWORK + 1]);
+        value.to_string()
+    });
+    let error = Capture::from_documents(&over_artwork, &Catalog::default()).unwrap_err();
+    assert!(matches!(error, CheckError::TooLarge { limit: MAX_ARTWORK, .. }), "{error}");
+
+    let over_silk = edited(&fixture, |text| {
+        let mut value: Value = serde_json::from_str(text).unwrap();
+        let line = value["silkscreen"][0].clone();
+        value["silkscreen"] = Value::Array(vec![line; MAX_SILKSCREEN + 1]);
+        value.to_string()
+    });
+    let error = Capture::from_documents(&over_silk, &Catalog::default()).unwrap_err();
+    assert!(matches!(error, CheckError::TooLarge { limit: MAX_SILKSCREEN, .. }), "{error}");
+}
+
+/// Open or degenerate zero-area artwork on `Courtyard` (such as a single diagonal line or a
+/// collinear closed polyline) does not count as a valid courtyard and still fires
+/// `footprint.courtyard.missing`.
+#[test]
+fn open_or_degenerate_courtyard_artwork_still_reports_missing() {
+    let mut open_line = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    let diag = Artwork {
+        purpose: GraphicPurpose::Courtyard,
+        graphic: Graphic {
+            geometry: Geometry::Line { from: Point { x_nm: -2_000_000, y_nm: -2_000_000 }, to: Point { x_nm: 2_000_000, y_nm: 2_000_000 } },
+            stroke_nm: 50_000,
+            fill: Fill::None,
+        },
+    };
+    open_line.execute(open_line.revision(), Action::Insert { primitive: Primitive::Artwork { artwork: diag } }).unwrap();
+    assert_eq!(rules(&check(&Capture::from_item(&open_line.snapshot()).unwrap())), [RuleId::FootprintCourtyardMissing]);
+
+    let mut collinear = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    let flat_poly = Artwork {
+        purpose: GraphicPurpose::Courtyard,
+        graphic: Graphic {
+            geometry: Geometry::Polyline {
+                points: vec![Point { x_nm: -2_000_000, y_nm: 0 }, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 2_000_000, y_nm: 0 }],
+                closed: true,
+            },
+            stroke_nm: 50_000,
+            fill: Fill::None,
+        },
+    };
+    collinear.execute(collinear.revision(), Action::Insert { primitive: Primitive::Artwork { artwork: flat_poly } }).unwrap();
+    assert_eq!(rules(&check(&Capture::from_item(&collinear.snapshot()).unwrap())), [RuleId::FootprintCourtyardMissing]);
+}
+
+/// Filled silkscreen artwork (`Fill::Solid`) whose perimeter clears a land still overlaps that
+/// land through its filled interior and fires `pad.silkscreen.overlap`.
+#[test]
+fn filled_silkscreen_artwork_covering_pad_is_flagged() {
+    let fixture = fixture();
+    let circle_with_fill = |fill: &str| {
+        edited(&fixture, |text| {
+            let mut value: Value = serde_json::from_str(text).unwrap();
+            value["artwork"] = json!([{
+                "purpose": "silkscreen",
+                "graphic": {
+                    "geometry": { "type": "circle", "center": { "x_nm": -500_000, "y_nm": 0 }, "radius_nm": 450_000 },
+                    "stroke_nm": 50_000,
+                    "fill": fill
+                }
+            }]);
+            value.to_string()
+        })
+    };
+    let outline_only = check(&Capture::from_documents(&circle_with_fill("none"), &Catalog::default()).unwrap());
+    assert!(outline_only.is_clean(), "perimeter at 425 um clears pad 1 (max corner 340 um): {:?}", outline_only.findings());
+
+    let filled = check(&Capture::from_documents(&circle_with_fill("solid"), &Catalog::default()).unwrap());
+    assert_eq!(measured(&filled, RuleId::PadSilkscreenOverlap), [("1".into(), -450_000)]);
+}
+
+/// Non-rectangular and multi-shape courtyards catch protrusions that corner or angular sampling
+/// would miss: a gap between two courtyard rectangles under a pad, an L-shaped concave polyline
+/// whose inner reflex vertex enters a pad whose four corners stay inside, and a circular pad
+/// protruding 5 um across a slanted polygon edge oriented halfway between 22.5-degree samples.
+#[test]
+fn multi_shape_concave_and_slanted_courtyard_protrusions_are_caught() {
+    let setup = |pad1: RectPad, pad2: RectPad, fab_center: Point| {
+        let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        editor.execute(editor.revision(), Action::Replace { object: 1, primitive: Primitive::Pad { pad: pad1 } }).unwrap();
+        editor.execute(editor.revision(), Action::Replace { object: 2, primitive: Primitive::Pad { pad: pad2 } }).unwrap();
+        let fab = GraphicRect { purpose: GraphicPurpose::Fabrication, center: fab_center, width_nm: 200_000, height_nm: 200_000, rotation: 0 };
+        editor.execute(editor.revision(), Action::Replace { object: 3, primitive: Primitive::Outline { graphic: fab } }).unwrap();
+        editor
+    };
+
+    // 1. Two courtyard rectangles with a 0.10 mm gap (x in (0, 100_000)) under a 1.0 x 0.5 mm pad.
+    let pad1 = land("1", 50_000, (1_000_000, 500_000), PadShape::Rectangle, None);
+    let pad2 = land("2", 1_200_000, (500_000, 500_000), PadShape::Rectangle, None);
+    let mut gap = setup(pad1, pad2, Point { x_nm: -1_000_000, y_nm: 0 });
+    let left = GraphicRect {
+        purpose: GraphicPurpose::Courtyard,
+        center: Point { x_nm: -1_000_000, y_nm: 0 },
+        width_nm: 2_000_000,
+        height_nm: 2_000_000,
+        rotation: 0,
+    };
+    let right = GraphicRect {
+        purpose: GraphicPurpose::Courtyard,
+        center: Point { x_nm: 1_050_000, y_nm: 0 },
+        width_nm: 1_900_000,
+        height_nm: 2_000_000,
+        rotation: 0,
+    };
+    gap.execute(gap.revision(), Action::Insert { primitive: Primitive::Outline { graphic: left } }).unwrap();
+    gap.execute(gap.revision(), Action::Insert { primitive: Primitive::Outline { graphic: right } }).unwrap();
+    let report = check(&Capture::from_item(&gap.snapshot()).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 1, ordinal: 1 }]);
+    assert!(report.findings()[0].measured.value < 0);
+
+    // 2. Concave L-shaped closed-polyline courtyard: all four corners of pad 1 lie inside the L,
+    //    while the inner reflex corner (0, 0) penetrates the pad interior.
+    let straddle = RectPad {
+        center: Point { x_nm: -150_000, y_nm: 150_000 },
+        rotation: 135,
+        ..land("1", -150_000, (1_200_000, 500_000), PadShape::Rectangle, None)
+    };
+    let inside =
+        RectPad { center: Point { x_nm: -1_200_000, y_nm: 1_200_000 }, ..land("2", -1_200_000, (400_000, 400_000), PadShape::Rectangle, None) };
+    let mut concave = setup(straddle, inside, Point { x_nm: -1_200_000, y_nm: 1_200_000 });
+    let l_shape = Artwork {
+        purpose: GraphicPurpose::Courtyard,
+        graphic: Graphic {
+            geometry: Geometry::Polyline {
+                points: vec![
+                    Point { x_nm: -2_000_000, y_nm: -2_000_000 },
+                    Point { x_nm: 0, y_nm: -2_000_000 },
+                    Point { x_nm: 0, y_nm: 0 },
+                    Point { x_nm: 2_000_000, y_nm: 0 },
+                    Point { x_nm: 2_000_000, y_nm: 2_000_000 },
+                    Point { x_nm: -2_000_000, y_nm: 2_000_000 },
+                ],
+                closed: true,
+            },
+            stroke_nm: 50_000,
+            fill: Fill::None,
+        },
+    };
+    concave.execute(concave.revision(), Action::Insert { primitive: Primitive::Artwork { artwork: l_shape } }).unwrap();
+    let report = check(&Capture::from_item(&concave.snapshot()).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 1, ordinal: 1 }]);
+    assert!(report.findings()[0].measured.value < 0);
+
+    // 3. Circular pad (r = 500 um) protruding ~5 um past a slanted polygon edge at 11.25 degrees.
+    let circle_pad = land("1", 0, (1_000_000, 1_000_000), PadShape::Circle, None);
+    let safe_pad = land("2", -1_200_000, (400_000, 400_000), PadShape::Circle, None);
+    let mut slanted = setup(circle_pad, safe_pad, Point { x_nm: -1_200_000, y_nm: 0 });
+    let slanted_poly = Artwork {
+        purpose: GraphicPurpose::Courtyard,
+        graphic: Graphic {
+            geometry: Geometry::Polyline {
+                points: vec![
+                    Point { x_nm: -2_000_000, y_nm: -2_000_000 },
+                    Point { x_nm: 894_756, y_nm: -2_000_000 },
+                    Point { x_nm: 114_396, y_nm: 2_000_000 },
+                    Point { x_nm: -2_000_000, y_nm: 2_000_000 },
+                ],
+                closed: true,
+            },
+            stroke_nm: 50_000,
+            fill: Fill::None,
+        },
+    };
+    slanted.execute(slanted.revision(), Action::Insert { primitive: Primitive::Artwork { artwork: slanted_poly } }).unwrap();
+    let report = check(&Capture::from_item(&slanted.snapshot()).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 1, ordinal: 1 }]);
+    assert_eq!(report.findings()[0].measured.value, -4_761);
+
+    // 4. Two abutting courtyard rectangles ([-2, 0] + [0, 2] x [-1, 1] mm) cleanly enclose a
+    //    1.0 x 0.5 mm pad centred on the shared seam at (0, 0).
+    let seam_pad = land("1", 0, (1_000_000, 500_000), PadShape::Rectangle, None);
+    let side_pad = land("2", 1_200_000, (400_000, 400_000), PadShape::Rectangle, None);
+    let mut abutting = setup(seam_pad, side_pad, Point { x_nm: -1_000_000, y_nm: 0 });
+    let left_abut = GraphicRect {
+        purpose: GraphicPurpose::Courtyard,
+        center: Point { x_nm: -1_000_000, y_nm: 0 },
+        width_nm: 2_000_000,
+        height_nm: 2_000_000,
+        rotation: 0,
+    };
+    let right_abut = GraphicRect {
+        purpose: GraphicPurpose::Courtyard,
+        center: Point { x_nm: 1_000_000, y_nm: 0 },
+        width_nm: 2_000_000,
+        height_nm: 2_000_000,
+        rotation: 0,
+    };
+    abutting.execute(abutting.revision(), Action::Insert { primitive: Primitive::Outline { graphic: left_abut } }).unwrap();
+    abutting.execute(abutting.revision(), Action::Insert { primitive: Primitive::Outline { graphic: right_abut } }).unwrap();
+    assert!(check(&Capture::from_item(&abutting.snapshot()).unwrap()).is_clean());
+
+    // 5. Two overlapping rectangles forming an L-shape ([-2, 0] x [-2, 2] + [-0.5, 2] x [0, 2] mm,
+    //    notch at x > 0, y < 0) catch the 135-degree pad straddling the notch at (0, 0).
+    let notch_pad = RectPad {
+        center: Point { x_nm: -150_000, y_nm: 150_000 },
+        rotation: 135,
+        ..land("1", -150_000, (1_200_000, 500_000), PadShape::Rectangle, None)
+    };
+    let safe_l_pad =
+        RectPad { center: Point { x_nm: -1_200_000, y_nm: 1_200_000 }, ..land("2", -1_200_000, (400_000, 400_000), PadShape::Rectangle, None) };
+    let mut overlap_l = setup(notch_pad, safe_l_pad, Point { x_nm: -1_200_000, y_nm: 1_200_000 });
+    let vert_bar = GraphicRect {
+        purpose: GraphicPurpose::Courtyard,
+        center: Point { x_nm: -1_000_000, y_nm: 0 },
+        width_nm: 2_000_000,
+        height_nm: 4_000_000,
+        rotation: 0,
+    };
+    let horiz_bar = GraphicRect {
+        purpose: GraphicPurpose::Courtyard,
+        center: Point { x_nm: 750_000, y_nm: 1_000_000 },
+        width_nm: 2_500_000,
+        height_nm: 2_000_000,
+        rotation: 0,
+    };
+    overlap_l.execute(overlap_l.revision(), Action::Insert { primitive: Primitive::Outline { graphic: vert_bar } }).unwrap();
+    overlap_l.execute(overlap_l.revision(), Action::Insert { primitive: Primitive::Outline { graphic: horiz_bar } }).unwrap();
+    let report = check(&Capture::from_item(&overlap_l.snapshot()).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 1, ordinal: 1 }]);
+    assert!(report.findings()[0].measured.value < 0);
+
+    // 6. Circle (r = 1 mm at origin) plus a disjoint rectangle (x in [3, 4], y in [-0.5, 0.5] mm)
+    //    catches a 1.0 mm circular pad at (0.8, 0) mm protruding 0.3 mm past the circle arc.
+    let arc_pad = land("1", 800_000, (1_000_000, 1_000_000), PadShape::Circle, None);
+    let far_pad = land("2", 3_500_000, (400_000, 400_000), PadShape::Circle, None);
+    let circle_cy = Artwork {
+        purpose: GraphicPurpose::Courtyard,
+        graphic: Graphic {
+            geometry: Geometry::Circle { center: Point { x_nm: 0, y_nm: 0 }, radius_nm: 1_000_000 },
+            stroke_nm: 50_000,
+            fill: Fill::None,
+        },
+    };
+    let mut circle_disjoint = setup(arc_pad.clone(), far_pad, Point { x_nm: 0, y_nm: 0 });
+    let disjoint_rect = GraphicRect {
+        purpose: GraphicPurpose::Courtyard,
+        center: Point { x_nm: 3_500_000, y_nm: 0 },
+        width_nm: 1_000_000,
+        height_nm: 1_000_000,
+        rotation: 0,
+    };
+    circle_disjoint.execute(circle_disjoint.revision(), Action::Insert { primitive: Primitive::Artwork { artwork: circle_cy.clone() } }).unwrap();
+    circle_disjoint.execute(circle_disjoint.revision(), Action::Insert { primitive: Primitive::Outline { graphic: disjoint_rect } }).unwrap();
+    let report = check(&Capture::from_item(&circle_disjoint.snapshot()).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 1, ordinal: 1 }]);
+    assert_eq!(report.findings()[0].measured.value, -300_000);
+
+    // 7. Circle (r = 1 mm at origin) overlapping a left-side rectangle (x in [-2, 0], y in [-1, 1] mm)
+    //    still catches the 1.0 mm circular pad at (0.8, 0) mm protruding through the exposed right arc,
+    //    while overlapping a right-side rectangle (x in [0, 2], y in [-1.5, 1.5] mm) encloses it cleanly.
+    let left_pad = land("2", -1_000_000, (400_000, 400_000), PadShape::Circle, None);
+    let mut circle_overlap_out = setup(arc_pad.clone(), left_pad, Point { x_nm: 0, y_nm: 0 });
+    let left_overlap = GraphicRect {
+        purpose: GraphicPurpose::Courtyard,
+        center: Point { x_nm: -1_000_000, y_nm: 0 },
+        width_nm: 2_000_000,
+        height_nm: 2_000_000,
+        rotation: 0,
+    };
+    circle_overlap_out
+        .execute(circle_overlap_out.revision(), Action::Insert { primitive: Primitive::Artwork { artwork: circle_cy.clone() } })
+        .unwrap();
+    circle_overlap_out.execute(circle_overlap_out.revision(), Action::Insert { primitive: Primitive::Outline { graphic: left_overlap } }).unwrap();
+    let report = check(&Capture::from_item(&circle_overlap_out.snapshot()).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 1, ordinal: 1 }]);
+    assert_eq!(report.findings()[0].measured.value, -300_000);
+
+    let inner_pad = land("2", -300_000, (400_000, 400_000), PadShape::Circle, None);
+    let mut circle_overlap_in = setup(arc_pad, inner_pad, Point { x_nm: 0, y_nm: 0 });
+    let right_overlap = GraphicRect {
+        purpose: GraphicPurpose::Courtyard,
+        center: Point { x_nm: 1_000_000, y_nm: 0 },
+        width_nm: 2_000_000,
+        height_nm: 3_000_000,
+        rotation: 0,
+    };
+    circle_overlap_in.execute(circle_overlap_in.revision(), Action::Insert { primitive: Primitive::Artwork { artwork: circle_cy } }).unwrap();
+    circle_overlap_in.execute(circle_overlap_in.revision(), Action::Insert { primitive: Primitive::Outline { graphic: right_overlap } }).unwrap();
+    assert!(check(&Capture::from_item(&circle_overlap_in.snapshot()).unwrap()).is_clean());
 }
