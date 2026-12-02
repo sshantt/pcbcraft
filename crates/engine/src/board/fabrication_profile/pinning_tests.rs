@@ -558,6 +558,9 @@ fn integral_command_numbers_are_canonical_but_malformed_values_are_atomic_refusa
     set_profile(&mut s, id, original.clone()).unwrap();
     assert_unchanged(&s, &saved);
     pin_profile(&mut s, board, json!({"profile":id,"revision":1.0})).unwrap();
+    // A content conflict at an existing revision must not satisfy the refusal assertions.
+    let id = Uuid::from_u128(0x78a);
+    let fresh = sample_profile_json(id, 1, "Fresh profile", 100_000);
     let before = state(&s);
     for (key, bad) in [
         ("version_date", json!("2025-02-29")),
@@ -570,10 +573,30 @@ fn integral_command_numbers_are_canonical_but_malformed_values_are_atomic_refusa
         ("constraints", json!({"copper":{"unknown":3}})),
         ("offered_stackups", json!([{"unknown":true}])),
     ] {
-        let mut invalid = original.clone();
+        let mut invalid = fresh.clone();
         invalid[key] = bad;
         assert!(matches!(set_profile(&mut s, id, invalid), Err(CommandError::InvalidParams(_))));
         assert_unchanged(&s, &before);
+    }
+    set_profile(&mut s, id, fresh).unwrap();
+}
+
+#[test]
+fn command_via_capabilities_agree_with_published_shape_cases() {
+    let cases: Vec<(bool, Value)> = serde_json::from_str(include_str!("../../../tests/fixtures/profile-via-capabilities.json")).unwrap();
+    for (valid, vias) in cases {
+        let (mut session, _) = project_with_board();
+        let id = Uuid::from_u128(0x789);
+        let mut profile = sample_profile_json(id, 1, "Via capability", 100_000);
+        profile["constraints"]["via_capabilities"] = vias.clone();
+        let before = state(&session);
+        let result = set_profile(&mut session, id, profile);
+        if valid {
+            result.unwrap_or_else(|err| panic!("{vias}: {err:?}"));
+        } else {
+            assert!(matches!(result, Err(CommandError::InvalidParams(_))), "{vias}: {result:?}");
+            assert_unchanged(&session, &before);
+        }
     }
 }
 

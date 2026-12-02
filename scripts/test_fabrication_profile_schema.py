@@ -28,6 +28,10 @@ class FabricationProfileSchema(unittest.TestCase):
         def valid(**changes):
             return self.validator.is_valid(dict(profile=profile, expected_revision=0,
                                                 content={**content, **changes}))
+        cases = Path(__file__).resolve().parents[1] / 'crates/engine/tests/fixtures/profile-via-capabilities.json'
+        for expected, vias in json.loads(cases.read_text()):
+            with self.subTest(vias=vias):
+                self.assertEqual(valid(constraints={'via_capabilities': vias}), expected)
         self.assertTrue(valid(version_date='2024-02-29'))
         self.assertTrue(valid(constraints={'via_capabilities': {'microvia': {'supported': False}}}))
         self.assertTrue(valid(provenance={'document': 'Table', 'locator': 'https://example.invalid/a@b'}))

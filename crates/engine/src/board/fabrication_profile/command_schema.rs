@@ -34,10 +34,17 @@ pub(super) fn constraints() -> Value {
     };
     let mut through = json!({"supported":{"type":"boolean"}, "min_drill_nm":positive, "min_finished_hole_nm":positive,
         "min_land_diameter_nm":positive, "min_annular_ring_nm":clearance, "max_aspect_ratio":aspect});
-    let through_schema = build(through.clone());
+    let mut through_schema = build(through.clone());
+    through_schema["if"] = json!({"properties":{"supported":{"const":false}}});
+    through_schema["then"] = json!({"propertyNames":{"const":"supported"}});
     through["permitted_spans"] = spans.clone();
     through["stacked"] = policy.clone();
     through["staggered"] = policy.clone();
+    let mut blind = build(through);
+    blind["if"] = json!({"properties":{"supported":{"const":true}}});
+    blind["then"] = json!({"required":["permitted_spans", "min_land_diameter_nm"], "properties":{"permitted_spans":{"minItems":1}},
+        "anyOf":[{"required":["min_drill_nm"]}, {"required":["min_finished_hole_nm"]}]});
+    blind["else"] = json!({"propertyNames":{"enum":["supported", "permitted_spans"]}, "properties":{"permitted_spans":{"maxItems":0}}});
     let mut micro = build(json!({"supported":{"type":"boolean"}, "min_diameter_nm":positive, "max_diameter_nm":positive,
         "min_land_diameter_nm":positive, "min_annular_ring_nm":clearance, "max_aspect_ratio":aspect,
         "permitted_spans":spans, "stacked":policy, "staggered":policy, "max_stacked_levels":integer(1, i64::from(MAX_MICROVIA_STACK_LEVELS))}));
@@ -45,6 +52,10 @@ pub(super) fn constraints() -> Value {
     micro["then"] = json!({"required":["min_diameter_nm", "min_land_diameter_nm", "max_aspect_ratio", "permitted_spans"],
         "properties":{"permitted_spans":{"minItems":1}}});
     micro["else"] = json!({"propertyNames":{"enum":["supported", "permitted_spans"]}, "properties":{"permitted_spans":{"maxItems":0}}});
+    micro["allOf"] = json!([
+        {"if":{"required":["stacked"], "properties":{"stacked":{"const":"allowed"}}}, "then":{"properties":{"max_stacked_levels":{"minimum":2}}}},
+        {"if":{"required":["stacked"], "properties":{"stacked":{"const":"prohibited"}}}, "then":{"properties":{"max_stacked_levels":{"maximum":1}}}}
+    ]);
     object(json!({"copper":copper, "holes":holes, "silkscreen":silk,
-        "via_capabilities":object(json!({"through":through_schema, "blind_buried":build(through), "microvia":micro}))}))
+        "via_capabilities":object(json!({"through":through_schema, "blind_buried":blind, "microvia":micro}))}))
 }

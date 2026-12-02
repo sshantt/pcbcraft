@@ -89,6 +89,12 @@ refused. Retiring an identity leaves an active board pin valid offline. Catalog 
 `8 MiB` of combined canonical JSON (`MAX_CATALOG_BYTES`), plus the `16 MiB` native
 `project.json` limit checked before publishing.
 
+In `constraints.via_capabilities`, an unsupported through via accepts only `supported: false`.
+An unsupported blind/buried via also accepts an explicit empty `permitted_spans` list.
+A supported blind/buried via requires at least one span, a minimum land diameter and at least
+one of `min_drill_nm` or `min_finished_hole_nm`. The command also checks relationships between
+field values, such as the land diameter exceeding the hole diameter.
+
 `pcb.pin_fabrication_profile` pins one exact `(profile, revision)` from the project catalog
 on the addressed `board`, or clears the board's pin with `pin: null`. It requires `board`,
 `expected_revision` and `pin` (`null` or `{"profile":"<uuid>","revision":<u32>,"digest":"<optional 64-hex sha256>"}`).

@@ -1318,9 +1318,10 @@ mod copper_tests {
             (1..=10_000u32)
                 .map(|i| {
                     let mut track = seed.clone();
-                    track.id = uuid::Uuid::from_u128(i.into());
-                    track.start.y_nm += 100_000 * i64::from(i);
-                    track.end.y_nm += 100_000 * i64::from(i);
+                    track.id = uuid::Uuid::from_u128(0x1_0000 + u128::from(i));
+                    let y = 50_000 * i64::from(i);
+                    track.start.y_nm = y;
+                    track.end.y_nm = y;
                     track
                 })
                 .collect::<Vec<_>>()
@@ -1328,6 +1329,7 @@ mod copper_tests {
         files.insert(path, serde_json::to_vec(&board).unwrap());
         app.session.open_snapshot(decode_documents(&files).unwrap());
         let before = app.session.snapshot().unwrap();
+        assert_eq!(before.boards().next().unwrap().tracks().len(), 10_000);
         let revision = app.session.revision();
         let body = json!({"method":"engine.execute","params":{"command":PIN_FABRICATION_PROFILE,"inspect":false,
             "params":{"board":before.board_target().unwrap().board,"pin":{"profile":profile,"revision":1},"expected_revision":revision}}});
