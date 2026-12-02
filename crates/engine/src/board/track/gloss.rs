@@ -19,7 +19,7 @@
 //! publishes one undo step; `dry_run` returns the same diff without changing revision or
 //! history.
 use super::{
-    merge::{Obstacles, report_fits},
+    merge::{Obstacles, report_fits, selected_ids},
     *,
 };
 use crate::board::{
@@ -28,6 +28,14 @@ use crate::board::{
     geometry::{Contour, continues_straight},
     route::{Posture, elbow},
     view::BoardTarget,
+    work::yield_unit,
+};
+use std::{
+    future::Future,
+    ops::Bound,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, Waker},
 };
 
 /// Accepted `scope` spellings for `pcb.gloss_tracks`.
@@ -38,7 +46,69 @@ pub(crate) const SCOPE_NAMES: [&str; 1] = ["selected"];
 const MAX_CHAIN_MOVES: usize = 64;
 
 /// Maximum sweeps of the surviving selection, including the confirming no-change sweep.
-const MAX_STRONG_SWEEPS: usize = 64;
+pub(super) const MAX_STRONG_SWEEPS: usize = 64;
+
+// Counts obstacle points inspected inside homotopy bounding boxes so scale regressions can
+// prove distant board objects are skipped by the spatial index. Calling test thread only.
+#[cfg(test)]
+std::thread_local! {
+    static HOMOTOPY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset and read the per-thread homotopy obstacle-point visit counter for scale tests.
+#[cfg(test)]
+pub(super) fn take_homotopy_visits() -> usize {
+    HOMOTOPY_VISITS.with(|visits| visits.replace(0))
+}
+
+/// Result of a completed gloss preparation, ready for atomic publication or dry-run reporting.
+pub(super) struct PreparedGloss {
+    pub(super) candidate: Option<Project>,
+    pub(super) report: Value,
+    pub(super) dry_run: bool,
+}
+
+/// Own the immutable inputs while any native or browser work queue advances track glossing.
+/// Dropping the continuation cancels all remaining work without publishing any edit.
+pub(super) struct Planner {
+    work: Pin<Box<dyn Future<Output = Result<PreparedGloss, CommandError>> + Send>>,
+    completed: usize,
+}
+
+impl Planner {
+    /// Capture only owned inputs; the first planning unit runs when polled.
+    pub(super) fn new(
+        snapshot: Arc<Project>,
+        target: BoardTarget,
+        revision: u64,
+        history_root_revision: u64,
+        params: Arc<Value>,
+        report_budget: usize,
+        sweep_limit: usize,
+    ) -> Self {
+        Self {
+            work: Box::pin(async move { prepare(&snapshot, target, revision, history_root_revision, &params, report_budget, sweep_limit).await }),
+            completed: 0,
+        }
+    }
+
+    /// Consume at most `budget` units, retaining sweep and chain state between polls.
+    pub(super) fn step(&mut self, budget: usize) -> Option<Result<PreparedGloss, CommandError>> {
+        let mut context = Context::from_waker(Waker::noop());
+        for _ in 0..budget {
+            match self.work.as_mut().poll(&mut context) {
+                Poll::Ready(result) => return Some(result),
+                Poll::Pending => self.completed = self.completed.saturating_add(1),
+            }
+        }
+        None
+    }
+
+    /// Logical progress, not an estimate of total work on a dense board.
+    pub(super) fn completed(&self) -> usize {
+        self.completed
+    }
+}
 
 /// Floating-point tolerance in nanometres for comparing segment path lengths.
 const LENGTH_EPS_NM: f64 = 1e-6;
@@ -96,14 +166,16 @@ struct Chain {
 }
 
 /// Shared board clearance state while glossing chains sequentially so later chains respect
-/// earlier chains' updated positions.
+/// earlier chains' updated positions. Source and replacement obstacle points are indexed by
+/// X coordinate per layer so homotopy checks query only points inside each shortcut's box.
 struct GlossContext<'a> {
     query: &'a ClearanceQuery,
     overlay: Overlay<'a>,
     outline: drc::Outline,
     track_to_src: BTreeMap<Uuid, usize>,
     added_islands: BTreeMap<Uuid, usize>,
-    glossed_points: BTreeMap<Uuid, Vec<Point>>,
+    source_points: BTreeMap<Uuid, Vec<(i64, Point, usize, bool)>>,
+    glossed_points: BTreeMap<Uuid, BTreeSet<(i64, i64)>>,
     next_added_seq: u128,
 }
 
@@ -175,41 +247,6 @@ fn strictly_inside_loop(p: Point, loop_pts: &[Point]) -> bool {
     winding != 0
 }
 
-/// Whether replacing `old_slice` with `cand` (sharing endpoints) sweeps over no obstacle point
-/// in `obstacles`, keeping the route in the same homotopy class.
-fn homotopy_clear(old_slice: &[Point], cand: &[Point], obstacles: &[Point]) -> bool {
-    if obstacles.is_empty() || old_slice.len() < 2 || cand.len() < 2 {
-        return true;
-    }
-    let mut loop_pts = Vec::with_capacity(old_slice.len() + cand.len().saturating_sub(2));
-    loop_pts.extend_from_slice(old_slice);
-    if cand.len() > 2 {
-        for &point in cand[1..cand.len() - 1].iter().rev() {
-            loop_pts.push(point);
-        }
-    }
-    if loop_pts.len() < 3 {
-        return true;
-    }
-    let (mut min_x, mut max_x) = (i64::MAX, i64::MIN);
-    let (mut min_y, mut max_y) = (i64::MAX, i64::MIN);
-    for &pt in &loop_pts {
-        min_x = min_x.min(pt.x_nm);
-        max_x = max_x.max(pt.x_nm);
-        min_y = min_y.min(pt.y_nm);
-        max_y = max_y.max(pt.y_nm);
-    }
-    for &obs in obstacles {
-        if obs.x_nm <= min_x || obs.x_nm >= max_x || obs.y_nm <= min_y || obs.y_nm >= max_y {
-            continue;
-        }
-        if strictly_inside_loop(obs, &loop_pts) {
-            return false;
-        }
-    }
-    true
-}
-
 /// Whether `cand` (replacing `verts[i..=j]`) intersects or folds back onto the rest of the
 /// same chain (`verts[0..=i]` or `verts[j..]`).
 fn candidate_self_intersects(verts: &[Point], i: usize, j: usize, cand: &[Point]) -> bool {
@@ -263,12 +300,15 @@ fn total_length_nm(view: BoardView<'_>, active: &BTreeSet<Uuid>) -> u64 {
 }
 
 /// Decompose `active` unlocked tracks into maximal simple chains sharing `(layer, width_nm)`.
-fn decompose_chains(view: BoardView<'_>, active: &BTreeSet<Uuid>) -> Vec<Chain> {
+async fn decompose_chains(view: BoardView<'_>, active: &BTreeSet<Uuid>) -> Vec<Chain> {
     let tracks = view.tracks();
     let mut board_ends: BTreeMap<(Uuid, i64, i64), usize> = BTreeMap::new();
     let mut active_by_id: BTreeMap<Uuid, &Track> = BTreeMap::new();
     let mut adj: BTreeMap<(Uuid, i64, i64), Vec<Uuid>> = BTreeMap::new();
-    for track in tracks {
+    for (index, track) in tracks.iter().enumerate() {
+        if index & 63 == 0 {
+            yield_unit().await;
+        }
         for end in [track.start, track.end] {
             *board_ends.entry((track.layer, end.x_nm, end.y_nm)).or_default() += 1;
         }
@@ -281,7 +321,7 @@ fn decompose_chains(view: BoardView<'_>, active: &BTreeSet<Uuid>) -> Vec<Chain> 
     for ids in adj.values_mut() {
         ids.sort();
     }
-    let obstacles = Obstacles::new(view.project(), view);
+    let obstacles = Obstacles::new_async(view.project(), view).await;
     let is_free_interior = |layer: Uuid, width_nm: i64, at: Point| -> bool {
         let key = (layer, at.x_nm, at.y_nm);
         if board_ends.get(&key) != Some(&2) {
@@ -319,7 +359,10 @@ fn decompose_chains(view: BoardView<'_>, active: &BTreeSet<Uuid>) -> Vec<Chain> 
     };
 
     // Pass 1: open chains anchored at a pinned endpoint.
-    for (&id, &track) in &active_by_id {
+    for (index, (&id, &track)) in active_by_id.iter().enumerate() {
+        if index & 63 == 0 {
+            yield_unit().await;
+        }
         if visited.contains(&id) {
             continue;
         }
@@ -332,7 +375,10 @@ fn decompose_chains(view: BoardView<'_>, active: &BTreeSet<Uuid>) -> Vec<Chain> 
         }
     }
     // Pass 2: pure closed cycles (no pinned vertex) break deterministically at lowest-UUID start.
-    for (&id, &track) in &active_by_id {
+    for (index, (&id, &track)) in active_by_id.iter().enumerate() {
+        if index & 63 == 0 {
+            yield_unit().await;
+        }
         if !visited.contains(&id) {
             chains.push(walk_from(id, track.start, &mut visited));
         }
@@ -342,18 +388,36 @@ fn decompose_chains(view: BoardView<'_>, active: &BTreeSet<Uuid>) -> Vec<Chain> 
 
 impl<'a> GlossContext<'a> {
     /// Build a gloss context over `query`'s pre-gloss obstacles, mapping each view track to
-    /// its source object index and starting from an empty working overlay.
-    fn new(query: &'a ClearanceQuery, view: BoardView<'_>) -> Self {
+    /// its source object index, indexing obstacle reference points per layer by X coordinate,
+    /// and starting from an empty working overlay.
+    async fn new(query: &'a ClearanceQuery, view: BoardView<'_>) -> Self {
         let mut track_to_src = BTreeMap::new();
+        let mut source_points: BTreeMap<Uuid, Vec<(i64, Point, usize, bool)>> = BTreeMap::new();
         let tracks = view.tracks();
         // `query.objects()` holds pads first, then `view.tracks()` in exact slice order.
         let objects = query.objects();
         for (src_idx, object) in objects.iter().enumerate() {
+            if src_idx & 63 == 0 {
+                yield_unit().await;
+            }
             if let Ok(id) = Uuid::parse_str(&object.name)
                 && tracks.binary_search_by_key(&id, |t| t.id).is_ok()
             {
                 track_to_src.insert(id, src_idx);
             }
+            let has_core_ends = !object.mechanical && object.contour.core[0] != object.contour.core[1];
+            for &layer in &object.layers {
+                let list = source_points.entry(layer).or_default();
+                list.push((object.at.x_nm, object.at, src_idx, false));
+                if has_core_ends {
+                    list.push((object.contour.core[0].x_nm, object.contour.core[0], src_idx, true));
+                    list.push((object.contour.core[1].x_nm, object.contour.core[1], src_idx, true));
+                }
+            }
+        }
+        for list in source_points.values_mut() {
+            yield_unit().await;
+            list.sort_unstable_by_key(|&(x, ..)| x);
         }
         Self {
             query,
@@ -361,47 +425,85 @@ impl<'a> GlossContext<'a> {
             outline: view.outline_edges(),
             track_to_src,
             added_islands: BTreeMap::new(),
+            source_points,
             glossed_points: BTreeMap::new(),
             next_added_seq: 1,
         }
     }
 
-    /// Collect obstacle reference points on `layer` that no shortcut of `chain` may sweep over.
-    /// Source copper already removed from the working overlay by an earlier glossed chain is
-    /// skipped; that chain's replacement vertices come from `glossed_points` instead, so the
-    /// homotopy check matches the live overlay during the sweep.
-    fn homotopy_obstacles(&self, chain: &Chain, chain_src: &BTreeSet<usize>) -> Vec<Point> {
+    /// Whether replacing `old_slice` with `cand` (sharing endpoints) sweeps over no obstacle
+    /// point on `chain.layer`, keeping the route in the same homotopy class. Source copper
+    /// already removed from the working overlay by an earlier glossed chain is skipped; that
+    /// chain's replacement vertices come from `glossed_points` instead. Queries only obstacle
+    /// points inside the swept loop's X range so large boards avoid per-chain full scans.
+    fn homotopy_clear(&self, chain: &Chain, chain_src: &BTreeSet<usize>, old_slice: &[Point], cand: &[Point]) -> bool {
+        if old_slice.len() < 2 || cand.len() < 2 {
+            return true;
+        }
+        let mut loop_pts = Vec::with_capacity(old_slice.len() + cand.len().saturating_sub(2));
+        loop_pts.extend_from_slice(old_slice);
+        if cand.len() > 2 {
+            for &point in cand[1..cand.len() - 1].iter().rev() {
+                loop_pts.push(point);
+            }
+        }
+        if loop_pts.len() < 3 {
+            return true;
+        }
+        let (mut min_x, mut max_x) = (i64::MAX, i64::MIN);
+        let (mut min_y, mut max_y) = (i64::MAX, i64::MIN);
+        for &pt in &loop_pts {
+            min_x = min_x.min(pt.x_nm);
+            max_x = max_x.max(pt.x_nm);
+            min_y = min_y.min(pt.y_nm);
+            max_y = max_y.max(pt.y_nm);
+        }
+        if min_x.saturating_add(1) >= max_x || min_y.saturating_add(1) >= max_y {
+            return true;
+        }
         let start = chain.vertices[0];
         let end = chain.vertices[chain.vertices.len() - 1];
         let half = chain.width_nm as f64 / 2.;
-        let mut points = Vec::new();
-        for (idx, object) in self.query.objects().iter().enumerate() {
-            if chain_src.contains(&idx) || !object.layers.contains(&chain.layer) {
-                continue;
-            }
-            if self.overlay.object(ObstacleId::Source(idx)).is_none() {
-                continue;
-            }
-            if object.contour.overlaps_segment(start, start, half) || object.contour.overlaps_segment(end, end, half) {
-                continue;
-            }
-            points.push(object.at);
-            if !object.mechanical && object.contour.core[0] != object.contour.core[1] {
-                for &pt in &object.contour.core[..2] {
-                    if pt != start && pt != end {
-                        points.push(pt);
-                    }
+        if let Some(points) = self.source_points.get(&chain.layer) {
+            let first = points.partition_point(|&(x, ..)| x <= min_x);
+            for &(x, pt, idx, is_core) in &points[first..] {
+                if x >= max_x {
+                    break;
+                }
+                #[cfg(test)]
+                HOMOTOPY_VISITS.with(|visits| visits.set(visits.get() + 1));
+                if pt.y_nm <= min_y || pt.y_nm >= max_y || (is_core && (pt == start || pt == end)) {
+                    continue;
+                }
+                if chain_src.contains(&idx) || self.overlay.object(ObstacleId::Source(idx)).is_none() {
+                    continue;
+                }
+                let object = &self.query.objects()[idx];
+                if object.contour.overlaps_segment(start, start, half) || object.contour.overlaps_segment(end, end, half) {
+                    continue;
+                }
+                if strictly_inside_loop(pt, &loop_pts) {
+                    return false;
                 }
             }
         }
         if let Some(extra) = self.glossed_points.get(&chain.layer) {
-            for &pt in extra {
-                if pt != start && pt != end {
-                    points.push(pt);
+            for &(x, y) in extra.range((Bound::Excluded((min_x, i64::MAX)), Bound::Excluded((max_x, i64::MIN)))) {
+                #[cfg(test)]
+                HOMOTOPY_VISITS.with(|visits| visits.set(visits.get() + 1));
+                if y <= min_y || y >= max_y {
+                    continue;
+                }
+                let pt = Point { x_nm: x, y_nm: y };
+                if pt == start || pt == end {
+                    continue;
+                }
+                if strictly_inside_loop(pt, &loop_pts) {
+                    return false;
                 }
             }
         }
-        points
+        true
     }
 
     /// Whether a single posture leg `a`–`b` satisfies clearance, net isolation, and board
@@ -464,7 +566,7 @@ impl<'a> GlossContext<'a> {
     /// final legs and vertices for later chains. A clearance-probe error during the search is
     /// returned after the anchor is released and before any leg is published; overlay errors
     /// (for example `CapExceeded`) propagate and abort the whole private transaction.
-    fn gloss_chain(&mut self, chain: &Chain, strength: Strength) -> Result<Vec<Point>, CommandError> {
+    async fn gloss_chain(&mut self, chain: &Chain, strength: Strength) -> Result<Vec<Point>, CommandError> {
         let mut verts = chain.vertices.clone();
         if strength == Strength::Off || verts.len() < 3 {
             return Ok(verts);
@@ -479,7 +581,6 @@ impl<'a> GlossContext<'a> {
         if self.has_unpinned_attachment(chain, &chain_src_set)? {
             return Ok(verts);
         }
-        let mut obstacles = None;
 
         // Hide this chain's original segments while keeping its net membership via a zero-radius anchor.
         self.overlay.add(OVERLAY_ANCHOR_ID, Contour::capsule(verts[0], verts[0], 0.), vec![chain.layer], Some(first_src))?;
@@ -489,6 +590,7 @@ impl<'a> GlossContext<'a> {
 
         let mut gloss_result: Result<(), CommandError> = Ok(());
         for pass in 0..=MAX_CHAIN_MOVES {
+            yield_unit().await;
             if pass == MAX_CHAIN_MOVES && strength != Strength::Strong {
                 break;
             }
@@ -548,9 +650,7 @@ impl<'a> GlossContext<'a> {
                     ranked.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)).then(left.2.cmp(&right.2)));
 
                     for (_, _, _, cand) in ranked {
-                        if candidate_self_intersects(&verts, i, j, &cand)
-                            || !homotopy_clear(old_slice, &cand, obstacles.get_or_insert_with(|| self.homotopy_obstacles(chain, &chain_src_set)))
-                        {
+                        if candidate_self_intersects(&verts, i, j, &cand) || !self.homotopy_clear(chain, &chain_src_set, old_slice, &cand) {
                             continue;
                         }
                         let mut all_clear = true;
@@ -604,30 +704,56 @@ impl<'a> GlossContext<'a> {
             self.overlay.add(id, Contour::capsule(leg[0], leg[1], radius), vec![chain.layer], Some(first_src))?;
             self.added_islands.insert(id, chain_island);
         }
-        self.glossed_points.entry(chain.layer).or_default().extend(verts.iter().copied());
+        self.glossed_points.entry(chain.layer).or_default().extend(verts.iter().map(|p| (p.x_nm, p.y_nm)));
         Ok(verts)
     }
 }
 
-/// Apply `DELETE_TRACKS` and `RESHAPE_TRACKS` (when non-empty) inside a private transaction.
-fn apply_edits(transaction: &mut Session, target: BoardTarget, removed: &[Uuid], reshaped: &[(Uuid, Point, Point)]) -> Result<(), CommandError> {
+/// Apply `DELETE_TRACKS` and `RESHAPE_TRACKS` (when non-empty) inside a private transaction,
+/// yielding between bounded preparation steps so cancellation stays responsive.
+async fn apply_edits(
+    transaction: &mut Session,
+    target: BoardTarget,
+    removed: &[Uuid],
+    reshaped: &[(Uuid, Point, Point)],
+) -> Result<(), CommandError> {
     if !removed.is_empty() {
-        transaction.apply(DELETE_TRACKS, &json!({"board": target.board, "tracks": removed, "expected_revision": transaction.revision()}))?;
+        let params = json!({"board": target.board, "tracks": removed, "expected_revision": transaction.revision()});
+        let mut job = transaction.prepare_copper_edit(DELETE_TRACKS, &params)?;
+        while !job.step(64) {
+            yield_unit().await;
+        }
+        let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Delete preparation returned no result.".into()))?;
+        transaction.commit_copper_edit(prepared)?;
     }
     if !reshaped.is_empty() {
         let entries: Vec<_> = reshaped.iter().map(|(id, start, end)| json!({"track": id, "start": start, "end": end})).collect();
-        transaction.apply(RESHAPE_TRACKS, &json!({"board": target.board, "tracks": entries, "expected_revision": transaction.revision()}))?;
+        let params = json!({"board": target.board, "tracks": entries, "expected_revision": transaction.revision()});
+        let mut job = transaction.prepare_copper_edit(RESHAPE_TRACKS, &params)?;
+        while !job.step(64) {
+            yield_unit().await;
+        }
+        let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Reshape preparation returned no result.".into()))?;
+        transaction.commit_copper_edit(prepared)?;
     }
     Ok(())
 }
 
-/// Run collinear/duplicate merge on `active` inside `transaction`, updating `active`.
-fn apply_merge_pass(transaction: &mut Session, target: BoardTarget, active: &mut BTreeSet<Uuid>) -> Result<(), CommandError> {
+/// Run collinear/duplicate merge on `active` inside `transaction`, yielding between bounded steps.
+async fn apply_merge_pass(transaction: &mut Session, target: BoardTarget, active: &mut BTreeSet<Uuid>) -> Result<(), CommandError> {
     if active.is_empty() {
         return Ok(());
     }
     let params = json!({"board":target.board,"expected_revision":transaction.revision(),"tracks":active});
-    let merged = transaction.merge_tracks(&params)?;
+    let mut job = transaction.prepare_copper_edit(MERGE_TRACKS, &params)?;
+    while !job.step(64) {
+        yield_unit().await;
+    }
+    let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Merge preparation returned no result.".into()))?;
+    let merged = transaction
+        .commit_copper_edit_with_report(prepared)?
+        .1
+        .ok_or_else(|| CommandError::Unavailable("Merge preparation returned no report.".into()))?;
     let removed: Vec<Uuid> = serde_json::from_value(merged["merge_tracks"]["removed"].clone())
         .map_err(|error| CommandError::Unavailable(format!("Invalid merge result: {error}")))?;
     for id in removed {
@@ -639,17 +765,30 @@ fn apply_merge_pass(transaction: &mut Session, target: BoardTarget, active: &mut
 /// Try each chain once in deterministic order on the current transaction snapshot. The
 /// shared overlay preserves clearance against earlier replacements in this sweep. Apply the
 /// planned edits and final merge only to the private transaction; return whether it changed.
-fn apply_gloss_sweep(transaction: &mut Session, target: BoardTarget, active: &mut BTreeSet<Uuid>, strength: Strength) -> Result<bool, CommandError> {
+async fn apply_gloss_sweep(
+    transaction: &mut Session,
+    target: BoardTarget,
+    active: &mut BTreeSet<Uuid>,
+    strength: Strength,
+) -> Result<bool, CommandError> {
+    let source = transaction.copper_preparation(target)?.source().clone();
+    let mut prep = crate::board::clearance::preparation::Preparation::new(source);
+    let query = loop {
+        if let Some(query) = prep.step(64)? {
+            break query;
+        }
+        yield_unit().await;
+    };
+    let snapshot = transaction.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
     let (mut removed, mut reshaped) = {
-        let query = transaction.clearance_query_with_rules(target, &json!({}))?;
-        let project = transaction.open_project()?;
-        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-        let chains = decompose_chains(view, active);
-        let mut ctx = GlossContext::new(&query, view);
+        let view = snapshot.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        let chains = decompose_chains(view, active).await;
+        let mut ctx = GlossContext::new(&query, view).await;
         let mut removed = Vec::new();
         let mut reshaped = Vec::new();
         for chain in &chains {
-            let final_verts = ctx.gloss_chain(chain, strength)?;
+            yield_unit().await;
+            let final_verts = ctx.gloss_chain(chain, strength).await?;
             if final_verts == chain.vertices {
                 continue;
             }
@@ -675,22 +814,159 @@ fn apply_gloss_sweep(transaction: &mut Session, target: BoardTarget, active: &mu
     }
     removed.sort();
     reshaped.sort_by_key(|(id, ..)| *id);
-    apply_edits(transaction, target, &removed, &reshaped)?;
+    apply_edits(transaction, target, &removed, &reshaped).await?;
     for id in &removed {
         active.remove(id);
     }
-    apply_merge_pass(transaction, target, active)?;
+    apply_merge_pass(transaction, target, active).await?;
     // The caller publishes one edit. No intermediate board needs to stay in private undo.
     transaction.undo.clear();
     Ok(true)
 }
 
+/// Plan and validate pull-tight track glossing against an immutable board snapshot without
+/// mutating live state. Yields across selection validation, chain decomposition, sweeps,
+/// private edits, and report sizing so worker cancellation stays responsive.
+async fn prepare(
+    snapshot: &Arc<Project>,
+    target: BoardTarget,
+    revision: u64,
+    history_root_revision: u64,
+    params: &Value,
+    report_budget: usize,
+    sweep_limit: usize,
+) -> Result<PreparedGloss, CommandError> {
+    let scope = params.get("scope").and_then(Value::as_str).unwrap_or("selected");
+    if !SCOPE_NAMES.contains(&scope) {
+        return Err(CommandError::InvalidParams("scope must be selected".into()));
+    }
+    let strength = Strength::parse(params.get("strength").and_then(Value::as_str))?;
+    let dry_run = params["dry_run"].as_bool().unwrap_or(false);
+
+    let (selected, locked, original_tracks, length_before_nm, corners_before) = {
+        let view = snapshot.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        let selected = selected_ids(params, view.tracks()).await?;
+        if selected.is_empty() {
+            return Err(CommandError::InvalidParams("name at least one track to gloss".into()));
+        }
+        let mut locked = Vec::new();
+        let mut unlocked = BTreeSet::new();
+        let mut original_tracks = BTreeMap::new();
+        for (index, track) in view.tracks().iter().enumerate() {
+            if index & 63 == 0 {
+                yield_unit().await;
+            }
+            if !selected.contains(&track.id) {
+                continue;
+            }
+            if track.locked {
+                locked.push(track.id);
+            } else {
+                unlocked.insert(track.id);
+                original_tracks.insert(track.id, track.clone());
+            }
+        }
+        let length_before_nm = total_length_nm(view, &unlocked);
+        let corners_before: usize = decompose_chains(view, &unlocked).await.iter().map(|c| c.vertices.len().saturating_sub(2)).sum();
+        (unlocked, locked, original_tracks, length_before_nm, corners_before)
+    };
+
+    let mut transaction = Session { project: Some(snapshot.clone()), revision, history_root_revision, ..Session::default() };
+    let mut active = selected.clone();
+
+    // Step 1: clean up collinear and stacked duplicate segments first.
+    apply_merge_pass(&mut transaction, target, &mut active).await?;
+
+    // Strong gloss needs a no-change sweep, not just a fixed point for each chain in
+    // isolation. Rebuild chains and clearance from the actual surviving tracks so a
+    // chain blocked earlier can use clearance opened by a later chain or merge.
+    match strength {
+        Strength::Off => {}
+        Strength::Weak if !active.is_empty() => {
+            apply_gloss_sweep(&mut transaction, target, &mut active, strength).await?;
+        }
+        Strength::Strong => {
+            let mut stable = active.is_empty();
+            for _ in 0..sweep_limit {
+                yield_unit().await;
+                if stable || !apply_gloss_sweep(&mut transaction, target, &mut active, strength).await? {
+                    stable = true;
+                    break;
+                }
+            }
+            if !stable {
+                return Err(CommandError::CapExceeded(format!(
+                    "strong gloss did not converge within {sweep_limit} sweeps; gloss fewer tracks at a time"
+                )));
+            }
+        }
+        Strength::Weak => {}
+    }
+
+    // Compute the unified before/after diff against the original snapshot.
+    let tx_snapshot = transaction.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+    let (before, after, removed, reshaped_ids, length_after_nm, corners_after) = {
+        let tx_view = tx_snapshot.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        let mut removed = Vec::new();
+        let mut reshaped_ids = Vec::new();
+        for (index, (id, orig)) in original_tracks.iter().enumerate() {
+            if index & 63 == 0 {
+                yield_unit().await;
+            }
+            match tx_view.tracks().binary_search_by_key(id, |t| t.id) {
+                Ok(pos) => {
+                    let cur = &tx_view.tracks()[pos];
+                    if cur != orig {
+                        before.push(orig.clone());
+                        after.push(cur.clone());
+                        reshaped_ids.push(*id);
+                    }
+                }
+                Err(_) => {
+                    before.push(orig.clone());
+                    removed.push(*id);
+                }
+            }
+        }
+        let length_after_nm = total_length_nm(tx_view, &active);
+        let corners_after: usize = decompose_chains(tx_view, &active).await.iter().map(|c| c.vertices.len().saturating_sub(2)).sum();
+        (before, after, removed, reshaped_ids, length_after_nm, corners_after)
+    };
+
+    let changed = !removed.is_empty() || !after.is_empty();
+    let report = json!({
+        "board": target.board,
+        "scope": scope,
+        "strength": strength.as_str(),
+        "before": before.iter().map(Track::inspect).collect::<Vec<_>>(),
+        "after": after.iter().map(Track::inspect).collect::<Vec<_>>(),
+        "removed": removed,
+        "reshaped": reshaped_ids,
+        "locked": locked,
+        "length_before_nm": length_before_nm,
+        "length_after_nm": length_after_nm,
+        "corners_before": corners_before,
+        "corners_after": corners_after,
+        "changed": changed,
+        "dry_run": dry_run,
+    });
+    yield_unit().await;
+    if !report_fits(&report, report_budget) {
+        return Err(CommandError::CapExceeded(format!("the gloss report would exceed {report_budget} bytes; gloss fewer tracks at a time")));
+    }
+    let envelope = json!({"revision": revision, "gloss_tracks": report});
+    let candidate = (changed && !dry_run).then(|| (*tx_snapshot).clone());
+    Ok(PreparedGloss { candidate, report: envelope, dry_run })
+}
+
 impl Session {
     /// Pull-tight gloss addressed track segments in the same homotopy class, or report the
-    /// full diff on a dry run. Applies all deletions and reshapes in one private transaction
-    /// and publishes one undo step. With nothing to change, revision and history stay intact.
-    /// Reports exceeding [`GLOSS_REPORT_MAX_BYTES`] are refused with `cap_exceeded` before
-    /// anything changes, for dry runs and applied glosses alike.
+    /// full diff on a dry run. Applies all deletions and reshapes through the shared
+    /// preparation job and publishes one undo step. With nothing to change, revision and
+    /// history stay intact. Reports exceeding [`GLOSS_REPORT_MAX_BYTES`] are refused with
+    /// `cap_exceeded` before anything changes, for dry runs and applied glosses alike.
     pub(crate) fn gloss_tracks(&mut self, params: &Value) -> Result<Value, CommandError> {
         self.gloss_tracks_within(params, GLOSS_REPORT_MAX_BYTES)
     }
@@ -703,132 +979,9 @@ impl Session {
     /// Strong gloss also requires a stable sweep within `sweep_limit`; exhausting that budget
     /// returns `cap_exceeded` without changing the live board or its undo history.
     pub(super) fn gloss_tracks_with_limits(&mut self, params: &Value, report_budget: usize, sweep_limit: usize) -> Result<Value, CommandError> {
-        self.validate_project_command(GLOSS_TRACKS, params)?;
-        self.check_revision(params)?;
-        let scope = params.get("scope").and_then(Value::as_str).unwrap_or("selected");
-        if !SCOPE_NAMES.contains(&scope) {
-            return Err(CommandError::InvalidParams("scope must be selected".into()));
-        }
-        let strength = Strength::parse(params.get("strength").and_then(Value::as_str))?;
-        let dry_run = params["dry_run"].as_bool().unwrap_or(false);
-
-        let project = self.open_project()?;
-        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let (selected, locked, original_tracks, length_before_nm, corners_before) = {
-            let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-            let selected = ids(params, "tracks", |id| view.tracks().binary_search_by_key(id, |track| track.id).is_ok())?;
-            if selected.is_empty() {
-                return Err(CommandError::InvalidParams("name at least one track to gloss".into()));
-            }
-            let mut locked = Vec::new();
-            let mut unlocked = BTreeSet::new();
-            let mut original_tracks = BTreeMap::new();
-            for track in view.tracks() {
-                if !selected.contains(&track.id) {
-                    continue;
-                }
-                if track.locked {
-                    locked.push(track.id);
-                } else {
-                    unlocked.insert(track.id);
-                    original_tracks.insert(track.id, track.clone());
-                }
-            }
-            let length_before_nm = total_length_nm(view, &unlocked);
-            let corners_before: usize = decompose_chains(view, &unlocked).iter().map(|c| c.vertices.len().saturating_sub(2)).sum();
-            (unlocked, locked, original_tracks, length_before_nm, corners_before)
-        };
-
-        let mut transaction = Self {
-            libraries: self.libraries.clone(),
-            project: self.snapshot(),
-            revision: self.revision,
-            history_root_revision: self.history_root_revision,
-            ..Self::default()
-        };
-        let mut active = selected.clone();
-
-        // Step 1: clean up collinear and stacked duplicate segments first.
-        apply_merge_pass(&mut transaction, target, &mut active)?;
-
-        // Strong gloss needs a no-change sweep, not just a fixed point for each chain in
-        // isolation. Rebuild chains and clearance from the actual surviving tracks so a
-        // chain blocked earlier can use clearance opened by a later chain or merge.
-        match strength {
-            Strength::Off => {}
-            Strength::Weak if !active.is_empty() => {
-                apply_gloss_sweep(&mut transaction, target, &mut active, strength)?;
-            }
-            Strength::Strong => {
-                let mut stable = active.is_empty();
-                for _ in 0..sweep_limit {
-                    if stable || !apply_gloss_sweep(&mut transaction, target, &mut active, strength)? {
-                        stable = true;
-                        break;
-                    }
-                }
-                if !stable {
-                    return Err(CommandError::CapExceeded(format!(
-                        "strong gloss did not converge within {sweep_limit} sweeps; gloss fewer tracks at a time"
-                    )));
-                }
-            }
-            Strength::Weak => {}
-        }
-
-        // Compute the unified before/after diff against the original snapshot.
-        let (before, after, removed, reshaped_ids, length_after_nm, corners_after) = {
-            let tx_project = transaction.open_project()?;
-            let tx_view = tx_project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-            let mut before = Vec::new();
-            let mut after = Vec::new();
-            let mut removed = Vec::new();
-            let mut reshaped_ids = Vec::new();
-            for (id, orig) in &original_tracks {
-                match tx_view.tracks().binary_search_by_key(id, |t| t.id) {
-                    Ok(pos) => {
-                        let cur = &tx_view.tracks()[pos];
-                        if cur != orig {
-                            before.push(orig.clone());
-                            after.push(cur.clone());
-                            reshaped_ids.push(*id);
-                        }
-                    }
-                    Err(_) => {
-                        before.push(orig.clone());
-                        removed.push(*id);
-                    }
-                }
-            }
-            let length_after_nm = total_length_nm(tx_view, &active);
-            let corners_after: usize = decompose_chains(tx_view, &active).iter().map(|c| c.vertices.len().saturating_sub(2)).sum();
-            (before, after, removed, reshaped_ids, length_after_nm, corners_after)
-        };
-
-        let changed = !removed.is_empty() || !after.is_empty();
-        let report = json!({
-            "board": target.board,
-            "scope": scope,
-            "strength": strength.as_str(),
-            "before": before.iter().map(Track::inspect).collect::<Vec<_>>(),
-            "after": after.iter().map(Track::inspect).collect::<Vec<_>>(),
-            "removed": removed,
-            "reshaped": reshaped_ids,
-            "locked": locked,
-            "length_before_nm": length_before_nm,
-            "length_after_nm": length_after_nm,
-            "corners_before": corners_before,
-            "corners_after": corners_after,
-            "changed": changed,
-            "dry_run": dry_run,
-        });
-        if !report_fits(&report, report_budget) {
-            return Err(CommandError::CapExceeded(format!("the gloss report would exceed {report_budget} bytes; gloss fewer tracks at a time")));
-        }
-        if changed && !dry_run {
-            let next = transaction.open_project()?.clone();
-            self.change(next)?;
-        }
-        Ok(json!({"revision": self.revision(), "gloss_tracks": report}))
+        let mut job = self.prepare_gloss_tracks_with_limits(params, report_budget, sweep_limit)?;
+        while !job.step(1024) {}
+        let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Gloss preparation returned no result.".into()))?;
+        self.commit_copper_edit_with_report(prepared)?.1.ok_or_else(|| CommandError::Unavailable("Gloss preparation returned no report.".into()))
     }
 }

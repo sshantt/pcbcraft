@@ -23,6 +23,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | SET_VIA_SIZE
             | DELETE_TRACKS
             | MERGE_TRACKS
+            | GLOSS_TRACKS
             | unroute::UNROUTE_CONNECTION
     )
 }
@@ -143,6 +144,9 @@ pub struct CopperEditJob {
     unroute: Option<unroute::Planner>,
     merge: Option<merge::Planner>,
     merge_report_budget: usize,
+    gloss: Option<gloss::Planner>,
+    gloss_report_budget: usize,
+    gloss_sweep_limit: usize,
     report: Option<Value>,
     work: usize,
     result: Option<Result<PreparedCopperEdit, CommandError>>,
@@ -205,18 +209,25 @@ impl Session {
         Ok(job)
     }
 
-    /// Validate a copper edit on admission; for `MERGE_TRACKS` check only O(1) `tracks` array
-    /// bounds here and defer per-element UUID/uniqueness/membership validation to the resumable
-    /// planner so large selections do not stall the editor thread.
+    /// Validate a copper edit on admission; for `MERGE_TRACKS` and `GLOSS_TRACKS` check only
+    /// O(1) `tracks` array bounds here and defer per-element UUID/uniqueness/membership validation
+    /// to the resumable planner so large selections do not stall the editor thread.
     fn validate_copper_admission(&self, command: &str, params: &Value) -> Result<(), CommandError> {
-        if command != MERGE_TRACKS {
+        if !matches!(command, MERGE_TRACKS | GLOSS_TRACKS) {
             return self.validate_project_command(command, params);
         }
         let Some(given) = params.as_object() else {
             return self.validate_project_command(command, params);
         };
-        if let Some(extra) = given.keys().find(|k| !matches!(k.as_str(), "board" | "expected_revision" | "tracks" | "dry_run")) {
-            return Err(CommandError::InvalidParams(format!("`{MERGE_TRACKS}` has no parameter `{extra}`")));
+        let allowed = |k: &str| {
+            if command == GLOSS_TRACKS {
+                matches!(k, "board" | "expected_revision" | "tracks" | "scope" | "strength" | "dry_run")
+            } else {
+                matches!(k, "board" | "expected_revision" | "tracks" | "dry_run")
+            }
+        };
+        if let Some(extra) = given.keys().find(|k| !allowed(k.as_str())) {
+            return Err(CommandError::InvalidParams(format!("`{command}` has no parameter `{extra}`")));
         }
         let Some(ids) = given.get("tracks").and_then(Value::as_array) else {
             return self.validate_project_command(command, params);
@@ -278,6 +289,9 @@ impl Session {
             unroute: None,
             merge: None,
             merge_report_budget: MERGE_REPORT_MAX_BYTES,
+            gloss: None,
+            gloss_report_budget: GLOSS_REPORT_MAX_BYTES,
+            gloss_sweep_limit: gloss::MAX_STRONG_SWEEPS,
             report: None,
             work: 0,
             result: None,
@@ -316,6 +330,19 @@ impl Session {
     pub(crate) fn prepare_merge_tracks_within(&self, params: &Value, report_budget: usize) -> Result<CopperEditJob, CommandError> {
         let mut job = self.prepare_copper_edit(MERGE_TRACKS, params)?;
         job.merge_report_budget = report_budget;
+        Ok(job)
+    }
+
+    /// Prepare a track gloss with explicit report byte and sweep budgets.
+    pub(super) fn prepare_gloss_tracks_with_limits(
+        &self,
+        params: &Value,
+        report_budget: usize,
+        sweep_limit: usize,
+    ) -> Result<CopperEditJob, CommandError> {
+        let mut job = self.prepare_copper_edit(GLOSS_TRACKS, params)?;
+        job.gloss_report_budget = report_budget;
+        job.gloss_sweep_limit = sweep_limit;
         Ok(job)
     }
     /// Consume an engine-validated candidate in one shared history transaction. Another session,
@@ -400,6 +427,34 @@ impl CopperEditJob {
         Ok(false)
     }
 
+    /// Advance pull-tight track glossing in bounded resumable units. Dropping the job cancels
+    /// remaining sweeps cleanly; finished candidates undergo shared validation before commit.
+    fn advance_gloss(&mut self, budget: usize) -> Result<bool, CommandError> {
+        let source = &self.context.source;
+        let report_budget = self.gloss_report_budget;
+        let sweep_limit = self.gloss_sweep_limit;
+        let planner = self.gloss.get_or_insert_with(|| {
+            gloss::Planner::new(
+                source.snapshot.clone(),
+                source.target(),
+                source.revision(),
+                source.opening,
+                self.params.clone(),
+                report_budget,
+                sweep_limit,
+            )
+        });
+        let prepared = planner.step(budget);
+        self.work = planner.completed();
+        let Some(prepared) = prepared else { return Ok(false) };
+        self.gloss = None;
+        let gloss::PreparedGloss { candidate, report, .. } = prepared?;
+        self.candidate = candidate.map(Arc::new);
+        self.report = Some(report);
+        self.finish_prepared()?;
+        Ok(true)
+    }
+
     /// Captured source authority; the host also owns and validates its input generation.
     pub fn source(&self) -> &Source {
         &self.context.source
@@ -408,6 +463,9 @@ impl CopperEditJob {
     pub fn progress(&self) -> Progress {
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return Progress { stage: "Planning track merge", completed: self.work, total: self.work.saturating_add(1) };
+        }
+        if self.command == GLOSS_TRACKS && self.phase == 0 {
+            return Progress { stage: "Glossing tracks", completed: self.work, total: self.work.saturating_add(1) };
         }
         if self.phase == 5 {
             return Progress { stage: "Removing redundant loops", completed: self.work, total: self.work.saturating_add(1) };
@@ -473,9 +531,13 @@ impl CopperEditJob {
     /// on the editor thread only publishes the prepared snapshot.
     fn finish_prepared(&mut self) -> Result<(), CommandError> {
         let mut candidate = self.candidate.take();
-        let (remove_loops, dry_run) = add_tracks_loop_flags(self.command, &self.params);
+        let (remove_loops, mut dry_run) = add_tracks_loop_flags(self.command, &self.params);
+        if matches!(self.command, MERGE_TRACKS | GLOSS_TRACKS) {
+            dry_run = self.params["dry_run"].as_bool().unwrap_or(false);
+        }
         let loop_removal = self.loop_removal.take().or_else(|| {
-            if (remove_loops || dry_run)
+            if self.command == ADD_TRACKS
+                && (remove_loops || dry_run)
                 && let Some(project) = candidate.as_ref()
             {
                 let added_tracks = project.board.tracks.iter().filter(|t| self.added.contains(&t.id)).map(|t| t.id).collect();
@@ -486,7 +548,7 @@ impl CopperEditJob {
             }
         });
         let mut prepared_highest = None;
-        if (self.command == MERGE_TRACKS || (self.command == ADD_TRACKS && (remove_loops || dry_run)))
+        if (matches!(self.command, MERGE_TRACKS | GLOSS_TRACKS) || (self.command == ADD_TRACKS && (remove_loops || dry_run)))
             && let Some(project) = candidate.take()
         {
             let (prepared, highest) = Session::prepare_change_from_snapshot(
@@ -572,6 +634,9 @@ impl CopperEditJob {
         }
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return self.advance_merge(budget);
+        }
+        if self.command == GLOSS_TRACKS && self.phase == 0 {
+            return self.advance_gloss(budget);
         }
         if self.phase == 0 && self.command == RESHAPE_TRACKS && self.params.get("mode").is_some() && self.displacements.is_none() {
             return self.advance_drag(budget);

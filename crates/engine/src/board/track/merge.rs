@@ -129,23 +129,8 @@ pub(super) struct Obstacles {
 }
 
 impl Obstacles {
-    /// Drain the shared capture for synchronous gloss. The normal merge job keeps its yields.
-    pub(super) fn new(project: &Project, view: BoardView<'_>) -> Self {
-        use std::{
-            future::Future,
-            task::{Context, Poll, Waker},
-        };
-        let mut task = std::pin::pin!(Self::new_async(project, view));
-        let mut cx = Context::from_waker(Waker::noop());
-        loop {
-            if let Poll::Ready(obstacles) = task.as_mut().poll(&mut cx) {
-                return obstacles;
-            }
-        }
-    }
-
     /// Capture the board's via and pad copper once per plan in bounded batches.
-    async fn new_async(project: &Project, view: BoardView<'_>) -> Self {
+    pub(super) async fn new_async(project: &Project, view: BoardView<'_>) -> Self {
         let mut vias = Vec::with_capacity(view.vias().len());
         for via in view.vias() {
             yield_unit().await;
@@ -231,7 +216,7 @@ fn line(track: &Track) -> (Line, i128, i128) {
 /// Parse and validate `tracks` against the board's existing tracks, yielding per item.
 /// Admission checks only array shape and bounds; per-item UUID parsing, uniqueness and
 /// board-membership checks run here so large selections do not stall the editor thread.
-async fn selected_ids(params: &Value, tracks: &[Track]) -> Result<BTreeSet<Uuid>, CommandError> {
+pub(super) async fn selected_ids(params: &Value, tracks: &[Track]) -> Result<BTreeSet<Uuid>, CommandError> {
     let Some(raw) = params.get("tracks") else {
         return Ok(BTreeSet::new());
     };

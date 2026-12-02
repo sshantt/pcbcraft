@@ -407,3 +407,189 @@ fn gloss_dry_run_and_report_budget_are_enforced() {
     expected["dry_run"] = json!(false);
     assert_eq!(applied, expected);
 }
+
+/// Admission checks only O(1) shape/bounds for `pcb.gloss_tracks`, deferring per-element UUID
+/// parsing, uniqueness, board membership, sweep planning and full candidate validation to the
+/// resumable copper worker so large selections and live MCP requests do not stall the editor.
+#[test]
+fn gloss_defers_track_id_validation_and_candidate_preparation_off_editor_thread() {
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 10 * MM), at(0, 14 * MM), at(6 * MM, 14 * MM), at(6 * MM, 10 * MM)]);
+    let tracks = all_tracks(&s);
+    let target = board(&s);
+    let revision = s.revision();
+
+    let empty_err =
+        s.prepare_copper_edit_owned(GLOSS_TRACKS, json!({"board":target,"tracks":[],"dry_run":true,"expected_revision":revision})).err().unwrap();
+    assert!(empty_err.to_string().contains("unique non-nil track UUIDs"), "{empty_err}");
+    let too_many: Vec<Value> = vec![json!("00000000-0000-0000-0000-000000000001"); MAX_TRACKS + 1];
+    let cap_err = s
+        .prepare_copper_edit_owned(GLOSS_TRACKS, json!({"board":target,"tracks":too_many,"dry_run":true,"expected_revision":revision}))
+        .err()
+        .unwrap();
+    assert!(cap_err.to_string().contains("at most 65536 IDs"), "{cap_err}");
+    let extra_err =
+        s.prepare_copper_edit_owned(GLOSS_TRACKS, json!({"board":target,"tracks":tracks,"bogus":true,"expected_revision":revision})).err().unwrap();
+    assert!(extra_err.to_string().contains("no parameter `bogus`"), "{extra_err}");
+
+    let mut deferred_ids: Vec<Value> = (1..=299u128).map(|n| json!(Uuid::from_u128(n))).collect();
+    deferred_ids.push(json!("not-a-uuid"));
+    let mut bad_job =
+        s.prepare_copper_edit_owned(GLOSS_TRACKS, json!({"board":target,"tracks":deferred_ids,"dry_run":true,"expected_revision":revision})).unwrap();
+    assert!(!bad_job.step(128), "validation must yield before scanning 300 entries");
+    assert!(!bad_job.step(128), "validation must remain bounded across steps");
+    while !bad_job.step(128) {}
+    let deferred_err = bad_job.take_result().err().unwrap();
+    assert!(deferred_err.to_string().contains("unique non-nil track UUIDs"), "{deferred_err}");
+
+    let dup_ids = vec![json!(tracks[0]), json!(tracks[0])];
+    let mut dup_job =
+        s.prepare_copper_edit_owned(GLOSS_TRACKS, json!({"board":target,"tracks":dup_ids,"dry_run":true,"expected_revision":revision})).unwrap();
+    while !dup_job.step(128) {}
+    assert!(dup_job.take_result().err().unwrap().to_string().contains("unique non-nil track UUIDs"));
+
+    // Dropping a half-stepped job cancels cleanly without changing snapshot or revision.
+    let before = s.snapshot().unwrap();
+    let mut canceled = s
+        .prepare_copper_edit_owned(
+            GLOSS_TRACKS,
+            json!({"board":target,"tracks":tracks,"strength":"strong","dry_run":false,"expected_revision":revision}),
+        )
+        .unwrap();
+    assert!(!canceled.step(2));
+    drop(canceled);
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+
+    // Apply runs full candidate validation once during worker steps and not on commit.
+    let before_worker = crate::pin_functions::FULL_PREPARATIONS.get();
+    let mut apply_job = s
+        .prepare_copper_edit_owned(
+            GLOSS_TRACKS,
+            json!({"board":target,"tracks":tracks,"strength":"strong","dry_run":false,"expected_revision":revision}),
+        )
+        .unwrap();
+    assert_eq!(crate::pin_functions::FULL_PREPARATIONS.get(), before_worker);
+    while !apply_job.step(64) {}
+    let after_worker = crate::pin_functions::FULL_PREPARATIONS.get();
+    assert_eq!(after_worker, before_worker + 1, "worker preparation must run full candidate validation once");
+    let prepared = apply_job.take_result().unwrap().unwrap();
+    assert!(prepared.is_worker_prepared());
+    let (new_rev, report) = s.commit_copper_edit_with_report(prepared).unwrap();
+    assert_eq!(crate::pin_functions::FULL_PREPARATIONS.get(), after_worker, "commit must publish without re-running full preparation");
+    assert_eq!(new_rev, revision + 1);
+    assert_eq!(report.unwrap()["gloss_tracks"]["changed"], json!(true));
+    assert_eq!(tests::view(&s).tracks().len(), 1);
+}
+
+/// Read-only sessions refuse `pcb.gloss_tracks` on both execute and prepared paths (even on
+/// dry run), and boards containing circular arc tracks are refused with `unavailable`.
+#[test]
+fn gloss_refuses_read_only_session_and_non_linear_copper_without_edits() {
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 10 * MM), at(0, 14 * MM), at(6 * MM, 14 * MM), at(6 * MM, 10 * MM)]);
+    let tracks = all_tracks(&s);
+
+    let mut ro = Session::with_scope(crate::SessionScope::ReadOnly);
+    ro.open_snapshot(s.snapshot().unwrap());
+    let ro_before = ro.snapshot().unwrap();
+    let ro_rev = ro.revision();
+    for dry_run in [true, false] {
+        let params = json!({"board": board(&ro), "tracks": tracks, "dry_run": dry_run, "expected_revision": ro_rev});
+        assert!(matches!(ro.execute(GLOSS_TRACKS, &params), Err(CommandError::OutOfScope { .. })));
+        assert!(matches!(ro.prepare_copper_edit(GLOSS_TRACKS, &params), Err(CommandError::OutOfScope { .. })));
+        assert_eq!(ro.revision(), ro_rev);
+        assert!(std::sync::Arc::ptr_eq(&ro.snapshot().unwrap(), &ro_before));
+    }
+
+    s.execute(
+        crate::board::arc::SET_ARCS,
+        &json!({
+            "board": board(&s),
+            "expected_revision": s.revision(),
+            "arcs": [{
+                "id": "00000000-0000-0000-0000-000000000001",
+                "layer": front,
+                "width_nm": DEFAULT_WIDTH_NM,
+                "center": at(20 * MM, 20 * MM),
+                "start": at(25 * MM, 20 * MM),
+                "end": at(20 * MM, 25 * MM),
+                "direction": "clockwise"
+            }]
+        }),
+    )
+    .unwrap();
+    let arc_before = s.snapshot().unwrap();
+    let arc_rev = s.revision();
+    for strength in ["off", "strong"] {
+        let params = json!({"board": board(&s), "tracks": tracks, "strength": strength, "expected_revision": arc_rev});
+        assert!(matches!(s.execute(GLOSS_TRACKS, &params), Err(CommandError::Unavailable(_))));
+        assert_eq!(s.revision(), arc_rev);
+        assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &arc_before));
+    }
+}
+
+/// Build `elbow_count` spaced 90° elbows (2 tracks each) on a 100-column grid within bounded
+/// board coordinates so large-scale gloss regressions stay well within clearance and overlay caps.
+fn grid_elbow_fixture(elbow_count: i64) -> Session {
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let mut project = s.project().unwrap().clone();
+    let b = std::sync::Arc::make_mut(&mut project.board);
+    for n in 0..elbow_count {
+        let x = (-200 + (n % 100) * 4) * MM;
+        let y = (60 + (n / 100) * 4) * MM;
+        let points = [at(x, y), at(x, y + MM), at(x + MM, y + MM)];
+        for (i, leg) in points.windows(2).enumerate() {
+            b.tracks.push(Track {
+                id: Uuid::from_u128(0x7400_0000 + n as u128 * 2 + i as u128),
+                layer: front,
+                width_nm: DEFAULT_WIDTH_NM,
+                start: leg[0],
+                end: leg[1],
+                locked: false,
+            });
+        }
+    }
+    s.open_snapshot(std::sync::Arc::new(project));
+    s
+}
+
+/// Scale regression: glossing 100/1,000 tracks and 1,000/10,000 tracks uses the per-layer X
+/// obstacle index rather than scanning every board object per chain.
+#[test]
+fn gloss_homotopy_index_avoids_board_scan_at_scale() {
+    for (elbows, selected_elbows, max_visits) in [(500i64, 50usize, 2_000usize), (5_000i64, 500usize, 100_000usize)] {
+        let mut s = grid_elbow_fixture(elbows);
+        let all = all_tracks(&s);
+        assert_eq!(all.len(), (elbows * 2) as usize);
+        let selected = all[..selected_elbows * 2].to_vec();
+        let _ = gloss::take_homotopy_visits();
+        let start = std::time::Instant::now();
+        let report = gloss(&mut s, &selected, "strong", false);
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let visits = gloss::take_homotopy_visits();
+        eprintln!(
+            "gloss scale: total_tracks={} selected_tracks={} changed={} visits={} elapsed_ms={:.2}",
+            elbows * 2,
+            selected.len(),
+            report["changed"],
+            visits,
+            elapsed_ms
+        );
+        assert_eq!(report["changed"], true);
+        assert_eq!(report["removed"].as_array().unwrap().len(), selected_elbows);
+        assert_eq!(report["reshaped"].as_array().unwrap().len(), selected_elbows);
+        assert_eq!(tests::view(&s).tracks().len(), (elbows * 2) as usize - selected_elbows);
+        assert!(
+            visits <= max_visits,
+            "homotopy check scanned too many obstacles ({visits} > {max_visits}) for {} tracks / {} selected",
+            elbows * 2,
+            selected.len()
+        );
+        let surviving: Vec<_> = selected.iter().step_by(2).copied().collect();
+        assert_eq!(gloss(&mut s, &surviving, "strong", false)["changed"], false);
+    }
+}
