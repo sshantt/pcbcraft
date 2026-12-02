@@ -584,14 +584,14 @@ fn newer_document_formats_are_refused_as_newer() {
     assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::STYLE_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal rather than being reported as newer.
-    for skipped_format in ["pcbcraft-board/30", "pcbcraft-board/65"] {
+    for skipped_format in ["pcbcraft-board/30", "pcbcraft-board/66"] {
         let mut skipped = saved.clone();
         edit(&mut skipped, &board, |value| value["format"] = json!(skipped_format));
         assert!(!decode_documents(&skipped).unwrap_err().contains("newer"), "{skipped_format}");
     }
     let mut skipped_gap = saved.clone();
     edit(&mut skipped_gap, &board, |value| {
-        value["format"] = json!("pcbcraft-board/65");
+        value["format"] = json!("pcbcraft-board/66");
         value["footprints"] = json!([]);
     });
     let skipped_gap_error = decode_documents(&skipped_gap).unwrap_err();

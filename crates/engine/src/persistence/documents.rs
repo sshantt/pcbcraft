@@ -126,6 +126,7 @@ pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
 pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
 pub(crate) const ZONE_HOLES_BOARD_FORMAT: &str = "pcbcraft-board/63";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
+pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 /// Current board vocabulary plus per-kind zone connection styles; written only when used.
 pub const STYLE_BOARD_FORMAT: &str = "pcbcraft-board/78";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -1128,14 +1129,20 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
     let styled = board.format == STYLE_BOARD_FORMAT;
-    let supports_pour_keepouts = styled || board.format == POUR_KEEPOUT_BOARD_FORMAT;
-    let has_pour_keepouts = board.pour_keepouts.as_ref().is_some_and(|areas| !areas.is_empty());
-    if (!supports_pour_keepouts && has_pour_keepouts)
-        || (board.format == POUR_KEEPOUT_BOARD_FORMAT && !has_pour_keepouts)
+    let supports_text = styled || board.format == BOARD_TEXT_FORMAT;
+    let has_text = board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some()));
+    if (!supports_text && has_text) || (board.format == BOARD_TEXT_FORMAT && !has_text) {
+        return Err(format!(
+            "board.json: text requires board format {BOARD_TEXT_FORMAT} or {STYLE_BOARD_FORMAT}, and format 65 requires a text drawing"
+        ));
+    }
+    let supports_pour_keepouts = supports_text || board.format == POUR_KEEPOUT_BOARD_FORMAT;
+    if (!supports_pour_keepouts && board.pour_keepouts.is_some())
+        || (board.format == POUR_KEEPOUT_BOARD_FORMAT && board.pour_keepouts.is_none())
         || board.pour_keepouts.as_ref().is_some_and(Vec::is_empty)
     {
         return Err(format!(
-            "board.json: a nonempty pour_keepouts array requires board format {POUR_KEEPOUT_BOARD_FORMAT} or {STYLE_BOARD_FORMAT}, and format 64 requires a pour keepout"
+            "board.json: a nonempty pour_keepouts array requires board format {POUR_KEEPOUT_BOARD_FORMAT}, {BOARD_TEXT_FORMAT}, or {STYLE_BOARD_FORMAT}, and format 64 requires a pour keepout"
         ));
     }
     let supports_zone_holes = supports_pour_keepouts || board.format == ZONE_HOLES_BOARD_FORMAT;
@@ -1143,16 +1150,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let has_filled = board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled));
     if (!supports_filled && has_filled) || (board.format == FILLED_DRAWING_BOARD_FORMAT && !has_filled) {
         return Err(format!(
-            "board.json: filled drawings require format 62 through 64 or {STYLE_BOARD_FORMAT}, and format 62 requires a filled drawing"
+            "board.json: filled drawings require format 62 through 65 or {STYLE_BOARD_FORMAT}, and format 62 requires a filled drawing"
         ));
     }
     let supports_board_only = supports_filled || board.format == BOARD_ONLY_FORMAT;
     if !supports_board_only && board.footprints.iter().any(|footprint| footprint.board_reference.is_some()) {
-        return Err(format!("board.json: board-only footprints require board format 61 through 64 or {STYLE_BOARD_FORMAT}"));
+        return Err(format!("board.json: board-only footprints require board format 61 through 65 or {STYLE_BOARD_FORMAT}"));
     }
     let supports_pad_overrides = supports_board_only || board.format == PAD_OVERRIDE_BOARD_FORMAT;
     if !supports_pad_overrides && board.footprints.iter().any(|footprint| !footprint.pad_overrides.is_empty()) {
-        return Err(format!("board.json: pad overrides require board format 60 through 64 or {STYLE_BOARD_FORMAT}"));
+        return Err(format!("board.json: pad overrides require board format 60 through 65 or {STYLE_BOARD_FORMAT}"));
     }
     let has_island_policy = board.format == CURRENT_BOARD_FORMAT || supports_pad_overrides;
     let supports_test_points = has_island_policy || board.format == MARKED_BOARD_FORMAT;
@@ -1160,7 +1167,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let grouped = board.format == GROUP_BOARD_FORMAT;
     if (!supports_test_points && board.test_points.is_some()) || board.test_points.as_ref().is_some_and(Vec::is_empty) {
         return Err(format!(
-            "board.json: test-point marks require format 43, {CURRENT_BOARD_FORMAT} through {POUR_KEEPOUT_BOARD_FORMAT}, or {STYLE_BOARD_FORMAT}, and a nonempty array."
+            "board.json: test-point marks require format 43, {CURRENT_BOARD_FORMAT} through {BOARD_TEXT_FORMAT}, or {STYLE_BOARD_FORMAT}, and a nonempty array."
         ));
     }
     let with_teardrops = board.format == TEARDROP_BOARD_FORMAT;
@@ -1182,7 +1189,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let has_assigned_vias = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.net_assignment.is_some()));
     if (assigned_vias && !has_assigned_vias) || (!extended_board_format && !reported && !assigned_vias && has_assigned_vias) {
         return Err(format!(
-            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {POUR_KEEPOUT_BOARD_FORMAT}, or {STYLE_BOARD_FORMAT}; format 24 requires an assignment."
+            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {BOARD_TEXT_FORMAT}, or {STYLE_BOARD_FORMAT}; format 24 requires an assignment."
         ));
     }
     let profiled = board.format == PROFILE_BOARD_FORMAT;
@@ -1191,7 +1198,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (!extended_board_format && !reported && !assigned_vias && !profiled && !stacked && board.assembly_profiles.is_some())
     {
         return Err(format!(
-            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {POUR_KEEPOUT_BOARD_FORMAT}, or {STYLE_BOARD_FORMAT}. Format 22 requires at least one profile."
+            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {BOARD_TEXT_FORMAT}, or {STYLE_BOARD_FORMAT}. Format 22 requires at least one profile."
         ));
     }
     if board.assembly_profiles.as_ref().is_some_and(|adoptions| adoptions.is_empty()) {
@@ -1203,7 +1210,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (!extended_board_format && !reported && !assigned_vias && !originated && !profiled && !stacked && board.placement_origin.is_some())
     {
         return Err(format!(
-            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {POUR_KEEPOUT_BOARD_FORMAT}, or {STYLE_BOARD_FORMAT}; format 21 requires a placement origin."
+            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {BOARD_TEXT_FORMAT}, or {STYLE_BOARD_FORMAT}; format 21 requires a placement origin."
         ));
     }
     if let Some(origin) = &board.placement_origin {
@@ -1215,7 +1222,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || board.zones.as_ref().is_some_and(|zones| zones.is_empty())
     {
         return Err(format!(
-            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {POUR_KEEPOUT_BOARD_FORMAT}, or {STYLE_BOARD_FORMAT} and a nonempty array; format 20 requires zones."
+            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {BOARD_TEXT_FORMAT}, or {STYLE_BOARD_FORMAT} and a nonempty array; format 20 requires zones."
         ));
     }
     let ruled = board.format == RULES_BOARD_FORMAT;
@@ -1470,6 +1477,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let setup = match (board.format.as_str(), board.setup) {
         (
             STYLE_BOARD_FORMAT
+            | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
             | FILLED_DRAWING_BOARD_FORMAT
@@ -1483,6 +1491,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         ) => Some(decode_setup(&value, false)?),
         (
             STYLE_BOARD_FORMAT
+            | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
             | FILLED_DRAWING_BOARD_FORMAT
@@ -1560,13 +1569,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let material_reports = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_report_format);
     if (reported && !material_reports) || (!extended_board_format && !reported && material_reports) {
         return Err(format!(
-            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {POUR_KEEPOUT_BOARD_FORMAT}, or {STYLE_BOARD_FORMAT}; format 25 requires at least one of them."
+            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {BOARD_TEXT_FORMAT}, or {STYLE_BOARD_FORMAT}; format 25 requires at least one of them."
         ));
     }
     let stack_fields = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_stack_format);
     if (stacked && !stack_fields) || (!extended_board_format && !reported && !assigned_vias && !stacked && stack_fields) {
         return Err(format!(
-            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {POUR_KEEPOUT_BOARD_FORMAT}, or {STYLE_BOARD_FORMAT}; format 23 requires at least one of them."
+            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {BOARD_TEXT_FORMAT}, or {STYLE_BOARD_FORMAT}; format 23 requires at least one of them."
         ));
     }
     let mut definitions = Vec::new();
@@ -1859,12 +1868,12 @@ fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool, suppo
     let policy: ZonePolicy = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
     if policy.holes.as_ref().is_some_and(|holes| !supports_zone_holes || holes.is_empty()) {
         return Err(format!(
-            "board.json: zone holes require board format {ZONE_HOLES_BOARD_FORMAT}, {POUR_KEEPOUT_BOARD_FORMAT}, or {STYLE_BOARD_FORMAT} and must be omitted when empty"
+            "board.json: zone holes require board format {ZONE_HOLES_BOARD_FORMAT} through {BOARD_TEXT_FORMAT}, or {STYLE_BOARD_FORMAT} and must be omitted when empty"
         ));
     }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
-            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT} through {POUR_KEEPOUT_BOARD_FORMAT} and {STYLE_BOARD_FORMAT} zone options and forbidden in earlier formats"
+            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT} through {BOARD_TEXT_FORMAT} and {STYLE_BOARD_FORMAT} zone options and forbidden in earlier formats"
         ));
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
@@ -3332,6 +3341,8 @@ impl BoardChecks {
     fn board_format(&self, board: &crate::board::Board) -> &'static str {
         if self.has_styled_zone {
             STYLE_BOARD_FORMAT
+        } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some())) {
+            BOARD_TEXT_FORMAT
         } else if !board.pour_keepouts.is_empty() {
             POUR_KEEPOUT_BOARD_FORMAT
         } else if self.has_zone_holes {

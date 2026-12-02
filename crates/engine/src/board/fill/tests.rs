@@ -1373,12 +1373,12 @@ fn a_relieved_via_reached_by_one_spoke_is_reported_at_the_drc_boundary() {
 }
 
 /// A board with multiple optional records chooses the styled board format (78) while styled,
-/// and falls back to the format required by its remaining records (64 for pour keepouts, 63 for
-/// zone holes, 62 for filled silkscreen).
+/// and falls back to the format required by its remaining records (65 for standalone silkscreen
+/// text, 64 for pour keepouts, 63 for zone holes, 62 for filled silkscreen).
 #[test]
 fn styled_zone_and_filled_silkscreen_round_trip_together() {
     use super::super::zones::{DELETE_ZONES, SET_ZONE};
-    use crate::persistence::{STYLE_BOARD_FORMAT, decode_documents, encode_documents, test_board_path};
+    use crate::persistence::{BOARD_TEXT_FORMAT, STYLE_BOARD_FORMAT, decode_documents, encode_documents, test_board_path};
     let mut s = object_kinds(Options { via_connection: Some(Connection::None), ..Options::default() });
     let zone = view(&s).zones()[0].id;
     let layer = view(&s).zones()[0].layer;
@@ -1391,7 +1391,8 @@ fn styled_zone_and_filled_silkscreen_round_trip_together() {
     assert_eq!(board["format"], STYLE_BOARD_FORMAT);
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
 
-    // Adding a zone hole keeps format 78; adding a pour keepout also keeps format 78.
+    // Adding a zone hole keeps format 78; adding a pour keepout and standalone silkscreen text
+    // also keep format 78.
     let hole = [[-2_000_000, 26_000_000], [2_000_000, 26_000_000], [2_000_000, 30_000_000], [-2_000_000, 30_000_000]]
         .map(|[x_nm, y_nm]| crate::schematic::Point { x_nm, y_nm });
     s.apply(SET_ZONE, &json!({"zone":zone,"holes":[hole],"expected_revision":s.revision()})).unwrap();
@@ -1421,6 +1422,54 @@ fn styled_zone_and_filled_silkscreen_round_trip_together() {
     assert_eq!(reencoded_board["format"], STYLE_BOARD_FORMAT);
     assert_eq!(encode_documents(decode_documents(&reencoded_keepout).unwrap()).unwrap(), reencoded_keepout);
 
+    // Standalone silkscreen text coexists with styled zones and keepouts in format 78, is refused
+    // under format 64, and causes format 65 fallback when per-kind styles are cleared.
+    let mut text_session = Session::default();
+    text_session.open_snapshot(decode_documents(&reencoded_keepout).unwrap());
+    text_session
+        .apply(
+            crate::ADD_DRAWING,
+            &json!({
+                "layer": silk,
+                "points": [crate::schematic::Point { x_nm: 4_000_000, y_nm: 4_000_000 }],
+                "closed": false,
+                "stroke_nm": 150_000,
+                "text": {
+                    "content": "REV A",
+                    "height_nm": 1_000_000,
+                    "width_nm": 1_000_000,
+                    "rotation_mdeg": 0,
+                    "horizontal": "start",
+                    "vertical": "top",
+                    "mirrored": false,
+                },
+                "expected_revision": text_session.revision(),
+            }),
+        )
+        .unwrap();
+    let styled_with_text = encode_documents(text_session.snapshot().unwrap()).unwrap();
+    let styled_with_text_board: serde_json::Value = serde_json::from_slice(&styled_with_text[&path]).unwrap();
+    assert_eq!(styled_with_text_board["format"], STYLE_BOARD_FORMAT);
+    assert_eq!(encode_documents(decode_documents(&styled_with_text).unwrap()).unwrap(), styled_with_text);
+
+    text_session.apply(SET_ZONE, &json!({"zone":zone,"options":Options::default(),"expected_revision":text_session.revision()})).unwrap();
+    let text_only = encode_documents(text_session.snapshot().unwrap()).unwrap();
+    let text_only_board: serde_json::Value = serde_json::from_slice(&text_only[&path]).unwrap();
+    assert_eq!(text_only_board["format"], BOARD_TEXT_FORMAT);
+    assert_eq!(encode_documents(decode_documents(&text_only).unwrap()).unwrap(), text_only);
+
+    let mut text_on_64_json = text_only_board;
+    text_on_64_json["format"] = json!("pcbcraft-board/64");
+    let mut text_on_64_docs = text_only;
+    text_on_64_docs.insert(path.clone(), serde_json::to_vec(&text_on_64_json).unwrap());
+    assert!(decode_documents(&text_on_64_docs).unwrap_err().contains("text requires board format"));
+
+    let mut missing_text_65_json = with_keepout_json.clone();
+    missing_text_65_json["format"] = json!(BOARD_TEXT_FORMAT);
+    let mut missing_text_65_docs = with_hole.clone();
+    missing_text_65_docs.insert(path.clone(), serde_json::to_vec(&missing_text_65_json).unwrap());
+    assert!(decode_documents(&missing_text_65_docs).unwrap_err().contains("format 65 requires a text drawing"));
+
     // An empty pour_keepouts array is refused even under format 78, and pour_keepouts under
     // format 63 is refused.
     let mut empty_keepouts_json = board;
@@ -1435,7 +1484,7 @@ fn styled_zone_and_filled_silkscreen_round_trip_together() {
     assert!(decode_documents(&keepout_on_63_docs).unwrap_err().contains("pour_keepouts"));
 
     // Clearing the style while retaining the pour keepout, zone hole and filled silkscreen
-    // falls back to format 64.
+    // (without silkscreen text) falls back to format 64.
     let mut keepout_session = Session::default();
     keepout_session.open_snapshot(decode_documents(&reencoded_keepout).unwrap());
     keepout_session.apply(SET_ZONE, &json!({"zone":zone,"options":Options::default(),"expected_revision":keepout_session.revision()})).unwrap();

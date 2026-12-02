@@ -20,7 +20,7 @@ pub use archive::ArchiveEncoder;
 mod documents;
 pub(crate) use documents::check_board_document_size;
 #[cfg(test)]
-pub(crate) use documents::{POUR_KEEPOUT_BOARD_FORMAT, historical_documents};
+pub(crate) use documents::{BOARD_TEXT_FORMAT, historical_documents};
 pub mod layout;
 mod part_group_storage;
 pub use documents::{

@@ -206,7 +206,7 @@ fn arc_report_superset_retains_header_and_material_validation() {
     let reports_refusal = format!(
         "reports require board format 25, 26, 34, 35, 41, 42, 43, {} through {}, or {}",
         crate::persistence::CURRENT_BOARD_FORMAT,
-        crate::persistence::POUR_KEEPOUT_BOARD_FORMAT,
+        crate::persistence::BOARD_TEXT_FORMAT,
         crate::persistence::STYLE_BOARD_FORMAT
     );
     let mut invalid = Vec::new();

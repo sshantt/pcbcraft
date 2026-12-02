@@ -241,15 +241,17 @@ is a polygon in board coordinates. Pass an empty array to clear existing holes.
 Board saves select [format 78](../formats/native-project-storage.md#zone-connection-styles-per-object-kind)
 when at least one zone sets a per-kind connection style; otherwise they select
 the format required by the remaining board records
-([format 64](../formats/native-project-storage.md#current-board-records) for
-copper-pour keepouts, 63 for zone holes, 62 for filled silkscreen drawings, 61
-for board-only footprints, 60 for pad overrides, or 59 otherwise).
+([format 65](../formats/native-project-storage.md#current-board-records) for
+standalone silkscreen text, 64 for copper-pour keepouts, 63 for zone holes, 62
+for filled silkscreen drawings, 61 for board-only footprints, 60 for pad
+overrides, or 59 otherwise).
 Each zone is one JSON line in UUID order and contains only authored intent,
 including whether to remove unconnected islands. Boards at format 43 or earlier
 load with that option off.
 Removing the final zone omits the `zones` array and writes the format selected
-by the remaining board records (64 for copper-pour keepouts, 62 for filled
-drawings, 61 for board-only footprints, 60 for pad overrides, or 59 otherwise). Historical
+by the remaining board records (65 for standalone silkscreen text, 64 for
+copper-pour keepouts, 62 for filled drawings, 61 for board-only footprints, 60
+for pad overrides, or 59 otherwise). Historical
 format 20 requires a nonempty `zones` array. Folder and archive codecs, recovery, and Undo/Redo
 use the authored records. Fill and preview are derived in memory.
 
