@@ -1798,7 +1798,7 @@ mod regeneration {
         let dx = 10_000_000;
         let cy = 20_000_000;
         let core = intent.derive(view(&session)).unwrap().vertices.map(|p| point(p.x_nm + dx, p.y_nm));
-        let shape = Contour { core, radius: 0., arc: None };
+        let shape = Contour::straight_teardrop(core);
         let mut project = session.project().unwrap().clone();
         let drawings = &mut Arc::make_mut(&mut project.board).drawings.as_mut().unwrap().items;
         let template = drawings.pop().unwrap();
