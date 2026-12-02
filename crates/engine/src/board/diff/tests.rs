@@ -289,6 +289,7 @@ fn boards_with_via_teardrops_are_refused_instead_of_reported_unchanged() {
         id: Uuid::from_u128(0x7ea4),
         via: Some(view.vias()[0].id),
         host_track: None,
+        width_change: None,
         track: view.tracks()[0].id,
         parameters: teardrop::Parameters { length: teardrop::Length::Percent(50), max_length_nm: None, width_pct: 80, max_width_nm: None },
     };

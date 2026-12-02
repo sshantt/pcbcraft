@@ -5641,6 +5641,52 @@
                 "maxItems": 128,
                 "type": "array"
               },
+              "add_width_changes": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "length_nm": {
+                      "anyOf": [
+                        {
+                          "maximum": 987300000,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "other_track": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "shape": {
+                      "enum": [
+                        "straight",
+                        "curved"
+                      ],
+                      "type": "string"
+                    },
+                    "track": {
+                      "format": "uuid",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "track",
+                    "other_track"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 8192,
+                "type": "array"
+              },
               "remove": {
                 "items": {
                   "format": "uuid",
@@ -5648,6 +5694,185 @@
                 },
                 "maxItems": 8192,
                 "type": "array"
+              },
+              "remove_width_changes": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 8192,
+                "type": "array"
+              },
+              "width_change_auto_regen": {
+                "type": "boolean"
+              },
+              "width_change_scope": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "board"
+                      },
+                      "shape": {
+                        "enum": [
+                          "straight",
+                          "curved"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "nets"
+                      },
+                      "nets": {
+                        "items": {
+                          "oneOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "kind": {
+                                  "const": "persistent"
+                                },
+                                "net": {
+                                  "format": "uuid",
+                                  "type": "string"
+                                },
+                                "project": {
+                                  "format": "uuid",
+                                  "type": "string"
+                                },
+                                "scope": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "id": {
+                                      "format": "uuid",
+                                      "type": "string"
+                                    },
+                                    "kind": {
+                                      "enum": [
+                                        "schematic",
+                                        "board"
+                                      ]
+                                    }
+                                  },
+                                  "required": [
+                                    "kind",
+                                    "id"
+                                  ],
+                                  "type": "object"
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "project",
+                                "scope",
+                                "net"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "anchor": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "kind": {
+                                      "enum": [
+                                        "label",
+                                        "port",
+                                        "terminal"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    "object": {
+                                      "maximum": 9223372036854775807,
+                                      "minimum": 1,
+                                      "type": "integer"
+                                    },
+                                    "occurrence": {
+                                      "format": "uuid",
+                                      "type": "string"
+                                    },
+                                    "project": {
+                                      "format": "uuid",
+                                      "type": "string"
+                                    },
+                                    "scope": {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "id": {
+                                          "format": "uuid",
+                                          "type": "string"
+                                        },
+                                        "kind": {
+                                          "enum": [
+                                            "board",
+                                            "schematic"
+                                          ],
+                                          "type": "string"
+                                        }
+                                      },
+                                      "required": [
+                                        "kind",
+                                        "id"
+                                      ],
+                                      "type": "object"
+                                    },
+                                    "terminal": {
+                                      "maxLength": 256,
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "kind",
+                                    "project",
+                                    "scope",
+                                    "occurrence",
+                                    "object",
+                                    "terminal"
+                                  ],
+                                  "type": "object"
+                                },
+                                "kind": {
+                                  "const": "derived"
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "anchor"
+                              ],
+                              "type": "object"
+                            }
+                          ]
+                        },
+                        "maxItems": 8192,
+                        "minItems": 1,
+                        "type": "array"
+                      },
+                      "shape": {
+                        "enum": [
+                          "straight",
+                          "curved"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "nets"
+                    ],
+                    "type": "object"
+                  }
+                ]
               }
             },
             "required": [
@@ -13520,7 +13745,7 @@
                     "label": {
                       "maxLength": 256,
                       "minLength": 1,
-                      "pattern": "^[^\\s﻿\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s﻿\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])",
+                      "pattern": "^[^\\s\ufeff\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s\ufeff\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])",
                       "type": "string"
                     }
                   },

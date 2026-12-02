@@ -1,6 +1,6 @@
 # Teardrop records
 
-`pcb.edit_teardrops` adds or removes checked straight-via and curved T-junction teardrop intents.
+`pcb.edit_teardrops` adds or removes checked straight-via, curved T-junction, and width-change teardrop intents.
 It takes a board UUID, the current `expected_revision`, and an `edits`
 object with `add` records and `remove` UUIDs. Each add record has `id`, `via`,
 `track` and `parameters`; use a fresh UUID for `id`. A `length` is
@@ -46,15 +46,37 @@ clearance queries include the outline. The ratsnest continues to use the existin
 islands because approved tapers cannot join them. Route planning still refuses
 boards with active teardrops.
 
-The native board stores only intent. A board with any T-junction teardrop uses
-[format 70](../formats/native-project-storage.md#teardrop-intents); via-only boards
+The native board stores only intent. A board with any width-change taper uses
+[format 72](../formats/native-project-storage.md#teardrop-intents); a board with
+T-junction teardrops and no width-change tapers uses format 70; via-only boards
 continue to use the ordinary current format.
-PCB Layout renders saved via and T-junction teardrops on visible copper layers,
-inspects saved intents in **Board Properties** (board summary and selected copper),
+PCB Layout renders saved via, T-junction and width-change teardrops on visible copper layers,
+inspects saved intents in **Board Properties** (board summary and selected copper,
+including stale width-change tapers and copper lock hints),
 adds curved T-junction teardrops via **Modify → Add T-junction Teardrop** or
 **Board Properties** when two perpendicular same-layer T-junction tracks are selected,
+adds width-change tapers via **Modify → Add Width-Change Taper** or
+**Board Properties** when two different-width end-connected same-layer tracks within 10° are selected,
 and removes individual or all intents (**Remove All Teardrops**) through the same
 revision-checked `pcb.edit_teardrops` command and background copper worker.
+
+## Track width-change tapers
+
+To add explicit width-change tapers, pass `{id, track, other_track, length_nm?, shape?}`
+entries in `edits.add_width_changes`. To discover eligible end-to-end transitions
+across the whole board or selected intended nets (`ClassTarget`), pass
+`edits.width_change_scope` with `{"kind":"board","shape?":...}` or
+`{"kind":"nets","nets":[...],"shape?":...}`. Both tracks must be on the same copper
+layer, share exactly one endpoint, differ in width, and meet within 10° of straight
+(branches with three or more track ends at one point are skipped by scope discovery).
+The default length is `3 * (wide_nm - narrow_nm)` clamped to at least 0.1 mm; `shape`
+defaults to `"straight"` and also supports `"curved"` (8 chorded stations). Existing
+teardrops at the joint and locked tracks or locked vias at the joint are skipped and
+reported under `teardrops.width_changes` (`skipped`, `locked`, `stale`).
+`edits.width_change_auto_regen` toggles automatic regeneration on retained width-change
+tapers; disabling it stores a fixed input basis (never polygon vertices) and flags
+tapers as stale after subsequent copper edits move or resize their source tracks.
+`edits.remove_width_changes` removes existing width-change tapers by UUID.
 Browser copper edits still refuse active teardrops for track/via regeneration. Zone-fill
 integration, circular tracks, other attachment or angle types, automatic insertion
 while routing and rule-based resizing are not implemented.

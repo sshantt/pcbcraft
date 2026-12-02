@@ -119,6 +119,26 @@ pub(crate) fn add_junction_teardrop_params(board: pcbcraft_engine::board::view::
     })
 }
 
+/// Build the `pcb.edit_teardrops` payload for adding one width-change taper through the shared command.
+pub(crate) fn add_width_change_taper_params(
+    board: pcbcraft_engine::board::view::BoardView<'_>,
+    first: uuid::Uuid,
+    second: uuid::Uuid,
+) -> serde_json::Value {
+    let id = next_junction_teardrop_id(board, first, second);
+    serde_json::json!({
+        "edits": {
+            "add": [],
+            "add_width_changes": [{
+                "id": id,
+                "track": first,
+                "other_track": second
+            }],
+            "remove": []
+        }
+    })
+}
+
 /// Find an eligible T-junction `(stem_id, host_id)` for two selected tracks without an existing teardrop.
 pub(crate) fn eligible_junction_pair(
     board: pcbcraft_engine::board::view::BoardView<'_>,
@@ -130,18 +150,42 @@ pub(crate) fn eligible_junction_pair(
     (!exists).then_some((stem, host))
 }
 
-/// Summarize saved teardrops for Board Properties (total plus via / T-junction counts).
+/// Find an eligible width-change pair `(narrow_id, wide_id)` for two selected tracks without an existing taper.
+pub(crate) fn eligible_width_change_pair(
+    board: pcbcraft_engine::board::view::BoardView<'_>,
+    a: &pcbcraft_engine::board::track::Track,
+    b: &pcbcraft_engine::board::track::Track,
+) -> Option<(uuid::Uuid, uuid::Uuid)> {
+    let (narrow, wide) = pcbcraft_engine::board::teardrop::width_change_pair(a, b)?;
+    let pair = (narrow.min(wide), narrow.max(wide));
+    let exists = board.teardrops().iter().any(|r| {
+        r.width_change.is_some_and(|w| {
+            let existing = (r.track.min(w.other_track), r.track.max(w.other_track));
+            existing == pair
+        })
+    });
+    (!exists).then_some((narrow, wide))
+}
+
+/// Summarize saved teardrops for Board Properties (total plus via / T-junction / width-change counts).
 pub(super) fn teardrop_summary(records: &[pcbcraft_engine::board::teardrop::Record]) -> String {
     if records.is_empty() {
         return "0".into();
     }
     let junctions = records.iter().filter(|r| r.host_track.is_some()).count();
-    let vias = records.len() - junctions;
-    match (vias, junctions) {
-        (v, 0) => format!("{v} ({v} via)"),
-        (0, j) => format!("{j} ({j} T-junction)"),
-        (v, j) => format!("{} ({v} via, {j} T-junction)", records.len()),
+    let width_changes = records.iter().filter(|r| r.width_change.is_some()).count();
+    let vias = records.len().saturating_sub(junctions).saturating_sub(width_changes);
+    let mut parts = Vec::new();
+    if vias > 0 {
+        parts.push(format!("{vias} via"));
     }
+    if junctions > 0 {
+        parts.push(format!("{junctions} T-junction"));
+    }
+    if width_changes > 0 {
+        parts.push(format!("{width_changes} width-change"));
+    }
+    format!("{} ({})", records.len(), parts.join(", "))
 }
 
 /// Formats a teardrop's length, width percentage, and optional caps for inspector display.
@@ -177,14 +221,21 @@ fn teardrop_item_ui(
         .and_then(|idx| layers.iter().find(|l| l.id == target.tracks()[idx].layer))
         .map(|l| layer_name(l, &layers))
         .unwrap_or("Unknown layer");
-    let kind = if record.host_track.is_some() { "T-junction" } else { "Via" };
+    let kind = if record.host_track.is_some() {
+        "T-junction"
+    } else if record.width_change.is_some() {
+        if record.width_change_is_stale(target) { "Width-change (stale)" } else { "Width-change" }
+    } else {
+        "Via"
+    };
     let id_str = record.id.to_string();
     let short_id = &id_str[..8];
     let params_text = format_teardrop_params(record.parameters, unit);
     let summary = format!("{kind} ({layer}, {params_text}) [{short_id}]");
-    let attachment = match (record.via, record.host_track) {
-        (Some(via), _) => format!("Via: {via}"),
-        (_, Some(host)) => format!("Host track: {host}"),
+    let attachment = match (record.via, record.host_track, record.width_change) {
+        (Some(via), _, _) => format!("Via: {via}"),
+        (_, Some(host), _) => format!("Host track: {host}"),
+        (_, _, Some(width)) => format!("Other track: {}", width.other_track),
         _ => String::new(),
     };
     let tooltip = format!("{kind} teardrop\nID: {id_str}\nStem track: {}\n{attachment}\nLayer: {layer}\nParameters: {params_text}", record.track);
@@ -294,7 +345,12 @@ pub(super) fn copper_properties(
         "Unlocked"
     };
     let original_lock = lock;
-    ui.label("Lock");
+    let lock_hint = match (tracks.is_empty(), vias.is_empty()) {
+        (false, true) => "Lock a track to keep it",
+        (true, false) => "Lock a via to keep it",
+        _ => "Lock a track or via to keep it",
+    };
+    ui.label("Lock").on_hover_text(lock_hint);
     let response = pcbcraft_chrome::controls::Choice::from_id_salt(("copper_lock", salt)).selected_text(lock).show_ui(ui, |ui| {
         for (key, label) in [("unlocked", "Unlocked"), ("locked", "Locked")] {
             let option = ui.selectable_value(&mut lock, label, label);
@@ -302,7 +358,8 @@ pub(super) fn copper_properties(
         }
     });
     response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Copper lock"));
-    automation::publish(ui, &response.response, format!("{handle}:lock"));
+    let lock_response = response.response.on_hover_text(lock_hint);
+    automation::publish(ui, &lock_response, format!("{handle}:lock"));
     ui.end_row();
     if lock != original_lock {
         let mut params = serde_json::json!({"locked":lock == "Locked"});
@@ -424,6 +481,7 @@ pub(super) fn copper_properties(
         .filter(|r| {
             selected.contains(&r.track)
                 || r.host_track.is_some_and(|host| selected.contains(&host))
+                || r.width_change.is_some_and(|width| selected.contains(&width.other_track))
                 || r.via.is_some_and(|via| selected.contains(&via))
         })
         .collect();
@@ -452,6 +510,18 @@ pub(super) fn copper_properties(
         automation::publish(ui, &add, format!("{handle}:add_junction_teardrop"));
         if add.clicked() && edit.is_none() {
             edit = Some((pcbcraft_engine::board::teardrop::EDIT_TEARDROPS, add_junction_teardrop_params(target, stem, host)));
+        }
+        ui.end_row();
+    }
+    if tracks.len() == 2
+        && vias.is_empty()
+        && let Some((narrow, wide)) = eligible_width_change_pair(target, tracks[0], tracks[1])
+    {
+        ui.label("Width-change");
+        let add = pcbcraft_chrome::controls::button(ui, "Add Width-Change Taper");
+        automation::publish(ui, &add, format!("{handle}:add_width_change_taper"));
+        if add.clicked() && edit.is_none() {
+            edit = Some((pcbcraft_engine::board::teardrop::EDIT_TEARDROPS, add_width_change_taper_params(target, narrow, wide)));
         }
         ui.end_row();
     }

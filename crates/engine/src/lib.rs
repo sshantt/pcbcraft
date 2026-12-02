@@ -2580,8 +2580,8 @@ const CATALOG: &[Command] = &[
     },
     Command {
         id: board::teardrop::EDIT_TEARDROPS,
-        title: "Edit Via and T-Junction Teardrops",
-        summary: "Add and remove board-owned straight-via or curved T-junction teardrops in one undo step. Blocked sites report the rule and obstacle; dry_run never changes history.",
+        title: "Edit Via, T-Junction and Width-Change Teardrops",
+        summary: "Add and remove board-owned straight-via, curved T-junction, or width-change teardrops in one undo step. Blocked sites report the rule and obstacle; dry_run never changes history.",
         params: &[
             Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
             Param { required: true, ..EXPECTED_REVISION },

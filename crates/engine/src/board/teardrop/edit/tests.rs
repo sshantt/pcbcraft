@@ -408,7 +408,15 @@ fn plan_enforces_board_wide_junction_cap() {
     let host = Uuid::from_u128(10_000);
     let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None };
     let junction = |index: u128| {
-        Record { id: Uuid::from_u128(index), via: None, host_track: Some(host), track: Uuid::from_u128(20_000 + index), parameters }.on(board.target)
+        Record {
+            id: Uuid::from_u128(index),
+            via: None,
+            host_track: Some(host),
+            width_change: None,
+            track: Uuid::from_u128(20_000 + index),
+            parameters,
+        }
+        .on(board.target)
     };
     let retained: Vec<_> = (1..=MAX_JUNCTIONS as u128).map(junction).collect();
     let extra = junction(MAX_JUNCTIONS as u128 + 1);
@@ -672,7 +680,7 @@ fn prepared_teardrop_edit_scales_with_spatial_index_and_cancels_cleanly() {
             start: Point { x_nm: x, y_nm: y },
             end: Point { x_nm: x + 800_000, y_nm: y },
         });
-        board.teardrops.push(Record { id: td_id, via: Some(via_id), host_track: None, track: track_id, parameters: via_params });
+        board.teardrops.push(Record { id: td_id, via: Some(via_id), host_track: None, width_change: None, track: track_id, parameters: via_params });
     }
 
     // 128 spaced perpendicular T-junctions in a separate band below the via grid.
@@ -700,7 +708,14 @@ fn prepared_teardrop_edit_scales_with_spatial_index_and_cancels_cleanly() {
             start: Point { x_nm: x + 3_000_000, y_nm: y },
             end: Point { x_nm: x + 3_000_000, y_nm: y + 3_000_000 },
         });
-        junction_records.push(Record { id: td_id, via: None, host_track: Some(host_id), track: stem_id, parameters: junction_params });
+        junction_records.push(Record {
+            id: td_id,
+            via: None,
+            host_track: Some(host_id),
+            width_change: None,
+            track: stem_id,
+            parameters: junction_params,
+        });
     }
     board.vias.sort_by_key(|v| v.id);
     board.tracks.sort_by_key(|t| t.id);

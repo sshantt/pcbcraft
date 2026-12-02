@@ -1,4 +1,4 @@
-//! Resumable validation of straight-via intent over an already reconciled private candidate.
+//! Resumable validation of teardrop intent over an already reconciled private candidate.
 use super::{
     Error as ShapeError, Record,
     command::{contour, edge_block},
@@ -15,6 +15,7 @@ use crate::{
         view::BoardView,
         work::Source,
     },
+    schematic::Point,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -64,6 +65,7 @@ pub(in crate::board) struct Regeneration {
     records: usize,
     derive_next: usize,
     sites: BTreeSet<super::Site>,
+    locked_vias: Option<BTreeSet<Point>>,
     retained: Vec<Addition>,
     kept: Vec<Record>,
     indexed: usize,
@@ -90,6 +92,7 @@ impl Regeneration {
             records,
             derive_next: 0,
             sites: BTreeSet::new(),
+            locked_vias: None,
             retained: Vec::with_capacity(capacity),
             kept: Vec::with_capacity(capacity),
             indexed: 0,
@@ -154,7 +157,23 @@ impl Regeneration {
             }
             // Derive from the board, then update only the disjoint continuation fields.
             let record = *board.teardrops().get(self.derive_next).ok_or_else(|| CommandError::Unavailable("teardrop record disappeared".into()))?;
-            let result = record.on(self.source.target).derive(board);
+            let intent = record.on(self.source.target);
+            let result = intent.derive(board);
+            if record.width_change.is_some()
+                && let Ok((a, b)) = record.width_change_tracks(board)
+            {
+                let locked_vias = self.locked_vias.get_or_insert_with(|| board.vias().iter().filter(|via| via.locked).map(|via| via.at).collect());
+                let via_locked = [a.start, a.end].into_iter().any(|point| [b.start, b.end].contains(&point) && locked_vias.contains(&point));
+                if (a.locked || b.locked || via_locked)
+                    && let Some(before) = self.source.snapshot.board_view(self.source.target)
+                    && intent.derive(before).is_ok_and(|previous| !result.as_ref().is_ok_and(|copper| copper == &previous))
+                {
+                    return Err(CommandError::InvalidParams(format!(
+                        "width change {} touches locked copper; unlock it before regenerating",
+                        record.id
+                    )));
+                }
+            }
             let duplicate_id = board.tracks().binary_search_by_key(&record.id, |track| track.id).is_ok()
                 || board.vias().binary_search_by_key(&record.id, |via| via.id).is_ok();
             self.retain(record, result, duplicate_id)?;
@@ -193,6 +212,25 @@ impl Regeneration {
             None => {
                 let source = self.track_source(board, addition.intent.record.track)?;
                 let item = self.geometry.items.get(source).ok_or_else(|| CommandError::Unavailable("missing teardrop clearance source".into()))?;
+                if let Some(width) = addition.intent.record.width_change {
+                    let peer_source = self.track_source(board, width.other_track)?;
+                    let peer = self.geometry.items.get(peer_source);
+                    if !peer.is_some_and(|peer| {
+                        item.intended_nets.len() <= 1
+                            && peer.intended_nets == item.intended_nets
+                            && (width.fixed.is_some() || peer.island == item.island)
+                    }) {
+                        return Err(blocked(
+                            addition.intent.record.id,
+                            RuleBlock {
+                                rule: Rule::ConflictingContact,
+                                other_object: width.other_track.to_string(),
+                                required_nm: 0,
+                                actual_nm: 0.0,
+                            },
+                        ));
+                    }
+                }
                 let shape = contour(addition);
                 let search = Search::new(&self.index, &shape, addition.copper.layer, self.clearance as f64);
                 Probe {
@@ -334,6 +372,8 @@ impl Regeneration {
                 ShapeError::MissingTrack
                 | ShapeError::MissingVia
                 | ShapeError::NotJunction
+                | ShapeError::NotWidthChange
+                | ShapeError::AngleTooLarge
                 | ShapeError::NotCentered
                 | ShapeError::TrackTooShort
                 | ShapeError::NoTaper

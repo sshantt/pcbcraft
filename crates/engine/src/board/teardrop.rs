@@ -18,10 +18,12 @@ mod junction;
 mod planner;
 mod regeneration;
 pub(super) mod spatial;
+mod width_change;
 pub use command::EDIT_TEARDROPS;
 pub(crate) use command::{Batch, schema, validate_edits_header};
 pub(super) use junction::Taper;
 pub(super) use planner::{EditPlanOutcome, EditPlanner};
+pub use width_change::{Basis as WidthChangeBasis, Shape as WidthChangeShape, WidthChange};
 
 /// Resolve `(stem_id, host_id)` if two tracks form a perpendicular same-layer T-junction.
 pub fn junction_pair(a: &super::track::Track, b: &super::track::Track) -> Option<(Uuid, Uuid)> {
@@ -32,6 +34,12 @@ pub fn junction_pair(a: &super::track::Track, b: &super::track::Track) -> Option
     } else {
         None
     }
+}
+
+/// Resolve `(narrow_id, wide_id)` if two tracks form a valid same-layer width-change joint.
+pub fn width_change_pair(a: &super::track::Track, b: &super::track::Track) -> Option<(Uuid, Uuid)> {
+    WidthChangeBasis::from_tracks(a, b).ok()?;
+    Some(if a.width_nm < b.width_nm { (a.id, b.id) } else { (b.id, a.id) })
 }
 
 /// Error for operations that cannot consume authored teardrop copper yet.
@@ -107,6 +115,8 @@ pub struct Record {
     pub via: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "attachment_id")]
     pub host_track: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "width_change_attachment")]
+    pub width_change: Option<WidthChange>,
     pub track: Uuid,
     pub parameters: Parameters,
 }
@@ -116,11 +126,17 @@ fn attachment_id<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Uu
     Uuid::deserialize(input).map(Some)
 }
 
+/// Distinguish an omitted width-change attachment from an explicitly null value.
+fn width_change_attachment<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<WidthChange>, D::Error> {
+    WidthChange::deserialize(input).map(Some)
+}
+
 /// Disjoint attachment keys; a track UUID and a via UUID cannot alias a site.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Site {
     Via(Uuid, Uuid),
     Junction(Uuid, Uuid),
+    WidthChange(Uuid, Uuid),
 }
 
 /// An authored record qualified for one physical board.
@@ -161,23 +177,42 @@ impl Record {
 
     /// Require exactly one connector, distinct from both the stem and the record ID.
     pub(crate) fn site(self) -> Result<Site, Error> {
-        let other = self.via.or(self.host_track).ok_or(Error::InvalidIdentity)?;
-        if (self.via.is_some() && self.host_track.is_some())
-            || [self.id, self.track, other].iter().any(Uuid::is_nil)
-            || self.id == self.track
-            || self.id == other
-            || self.track == other
-        {
+        let other = self.via.or(self.host_track).or(self.width_change.map(|taper| taper.other_track)).ok_or(Error::InvalidIdentity)?;
+        let kinds = usize::from(self.via.is_some()) + usize::from(self.host_track.is_some()) + usize::from(self.width_change.is_some());
+        if kinds != 1 || [self.id, self.track, other].iter().any(Uuid::is_nil) || self.id == self.track || self.id == other || self.track == other {
             return Err(Error::InvalidIdentity);
         }
-        Ok(if self.via.is_some() { Site::Via(other, self.track) } else { Site::Junction(other, self.track) })
+        Ok(if self.via.is_some() {
+            Site::Via(other, self.track)
+        } else if self.host_track.is_some() {
+            Site::Junction(other, self.track)
+        } else {
+            Site::WidthChange(other.min(self.track), other.max(self.track))
+        })
+    }
+
+    /// Look up both source tracks without assuming which is currently wider.
+    pub(super) fn width_change_tracks(self, board: BoardView<'_>) -> Result<(&super::track::Track, &super::track::Track), Error> {
+        let taper = self.width_change.ok_or(Error::InvalidIdentity)?;
+        let find = |id| {
+            let tracks = board.tracks();
+            tracks.binary_search_by_key(&id, |track| track.id).ok().and_then(|index| tracks.get(index)).ok_or(Error::MissingTrack)
+        };
+        Ok((find(self.track)?, find(taper.other_track)?))
+    }
+
+    /// Tell reports and inspectors when fixed copper no longer follows the edited joint.
+    pub fn width_change_is_stale(self, board: BoardView<'_>) -> bool {
+        self.width_change
+            .and_then(|taper| taper.fixed)
+            .is_some_and(|fixed| self.width_change_tracks(board).and_then(|(a, b)| WidthChangeBasis::from_tracks(a, b)) != Ok(fixed))
     }
 }
 
 impl From<ViaTeardrop> for Record {
     /// Keep only authored data; the containing board supplies ownership.
     fn from(intent: ViaTeardrop) -> Self {
-        Self { id: intent.id, via: Some(intent.via), host_track: None, track: intent.track, parameters: intent.parameters }
+        Self { id: intent.id, via: Some(intent.via), host_track: None, width_change: None, track: intent.track, parameters: intent.parameters }
     }
 }
 
@@ -203,6 +238,28 @@ impl Intent {
                 let (host, stem) = (resolve(host)?, resolve(stem)?);
                 let taper = junction::derive(stem, host, self.record.parameters)?;
                 Ok(Derived { layer: stem.layer, contour: Contour::taper(Arc::new(taper)) })
+            }
+            Site::WidthChange(..) => {
+                #[cfg(test)]
+                DERIVE_CALLS.with(|count| count.set(count.get().saturating_add(1)));
+                let board = board.project().board_view(self.board).ok_or(Error::WrongBoard)?;
+                let (a, b) = self.record.width_change_tracks(board)?;
+                let width = self.record.width_change.ok_or(Error::InvalidIdentity)?;
+                let Length::Nanometres(length_nm) = self.record.parameters.length else { return Err(Error::InvalidSize) };
+                if a.layer != b.layer
+                    || self.record.parameters.width_pct != 100
+                    || self.record.parameters.max_width_nm.is_some()
+                    || self.record.parameters.max_length_nm.is_some()
+                {
+                    return Err(Error::InvalidSize);
+                }
+                let basis = match width.fixed {
+                    Some(basis) if basis.layer == a.layer => basis,
+                    Some(_) => return Err(Error::InvalidSize),
+                    None => WidthChangeBasis::from_tracks(a, b)?,
+                };
+                let taper = basis.derive(length_nm, width.shape)?;
+                Ok(Derived { layer: a.layer, contour: Contour::taper(Arc::new(taper)) })
             }
         }
     }
@@ -268,6 +325,10 @@ pub enum Error {
     MissingVia,
     NotCentered,
     NotJunction,
+    NotWidthChange,
+    AngleTooLarge,
+    TeardropPresent,
+    Locked,
     TrackTooShort,
     NoTaper,
     WidthLimit,

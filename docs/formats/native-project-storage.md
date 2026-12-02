@@ -95,7 +95,7 @@ Opening or inspecting a supported older project leaves its files untouched.
 Folder saves and packed exports write `pcbcraft-project/68` for `project.json`,
 and `pcbcraft-sheet/10` for each schematic sheet (sheet/11 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
-`pcbcraft-board/59` (or `/70` with a [T-junction teardrop](#teardrop-intents)) for `board.json` and `pcbcraft-instances/12` for `instances.json`.
+`pcbcraft-board/59` (`/70` with a [T-junction teardrop](#teardrop-intents), or `/72` with a width-change taper) for `board.json` and `pcbcraft-instances/12` for `instances.json`.
 Project version 68 adds optional authored electrical intent to version 63, and
 instances version 12 adds optional board-owned net intent to version 10. Version
 63 added optional net wire appearance to version 62. Version 62 added optional
@@ -369,7 +369,7 @@ rotation in millidegrees, horizontal and vertical justification, and a
 mirror flag. Format 65 also accepts keepouts, zone holes, and earlier
 board records.
 
-Normal board saves and packed exports use `pcbcraft-board/59` (or `/70` with a [T-junction teardrop](#teardrop-intents)), even when
+Normal board saves and packed exports use `pcbcraft-board/59` (`/70` with a [T-junction teardrop](#teardrop-intents), or `/72` with a width-change taper), even when
 no zones are present. Board-local Pad Properties use `pcbcraft-board/60`
 and store a `pad_overrides` object on each affected footprint, keyed by its
 physical pad number. Reset removes the override and retains the board's format.
@@ -436,14 +436,20 @@ group is removed. Formats 27–33, 36 and 38–40 remain unsupported.
 Historical `pcbcraft-board/37` requires a copper board setup and a nonempty
 `teardrops` array of straight-via intents. Formats 41, 42, 43 and 59–65 can carry
 via intents as an optional array. A board with one or more T-junction intents
-uses `pcbcraft-board/70`, which includes the fields from format 65 and adds the
-new attachment type. Removing the last junction returns the board to the format
-required by its remaining records (59, or 60–65 when those records are present)
-on canonical save, even if via intents remain.
+(and no width-change tapers) uses `pcbcraft-board/70`, which includes the fields
+from format 65 and adds `host_track`. A board with one or more width-change tapers
+uses `pcbcraft-board/72`, which includes all format 70 fields (including via and
+T-junction teardrops) and adds `width_change`. Removing the last width-change taper
+or junction returns the board to the format required by its remaining records
+(70 when junctions remain, or 59 / 60–65 when only via intents or other records
+remain) on canonical save.
 
-Each intent stores a stable UUID, a `track` UUID, either a `via` UUID or
-(in format 70 only) a `host_track` UUID, and sizing parameters. In a junction,
-`track` names the stem. Vertices, net membership and rule reports are not stored.
+Each intent stores a stable UUID, a `track` UUID, and exactly one attachment:
+a `via` UUID, a `host_track` UUID (in format 70 or 72), or a `width_change`
+object (`other_track`, `shape` of `straight` or `curved`, and optional `fixed`
+basis when auto-regeneration is disabled, in format 72 only), plus sizing
+parameters. In a junction, `track` names the stem. Vertices, net membership and
+rule reports are not stored.
 Records are ordered by UUID; loading rejects duplicate IDs and sites, missing
 attachments and unrepresentable geometry. Teardrops need a copper board setup
 and cannot coexist with circular tracks. See [teardrops](../pcb/teardrop-records.md)
@@ -644,7 +650,7 @@ advance the footprint format.
 | `project.json` | `pcbcraft-project/68` | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
 | `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
-| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (or `/70` with a [T-junction teardrop](#teardrop-intents)) (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42`, `/43` and `/60`–`/65`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 60 adds board-local pad overrides; version 61 adds board-only footprints; version 62 adds filled non-copper drawings; version 63 adds copper zone holes; version 64 adds pour keepouts; version 65 adds standalone silkscreen text; version 70 adds curved T-junction teardrop intents (written only when a T-junction teardrop is present) |
+| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (`/70` with a [T-junction teardrop](#teardrop-intents), or `/72` with a width-change taper) (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42`, `/43` and `/60`–`/65`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 60 adds board-local pad overrides; version 61 adds board-only footprints; version 62 adds filled non-copper drawings; version 63 adds copper zone holes; version 64 adds pour keepouts; version 65 adds standalone silkscreen text; version 70 adds curved T-junction teardrop intents (written only when a T-junction teardrop is present) |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance and any authored assembly orientation statement |
 | `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |

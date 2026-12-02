@@ -113,8 +113,11 @@ const ARC_LOCKED_FOOTPRINT_BOARD_FORMAT: &str = "pcbcraft-board/35";
 const TEARDROP_BOARD_FORMAT: &str = "pcbcraft-board/37";
 /// Current write format for boards containing at least one T-junction teardrop.
 pub const JUNCTION_TEARDROP_BOARD_FORMAT: &str = "pcbcraft-board/70";
+/// Current write format for boards containing at least one width-change taper.
+pub const WIDTH_CHANGE_BOARD_FORMAT: &str = "pcbcraft-board/72";
 // The prevalidated size meter can use the ordinary header without scanning the intents again.
 const _: () = assert!(JUNCTION_TEARDROP_BOARD_FORMAT.len() == CURRENT_BOARD_FORMAT.len());
+const _: () = assert!(WIDTH_CHANGE_BOARD_FORMAT.len() == CURRENT_BOARD_FORMAT.len());
 const GROUP_BOARD_FORMAT: &str = "pcbcraft-board/41";
 /// The format 42 vocabulary without test-point marks; still read, never written.
 const UNMARKED_BOARD_FORMAT: &str = "pcbcraft-board/42";
@@ -1130,7 +1133,14 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let supports_junctions = board.format == JUNCTION_TEARDROP_BOARD_FORMAT;
+    let supports_width_changes = board.format == WIDTH_CHANGE_BOARD_FORMAT;
+    let has_width_changes = board.teardrops.as_ref().is_some_and(|records| records.iter().any(|record| record.width_change.is_some()));
+    if has_width_changes != supports_width_changes {
+        return Err(format!(
+            "board.json: width-change tapers require {WIDTH_CHANGE_BOARD_FORMAT}, and that format requires a width-change taper"
+        ));
+    }
+    let supports_junctions = supports_width_changes || board.format == JUNCTION_TEARDROP_BOARD_FORMAT;
     let supports_text = supports_junctions || board.format == BOARD_TEXT_FORMAT;
     let has_text = board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some()));
     if (has_text && !supports_text) || (board.format == BOARD_TEXT_FORMAT && !has_text) {
@@ -1169,7 +1179,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         return Err("board.json: teardrops require board format 37 or 41 and a nonempty array".into());
     }
     let has_junctions = board.teardrops.as_ref().is_some_and(|records| records.iter().any(|record| record.host_track.is_some()));
-    if has_junctions != supports_junctions {
+    if (has_junctions && !supports_junctions) || (board.format == JUNCTION_TEARDROP_BOARD_FORMAT && !has_junctions) {
         return Err(format!(
             "board.json: track-junction teardrops require {JUNCTION_TEARDROP_BOARD_FORMAT}, and that format requires a track junction"
         ));
@@ -1476,7 +1486,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            JUNCTION_TEARDROP_BOARD_FORMAT
+            WIDTH_CHANGE_BOARD_FORMAT
+            | JUNCTION_TEARDROP_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
@@ -1490,7 +1501,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            JUNCTION_TEARDROP_BOARD_FORMAT
+            WIDTH_CHANGE_BOARD_FORMAT
+            | JUNCTION_TEARDROP_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
@@ -1975,7 +1987,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = JUNCTION_TEARDROP_BOARD_FORMAT;
+    const NEWEST: &'static str = WIDTH_CHANGE_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3491,6 +3503,7 @@ struct BoardChecks {
     copper_ids: BTreeSet<uuid::Uuid>,
     teardrop_sites: BTreeSet<crate::board::teardrop::Site>,
     junctions: usize,
+    width_changes: bool,
     /// The board size check validated every zone in bounded edge batches already.
     skip_zone_rows: bool,
     /// The caller already validated and derived every teardrop intent.
@@ -3613,6 +3626,7 @@ impl BoardChecks {
                             return Err("too many track-junction teardrops".into());
                         }
                     }
+                    self.width_changes |= intent.width_change.is_some();
                     intent.on(view.target).derive(view).map_err(|error| format!("invalid teardrop {}: {error:?}", intent.id))?;
                     self.index += 1;
                 } else {
@@ -3665,7 +3679,11 @@ impl BoardChecks {
 
     /// Select the board write format from the metered footprint pass without rescanning placements.
     fn board_format(&self, board: &crate::board::Board) -> &'static str {
-        if self.junctions != 0 {
+        let has_width_changes = self.width_changes || (self.skip_teardrops && board.teardrops.iter().any(|r| r.width_change.is_some()));
+        let has_junctions = self.junctions != 0 || (self.skip_teardrops && board.teardrops.iter().any(|r| r.host_track.is_some()));
+        if has_width_changes {
+            WIDTH_CHANGE_BOARD_FORMAT
+        } else if has_junctions {
             JUNCTION_TEARDROP_BOARD_FORMAT
         } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some())) {
             BOARD_TEXT_FORMAT

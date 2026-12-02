@@ -85,6 +85,35 @@ impl PcbApp {
         self.prepare_canvas_copper(crate::board_drawing::Command::new(source, pcbcraft_engine::board::teardrop::EDIT_TEARDROPS, params));
     }
 
+    /// Return `(narrow, wide)` when the focused view selects exactly two tracks forming an eligible
+    /// width-change joint with no existing taper at that site.
+    fn selected_width_change(&self) -> Option<(uuid::Uuid, uuid::Uuid)> {
+        if !self.views.active.board.selection.is_empty() || self.views.active.board.tracks.selected.len() != 2 {
+            return None;
+        }
+        let target = self.views.active.board.target?;
+        let board = self.session.project()?.board_view(target)?;
+        let mut iter = self.views.active.board.tracks.selected.iter();
+        let (&first, &second) = (iter.next()?, iter.next()?);
+        let tracks = board.tracks();
+        let a = tracks.get(tracks.binary_search_by_key(&first, |t| t.id).ok()?)?;
+        let b = tracks.get(tracks.binary_search_by_key(&second, |t| t.id).ok()?)?;
+        crate::board_panels::properties::eligible_width_change_pair(board, a, b)
+    }
+
+    /// Add a width-change taper at the focused view's selected width-change joint through the
+    /// shared revision-checked `pcb.edit_teardrops` command and background copper preparation.
+    pub(super) fn add_selected_width_change_taper(&mut self) {
+        let Some(source) = self.views.active.input(&self.session) else { return };
+        let Some(target) = self.views.active.board.target else { return };
+        let Some((narrow, wide)) = self.selected_width_change() else { return };
+        let Some(board) = self.session.project().and_then(|project| project.board_view(target)) else { return };
+        let mut params = crate::board_panels::properties::add_width_change_taper_params(board, narrow, wide);
+        params["board"] = serde_json::json!(target.board);
+        params["expected_revision"] = serde_json::json!(source.revision);
+        self.prepare_canvas_copper(crate::board_drawing::Command::new(source, pcbcraft_engine::board::teardrop::EDIT_TEARDROPS, params));
+    }
+
     /// Present the requested document here, beside it, or directly in a native window. Target
     /// changes cancel old input and retain each workspace's camera without creating document edits.
     pub(super) fn open_workspace(&mut self, workspace: Workspace, placement: Placement, ctx: &egui::Context) {
@@ -277,6 +306,15 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
+        let width_change_taper = RibbonTool {
+            icon: ToolIcon::Track,
+            label: "Add Width-Change Taper",
+            description: "Add a clearance-checked taper at the selected width-change joint",
+            shortcut: "",
+            enabled: idle && !editing && !self.views.active.board.tracks.committing() && self.selected_width_change().is_some(),
+            active: false,
+            menu_check: None,
+        };
         let count = self.views.active.board.selection.len();
         let aligns: Vec<RibbonTool> = ALIGNMENTS
             .iter()
@@ -290,7 +328,7 @@ impl PcbApp {
                 menu_check: None,
             })
             .collect();
-        let menu: Vec<_> = [delete, merge, junction_teardrop].into_iter().chain(aligns).collect();
+        let menu: Vec<_> = [delete, merge, junction_teardrop, width_change_taper].into_iter().chain(aligns).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
@@ -298,7 +336,8 @@ impl PcbApp {
             Some(3) => self.delete_board_items(),
             Some(4) => self.merge_selected_tracks(),
             Some(5) => self.add_selected_junction_teardrop(),
-            Some(index) if (6..6 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 6].1),
+            Some(6) => self.add_selected_width_change_taper(),
+            Some(index) if (7..7 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 7].1),
             _ => {}
         }
     }

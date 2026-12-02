@@ -3112,6 +3112,129 @@ fn teardrop_paint_cache_skips_hidden_and_offscreen_and_reuses_same_revision() {
     assert_eq!(h.state().views.active.board.teardrops.derive_calls(), after_first + 1);
 }
 
+/// Modify › Add Width-Change Taper and Board Properties author, inspect, render, and recover
+/// width-change tapers through `pcb.edit_teardrops` with byte-identical command parity,
+/// stale-taper indication, and locked-copper refusal diagnostics.
+#[test]
+fn width_change_taper_gui_author_inspect_stale_and_lock_hint() {
+    use pcbcraft_engine::{
+        ADD_DRAWING, ADD_TRACKS, MOVE_TRACKS, SET_COPPER_LOCKED, Session,
+        board::{setup::LayerPurpose, teardrop::EDIT_TEARDROPS},
+    };
+
+    let mut h = routable();
+    let top = layer_named(&h, "Top");
+    let target = h.state().session.project().unwrap().board_target().unwrap();
+    let outline = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .board_view(target)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == LayerPurpose::Outline)
+        .unwrap()
+        .id;
+    let corners = [(-5_000_000, -5_000_000), (35_000_000, -5_000_000), (35_000_000, 35_000_000), (-5_000_000, 35_000_000)]
+        .map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    let rev = h.state().session.revision();
+    h.state_mut().run(ADD_DRAWING, &json!({"board":target.board,"layer":outline,"points":corners,"closed":true,"expected_revision":rev}));
+    let joint = Point { x_nm: 8_000_000, y_nm: 10_000_000 };
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        ADD_TRACKS,
+        &json!({"layer":top,"width_nm":600_000,"points":[Point { x_nm: 3_000_000, y_nm: 10_000_000 }, joint],"expected_revision":rev}),
+    );
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        ADD_TRACKS,
+        &json!({"layer":top,"width_nm":200_000,"points":[joint, Point { x_nm: 12_000_000, y_nm: 10_000_000 }],"expected_revision":rev}),
+    );
+    let all = tracks(&h);
+    let wide = all.iter().find(|t| t.width_nm == 600_000).unwrap().id;
+    let narrow = all.iter().find(|t| t.width_nm == 200_000).unwrap().id;
+    h.run();
+
+    // Build an identical headless Session to assert byte-identical GUI/command parity.
+    let before_bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let mut direct = Session::default();
+    direct.open_snapshot(h.state().session.snapshot().unwrap());
+    let mut direct_params = {
+        let board = direct.project().unwrap().board_view(target).unwrap();
+        crate::board_panels::properties::add_width_change_taper_params(board, narrow, wide)
+    };
+    direct_params["board"] = json!(target.board);
+    direct_params["expected_revision"] = json!(direct.revision());
+    let direct_report = direct.execute(EDIT_TEARDROPS, &direct_params).unwrap();
+    assert_eq!(direct_report["teardrops"]["added"].as_array().unwrap().len(), 1);
+    let direct_bytes = encode_documents(direct.snapshot().unwrap()).unwrap();
+
+    // Select the width-change pair and author through Modify › Add Width-Change Taper.
+    h.state_mut().views.active.board.tracks.selected = BTreeSet::from([narrow, wide]);
+    h.state_mut().views.active.camera.center_on(joint);
+    h.run();
+    let rev = h.state().session.revision();
+    click(&mut h, "Modify menu");
+    assert!(!h.get_by_label("Add Width-Change Taper").accesskit_node().is_disabled());
+    click(&mut h, "Add Width-Change Taper");
+    for _ in 0..20 {
+        h.run();
+    }
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), rev + 1);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), direct_bytes);
+    assert!(h.state().views.active.board.teardrops.derive_calls() >= 1, "canvas must derive and paint the width-change taper");
+
+    // Board Properties reports the width-change count.
+    h.state_mut().views.active.board.tracks.selected.clear();
+    h.run();
+    h.get_by_label("1 (1 width-change)");
+
+    // Turn off auto-regen and move tracks: inspector displays stale status and canvas keeps painting.
+    let rev = h.state().session.revision();
+    h.state_mut().session.execute(
+        EDIT_TEARDROPS,
+        &json!({"board":target.board,"expected_revision":rev,"edits":{"add":[],"remove":[],"width_change_auto_regen":false}}),
+    ).unwrap();
+    let rev = h.state().session.revision();
+    h.state_mut().session.apply(
+        MOVE_TRACKS,
+        &json!({"board":target.board,"tracks":[narrow,wide],"dx_nm":100_000,"dy_nm":0,"expected_revision":rev}),
+    ).unwrap();
+    let app = h.state_mut();
+    app.views.sync(&app.session);
+    h.run();
+    assert!(
+        h.output()
+            .shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text.contains("Width-change (stale)"))),
+        "expected stale width-change label in Board Properties"
+    );
+
+    // Undo back to clean board, lock narrow track, and confirm GUI authoring surfaces a locked diagnostic without mutating bytes.
+    for _ in 0..3 {
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+    }
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_bytes);
+    let rev = h.state().session.revision();
+    h.state_mut().run(SET_COPPER_LOCKED, &json!({"board":target.board,"tracks":[narrow],"locked":true,"expected_revision":rev}));
+    h.run();
+    let locked_bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    h.state_mut().views.active.board.tracks.selected = BTreeSet::from([narrow, wide]);
+    h.run();
+    click(&mut h, "Add Width-Change Taper");
+    for _ in 0..20 {
+        h.run();
+    }
+    let diagnostic = h.state().message.as_deref().unwrap_or("");
+    assert!(diagnostic.contains("locked"), "expected locked diagnostic, got: {diagnostic:?}");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), locked_bytes);
+}
+
 /// Merge Tracks is enabled only by two selected track segments: a selected via or a stale id
 /// never counts as the second one.
 #[test]

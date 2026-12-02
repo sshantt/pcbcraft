@@ -6,6 +6,8 @@ use crate::board::{
 };
 use std::io::Read as _;
 
+mod width_change;
+
 /// Two identical lands exercise aperture reuse as their placement rotates and flips.
 fn aperture_fixture(shape: PadShape, width: i64, height: i64, pad_rotation: u16, rotation: u16, bottom: bool) -> Session {
     aperture_fixture_with_pads(&std::array::from_fn::<_, 2, _>(|_| (shape.clone(), width, height, pad_rotation)), rotation, bottom)
@@ -3033,6 +3035,7 @@ fn junction_fixture(with_via: bool) -> (Session, crate::board::teardrop::Record)
         id: uuid::Uuid::from_u128(1),
         via: None,
         host_track: Some(board.tracks().iter().find(|track| track.start != stem).unwrap().id),
+        width_change: None,
         track: board.tracks().iter().find(|track| track.start == stem).unwrap().id,
         parameters: Parameters { length: Length::Nanometres(500_000), max_length_nm: None, width_pct: 200, max_width_nm: None },
     };
@@ -3045,6 +3048,7 @@ fn junction_fixture(with_via: bool) -> (Session, crate::board::teardrop::Record)
             id: uuid::Uuid::from_u128(2),
             via: Some(board.vias()[0].id),
             host_track: None,
+            width_change: None,
             track: board.tracks().iter().find(|track| track.start == at).unwrap().id,
             parameters: Parameters { width_pct: 100, ..record.parameters },
         };
@@ -3271,6 +3275,7 @@ fn decode_refuses_format_70_board_over_junction_cap() {
             id: uuid::Uuid::from_u128(index),
             via: None,
             host_track: Some(host),
+            width_change: None,
             track: uuid::Uuid::from_u128(20_000 + index),
             parameters,
         })

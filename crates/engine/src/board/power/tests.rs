@@ -387,6 +387,7 @@ mod command {
             id: uuid::Uuid::from_u128(0x74656172_0000_4000_8000_000000000001),
             via: Some(via),
             host_track: None,
+            width_change: None,
             track,
             parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
         };

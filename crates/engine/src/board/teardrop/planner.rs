@@ -1,13 +1,14 @@
 //! Resumable, indexed batch planner for `pcb.edit_teardrops`.
 //!
 //! Runs bounded work units over one immutable board snapshot: incremental JSON batch parsing,
-//! footprint land projection, contact island construction, per-layer R*-tree indexing of base
-//! copper plus retained/accepted teardrops, and O(log N) resumable clearance/edge checks.
-//! Dropping the planner at any point never mutates the session, snapshot, revision, or history.
+//! footprint land projection, contact island construction, scoped width-change discovery,
+//! per-layer R*-tree indexing of base copper plus retained/accepted teardrops, and O(log N)
+//! resumable clearance/edge checks. Dropping the planner at any point never mutates the session,
+//! snapshot, revision, or history.
 
 use super::{
-    Intent, Record, Site,
-    command::{check_edge, parse_record, validate_edits_header},
+    Error as ShapeError, Intent, Length, Parameters, Record, Site, WidthChange, WidthChangeBasis,
+    command::{WidthAdd, WidthScope, check_edge, discovered_taper_id, parse_record, parse_width_add, parse_width_scope, validate_edits_header},
     edit::{self, Addition, Edit, Plan, Refusal, Rejected, Rule, RuleBlock},
     spatial::{Hit, Index, Search},
 };
@@ -18,13 +19,14 @@ use crate::{
         clearance::BoardGeometry,
         drc::Outline,
         geometry::Contour,
-        track::{Copper, IslandBuilder, Land, lands_from_footprints},
+        track::{Copper, IslandBuilder, Land, lands_from_footprints, protect_locked},
         view::BoardView,
         work::Source,
     },
     nets::NetAddress,
+    schematic::Point,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -94,9 +96,12 @@ struct Probe {
 enum Stage {
     Parse {
         remove_next: usize,
+        width_remove_next: usize,
         add_next: usize,
         junction_next: usize,
+        width_add_next: usize,
         edits: Vec<Edit>,
+        width_adds: Vec<WidthAdd>,
     },
     ProjectLands {
         next: usize,
@@ -112,6 +117,7 @@ enum Stage {
         members: Vec<Vec<usize>>,
         builder: IslandBuilder,
     },
+    DiscoverWidthChanges,
     IndexBase {
         indexed: usize,
         assigned: Vec<NetAddress>,
@@ -129,6 +135,16 @@ pub(in crate::board) struct EditPlanner {
     dry_run: bool,
     stage: Stage,
     completed: usize,
+    pending_edits: Vec<Edit>,
+    pending_width_adds: Vec<WidthAdd>,
+    width_scope: Option<WidthScope>,
+    width_auto_regen: Option<bool>,
+    width_requested: bool,
+    width_updated: BTreeSet<Uuid>,
+    width_locked: BTreeSet<Uuid>,
+    width_skipped: Vec<Value>,
+    add_count: usize,
+    junction_count: usize,
     retained: Vec<Intent>,
     removed: Vec<Intent>,
     proposals: Vec<Intent>,
@@ -155,8 +171,26 @@ impl EditPlanner {
             source,
             params,
             dry_run,
-            stage: Stage::Parse { remove_next: 0, add_next: 0, junction_next: 0, edits: Vec::new() },
+            stage: Stage::Parse {
+                remove_next: 0,
+                width_remove_next: 0,
+                add_next: 0,
+                junction_next: 0,
+                width_add_next: 0,
+                edits: Vec::new(),
+                width_adds: Vec::new(),
+            },
             completed: 0,
+            pending_edits: Vec::new(),
+            pending_width_adds: Vec::new(),
+            width_scope: None,
+            width_auto_regen: None,
+            width_requested: false,
+            width_updated: BTreeSet::new(),
+            width_locked: BTreeSet::new(),
+            width_skipped: Vec::new(),
+            add_count: 0,
+            junction_count: 0,
             retained: Vec::new(),
             removed: Vec::new(),
             proposals: Vec::new(),
@@ -192,21 +226,26 @@ impl EditPlanner {
         None
     }
 
-    /// Advances the teardrop edit planner by one bounded unit across parse, preflight, indexing, and clearance checks.
+    /// Advances the teardrop edit planner by one bounded unit across parse, discovery, preflight,
+    /// indexing, and clearance checks.
     fn unit(&mut self) -> Result<Option<EditPlanOutcome>, CommandError> {
         let snapshot = Arc::clone(&self.source.snapshot);
         let board = snapshot.board_view(self.source.target).ok_or_else(|| CommandError::NotFound("board is unavailable".into()))?;
         match &mut self.stage {
-            Stage::Parse { remove_next, add_next, junction_next, edits } => {
+            Stage::Parse { remove_next, width_remove_next, add_next, junction_next, width_add_next, edits, width_adds } => {
                 let raw = &self.params["edits"];
-                if *remove_next == 0 && *add_next == 0 && *junction_next == 0 {
+                if *remove_next == 0 && *width_remove_next == 0 && *add_next == 0 && *junction_next == 0 && *width_add_next == 0 {
                     validate_edits_header(raw)?;
                 }
                 let object = raw.as_object().ok_or_else(|| CommandError::InvalidParams(EDITS_ERROR.into()))?;
                 let remove_values = object.get("remove").and_then(Value::as_array).ok_or_else(|| CommandError::InvalidParams(EDITS_ERROR.into()))?;
+                let width_remove_values = object.get("remove_width_changes").and_then(Value::as_array);
+                let width_remove_len = width_remove_values.map_or(0, Vec::len);
                 let add_values = object.get("add").and_then(Value::as_array).ok_or_else(|| CommandError::InvalidParams(EDITS_ERROR.into()))?;
                 let junction_values = object.get("add_junctions").and_then(Value::as_array);
                 let junction_len = junction_values.map_or(0, Vec::len);
+                let width_add_values = object.get("add_width_changes").and_then(Value::as_array);
+                let width_add_len = width_add_values.map_or(0, Vec::len);
 
                 if *remove_next < remove_values.len() {
                     let end = (*remove_next + PARSE_CHUNK).min(remove_values.len());
@@ -215,6 +254,24 @@ impl EditPlanner {
                         edits.push(Edit::Remove(id));
                     }
                     *remove_next = end;
+                    return Ok(None);
+                }
+                if *width_remove_next < width_remove_len {
+                    let values = width_remove_values.ok_or_else(|| CommandError::InvalidParams(EDITS_ERROR.into()))?;
+                    let end = (*width_remove_next + PARSE_CHUNK).min(width_remove_len);
+                    for value in &values[*width_remove_next..end] {
+                        let id: Uuid = serde_json::from_value(value.clone()).map_err(|_| CommandError::InvalidParams(EDITS_ERROR.into()))?;
+                        let is_width_change = board
+                            .teardrops()
+                            .binary_search_by_key(&id, |record| record.id)
+                            .ok()
+                            .is_some_and(|i| board.teardrops()[i].width_change.is_some());
+                        if !is_width_change {
+                            return Err(CommandError::InvalidParams(format!("{id} is not a width-change taper")));
+                        }
+                        edits.push(Edit::Remove(id));
+                    }
+                    *width_remove_next = end;
                     return Ok(None);
                 }
                 if *add_next < add_values.len() {
@@ -238,15 +295,44 @@ impl EditPlanner {
                     *junction_next = end;
                     return Ok(None);
                 }
+                if *width_add_next < width_add_len {
+                    let values = width_add_values.ok_or_else(|| CommandError::InvalidParams(EDITS_ERROR.into()))?;
+                    let end = (*width_add_next + PARSE_CHUNK).min(width_add_len);
+                    for value in &values[*width_add_next..end] {
+                        let request = parse_width_add(value)?;
+                        check_copper_id(board, request.id)?;
+                        width_adds.push(request);
+                    }
+                    *width_add_next = end;
+                    return Ok(None);
+                }
 
+                let scope = object.get("width_change_scope").map(parse_width_scope).transpose()?;
+                let auto_regen = object.get("width_change_auto_regen").and_then(Value::as_bool);
                 let edits = std::mem::take(edits);
-                self.prepare_batch(board, &edits)?;
+                let width_adds = std::mem::take(width_adds);
+                self.add_count = add_values.len();
+                self.junction_count = junction_len;
+                self.width_auto_regen = auto_regen;
+                self.width_requested = !width_adds.is_empty() || scope.is_some() || width_remove_len > 0 || auto_regen.is_some();
+
+                if let Some(scope) = scope {
+                    board.require_no_arcs().map_err(CommandError::Unavailable)?;
+                    let _ = board.resolve_rules(&json!({}))?;
+                    self.pending_edits = edits;
+                    self.pending_width_adds = width_adds;
+                    self.width_scope = Some(scope);
+                    self.stage = Stage::ProjectLands { next: 0, lands: Vec::new() };
+                    return Ok(None);
+                }
+
+                self.prepare_batch(board, &edits, &width_adds)?;
                 if self.proposals.is_empty() {
-                    return Ok(Some(self.finish(board)));
+                    return Ok(Some(self.finish(board)?));
                 }
                 board.require_no_arcs().map_err(CommandError::Unavailable)?;
                 // Verify rule/setup availability consistently with the base clearance query.
-                let _ = board.resolve_rules(&serde_json::json!({}))?;
+                let _ = board.resolve_rules(&json!({}))?;
                 self.stage = Stage::ProjectLands { next: 0, lands: Vec::new() };
                 Ok(None)
             }
@@ -282,6 +368,23 @@ impl EditPlanner {
                 };
                 let (_, merged) = builder.finish(&lands, board.tracks(), board.vias());
                 self.geometry = Some(BoardGeometry::from_contacts(board, lands, copper, members, merged));
+                self.stage = if self.width_scope.is_some() { Stage::DiscoverWidthChanges } else { Stage::CheckProposals };
+                Ok(None)
+            }
+            Stage::DiscoverWidthChanges => {
+                let scope = self.width_scope.take().ok_or_else(|| CommandError::Unavailable("missing width-change discovery scope".into()))?;
+                let geometry = self.geometry.as_ref().ok_or_else(|| CommandError::Unavailable("missing teardrop clearance geometry".into()))?;
+                let discovered = discover_width_changes(scope, board, geometry)?;
+                let mut width_adds = std::mem::take(&mut self.pending_width_adds);
+                width_adds.extend(discovered);
+                if self.add_count.saturating_add(self.junction_count).saturating_add(width_adds.len()) > edit::MAX_INTENTS {
+                    return Err(CommandError::CapExceeded("too many teardrop edits".into()));
+                }
+                let edits = std::mem::take(&mut self.pending_edits);
+                self.prepare_batch(board, &edits, &width_adds)?;
+                if self.proposals.is_empty() {
+                    return Ok(Some(self.finish(board)?));
+                }
                 self.stage = Stage::CheckProposals;
                 Ok(None)
             }
@@ -335,8 +438,8 @@ impl EditPlanner {
         }
     }
 
-    /// Validate batch identities, removals, sites, and caps identically to `edit::plan`.
-    fn prepare_batch(&mut self, board: BoardView<'_>, edits: &[Edit]) -> Result<(), CommandError> {
+    /// Validate batch identities, removals, width-change toggles/requests, sites, and caps.
+    fn prepare_batch(&mut self, board: BoardView<'_>, edits: &[Edit], width_adds: &[WidthAdd]) -> Result<(), CommandError> {
         let current = board.teardrops();
         if current.len() > edit::MAX_INTENTS || edits.len() > 2 * edit::MAX_INTENTS {
             return Err(invalid_plan(edit::Error::<()>::TooManyIntents));
@@ -383,15 +486,95 @@ impl EditPlanner {
                 Edit::Add(intent) => proposals.push(intent),
             }
         }
-        if retained.len() + proposals.len() > edit::MAX_INTENTS {
-            return Err(invalid_plan(edit::Error::<()>::TooManyIntents));
+
+        // Toggle auto-regeneration on retained width-change tapers before checking new proposals.
+        let mut locked_vias: Option<BTreeMap<Point, Vec<Uuid>>> = None;
+        if let Some(enabled) = self.width_auto_regen {
+            let mut to_update = Vec::new();
+            for (&id, &intent) in &retained {
+                if let Some(mut width) = intent.record.width_change
+                    && enabled == width.fixed.is_some()
+                {
+                    let (a, b) = intent
+                        .record
+                        .width_change_tracks(board)
+                        .map_err(|error| CommandError::InvalidParams(format!("invalid width-change source: {error:?}")))?;
+                    let vias_index = locked_vias.get_or_insert_with(|| index_locked_vias(board));
+                    let joint = [a.start, a.end].into_iter().find(|point| *point == b.start || *point == b.end);
+                    let via_locked = joint.and_then(|point| vias_index.get(&point)).is_some();
+                    if a.locked || b.locked || via_locked {
+                        return Err(CommandError::InvalidParams("unlock source tracks and joint vias before changing taper regeneration".into()));
+                    }
+                    width.fixed = if enabled {
+                        None
+                    } else {
+                        Some(
+                            WidthChangeBasis::from_tracks(a, b)
+                                .map_err(|error| CommandError::InvalidParams(format!("invalid width-change joint: {error:?}")))?,
+                        )
+                    };
+                    to_update.push((id, Record { width_change: Some(width), ..intent.record }.on(self.source.target)));
+                }
+            }
+            for (id, updated) in to_update {
+                if let Some(old) = retained.remove(&id) {
+                    let site = old.record.site().map_err(|_| invalid_plan(edit::Error::<()>::InvalidIdentity))?;
+                    sites.remove(&site);
+                }
+                self.width_updated.insert(id);
+                proposals.push(updated);
+            }
         }
+
+        // Validate site uniqueness for explicit via, T-junction, and auto-regen-updated proposals first.
         for &intent in &proposals {
             remember_site(&mut sites, intent)?;
+        }
+
+        // Resolve width-change proposals using O(log R) indexed joint and locked-via lookups.
+        if !width_adds.is_empty() {
+            let auto_regen = self.width_auto_regen.unwrap_or(true);
+            let vias_index = locked_vias.get_or_insert_with(|| index_locked_vias(board));
+            let occupied_joints = index_occupied_track_joints(board, retained.values().chain(proposals.iter()));
+            let mut proposal_ids: BTreeSet<Uuid> = proposals.iter().map(|intent| intent.record.id).collect();
+            let removed_ids: BTreeSet<Uuid> = removed.iter().map(|intent| intent.record.id).collect();
+            for &request in width_adds {
+                let pair = [request.track.min(request.other_track), request.track.max(request.other_track)];
+                let proposed = resolve_width_add(
+                    board,
+                    request,
+                    auto_regen,
+                    &sites,
+                    &occupied_joints,
+                    vias_index,
+                    &mut self.width_locked,
+                );
+                match proposed {
+                    Ok((record, site)) => {
+                        if record.id.is_nil() {
+                            return Err(invalid_plan(edit::Error::<()>::InvalidIdentity));
+                        }
+                        if !proposal_ids.insert(record.id) || retained.contains_key(&record.id) || removed_ids.contains(&record.id) {
+                            return Err(CommandError::InvalidParams("width-change taper needs a fresh unique identity".into()));
+                        }
+                        check_copper_id(board, record.id)?;
+                        sites.insert(site);
+                        proposals.push(record.on(self.source.target));
+                    }
+                    Err(reason) => {
+                        self.width_skipped.push(json!({"id": request.id, "tracks": pair, "reason": reason}));
+                    }
+                }
+            }
+        }
+
+        if retained.len() + proposals.len() > edit::MAX_INTENTS {
+            return Err(invalid_plan(edit::Error::<()>::TooManyIntents));
         }
         if sites.iter().filter(|site| matches!(site, Site::Junction(..))).take(edit::MAX_JUNCTIONS + 1).count() > edit::MAX_JUNCTIONS {
             return Err(invalid_plan(edit::Error::<()>::TooManyIntents));
         }
+        proposals.sort_by_key(|intent| intent.record.id);
         self.retained = retained.into_values().collect();
         self.removed = removed;
         self.proposals = proposals;
@@ -444,7 +627,7 @@ impl EditPlanner {
             Some(addition) => addition,
             None => {
                 let Some(&intent) = self.proposals.get(self.proposal_next) else {
-                    return Ok(Some(self.finish(board)));
+                    return Ok(Some(self.finish(board)?));
                 };
                 match intent.derive(board) {
                     Err(reason) => {
@@ -470,6 +653,29 @@ impl EditPlanner {
         let geometry = self.geometry.as_ref().ok_or_else(|| CommandError::Unavailable("missing teardrop clearance geometry".into()))?;
         let source = track_source(geometry, board, addition.intent.record.track)?;
         let item = geometry.items.get(source).ok_or_else(|| CommandError::Unavailable("missing teardrop clearance source".into()))?;
+        if let Some(width) = addition.intent.record.width_change {
+            let peer_source = track_source(geometry, board, width.other_track)?;
+            let peer = geometry.items.get(peer_source);
+            if !peer.is_some_and(|peer| {
+                item.intended_nets.len() <= 1
+                    && peer.intended_nets == item.intended_nets
+                    && (width.fixed.is_some() || peer.island == item.island)
+            }) {
+                self.rejected.push(Rejected {
+                    intent: addition.intent,
+                    reason: Refusal::Rule(RuleBlock {
+                        rule: Rule::ConflictingContact,
+                        other_object: width.other_track.to_string(),
+                        required_nm: 0,
+                        actual_nm: 0.0,
+                    }),
+                });
+                self.proposal_next += 1;
+                #[cfg(test)]
+                EDIT_WORK.with_borrow_mut(|work| work.rejected += 1);
+                return Ok(None);
+            }
+        }
         let search = Search::new(&self.index, &addition.copper.contour, addition.copper.layer, self.clearance as f64);
         self.probe = Some(Probe {
             intent: addition.intent,
@@ -579,7 +785,13 @@ impl EditPlanner {
     }
 
     /// Finalizes the planned teardrop diff, report JSON, and optional next project snapshot.
-    fn finish(&mut self, board: BoardView<'_>) -> EditPlanOutcome {
+    fn finish(&mut self, board: BoardView<'_>) -> Result<EditPlanOutcome, CommandError> {
+        if let Some(rejected) = self.rejected.iter().find(|rejected| self.width_updated.contains(&rejected.intent.record.id)) {
+            return Err(CommandError::InvalidParams(format!(
+                "cannot change width taper {}: {:?}",
+                rejected.intent.record.id, rejected.reason
+            )));
+        }
         let diff = Plan {
             board: self.source.target,
             added: std::mem::take(&mut self.added),
@@ -588,21 +800,35 @@ impl EditPlanner {
         };
         let removed: Vec<Record> = diff.removed.iter().map(|intent| intent.record).collect();
         let added: Vec<Record> = diff.added.iter().map(|addition| addition.intent.record).collect();
-        let report_body = super::command::report(self.source.target, &diff, &added, &removed, self.dry_run);
+        let mut records: BTreeMap<_, _> = board.teardrops().iter().map(|&record| (record.id, record)).collect();
+        for record in &removed {
+            records.remove(&record.id);
+        }
+        records.extend(added.iter().map(|&record| (record.id, record)));
+        let has_width_report = self.width_requested
+            || !self.width_skipped.is_empty()
+            || !self.width_updated.is_empty()
+            || records.values().any(|record| record.width_change.is_some())
+            || removed.iter().any(|record| record.width_change.is_some());
+        let mut report_body = super::command::report(self.source.target, &diff, &added, &removed, self.dry_run);
+        if has_width_report {
+            let stale: Vec<_> = records.values().filter(|record| record.width_change_is_stale(board)).map(|record| record.id).collect();
+            report_body["width_changes"] = json!({
+                "skipped": std::mem::take(&mut self.width_skipped),
+                "locked": {"count": self.width_locked.len(), "ids": std::mem::take(&mut self.width_locked)},
+                "stale": stale,
+            });
+        }
         let next_project = if !added.is_empty() || !removed.is_empty() {
             let mut next = (*self.source.snapshot).clone();
-            let mut records: BTreeMap<_, _> = board.teardrops().iter().map(|&record| (record.id, record)).collect();
-            for record in removed {
-                records.remove(&record.id);
-            }
-            records.extend(added.into_iter().map(|record| (record.id, record)));
             Arc::make_mut(&mut next.board).teardrops = records.into_values().collect();
+            protect_locked(&self.source.snapshot, &next)?;
             Some(next)
         } else {
             None
         };
-        let report = serde_json::json!({"revision": self.source.revision(), "teardrops": report_body});
-        EditPlanOutcome { report, next_project, dry_run: self.dry_run }
+        let report = json!({"revision": self.source.revision(), "teardrops": report_body});
+        Ok(EditPlanOutcome { report, next_project, dry_run: self.dry_run })
     }
 }
 
@@ -619,6 +845,152 @@ struct ObstacleRef<'a> {
     layers: &'a [Uuid],
     contour: &'a Contour,
     name: Option<Uuid>,
+}
+
+/// Discover unambiguous end-to-end width-change joints across the board or selected intended nets.
+fn discover_width_changes(scope: WidthScope, board: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<WidthAdd>, CommandError> {
+    let (selection, shape) = match scope {
+        WidthScope::Board { shape } => (None, shape),
+        WidthScope::Nets { nets, shape } => {
+            if nets.is_empty() || nets.len() > edit::MAX_INTENTS {
+                return Err(CommandError::InvalidParams("select a bounded, nonempty set of nets".into()));
+            }
+            (Some(nets), shape)
+        }
+    };
+    let tracks = board.tracks();
+    let track_offset = geometry.lands.len();
+    let mut members = BTreeMap::new();
+    let mut eligible = Vec::new();
+    if let Some(nets) = &selection {
+        eligible.resize(tracks.len(), false);
+        for (i, item) in geometry.items[track_offset..track_offset + tracks.len()].iter().enumerate() {
+            if let [index] = item.intended_nets.as_slice() {
+                let selected = *members.entry(*index).or_insert_with(|| {
+                    board
+                        .project()
+                        .net_class_target_for_board_membership(*index)
+                        .is_ok_and(|target| target.is_some_and(|target| nets.contains(&target)))
+                });
+                eligible[i] = selected;
+            }
+        }
+    }
+    let mut joints: BTreeMap<(Uuid, i64, i64), Vec<usize>> = BTreeMap::new();
+    for (i, track) in tracks.iter().enumerate() {
+        for point in [track.start, track.end] {
+            // A width change is an unambiguous pair, not a branch with three or more ends.
+            let at = joints.entry((track.layer, point.x_nm, point.y_nm)).or_default();
+            if at.len() < 3 {
+                at.push(i);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for pair in joints.into_values() {
+        if let [i, j] = pair.as_slice() {
+            if selection.is_some() && (!eligible[*i] || !eligible[*j]) {
+                continue;
+            }
+            let (a, b) = (&tracks[*i], &tracks[*j]);
+            if a.width_nm != b.width_nm {
+                if out.len() == edit::MAX_INTENTS {
+                    return Err(CommandError::CapExceeded("too many width changes in selected scope".into()));
+                }
+                let id = discovered_taper_id(board.target.board, a.id, b.id);
+                out.push(WidthAdd { id, track: a.id, other_track: b.id, length_nm: None, shape });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Index all locked vias by coordinate once per batch for O(log V) locked-copper checks.
+fn index_locked_vias(board: BoardView<'_>) -> BTreeMap<Point, Vec<Uuid>> {
+    let mut map: BTreeMap<Point, Vec<Uuid>> = BTreeMap::new();
+    for via in board.vias() {
+        if via.locked {
+            map.entry(via.at).or_default().push(via.id);
+        }
+    }
+    map
+}
+
+/// Index `(track_id, joint_point)` for every retained or proposed via and T-junction teardrop
+/// once per batch so existing-joint checks stay O(log R) instead of O(R) per proposal.
+fn index_occupied_track_joints<'a>(board: BoardView<'_>, intents: impl Iterator<Item = &'a Intent>) -> BTreeSet<(Uuid, Point)> {
+    let mut occupied = BTreeSet::new();
+    let tracks = board.tracks();
+    let vias = board.vias();
+    for intent in intents {
+        let record = intent.record;
+        if let Some(via_id) = record.via {
+            if let Ok(idx) = vias.binary_search_by_key(&via_id, |via| via.id) {
+                occupied.insert((record.track, vias[idx].at));
+            }
+        } else if let Some(host_id) = record.host_track
+            && let (Ok(stem_idx), Ok(host_idx)) =
+                (tracks.binary_search_by_key(&record.track, |t| t.id), tracks.binary_search_by_key(&host_id, |t| t.id))
+        {
+            let stem = &tracks[stem_idx];
+            let host = &tracks[host_idx];
+            let (lo_x, hi_x) = (host.start.x_nm.min(host.end.x_nm), host.start.x_nm.max(host.end.x_nm));
+            let (lo_y, hi_y) = (host.start.y_nm.min(host.end.y_nm), host.start.y_nm.max(host.end.y_nm));
+            for point in [stem.start, stem.end] {
+                if (lo_x..=hi_x).contains(&point.x_nm) && (lo_y..=hi_y).contains(&point.y_nm) {
+                    occupied.insert((stem.id, point));
+                    occupied.insert((host.id, point));
+                }
+            }
+        }
+    }
+    occupied
+}
+
+/// Resolve one width-change addition request against locked copper, joint geometry, and existing sites.
+fn resolve_width_add(
+    board: BoardView<'_>,
+    request: WidthAdd,
+    auto_regen: bool,
+    sites: &BTreeSet<Site>,
+    occupied_joints: &BTreeSet<(Uuid, Point)>,
+    locked_vias: &BTreeMap<Point, Vec<Uuid>>,
+    locked: &mut BTreeSet<Uuid>,
+) -> Result<(Record, Site), ShapeError> {
+    let mut record = Record {
+        id: request.id,
+        via: None,
+        host_track: None,
+        width_change: Some(WidthChange { other_track: request.other_track, shape: request.shape, fixed: None }),
+        track: request.track,
+        parameters: Parameters { length: Length::Nanometres(1), max_length_nm: None, width_pct: 100, max_width_nm: None },
+    };
+    let site = record.site()?;
+    let (a, b) = record.width_change_tracks(board)?;
+    let joint = [a.start, a.end].into_iter().find(|point| *point == b.start || *point == b.end);
+    let mut locked_ids = Vec::new();
+    if a.locked {
+        locked_ids.push(a.id);
+    }
+    if b.locked {
+        locked_ids.push(b.id);
+    }
+    if let Some(via_ids) = joint.and_then(|point| locked_vias.get(&point)) {
+        locked_ids.extend(via_ids.iter().copied());
+    }
+    if !locked_ids.is_empty() {
+        locked.extend(locked_ids);
+        return Err(ShapeError::Locked);
+    }
+    let basis = WidthChangeBasis::from_tracks(a, b)?;
+    if sites.contains(&site) || occupied_joints.contains(&(a.id, basis.joint)) || occupied_joints.contains(&(b.id, basis.joint)) {
+        return Err(ShapeError::TeardropPresent);
+    }
+    record.parameters.length = Length::Nanometres(request.length_nm.unwrap_or_else(|| basis.default_length()));
+    if let Some(width) = &mut record.width_change {
+        width.fixed = (!auto_regen).then_some(basis);
+    }
+    Ok((record, site))
 }
 
 /// Rejects a new teardrop identifier that collides with an existing track or via ID.

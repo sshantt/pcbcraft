@@ -1372,6 +1372,7 @@ mod tests {
                 id: teardrop_id,
                 via: Some(via),
                 host_track: None,
+                width_change: None,
                 track,
                 parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
             }];

@@ -1574,10 +1574,21 @@ fn teardrop_entry(record: Record, tracks: &[Track], vias: &[Via]) -> Option<Cach
         let via = vias.binary_search_by_key(&via_id, |via| via.id).ok().and_then(|i| vias.get(i))?;
         let via_margin = (via.diameter_nm + 1) / 2 + 1;
         expand_bounds(&mut bounds, via.at, via_margin);
+    } else if let Some(width) = record.width_change {
+        let other = tracks.binary_search_by_key(&width.other_track, |track| track.id).ok().and_then(|i| tracks.get(i))?;
+        let other_margin = other.width_nm / 2 + 1;
+        expand_bounds(&mut bounds, other.start, other_margin);
+        expand_bounds(&mut bounds, other.end, other_margin);
+        if let Some(fixed) = width.fixed {
+            let fixed_margin = fixed.wide_nm / 2 + 1;
+            expand_bounds(&mut bounds, fixed.joint, fixed_margin);
+            expand_bounds(&mut bounds, fixed.narrow_end, fixed_margin);
+        }
     } else {
         return None;
     }
-    Some(CachedTeardrop { record, layer: stem.layer, bounds_nm: bounds, derived: None })
+    let layer = record.width_change.and_then(|width| width.fixed).map_or(stem.layer, |fixed| fixed.layer);
+    Some(CachedTeardrop { record, layer, bounds_nm: bounds, derived: None })
 }
 
 /// Append both triangles of a convex contour cell to the shared frame mesh.
@@ -1644,6 +1655,7 @@ fn paint_teardrops(
         }
         let selected = state.selected.contains(&record.track)
             || record.host_track.is_some_and(|host| state.selected.contains(&host))
+            || record.width_change.is_some_and(|width| state.selected.contains(&width.other_track))
             || record.via.is_some_and(|via| state.selected.contains(&via));
         if selected && emphasized.is_none() {
             let outline: Vec<_> = derived.contour.boundary().iter().map(|&point| camera.screen(point, rect)).collect();

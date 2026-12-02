@@ -1,6 +1,6 @@
-//! One revision-checked transaction for via and T-junction teardrops.
+//! One revision-checked transaction for via, T-junction and width-change teardrops.
 use super::{
-    Record,
+    Record, WidthChangeShape,
     edit::{self, Addition, Rule, RuleBlock},
 };
 use crate::{
@@ -12,17 +12,55 @@ use crate::{
         geometry::Contour,
         view::{BoardTarget, BoardView},
     },
+    nets::{ClassTarget, class_target_schema},
     schematic::MAX_CENTER_NM,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-/// Add and remove checked via and T-junction teardrop intents.
+/// Add and remove checked via, T-junction and width-change teardrop intents.
 pub const EDIT_TEARDROPS: &str = "pcb.edit_teardrops";
 
 const EDITS_ERROR: &str = "`edits` must contain bounded add and remove lists with valid teardrop dimensions";
 
 pub(crate) struct Batch;
+
+/// Describe a proposed width-change joint; its geometry and default length come from the board.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WidthAdd {
+    pub(super) id: Uuid,
+    pub(super) track: Uuid,
+    pub(super) other_track: Uuid,
+    #[serde(default)]
+    pub(super) length_nm: Option<i64>,
+    #[serde(default)]
+    pub(super) shape: WidthChangeShape,
+}
+
+/// Discover end-to-end transitions on the whole board or selected intended nets.
+#[derive(Clone, Debug)]
+pub(super) enum WidthScope {
+    Board { shape: WidthChangeShape },
+    Nets { nets: Vec<ClassTarget>, shape: WidthChangeShape },
+}
+
+/// Derive stable board-local identity from both track IDs, in canonical order.
+pub(super) fn discovered_taper_id(board: Uuid, first: Uuid, second: Uuid) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"pcbcraft:width-change-taper:1\0");
+    digest.update(board.as_bytes());
+    digest.update(first.min(second).as_bytes());
+    digest.update(first.max(second).as_bytes());
+    let hash = digest.finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
 
 /// Normalize integer-valued JSON numbers in command teardrop parameters (e.g. `100.0` -> `100`)
 /// without altering fractional numbers, so runtime validation matches the JSON Schema `integer`
@@ -45,12 +83,49 @@ fn normalize_record_numbers(value: &mut Value) {
     }
 }
 
+/// Validate `width_change_scope` container structure and array length bounds in O(1) time.
+fn validate_width_scope_header(value: &Value) -> Result<(), CommandError> {
+    let Some(object) = value.as_object() else {
+        return Err(CommandError::InvalidParams(EDITS_ERROR.into()));
+    };
+    if let Some(shape) = object.get("shape")
+        && !matches!(shape.as_str(), Some("straight" | "curved"))
+    {
+        return Err(CommandError::InvalidParams(EDITS_ERROR.into()));
+    }
+    match object.get("kind").and_then(Value::as_str) {
+        Some("board") => {
+            if object.keys().any(|key| !matches!(key.as_str(), "kind" | "shape")) {
+                return Err(CommandError::InvalidParams(EDITS_ERROR.into()));
+            }
+        }
+        Some("nets") => {
+            if object.keys().any(|key| !matches!(key.as_str(), "kind" | "nets" | "shape")) {
+                return Err(CommandError::InvalidParams(EDITS_ERROR.into()));
+            }
+            let Some(nets) = object.get("nets").and_then(Value::as_array) else {
+                return Err(CommandError::InvalidParams(EDITS_ERROR.into()));
+            };
+            if nets.is_empty() || nets.len() > edit::MAX_INTENTS {
+                return Err(CommandError::InvalidParams("select a bounded, nonempty set of nets".into()));
+            }
+        }
+        _ => return Err(CommandError::InvalidParams(EDITS_ERROR.into())),
+    }
+    Ok(())
+}
+
 /// Validate `edits` container structure and array length bounds in O(1) time without walking records.
 pub(crate) fn validate_edits_header(value: &Value) -> Result<(), CommandError> {
     let Some(object) = value.as_object() else {
         return Err(CommandError::InvalidParams(EDITS_ERROR.into()));
     };
-    if object.keys().any(|key| !matches!(key.as_str(), "add" | "add_junctions" | "remove")) {
+    if object.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "add" | "add_junctions" | "add_width_changes" | "width_change_scope" | "remove" | "remove_width_changes" | "width_change_auto_regen"
+        )
+    }) {
         return Err(CommandError::InvalidParams(EDITS_ERROR.into()));
     }
     let (Some(add), Some(remove)) = (object.get("add").and_then(Value::as_array), object.get("remove").and_then(Value::as_array)) else {
@@ -60,7 +135,26 @@ pub(crate) fn validate_edits_header(value: &Value) -> Result<(), CommandError> {
         Some(value) => value.as_array().ok_or_else(|| CommandError::InvalidParams(EDITS_ERROR.into()))?.len(),
         None => 0,
     };
-    if add.len().saturating_add(junctions) > edit::MAX_INTENTS || remove.len() > edit::MAX_INTENTS || junctions > edit::MAX_JUNCTIONS {
+    let width_adds = match object.get("add_width_changes") {
+        Some(value) => value.as_array().ok_or_else(|| CommandError::InvalidParams(EDITS_ERROR.into()))?.len(),
+        None => 0,
+    };
+    let width_removes = match object.get("remove_width_changes") {
+        Some(value) => value.as_array().ok_or_else(|| CommandError::InvalidParams(EDITS_ERROR.into()))?.len(),
+        None => 0,
+    };
+    if let Some(flag) = object.get("width_change_auto_regen")
+        && !flag.is_boolean()
+    {
+        return Err(CommandError::InvalidParams(EDITS_ERROR.into()));
+    }
+    if let Some(scope) = object.get("width_change_scope") {
+        validate_width_scope_header(scope)?;
+    }
+    if add.len().saturating_add(junctions).saturating_add(width_adds) > edit::MAX_INTENTS
+        || remove.len().saturating_add(width_removes) > edit::MAX_INTENTS
+        || junctions > edit::MAX_JUNCTIONS
+    {
         return Err(CommandError::InvalidParams(EDITS_ERROR.into()));
     }
     Ok(())
@@ -71,8 +165,11 @@ pub(super) fn parse_record(value: &Value, is_junction: bool) -> Result<Record, C
     let mut normalized = value.clone();
     normalize_record_numbers(&mut normalized);
     let record: Record = serde_json::from_value(normalized).map_err(|_| CommandError::InvalidParams(EDITS_ERROR.into()))?;
-    let attachment_ok =
-        if is_junction { record.host_track.is_some() && record.via.is_none() } else { record.via.is_some() && record.host_track.is_none() };
+    let attachment_ok = if is_junction {
+        record.host_track.is_some() && record.via.is_none() && record.width_change.is_none()
+    } else {
+        record.via.is_some() && record.host_track.is_none() && record.width_change.is_none()
+    };
     if !attachment_ok {
         return Err(CommandError::InvalidParams("use via in add, or host_track in add_junctions".into()));
     }
@@ -80,14 +177,52 @@ pub(super) fn parse_record(value: &Value, is_junction: bool) -> Result<Record, C
     Ok(record)
 }
 
+/// Parse and validate one width-change addition request with JSON Schema integer normalization.
+pub(super) fn parse_width_add(value: &Value) -> Result<WidthAdd, CommandError> {
+    let mut normalized = value.clone();
+    if let Some(length) = normalized.as_object_mut().and_then(|object| object.get_mut("length_nm")) {
+        normalize_number(length);
+    }
+    let request: WidthAdd = serde_json::from_value(normalized).map_err(|_| CommandError::InvalidParams(EDITS_ERROR.into()))?;
+    if request.length_nm.is_some_and(|length| !(1..=MAX_CENTER_NM).contains(&length)) {
+        return Err(CommandError::InvalidParams("invalid width-change taper length".into()));
+    }
+    Ok(request)
+}
+
+/// Parse and validate a board or net-scoped width-change discovery request.
+pub(super) fn parse_width_scope(value: &Value) -> Result<WidthScope, CommandError> {
+    validate_width_scope_header(value)?;
+    let object = value.as_object().ok_or_else(|| CommandError::InvalidParams(EDITS_ERROR.into()))?;
+    let shape = match object.get("shape").and_then(Value::as_str) {
+        None | Some("straight") => WidthChangeShape::Straight,
+        Some("curved") => WidthChangeShape::Curved,
+        _ => return Err(CommandError::InvalidParams(EDITS_ERROR.into())),
+    };
+    match object.get("kind").and_then(Value::as_str) {
+        Some("board") => Ok(WidthScope::Board { shape }),
+        Some("nets") => {
+            let values = object.get("nets").and_then(Value::as_array).ok_or_else(|| CommandError::InvalidParams(EDITS_ERROR.into()))?;
+            let mut nets = Vec::with_capacity(values.len());
+            for item in values {
+                nets.push(ClassTarget::parse(item)?);
+            }
+            Ok(WidthScope::Nets { nets, shape })
+        }
+        _ => Err(CommandError::InvalidParams(EDITS_ERROR.into())),
+    }
+}
+
 impl Batch {
-    /// Bound all three edit lists and refuse parameters outside the stored dimension vocabulary.
+    /// Bound all edit lists and refuse parameters outside the stored dimension vocabulary.
     pub(crate) fn parse(value: &Value) -> Result<Self, CommandError> {
         validate_edits_header(value)?;
         let object = value.as_object().ok_or_else(|| CommandError::InvalidParams(EDITS_ERROR.into()))?;
         let add_values = object.get("add").and_then(Value::as_array).ok_or_else(|| CommandError::InvalidParams(EDITS_ERROR.into()))?;
         let junction_values = object.get("add_junctions").and_then(Value::as_array);
+        let width_add_values = object.get("add_width_changes").and_then(Value::as_array);
         let remove_values = object.get("remove").and_then(Value::as_array).ok_or_else(|| CommandError::InvalidParams(EDITS_ERROR.into()))?;
+        let width_remove_values = object.get("remove_width_changes").and_then(Value::as_array);
         for value in add_values {
             parse_record(value, false)?;
         }
@@ -96,8 +231,21 @@ impl Batch {
                 parse_record(value, true)?;
             }
         }
+        if let Some(width_adds) = width_add_values {
+            for value in width_adds {
+                parse_width_add(value)?;
+            }
+        }
+        if let Some(scope) = object.get("width_change_scope") {
+            parse_width_scope(scope)?;
+        }
         for value in remove_values {
             let _: Uuid = serde_json::from_value(value.clone()).map_err(|_| CommandError::InvalidParams(EDITS_ERROR.into()))?;
+        }
+        if let Some(width_removes) = width_remove_values {
+            for value in width_removes {
+                let _: Uuid = serde_json::from_value(value.clone()).map_err(|_| CommandError::InvalidParams(EDITS_ERROR.into()))?;
+            }
         }
         Ok(Self)
     }
@@ -109,6 +257,8 @@ pub(crate) fn schema() -> Value {
     let dimension = json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM});
     let percent = json!({"type":"integer","minimum":1,"maximum":u16::MAX});
     let cap = json!({"anyOf":[dimension,{"type":"null"}]});
+    let shape = json!({"type":"string","enum":["straight","curved"]});
+    let class_target = class_target_schema();
     let additions = |attachment: &str, limit: usize| {
         json!({"type":"array","maxItems":limit,"items":{
         "type":"object","additionalProperties":false,"required":["id",attachment,"track","parameters"],"properties":{
@@ -135,6 +285,44 @@ pub(crate) fn schema() -> Value {
         "properties": {
             "add": additions("via", edit::MAX_INTENTS),
             "add_junctions": additions("host_track", edit::MAX_JUNCTIONS),
+            "add_width_changes": {
+                "type": "array",
+                "maxItems": edit::MAX_INTENTS,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id", "track", "other_track"],
+                    "properties": {
+                        "id": uuid,
+                        "track": uuid,
+                        "other_track": uuid,
+                        "length_nm": cap,
+                        "shape": shape
+                    }
+                }
+            },
+            "width_change_scope": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["kind"],
+                        "properties": {"kind": {"const": "board"}, "shape": shape}
+                    },
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["kind", "nets"],
+                        "properties": {
+                            "kind": {"const": "nets"},
+                            "shape": shape,
+                            "nets": {"type": "array", "minItems": 1, "maxItems": edit::MAX_INTENTS, "items": class_target}
+                        }
+                    }
+                ]
+            },
+            "width_change_auto_regen": {"type": "boolean"},
+            "remove_width_changes": {"type": "array", "maxItems": edit::MAX_INTENTS, "items": uuid},
             "remove": {"type": "array", "maxItems": edit::MAX_INTENTS, "items": uuid}
         },
         "if": {"required": ["add_junctions"]},

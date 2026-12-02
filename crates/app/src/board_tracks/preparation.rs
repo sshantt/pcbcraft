@@ -355,7 +355,16 @@ impl PcbApp {
                             let added = td["added"].as_array().map_or(0, Vec::len);
                             let removed = td["removed"].as_array().map_or(0, Vec::len);
                             if added == 0 && removed == 0 {
-                                self.message = td["rejected"].as_array().and_then(|list| list.first()).map(describe_teardrop_rejection);
+                                self.message = td["rejected"]
+                                    .as_array()
+                                    .and_then(|list| list.first())
+                                    .map(describe_teardrop_rejection)
+                                    .or_else(|| {
+                                        td["width_changes"]["skipped"]
+                                            .as_array()
+                                            .and_then(|list| list.first())
+                                            .map(describe_width_change_skip)
+                                    });
                             } else {
                                 self.message = None;
                                 self.file_notice = Some(match (added, removed) {
@@ -401,6 +410,10 @@ fn describe_teardrop_rejection(entry: &Value) -> String {
             Some("missing_track") => "Teardrop not added: attached track is missing.".into(),
             Some("missing_via") => "Teardrop not added: attached via is missing.".into(),
             Some("not_junction") => "Teardrop not added: tracks do not form an orthogonal T-junction.".into(),
+            Some("not_width_change") => "Width-change taper not added: tracks do not share one same-layer endpoint.".into(),
+            Some("angle_too_large") => "Width-change taper not added: bend angle exceeds 10 degrees.".into(),
+            Some("teardrop_present") => "Width-change taper not added: a teardrop is already present at this joint.".into(),
+            Some("locked") => "Width-change taper not added: copper at this joint is locked.".into(),
             Some("not_centered") => "Teardrop not added: track does not end at the via center.".into(),
             Some("track_too_short") => "Teardrop not added: stem track is too short for the requested taper.".into(),
             Some("no_taper") => "Teardrop not added: attachment width does not flare past the stem.".into(),
@@ -429,6 +442,21 @@ fn describe_teardrop_rejection(entry: &Value) -> String {
             }
         }
         _ => "Teardrop not added: rejected by design checks.".into(),
+    }
+}
+
+/// Format a width-change skip entry into a concise, accurate user diagnostic.
+fn describe_width_change_skip(entry: &Value) -> String {
+    match entry["reason"].as_str() {
+        Some("not_width_change") => "Width-change taper skipped: tracks do not share one same-layer endpoint.".into(),
+        Some("angle_too_large") => "Width-change taper skipped: bend angle exceeds 10 degrees.".into(),
+        Some("teardrop_present") => "Width-change taper skipped: a teardrop is already present at this joint.".into(),
+        Some("locked") => "Width-change taper skipped: copper at this joint is locked.".into(),
+        Some("no_taper") => "Width-change taper skipped: tracks have equal widths.".into(),
+        Some("track_too_short") => "Width-change taper skipped: narrow track is too short for the taper.".into(),
+        Some("missing_track") => "Width-change taper skipped: source track is missing.".into(),
+        Some(other) => format!("Width-change taper skipped: {other}."),
+        None => "Width-change taper skipped.".into(),
     }
 }
 

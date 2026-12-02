@@ -15,7 +15,7 @@ use pcbcraft_engine::{
     Project, Session,
     persistence::{
         CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, ENTRY_POINT,
-        JUNCTION_TEARDROP_BOARD_FORMAT, project_board_path,
+        JUNCTION_TEARDROP_BOARD_FORMAT, WIDTH_CHANGE_BOARD_FORMAT, project_board_path,
     },
 };
 
@@ -59,7 +59,9 @@ fn has_document_format(documents: &Documents, path: &str, expected: &str) -> boo
 
 /// Either canonical board header is retainable after decoding has validated its contents.
 fn has_current_board_format(documents: &Documents, path: &str) -> bool {
-    has_document_format(documents, path, CURRENT_BOARD_FORMAT) || has_document_format(documents, path, JUNCTION_TEARDROP_BOARD_FORMAT)
+    has_document_format(documents, path, CURRENT_BOARD_FORMAT)
+        || has_document_format(documents, path, JUNCTION_TEARDROP_BOARD_FORMAT)
+        || has_document_format(documents, path, WIDTH_CHANGE_BOARD_FORMAT)
 }
 
 /// Reuse the full source only when its managed documents use current write formats.

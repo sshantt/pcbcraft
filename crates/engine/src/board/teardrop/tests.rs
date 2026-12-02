@@ -547,7 +547,7 @@ mod regeneration {
                     start: at,
                     end: point(at.x_nm + 600_000, at.y_nm),
                 });
-                let record = Record { id, via: Some(via), host_track: None, track, parameters: PARAMS };
+                let record = Record { id, via: Some(via), host_track: None, width_change: None, track, parameters: PARAMS };
                 if first_record.is_none() {
                     first_record = Some(record);
                 }
@@ -699,7 +699,7 @@ mod regeneration {
                     start: at,
                     end: point(at.x_nm + 600_000, at.y_nm),
                 });
-                let record = Record { id, via: Some(via), host_track: None, track, parameters: PARAMS };
+                let record = Record { id, via: Some(via), host_track: None, width_change: None, track, parameters: PARAMS };
                 if first_record.is_none() {
                     first_record = Some(record);
                 }
@@ -994,7 +994,7 @@ mod regeneration {
                     start: at,
                     end: point(at.x_nm + 600_000, at.y_nm),
                 });
-                let record = Record { id, via: Some(via), host_track: None, track, parameters: PARAMS };
+                let record = Record { id, via: Some(via), host_track: None, width_change: None, track, parameters: PARAMS };
                 if first_record.is_none() {
                     first_record = Some(record);
                 }
@@ -1210,7 +1210,7 @@ mod regeneration {
                     start: at,
                     end: point(at.x_nm + 600_000, at.y_nm),
                 });
-                let record = Record { id, via: Some(via), host_track: None, track, parameters: PARAMS };
+                let record = Record { id, via: Some(via), host_track: None, width_change: None, track, parameters: PARAMS };
                 if first_record.is_none() {
                     first_record = Some(record);
                 }
@@ -1487,7 +1487,7 @@ mod regeneration {
                 start: at,
                 end: point(at.x_nm + 600_000, at.y_nm),
             });
-            first_record = Record { id: teardrop_id, via: Some(via), host_track: None, track, parameters: PARAMS };
+            first_record = Record { id: teardrop_id, via: Some(via), host_track: None, width_change: None, track, parameters: PARAMS };
             board_data.teardrops.push(first_record);
             board_data.vias.sort_by_key(|item| item.id);
             board_data.tracks.sort_by_key(|item| item.id);

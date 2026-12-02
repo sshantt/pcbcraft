@@ -20,7 +20,7 @@ impl Taper {
         self.start
     }
 
-    /// Clockwise copper boundary, including straight shoulders inside the host.
+    /// Clockwise copper boundary, excluding the internal seams.
     pub(in crate::board) fn boundary(&self) -> &[Point] {
         &self.boundary
     }
@@ -35,16 +35,35 @@ impl Taper {
     pub(in crate::board) fn segment_follows_interior_seam(&self, a: Point, b: Point) -> bool {
         self.cells.iter().take(self.cells.len().saturating_sub(1)).any(|cell| {
             let [_, lo, hi, _] = *cell;
-            let (values, ends) = if lo.x_nm == hi.x_nm && a.x_nm == lo.x_nm && b.x_nm == lo.x_nm {
-                ([a.y_nm, b.y_nm], [lo.y_nm, hi.y_nm])
-            } else if lo.y_nm == hi.y_nm && a.y_nm == lo.y_nm && b.y_nm == lo.y_nm {
-                ([a.x_nm, b.x_nm], [lo.x_nm, hi.x_nm])
-            } else {
+            if turn(lo, hi, a) != 0 || turn(lo, hi, b) != 0 {
                 return false;
-            };
+            }
+            let (values, ends) = if lo.x_nm != hi.x_nm { ([a.x_nm, b.x_nm], [lo.x_nm, hi.x_nm]) } else { ([a.y_nm, b.y_nm], [lo.y_nm, hi.y_nm]) };
             values[0].max(values[1]).min(ends[0].max(ends[1])) > values[0].min(values[1]).max(ends[0].min(ends[1]))
         })
     }
+
+    /// Build a clockwise contour from strictly convex, positively oriented cells.
+    pub(super) fn from_sections(sections: &[[Point; 2]]) -> Result<Self, Error> {
+        let boundary: Vec<_> = sections.iter().map(|s| s[0]).chain(sections.iter().rev().map(|s| s[1])).collect();
+        let Some(&start) = boundary.first() else {
+            return Err(Error::UnrepresentableContour);
+        };
+        let cells: Vec<_> = sections.windows(2).map(|s| [s[0][0], s[1][0], s[1][1], s[0][1]]).collect();
+        if cells.is_empty()
+            || !boundary.iter().all(crate::wire::valid_point)
+            || cells.iter().any(|p| (0..4).any(|i| turn(p[i], p[(i + 1) % 4], p[(i + 2) % 4]) <= 0))
+        {
+            return Err(Error::UnrepresentableContour);
+        }
+        Ok(Self { start, boundary, cells })
+    }
+}
+
+/// Exact signed turn at whole-nanometre coordinates; positive is clockwise in board space.
+fn turn(a: Point, b: Point, c: Point) -> i128 {
+    (i128::from(b.x_nm) - i128::from(a.x_nm)) * (i128::from(c.y_nm) - i128::from(a.y_nm))
+        - (i128::from(b.y_nm) - i128::from(a.y_nm)) * (i128::from(c.x_nm) - i128::from(a.x_nm))
 }
 
 /// Return the varying coordinate, both ends in that coordinate, and the fixed coordinate.
@@ -120,13 +139,5 @@ pub(super) fn derive(stem: &Track, host: &Track, parameters: Parameters) -> Resu
         sections.push(section(distance, half));
         last = distance;
     }
-    let boundary: Vec<_> = sections.iter().map(|s| s[0]).chain(sections.iter().rev().map(|s| s[1])).collect();
-    let Some(&start) = boundary.first() else {
-        return Err(Error::UnrepresentableContour);
-    };
-    if !boundary.iter().all(crate::wire::valid_point) {
-        return Err(Error::UnrepresentableContour);
-    }
-    let cells = sections.iter().zip(sections.iter().skip(1)).map(|(near, far)| [near[0], far[0], far[1], near[1]]).collect();
-    Ok(Taper { start, boundary, cells })
+    Taper::from_sections(&sections)
 }
