@@ -79,25 +79,19 @@ struct MaterialAperture {
 }
 
 impl MaterialAperture {
-    /// Use the resolved land, omitting closed openings entirely. Dimensions are in pad axes.
-    fn on_sides(view: &PadView, placement: &Footprint, stack: Option<(&RectPad, &PadStack)>, mask: bool) -> Result<Vec<Self>, CommandError> {
+    /// Use the resolved land, omitting closed openings entirely. Shape and dimensions are in pad axes.
+    fn on_sides(authored: &RectPad, view: &PadView, placement: &Footprint, stack: Option<&PadStack>, mask: bool) -> Result<Vec<Self>, CommandError> {
         let mut sides = Vec::new();
+        let stack = stack.map(|stack| (authored, stack));
         for side in [Side::Front, Side::Back] {
             let opening = pad_openings::resolve(view, placement, stack, side, mask).map_err(CommandError::InvalidParams)?;
-            let view = match &opening {
-                ResolvedOpening::Default(pad) => *pad,
-                ResolvedOpening::Expanded(pad) => pad.as_ref(),
+            let (shape, view) = match &opening {
+                ResolvedOpening::Default(pad) => (authored.shape.clone(), *pad),
+                ResolvedOpening::Expanded(pad) => (pad.shape.clone(), pad.as_ref()),
                 ResolvedOpening::Closed => continue,
             };
             let (width_nm, height_nm) = view.size_nm;
-            sides.push(Self {
-                side,
-                shape: view.shape.clone(),
-                width_nm,
-                height_nm,
-                corner_radius_nm: view.corner_radius_nm,
-                contour: land_contour(view)?,
-            });
+            sides.push(Self { side, shape, width_nm, height_nm, corner_radius_nm: view.corner_radius_nm, contour: land_contour(view)? });
         }
         Ok(sides)
     }
@@ -113,9 +107,8 @@ impl<'a> Land<'a> {
     /// through the fabrication resolver, without adding separate technical artwork.
     fn new(pad: Cow<'a, RectPad>, stack: Option<&PadStack>, placement: &Footprint, setup: Option<&BoardSetup>) -> Result<Self, CommandError> {
         let view = PadView::land(&pad, placement, placement.point(pad.center), setup, None, stack);
-        let stack = stack.map(|stack| (pad.as_ref(), stack));
-        let mask_openings = MaterialAperture::on_sides(&view, placement, stack, true)?;
-        let paste_openings = MaterialAperture::on_sides(&view, placement, stack, false)?;
+        let mask_openings = MaterialAperture::on_sides(&pad, &view, placement, stack, true)?;
+        let paste_openings = MaterialAperture::on_sides(&pad, &view, placement, stack, false)?;
         let contour = land_contour(&view)?;
         let copper_layers = view.copper_layers.ok_or_else(|| CommandError::InvalidParams("Preview requires a physical pad land".into()))?;
         Ok(Self {

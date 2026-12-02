@@ -15,6 +15,7 @@ use crate::{
     library::sources::{Documents, LOAD, NativeSource, PREVIEW_FOOTPRINT_REVISION, REMOVE, part_digest, symbol_digest},
     part_instances::PLACE_PART,
     persistence::encode_documents,
+    schematic::Point,
 };
 use std::sync::Arc;
 
@@ -715,4 +716,63 @@ fn project_with_an_unsupported_pinned_pad_stack_does_not_open() {
     let path = path.clone();
     let error = crate::persistence::decode_documents(&documents).unwrap_err();
     assert!(error.contains(&path) && error.contains("cannot be used in projects or boards yet"), "{error}");
+}
+
+/// Placed polygon pad openings stay in pad axes while outline changes still flag mask and paste.
+#[test]
+fn footprint_preview_keeps_polygon_openings_in_pad_axes() {
+    let before_points = [
+        Point { x_nm: -400_000, y_nm: -200_000 },
+        Point { x_nm: 400_000, y_nm: -200_000 },
+        Point { x_nm: 300_000, y_nm: 200_000 },
+        Point { x_nm: -400_000, y_nm: 200_000 },
+    ];
+    let after_points = [
+        Point { x_nm: -400_000, y_nm: -200_000 },
+        Point { x_nm: 400_000, y_nm: -200_000 },
+        Point { x_nm: 200_000, y_nm: 200_000 },
+        Point { x_nm: -400_000, y_nm: 200_000 },
+    ];
+    let (mut session, _, params) = fixture_with_original(
+        |pad| {
+            pad.width_nm = 800_000;
+            pad.height_nm = 400_000;
+            pad.corner_radius_nm = 0;
+            pad.rotation = 0;
+            pad.shape = PadShape::Polygon { points: before_points.into(), stroke_nm: 0 };
+        },
+        |pad| {
+            pad.shape = PadShape::Polygon { points: after_points.into(), stroke_nm: 0 };
+        },
+        false,
+    );
+    let id = session.project().unwrap().boards().next().unwrap().footprint_ids().next().unwrap();
+    for (side, expected_y) in [("front", 4_500_000), ("back", 5_500_000)] {
+        edit(&mut session, SET_FOOTPRINT_TRANSFORM, json!({"footprint":id,"side":side,"rotation":90,"x_nm":10_000_000,"y_nm":5_000_000}));
+        let before = session.snapshot().unwrap();
+        let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap();
+        let pads = report["delta"]["pads"].as_array().unwrap();
+        assert_eq!(pads.len(), 1);
+        let row = &pads[0];
+        assert_eq!(row["number"], "2");
+        assert_eq!(row["changes"], json!(["shape", "mask", "paste"]));
+        assert_eq!(row["before"]["board_center"], json!({"x_nm":10_000_000,"y_nm":expected_y}));
+        assert_eq!(row["before"]["mask_sides"], json!([side]));
+        assert_eq!(row["before"]["paste_sides"], json!([side]));
+        let expected_before = json!({"polygon":{"points":before_points,"stroke_nm":0}});
+        let expected_after = json!({"polygon":{"points":after_points,"stroke_nm":0}});
+        for (state, expected_shape) in [("before", expected_before), ("after", expected_after)] {
+            assert_eq!(row[state]["geometry"]["shape"], expected_shape);
+            for openings in ["mask_openings", "paste_openings"] {
+                let list = row[state][openings].as_array().unwrap();
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0]["side"], side);
+                assert_eq!(list[0]["shape"], row[state]["geometry"]["shape"]);
+                assert_eq!(list[0]["width_nm"], 800_000);
+                assert_eq!(list[0]["height_nm"], 400_000);
+                assert_eq!(list[0]["corner_radius_nm"], 0);
+            }
+        }
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
 }
