@@ -592,7 +592,7 @@ fn overlay_indexed_added_matches_linear_oracle_with_removals_and_readds() {
     overlay.add(readded_id, readded_contour.clone(), vec![front], None).unwrap();
     active.insert(readded_id, (readded_contour, vec![front]));
 
-    let margin = query.authority().clearance_nm as f64;
+    let margin = query.authority().clearance_nm() as f64;
     for (x, y, layers) in [
         (0, 0, vec![front]),
         (5_000_000, 5_000_000, vec![front]),

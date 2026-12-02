@@ -194,7 +194,8 @@ impl EditPlanner {
 
     /// Advances the teardrop edit planner by one bounded unit across parse, preflight, indexing, and clearance checks.
     fn unit(&mut self) -> Result<Option<EditPlanOutcome>, CommandError> {
-        let board = self.source.snapshot.board_view(self.source.target).ok_or_else(|| CommandError::NotFound("board is unavailable".into()))?;
+        let snapshot = Arc::clone(&self.source.snapshot);
+        let board = snapshot.board_view(self.source.target).ok_or_else(|| CommandError::NotFound("board is unavailable".into()))?;
         match &mut self.stage {
             Stage::Parse { remove_next, add_next, junction_next, edits } => {
                 let raw = &self.params["edits"];
@@ -260,7 +261,7 @@ impl EditPlanner {
                 self.stage = Stage::Contacts { lands, builder };
                 Ok(None)
             }
-            Stage::Contacts { lands, builder } => {
+            Stage::Contacts { lands: _, builder } => {
                 if !builder.step(1) {
                     return Ok(None);
                 }

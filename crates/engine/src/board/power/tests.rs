@@ -385,7 +385,8 @@ mod command {
         };
         let record = Record {
             id: uuid::Uuid::from_u128(0x74656172_0000_4000_8000_000000000001),
-            via,
+            via: Some(via),
+            host_track: None,
             track,
             parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
         };
@@ -404,7 +405,7 @@ mod command {
         let error = session
             .execute(TRACK_CAPACITY, &json!({"target":target,"current":{"value":"1","unit":"A"},"temperature_rise":{"value":"10","unit":"K"}}))
             .unwrap_err();
-        assert!(error.to_string().contains("teardrops are stored but unsupported"), "error was {error}");
+        assert!(error.to_string().contains(crate::board::teardrop::UNSUPPORTED), "error was {error}");
     }
 
     /// A net with more rows than the shared listing budget reports totals and omitted
