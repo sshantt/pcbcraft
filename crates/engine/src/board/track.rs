@@ -1413,8 +1413,8 @@ struct RouteAddition {
 }
 
 /// Parse a route's ordered points and layer changes, counting even a final-vertex via
-/// before defaults or source geometry are queried.
-fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, CommandError> {
+/// and any compound replacement growth before defaults or source geometry are queried.
+fn route_addition(project: &Project, params: &Value, extra_tracks: usize) -> Result<RouteAddition, CommandError> {
     let layer = param(params, "layer")?;
     let points: Vec<Point> = param(params, "points")?;
     validate_path_point_count(points.len()).map_err(CommandError::InvalidParams)?;
@@ -1439,7 +1439,11 @@ fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, Co
         }
         (previous, current) = (change.at, change.layer);
     }
-    validate_counts(project.board.tracks.len() + points.len() - 1, project.board.vias.len() + changes.len()).map_err(CommandError::InvalidParams)?;
+    validate_counts(
+        project.board.tracks.len().saturating_add(points.len() - 1).saturating_add(extra_tracks),
+        project.board.vias.len() + changes.len(),
+    )
+    .map_err(CommandError::InvalidParams)?;
     Ok(RouteAddition { layer, points, changes })
 }
 
@@ -1447,18 +1451,26 @@ fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, Co
 /// resolving source-contact defaults (which may build connectivity) or allocating identities.
 /// Preparation validates final membership and explicit hard limits before publication.
 fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Option<&replacements::Changes>) -> Result<CandidateEdit, CommandError> {
-    let route = (command == ADD_TRACKS).then(|| route_addition(project, params)).transpose()?;
+    let replacement_growth = changes.map_or(0, |changes| {
+        changes.tracks.iter().fold(0usize, |total, replacement| total.saturating_add(replacement.points.len().saturating_sub(2)))
+    });
+    let route = (command == ADD_TRACKS).then(|| route_addition(project, params, replacement_growth)).transpose()?;
     let via_at = if command == ADD_VIA {
         let at: Point = param(params, "at")?;
         if !crate::wire::valid_point(&at) {
             return Err(CommandError::InvalidParams("the via position is out of range".into()));
         }
-        validate_counts(project.board.tracks.len(), project.board.vias.len() + 1).map_err(CommandError::InvalidParams)?;
+        validate_counts(project.board.tracks.len().saturating_add(replacement_growth), project.board.vias.len() + 1)
+            .map_err(CommandError::InvalidParams)?;
         if project.board.vias.iter().any(|via| via.at == at) {
             return Err(CommandError::InvalidParams("a via already sits at this position".into()));
         }
         Some(at)
     } else {
+        if route.is_none() && replacement_growth > 0 {
+            validate_counts(project.board.tracks.len().saturating_add(replacement_growth), project.board.vias.len())
+                .map_err(CommandError::InvalidParams)?;
+        }
         None
     };
     let promoted = if command == ADD_VIA && params.get("target").is_some() { Some(project.with_via_target(&params["target"])?) } else { None };

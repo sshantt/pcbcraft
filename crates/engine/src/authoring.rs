@@ -1187,12 +1187,19 @@ impl Session {
                         } else {
                             let originals = operations::selected(&next, &objects)?;
                             let limit = next.max_objects();
-                            let count = usize::from(columns) * usize::from(rows);
-                            if columns == 0
-                                || rows == 0
-                                || count > limit
-                                || next.objects.len().saturating_add(count.saturating_sub(1).saturating_mul(originals.len())) > limit
-                            {
+                            let count = usize::from(columns).saturating_mul(usize::from(rows));
+                            if columns == 0 || rows == 0 {
+                                return Err(format!("Array exceeds the definition's {limit} primitive limit."));
+                            }
+                            if next.kind == Kind::Footprint {
+                                let pad_originals = originals.iter().filter(|p| matches!(p, Primitive::Pad { .. })).count();
+                                if pad_originals > 0 {
+                                    let existing_pads = next.objects.values().filter(|p| matches!(p, Primitive::Pad { .. })).count();
+                                    let attempted_pads = existing_pads.saturating_add(count.saturating_sub(1).saturating_mul(pad_originals));
+                                    crate::limits::check("pads", footprint::MAX_PADS, attempted_pads)?;
+                                }
+                            }
+                            if count > limit || next.objects.len().saturating_add(count.saturating_sub(1).saturating_mul(originals.len())) > limit {
                                 return Err(format!("Array exceeds the definition's {limit} primitive limit."));
                             }
                             for row in 0..rows {

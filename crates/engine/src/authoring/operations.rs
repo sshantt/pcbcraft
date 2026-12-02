@@ -104,6 +104,13 @@ pub(super) fn selected(item: &Item, objects: &[u64]) -> Result<Vec<Primitive>, S
 }
 /// Allocate a bounded batch into a temporary candidate, giving copied electrical objects unused numbers.
 pub(super) fn paste(item: &mut Item, primitives: &[Primitive], offset: Point, cursor: &mut u64) -> Result<(), String> {
+    if item.kind == Kind::Footprint && !primitives.is_empty() {
+        let added_pads = primitives.iter().filter(|p| matches!(p, Primitive::Pad { .. })).count();
+        if added_pads > 0 {
+            let existing_pads = item.objects.values().filter(|p| matches!(p, Primitive::Pad { .. })).count();
+            crate::limits::check("pads", footprint::MAX_PADS, existing_pads.saturating_add(added_pads))?;
+        }
+    }
     let limit = item.max_objects();
     if primitives.is_empty() || item.objects.len().saturating_add(primitives.len()) > limit {
         return Err(format!("A definition can contain at most {limit} primitives."));
@@ -151,14 +158,17 @@ pub(super) fn ball_grid_array(item: &mut Item, objects: &[u64], spec: BallGridSp
     if (columns > 1 && column_step == zero) || (rows > 1 && row_step == zero) {
         return Err("Ball-grid array step must be nonzero along any axis with more than one cell.".into());
     }
-    let names = ball_grid::generate_identifiers(rows, columns, skip_jedec)?;
-    let count = names.len();
+    if rows == 0 || columns == 0 {
+        return Err("Ball-grid dimensions must both be at least 1.".into());
+    }
+    let grid_total = usize::from(rows).checked_mul(usize::from(columns)).ok_or("Ball-grid pad count overflow.")?;
+    let existing_pads = item.objects.values().filter(|p| matches!(p, Primitive::Pad { .. })).count();
+    crate::limits::check("pads", footprint::MAX_PADS, existing_pads.saturating_add(grid_total.saturating_sub(1)))?;
     let limit = item.max_objects();
-    if item.objects.len().saturating_add(count.saturating_sub(1)) > limit {
+    if item.objects.len().saturating_add(grid_total.saturating_sub(1)) > limit {
         return Err(format!("Array exceeds the definition's {limit} primitive limit."));
     }
-    let existing_pads = item.objects.values().filter(|p| matches!(p, Primitive::Pad { .. })).count();
-    crate::limits::check("pads", footprint::MAX_PADS, existing_pads.saturating_add(count.saturating_sub(1)))?;
+    let names = ball_grid::generate_identifiers(rows, columns, skip_jedec)?;
     let existing_other: std::collections::BTreeSet<&str> = item
         .objects
         .iter()

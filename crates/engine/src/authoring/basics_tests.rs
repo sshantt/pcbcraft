@@ -361,34 +361,53 @@ fn ball_grid_array_wraps_past_z_when_jedec_skip_is_disabled() {
     assert!(numbers.contains(&"AB2"));
 }
 
-/// A valid two-cell grid reuses its seed but still needs one free pad slot.
+/// Ball-grid and plain pad arrays enforce the pad limit before the primitive limit and report exact totals.
 #[test]
 fn ball_grid_append_reports_total_pads_atomically() {
-    let mut definition = Item::new(Kind::Footprint).unwrap().footprint().unwrap();
-    let seed = definition.pads[0].clone();
-    definition.pads = (0..footprint::MAX_PADS)
-        .map(|i| footprint::RectPad {
-            number: (i + 1).to_string(),
-            center: p((i % 32) as i64 * 2_000_000, (i / 32) as i64 * 2_000_000),
-            ..seed.clone()
-        })
-        .collect();
-    let mut s = Session::new(Item::from_footprint(&definition).unwrap(), false).unwrap();
-    let before = s.snapshot();
-    let action = Action::Array {
-        objects: vec![1],
-        columns: 2,
-        rows: 1,
-        column_step: p(800_000, 0),
-        row_step: p(0, 0),
-        numbering: Some(ArrayNumbering::BallGrid { skip_jedec: true }),
+    let footprint_with_pads = |count: usize| {
+        let mut definition = Item::new(Kind::Footprint).unwrap().footprint().unwrap();
+        let seed = definition.pads[0].clone();
+        definition.pads = (0..count)
+            .map(|i| footprint::RectPad {
+                number: (i + 1).to_string(),
+                center: p((i % 32) as i64 * 2_000_000, (i / 32) as i64 * 2_000_000),
+                ..seed.clone()
+            })
+            .collect();
+        definition.artwork.clear();
+        definition.graphics.clear();
+        Session::new(Item::from_footprint(&definition).unwrap(), false).unwrap()
     };
-    let expected = "limit pads (1024) exceeded: count 1025";
-    assert_eq!(s.preview(0, action.clone()).unwrap_err(), expected);
-    assert_eq!(s.execute(0, action).unwrap_err(), expected);
-    assert!(Arc::ptr_eq(&s.snapshot(), &before));
-    assert_eq!(s.revision(), 0);
-    assert!(!s.can_undo() && !s.can_redo());
+
+    // 1,024 existing pads + 2x1 (1,025) and 2x257 (1,537 > 1,536 primitives): both must name pads.
+    let mut full = footprint_with_pads(footprint::MAX_PADS);
+    let before_full = full.snapshot();
+    for (columns, rows, row_step, expected) in
+        [(2, 1, p(0, 0), "limit pads (1024) exceeded: count 1025"), (2, 257, p(0, 800_000), "limit pads (1024) exceeded: count 1537")]
+    {
+        for numbering in [Some(ArrayNumbering::BallGrid { skip_jedec: true }), None] {
+            let action = Action::Array { objects: vec![1], columns, rows, column_step: p(800_000, 0), row_step, numbering };
+            assert_eq!(full.preview(0, action.clone()).unwrap_err(), expected);
+            assert_eq!(full.execute(0, action).unwrap_err(), expected);
+            assert!(Arc::ptr_eq(&full.snapshot(), &before_full));
+            assert_eq!(full.revision(), 0);
+            assert!(!full.can_undo() && !full.can_redo());
+        }
+    }
+
+    // 32x33 on 1 pad (1,056) and on 500 pads (1,555): BallGrid and plain Array agree on exact totals.
+    for (existing, expected) in [(1, "limit pads (1024) exceeded: count 1056"), (500, "limit pads (1024) exceeded: count 1555")] {
+        let mut s = footprint_with_pads(existing);
+        let before = s.snapshot();
+        for numbering in [Some(ArrayNumbering::BallGrid { skip_jedec: true }), None] {
+            let action = Action::Array { objects: vec![1], columns: 32, rows: 33, column_step: p(800_000, 0), row_step: p(0, 800_000), numbering };
+            assert_eq!(s.preview(0, action.clone()).unwrap_err(), expected);
+            assert_eq!(s.execute(0, action).unwrap_err(), expected);
+            assert!(Arc::ptr_eq(&s.snapshot(), &before));
+            assert_eq!(s.revision(), 0);
+            assert!(!s.can_undo() && !s.can_redo());
+        }
+    }
 }
 
 /// Invalid ball-grid requests (zero dimensions, oversized grids, zero steps, non-pad or multi-object
@@ -421,7 +440,7 @@ fn ball_grid_array_refuses_bad_grids_atomically() {
             },
             "Ball-grid dimensions must both be at least 1.",
         ),
-        // Exceeds 1,024 pad limit (33 * 32 = 1056)
+        // Exceeds 1,024 pad limit (2 existing pads + 33 * 32 - 1 = 1057)
         (
             Action::Array {
                 objects: vec![1],
@@ -431,7 +450,7 @@ fn ball_grid_array_refuses_bad_grids_atomically() {
                 row_step: p(0, 800_000),
                 numbering: Some(ArrayNumbering::BallGrid { skip_jedec: true }),
             },
-            "pad limit",
+            "limit pads (1024) exceeded: count 1057",
         ),
         // Zero step along multi-cell axis
         (

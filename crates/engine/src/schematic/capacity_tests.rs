@@ -241,6 +241,97 @@ fn sheet_at_the_net_label_limit_saves_and_reloads() {
     assert_eq!(encode_documents(decode_documents(&documents).unwrap()).unwrap(), documents);
 }
 
+/// Pasting onto a second sheet enforces the per-sheet net-label limit even when another sheet is full.
+#[test]
+fn net_label_paste_enforces_per_sheet_limit_across_sheets() {
+    const COLUMN: usize = 64;
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Multi-sheet label paste"})).unwrap();
+    for index in 0..COLUMN {
+        let params =
+            json!({"name":format!("N{index}"),"style":"local","x_nm":0,"y_nm":index as i64 * 2 * GRID_NM,"expected_revision":session.revision()});
+        session.apply(net_labels::ADD, &params).unwrap();
+    }
+    let label_items =
+        Selection { net_labels: session.project().unwrap().net_labels().iter().map(|label| label.object_id()).collect(), ..Selection::default() };
+    let label_clip = session.execute(clipboard::COPY, &json!({"items":label_items,"expected_revision":session.revision()})).unwrap()["clipboard"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for column in 1..MAX_LABELS / COLUMN {
+        let params = json!({"text":label_clip,"x_nm":column as i64 * 5 * GRID_NM,"y_nm":0,"net_name_suffix":format!("_{column}"),"expected_revision":session.revision()});
+        session.apply(clipboard::PASTE, &params).unwrap();
+    }
+    assert_eq!(session.project().unwrap().net_labels().len(), MAX_LABELS);
+
+    session.apply(CREATE_SHEET, &json!({"name":"Second","expected_revision":session.revision()})).unwrap();
+    let second = session.project().unwrap().sheets().nth(1).unwrap().target;
+    session
+        .apply(
+            net_labels::ADD,
+            &json!({"sheet":second.sheet.to_string(),"name":"S2_0","style":"local","x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(
+            PLACE_SYMBOL,
+            &json!({"sheet":second.sheet.to_string(),"definition":"resistor","x_nm":-10 * GRID_NM,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let symbol_id = session.project().unwrap().for_sheet(second).unwrap().symbols()[0].id();
+    let symbol_clip = session
+        .execute(
+            clipboard::COPY,
+            &json!({"sheet":second.sheet.to_string(),"items":Selection { symbols: vec![symbol_id], ..Selection::default() },"expected_revision":session.revision()}),
+        )
+        .unwrap()["clipboard"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Pasting a 0-label symbol fragment onto Sheet 2 succeeds while Sheet 1 holds MAX_LABELS.
+    session
+        .apply(
+            clipboard::PASTE,
+            &json!({"sheet":second.sheet.to_string(),"text":symbol_clip,"x_nm":-20 * GRID_NM,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    assert_eq!(session.project().unwrap().for_sheet(second).unwrap().symbols().len(), 2);
+
+    // Pasting 3 * 64 labels onto Sheet 2 (total 193 <= 256) succeeds while Sheet 1 is full.
+    for column in 1..MAX_LABELS / COLUMN {
+        session
+            .apply(
+                clipboard::PASTE,
+                &json!({"sheet":second.sheet.to_string(),"text":label_clip,"x_nm":column as i64 * 5 * GRID_NM,"y_nm":0,"net_name_suffix":format!("_s2_{column}"),"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    let project = session.snapshot().unwrap();
+    assert_eq!(project.net_labels().len(), MAX_LABELS);
+    assert_eq!(project.for_sheet(second).unwrap().net_labels().len(), 1 + 3 * COLUMN);
+
+    // A 4th 64-label column on Sheet 2 attempts 257 > 256 and fails atomically.
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+    let documents = encode_documents(before.clone()).unwrap();
+    let refused = session
+        .apply(
+            clipboard::PASTE,
+            &json!({"sheet":second.sheet.to_string(),"text":label_clip,"x_nm":4 * 5 * GRID_NM,"y_nm":0,"net_name_suffix":"_s2_over","expected_revision":revision}),
+        )
+        .unwrap_err();
+    let expected = format!("limit net_labels ({MAX_LABELS}) exceeded: count {}", 1 + 4 * COLUMN);
+    assert!(matches!(refused, crate::CommandError::CapExceeded(ref message) if message == &expected), "{refused}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
+    assert_eq!((session.undo.len(), session.redo.len()), history);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), documents);
+    let reopened = decode_documents(&documents).unwrap();
+    assert_eq!(reopened.net_labels().len(), MAX_LABELS);
+    assert_eq!(reopened.for_sheet(second).unwrap().net_labels().len(), 1 + 3 * COLUMN);
+}
+
 /// `count` well-formed identities with `prefix`, numbered from 1.
 fn ids(prefix: &str, count: usize) -> Value {
     json!((1..=count).map(|id| format!("{prefix}{id}")).collect::<Vec<_>>())

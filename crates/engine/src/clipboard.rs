@@ -419,12 +419,8 @@ impl Fragment {
             destination.sheets.iter().map(|s| s.wires.len()).sum::<usize>() + self.project.wires().len(),
         )
         .map_err(CommandError::CapExceeded)?;
-        crate::limits::check(
-            "net_labels",
-            crate::net_labels::MAX_LABELS,
-            destination.sheets.iter().map(|s| s.net_labels.len()).sum::<usize>() + self.project.net_labels().len(),
-        )
-        .map_err(CommandError::CapExceeded)?;
+        crate::limits::check("net_labels", crate::net_labels::MAX_LABELS, destination.net_labels().len() + self.project.net_labels().len())
+            .map_err(CommandError::CapExceeded)?;
         if destination.texts().len() + self.project.texts().len() > crate::sheet_text::MAX_TEXTS {
             return Err(CommandError::CapExceeded("pasted objects exceed project limits".into()));
         }
