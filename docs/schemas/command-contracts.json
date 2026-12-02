@@ -4741,16 +4741,61 @@
                                       "additionalProperties": false,
                                       "properties": {
                                         "document": {
+                                          "allOf": [
+                                            {
+                                              "not": {
+                                                "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                              }
+                                            },
+                                            {
+                                              "not": {
+                                                "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                              }
+                                            }
+                                          ],
                                           "maxLength": 200,
                                           "minLength": 1,
                                           "type": "string"
                                         },
                                         "locator": {
-                                          "maxLength": 1024,
-                                          "minLength": 1,
-                                          "type": "string"
+                                          "allOf": [
+                                            {
+                                              "allOf": [
+                                                {
+                                                  "not": {
+                                                    "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                                  }
+                                                },
+                                                {
+                                                  "not": {
+                                                    "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                                  }
+                                                }
+                                              ],
+                                              "maxLength": 1024,
+                                              "minLength": 1,
+                                              "type": "string"
+                                            },
+                                            {
+                                              "not": {
+                                                "pattern": "^([fF][iI][lL][eE]:|[/\\\\]|~[/\\\\]|[A-Za-z]:[/\\\\])|^(?:(?!://).)*://[^/?#]*@"
+                                              }
+                                            }
+                                          ]
                                         },
                                         "revision": {
+                                          "allOf": [
+                                            {
+                                              "not": {
+                                                "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                              }
+                                            },
+                                            {
+                                              "not": {
+                                                "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                              }
+                                            }
+                                          ],
                                           "maxLength": 80,
                                           "minLength": 1,
                                           "type": "string"
@@ -4823,16 +4868,61 @@
                                       "additionalProperties": false,
                                       "properties": {
                                         "document": {
+                                          "allOf": [
+                                            {
+                                              "not": {
+                                                "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                              }
+                                            },
+                                            {
+                                              "not": {
+                                                "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                              }
+                                            }
+                                          ],
                                           "maxLength": 200,
                                           "minLength": 1,
                                           "type": "string"
                                         },
                                         "locator": {
-                                          "maxLength": 1024,
-                                          "minLength": 1,
-                                          "type": "string"
+                                          "allOf": [
+                                            {
+                                              "allOf": [
+                                                {
+                                                  "not": {
+                                                    "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                                  }
+                                                },
+                                                {
+                                                  "not": {
+                                                    "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                                  }
+                                                }
+                                              ],
+                                              "maxLength": 1024,
+                                              "minLength": 1,
+                                              "type": "string"
+                                            },
+                                            {
+                                              "not": {
+                                                "pattern": "^([fF][iI][lL][eE]:|[/\\\\]|~[/\\\\]|[A-Za-z]:[/\\\\])|^(?:(?!://).)*://[^/?#]*@"
+                                              }
+                                            }
+                                          ]
                                         },
                                         "revision": {
+                                          "allOf": [
+                                            {
+                                              "not": {
+                                                "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                              }
+                                            },
+                                            {
+                                              "not": {
+                                                "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                              }
+                                            }
+                                          ],
                                           "maxLength": 80,
                                           "minLength": 1,
                                           "type": "string"
@@ -4918,16 +5008,61 @@
                                       "additionalProperties": false,
                                       "properties": {
                                         "document": {
+                                          "allOf": [
+                                            {
+                                              "not": {
+                                                "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                              }
+                                            },
+                                            {
+                                              "not": {
+                                                "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                              }
+                                            }
+                                          ],
                                           "maxLength": 200,
                                           "minLength": 1,
                                           "type": "string"
                                         },
                                         "locator": {
-                                          "maxLength": 1024,
-                                          "minLength": 1,
-                                          "type": "string"
+                                          "allOf": [
+                                            {
+                                              "allOf": [
+                                                {
+                                                  "not": {
+                                                    "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                                  }
+                                                },
+                                                {
+                                                  "not": {
+                                                    "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                                  }
+                                                }
+                                              ],
+                                              "maxLength": 1024,
+                                              "minLength": 1,
+                                              "type": "string"
+                                            },
+                                            {
+                                              "not": {
+                                                "pattern": "^([fF][iI][lL][eE]:|[/\\\\]|~[/\\\\]|[A-Za-z]:[/\\\\])|^(?:(?!://).)*://[^/?#]*@"
+                                              }
+                                            }
+                                          ]
                                         },
                                         "revision": {
+                                          "allOf": [
+                                            {
+                                              "not": {
+                                                "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                              }
+                                            },
+                                            {
+                                              "not": {
+                                                "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                              }
+                                            }
+                                          ],
                                           "maxLength": 80,
                                           "minLength": 1,
                                           "type": "string"
@@ -4997,16 +5132,61 @@
                                       "additionalProperties": false,
                                       "properties": {
                                         "document": {
+                                          "allOf": [
+                                            {
+                                              "not": {
+                                                "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                              }
+                                            },
+                                            {
+                                              "not": {
+                                                "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                              }
+                                            }
+                                          ],
                                           "maxLength": 200,
                                           "minLength": 1,
                                           "type": "string"
                                         },
                                         "locator": {
-                                          "maxLength": 1024,
-                                          "minLength": 1,
-                                          "type": "string"
+                                          "allOf": [
+                                            {
+                                              "allOf": [
+                                                {
+                                                  "not": {
+                                                    "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                                  }
+                                                },
+                                                {
+                                                  "not": {
+                                                    "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                                  }
+                                                }
+                                              ],
+                                              "maxLength": 1024,
+                                              "minLength": 1,
+                                              "type": "string"
+                                            },
+                                            {
+                                              "not": {
+                                                "pattern": "^([fF][iI][lL][eE]:|[/\\\\]|~[/\\\\]|[A-Za-z]:[/\\\\])|^(?:(?!://).)*://[^/?#]*@"
+                                              }
+                                            }
+                                          ]
                                         },
                                         "revision": {
+                                          "allOf": [
+                                            {
+                                              "not": {
+                                                "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                              }
+                                            },
+                                            {
+                                              "not": {
+                                                "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                              }
+                                            }
+                                          ],
                                           "maxLength": 80,
                                           "minLength": 1,
                                           "type": "string"
@@ -5067,16 +5247,61 @@
                                 "additionalProperties": false,
                                 "properties": {
                                   "document": {
+                                    "allOf": [
+                                      {
+                                        "not": {
+                                          "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                        }
+                                      },
+                                      {
+                                        "not": {
+                                          "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                        }
+                                      }
+                                    ],
                                     "maxLength": 200,
                                     "minLength": 1,
                                     "type": "string"
                                   },
                                   "locator": {
-                                    "maxLength": 1024,
-                                    "minLength": 1,
-                                    "type": "string"
+                                    "allOf": [
+                                      {
+                                        "allOf": [
+                                          {
+                                            "not": {
+                                              "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                            }
+                                          },
+                                          {
+                                            "not": {
+                                              "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                            }
+                                          }
+                                        ],
+                                        "maxLength": 1024,
+                                        "minLength": 1,
+                                        "type": "string"
+                                      },
+                                      {
+                                        "not": {
+                                          "pattern": "^([fF][iI][lL][eE]:|[/\\\\]|~[/\\\\]|[A-Za-z]:[/\\\\])|^(?:(?!://).)*://[^/?#]*@"
+                                        }
+                                      }
+                                    ]
                                   },
                                   "revision": {
+                                    "allOf": [
+                                      {
+                                        "not": {
+                                          "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                        }
+                                      },
+                                      {
+                                        "not": {
+                                          "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                        }
+                                      }
+                                    ],
                                     "maxLength": 80,
                                     "minLength": 1,
                                     "type": "string"
@@ -5112,16 +5337,61 @@
                                       "additionalProperties": false,
                                       "properties": {
                                         "document": {
+                                          "allOf": [
+                                            {
+                                              "not": {
+                                                "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                              }
+                                            },
+                                            {
+                                              "not": {
+                                                "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                              }
+                                            }
+                                          ],
                                           "maxLength": 200,
                                           "minLength": 1,
                                           "type": "string"
                                         },
                                         "locator": {
-                                          "maxLength": 1024,
-                                          "minLength": 1,
-                                          "type": "string"
+                                          "allOf": [
+                                            {
+                                              "allOf": [
+                                                {
+                                                  "not": {
+                                                    "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                                  }
+                                                },
+                                                {
+                                                  "not": {
+                                                    "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                                  }
+                                                }
+                                              ],
+                                              "maxLength": 1024,
+                                              "minLength": 1,
+                                              "type": "string"
+                                            },
+                                            {
+                                              "not": {
+                                                "pattern": "^([fF][iI][lL][eE]:|[/\\\\]|~[/\\\\]|[A-Za-z]:[/\\\\])|^(?:(?!://).)*://[^/?#]*@"
+                                              }
+                                            }
+                                          ]
                                         },
                                         "revision": {
+                                          "allOf": [
+                                            {
+                                              "not": {
+                                                "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                              }
+                                            },
+                                            {
+                                              "not": {
+                                                "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                              }
+                                            }
+                                          ],
                                           "maxLength": 80,
                                           "minLength": 1,
                                           "type": "string"
@@ -5187,16 +5457,61 @@
                                       "additionalProperties": false,
                                       "properties": {
                                         "document": {
+                                          "allOf": [
+                                            {
+                                              "not": {
+                                                "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                              }
+                                            },
+                                            {
+                                              "not": {
+                                                "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                              }
+                                            }
+                                          ],
                                           "maxLength": 200,
                                           "minLength": 1,
                                           "type": "string"
                                         },
                                         "locator": {
-                                          "maxLength": 1024,
-                                          "minLength": 1,
-                                          "type": "string"
+                                          "allOf": [
+                                            {
+                                              "allOf": [
+                                                {
+                                                  "not": {
+                                                    "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                                  }
+                                                },
+                                                {
+                                                  "not": {
+                                                    "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                                  }
+                                                }
+                                              ],
+                                              "maxLength": 1024,
+                                              "minLength": 1,
+                                              "type": "string"
+                                            },
+                                            {
+                                              "not": {
+                                                "pattern": "^([fF][iI][lL][eE]:|[/\\\\]|~[/\\\\]|[A-Za-z]:[/\\\\])|^(?:(?!://).)*://[^/?#]*@"
+                                              }
+                                            }
+                                          ]
                                         },
                                         "revision": {
+                                          "allOf": [
+                                            {
+                                              "not": {
+                                                "pattern": "^[\\s\\u0085]|[\\s\\u0085]$"
+                                              }
+                                            },
+                                            {
+                                              "not": {
+                                                "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                                              }
+                                            }
+                                          ],
                                           "maxLength": 80,
                                           "minLength": 1,
                                           "type": "string"
@@ -5628,7 +5943,7 @@
               },
               "version_date": {
                 "format": "date",
-                "pattern": "^(19[0-9]{2}|[2-9][0-9]{3})-[0-9]{2}-[0-9]{2}$",
+                "pattern": "^(19[0-9]{2}|[2-9][0-9]{3})-[0-9]{2}-[0-9]{2}(?![\\s\\S])",
                 "type": "string"
               }
             },
@@ -14780,7 +15095,7 @@
                     "label": {
                       "maxLength": 256,
                       "minLength": 1,
-                      "pattern": "^[^\\s﻿\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s﻿\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])",
+                      "pattern": "^[^\\s\ufeff\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s\ufeff\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])",
                       "type": "string"
                     }
                   },

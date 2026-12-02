@@ -763,7 +763,10 @@ fn invalid_fabrication_profile_is_refused_without_mutating_session() {
 
     let float_nm = fab_profile_json(json!({"min_copper_spacing_nm": 90000.5}), Value::Null, Some("https://example.invalid/p"));
 
-    for bad in [Value::Null, json!("not-an-object"), bad_format, nil_id, local_locator, cred_locator, unknown_field, float_nm] {
+    let mut newline_date = fab_profile_json(json!({"min_copper_spacing_nm": 90_000}), Value::Null, Some("https://example.invalid/p"));
+    newline_date["version_date"] = json!("2026-12-01\n");
+
+    for bad in [Value::Null, json!("not-an-object"), bad_format, nil_id, local_locator, cred_locator, unknown_field, float_nm, newline_date] {
         let params = json!({"board": board, "fabrication_profile": bad});
         assert!(s.execute(CHECK_DESIGN, &params).is_err(), "execute must refuse {params}");
         assert!(s.design_check_job(&params).is_err(), "design_check_job must refuse {params}");

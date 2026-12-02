@@ -45,10 +45,11 @@ Impedance calculations and manufacturing-profile/rule editors remain follow-up w
 Portable manufacturer/process profiles are a separate resource: the
 [fabrication profile document and codec](../formats/fabrication-profiles.md) exist,
 `pcb.set_fabrication_profile` pins immutable profile revisions in the project catalog
-(`pcbcraft-project/72`), and `pcb.pin_fabrication_profile` pins one exact
-`(profile, revision, digest)` on a board (`pcbcraft-board/79`); offered-stackup adoption,
-rule-floor resolution, re-pin rule diff previews and profile-backed DRC checks remain
-planned. See
+(`pcbcraft-project/72`), `pcb.pin_fabrication_profile` pins one exact
+`(profile, revision, digest)` on a board (`pcbcraft-board/79`), and `pcb.check_design`
+applies the board's pinned profile (plus any optional inline `fabrication_profile`) to
+tighten copper and hole minimums without mutating saved rules; offered-stackup adoption,
+rule-floor resolution and re-pin rule diff previews remain planned. See
 [project settings and fabrication profiles](../design/pcb-representation.md#project-settings-and-fabrication-profiles)
 for their import, pinning and update contract.
 
