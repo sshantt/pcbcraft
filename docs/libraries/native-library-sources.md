@@ -515,8 +515,10 @@ The result has `capture_digest`, the SHA-256 of the canonical capture, the
 `stage` that ran, `findings`, `counts` of findings per severity (`error`,
 `warning`, `info`), `blocks_publish`, `truncated`, `omitted` and `totals`, the
 number of findings of each rule that ran. A report with no findings, listed or
-omitted, is clean. Findings are sorted by rule and exact
-identity, independent of document or authored order. Each finding has `rule`, its `severity` in this run, a
+omitted, is clean. Findings are sorted by rule and exact identity, independent
+of the order in which documents are read. Hole identity includes its index in
+the authored footprint: reordering holes can change which measurement is listed
+first. Each finding has `rule`, its `severity` in this run, a
 `subject` (`kind` is `pad`, `terminal`, `package_pad` or `hole`, with its exact
 footprint or part reference and a `source` whose `kind` is `document` with its
 `path`, `draft` or `catalog`; a `hole` is named by its authored `hole` index),

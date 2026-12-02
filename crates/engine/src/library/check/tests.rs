@@ -1188,7 +1188,16 @@ fn aggregate_report_lists_a_prefix_and_counts_the_rest() -> Result<(), Box<dyn s
     assert_eq!((&value["truncated"], &value["omitted"], &value["counts"]["error"]), (&json!(true), &json!(1), &json!(2)));
     assert_eq!(
         value["totals"],
-        json!({"pad.number.repeated":0,"package.terminal.unmapped":0,"package.pad.unaccounted":2,"package.pad.not_in_footprint":0,"package.pad.repeated":0})
+        json!({
+            "pad.number.repeated": 0,
+            "package.terminal.unmapped": 0,
+            "package.pad.unaccounted": 2,
+            "package.pad.not_in_footprint": 0,
+            "package.pad.repeated": 0,
+            "pad.annular_ring.plated": 0,
+            "hole.annular_ring.non_plated": 0,
+            "pad.paste.area_ratio": 0
+        })
     );
     assert!(serde_json::to_vec(&two)?.len() <= limit);
     Ok(())
@@ -1298,7 +1307,7 @@ fn non_plated_holes_are_not_pad_occurrences() {
     }
 }
 
-/// Reports sort by rule and exact identity, not by document path, insertion or authored order.
+/// Repeated-pad findings sort by footprint identity and pad number, regardless of document insertion order.
 #[test]
 fn findings_order_is_independent_of_document_order() {
     let fixture = fixture();
