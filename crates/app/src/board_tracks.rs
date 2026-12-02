@@ -18,6 +18,7 @@ use pcbcraft_engine::{
         class_rules::Applied,
         route::{Mode, ViaMove},
         setup::{LayerPurpose, Side},
+        teardrop::{Derived, Record},
         track::replacements::Replacement,
         track::{DEFAULT_VIA_DIAMETER_NM, DEFAULT_VIA_DRILL_NM, DEFAULT_WIDTH_NM, MAX_PATH_POINTS, Track, Via},
         view::{BoardTarget, BoardView, CopperLayers},
@@ -25,7 +26,10 @@ use pcbcraft_engine::{
     schematic::Point,
 };
 use serde_json::json;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use uuid::Uuid;
 
 mod planning;
@@ -112,6 +116,41 @@ struct SegmentDrag {
     anchor: Point,
     offset: (i64, i64),
     ends: Vec<(Uuid, Point, Point)>,
+}
+
+/// Cached teardrop entry for one board snapshot revision so panning, zooming and hidden layers
+/// avoid re-deriving or allocating for all up to 8,192 teardrops on every frame.
+#[derive(Debug)]
+struct CachedTeardrop {
+    record: Record,
+    layer: Uuid,
+    /// Conservative board-space bounds `[min_x, min_y, max_x, max_y]` in nm from source geometry,
+    /// tightened to exact contour bounds once derived.
+    bounds_nm: [i64; 4],
+    /// Lazily derived contour (`None` = uncomputed, `Some(None)` = failed to derive).
+    derived: Option<Option<Derived>>,
+}
+
+/// Per-view derived teardrop geometry cache keyed by board input authority and target.
+#[derive(Debug, Default)]
+pub(super) struct TeardropCache {
+    key: Option<(ViewInput, BoardTarget)>,
+    entries: Vec<CachedTeardrop>,
+    #[cfg(test)]
+    derive_calls: usize,
+}
+
+impl TeardropCache {
+    /// Drop cached entries when the board has no teardrops or lacks caching authority.
+    fn clear(&mut self) {
+        self.key = None;
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn derive_calls(&self) -> usize {
+        self.derive_calls
+    }
 }
 
 /// Independent route tool, sizes and track/via selection for one board view, never saved in files.
@@ -1496,6 +1535,151 @@ fn paint_arc(
     }
 }
 
+/// Expand an `[min_x, min_y, max_x, max_y]` AABB to include a point padded by `margin` nm.
+fn expand_bounds(bounds: &mut [i64; 4], point: Point, margin: i64) {
+    bounds[0] = bounds[0].min(point.x_nm.saturating_sub(margin));
+    bounds[1] = bounds[1].min(point.y_nm.saturating_sub(margin));
+    bounds[2] = bounds[2].max(point.x_nm.saturating_add(margin));
+    bounds[3] = bounds[3].max(point.y_nm.saturating_add(margin));
+}
+
+/// Return `true` when two inclusive `[min_x, min_y, max_x, max_y]` boxes intersect.
+fn bounds_overlap(a: [i64; 4], b: [i64; 4]) -> bool {
+    a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
+}
+
+/// Tight board-space bounds for a derived teardrop contour boundary.
+fn contour_bounds(points: &[Point]) -> [i64; 4] {
+    let mut bounds = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
+    for &point in points {
+        expand_bounds(&mut bounds, point, 0);
+    }
+    bounds
+}
+
+/// Resolve a teardrop record's copper layer and conservative source-geometry bounds without
+/// deriving its contour or allocating strings.
+fn teardrop_entry(record: Record, tracks: &[Track], vias: &[Via]) -> Option<CachedTeardrop> {
+    let stem = tracks.binary_search_by_key(&record.track, |track| track.id).ok().and_then(|i| tracks.get(i))?;
+    let mut bounds = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
+    let stem_margin = stem.width_nm / 2 + 1;
+    expand_bounds(&mut bounds, stem.start, stem_margin);
+    expand_bounds(&mut bounds, stem.end, stem_margin);
+    if let Some(host_id) = record.host_track {
+        let host = tracks.binary_search_by_key(&host_id, |track| track.id).ok().and_then(|i| tracks.get(i))?;
+        let host_margin = host.width_nm / 2 + 1;
+        expand_bounds(&mut bounds, host.start, host_margin);
+        expand_bounds(&mut bounds, host.end, host_margin);
+    } else if let Some(via_id) = record.via {
+        let via = vias.binary_search_by_key(&via_id, |via| via.id).ok().and_then(|i| vias.get(i))?;
+        let via_margin = (via.diameter_nm + 1) / 2 + 1;
+        expand_bounds(&mut bounds, via.at, via_margin);
+    } else {
+        return None;
+    }
+    Some(CachedTeardrop { record, layer: stem.layer, bounds_nm: bounds, derived: None })
+}
+
+/// Paint visible on-screen teardrops using revision-cached contours, layer-UUID filtering and
+/// board-space viewport culling so hidden or off-screen teardrops skip derivation and allocation.
+#[allow(clippy::too_many_arguments)]
+fn paint_teardrops(
+    painter: &egui::Painter,
+    rect: Rect,
+    camera: &Camera,
+    view: BoardView<'_>,
+    state: &State,
+    cache: &mut TeardropCache,
+    source: Option<ViewInput>,
+    hidden: &BTreeSet<String>,
+    appearance: &Appearance,
+    focus: Option<CopperFocus<'_>>,
+    net_colors: Option<crate::board_appearance::NetColors<'_>>,
+) {
+    let records = view.teardrops();
+    if records.is_empty() {
+        cache.clear();
+        return;
+    }
+    let hidden_layers: BTreeSet<Uuid> = hidden.iter().filter_map(|id| Uuid::try_parse(id).ok()).collect();
+    let mut layer_colors = BTreeMap::new();
+    if let Some(setup) = view.setup() {
+        for layer in setup.layers() {
+            layer_colors.insert(layer.id, appearance.color(view, layer));
+        }
+    }
+    let fallback_color = pcbcraft_chrome::Tokens::get().board_ink;
+    let accent = pcbcraft_chrome::Tokens::get().accent;
+    let cull_rect = rect.expand(2.0);
+    let corner_a = camera.unsnapped(cull_rect.min, rect);
+    let corner_b = camera.unsnapped(cull_rect.max, rect);
+    let view_bounds = [
+        corner_a.x_nm.min(corner_b.x_nm),
+        corner_a.y_nm.min(corner_b.y_nm),
+        corner_a.x_nm.max(corner_b.x_nm),
+        corner_a.y_nm.max(corner_b.y_nm),
+    ];
+    let draw = |record: Record, layer: Uuid, derived: &Derived| {
+        let color = net_colors
+            .and_then(|palette| palette.track(&record.track))
+            .unwrap_or_else(|| layer_colors.get(&layer).copied().unwrap_or(fallback_color));
+        let emphasized = focus.map(|focus| focus.contains_copper(&record.track));
+        let fill = pcbcraft_chrome::board::copper_emphasis(color, emphasized);
+        for cell in derived.contour.convex_cells() {
+            let pts = cell.map(|point| camera.screen(point, rect)).to_vec();
+            painter.add(egui::Shape::convex_polygon(pts, fill, egui::Stroke::NONE));
+        }
+        let selected = state.selected.contains(&record.track)
+            || record.host_track.is_some_and(|host| state.selected.contains(&host))
+            || record.via.is_some_and(|via| state.selected.contains(&via));
+        if selected && emphasized.is_none() {
+            let outline: Vec<_> = derived.contour.boundary().iter().map(|&point| camera.screen(point, rect)).collect();
+            painter.add(egui::Shape::closed_line(outline, egui::Stroke::new(1.5, accent)));
+        }
+    };
+    let (tracks, vias) = (view.tracks(), view.vias());
+    let Some(input) = source else {
+        cache.clear();
+        for &record in records {
+            let Some(entry) = teardrop_entry(record, tracks, vias) else { continue };
+            if hidden_layers.contains(&entry.layer) || !bounds_overlap(entry.bounds_nm, view_bounds) {
+                continue;
+            }
+            let Ok(derived) = record.on(view.target).derive(view) else { continue };
+            if !bounds_overlap(contour_bounds(derived.contour.boundary()), view_bounds) {
+                continue;
+            }
+            draw(record, entry.layer, &derived);
+        }
+        return;
+    };
+    if cache.key != Some((input, view.target)) {
+        cache.entries = records.iter().filter_map(|&record| teardrop_entry(record, tracks, vias)).collect();
+        cache.key = Some((input, view.target));
+    }
+    for entry in &mut cache.entries {
+        if hidden_layers.contains(&entry.layer) || !bounds_overlap(entry.bounds_nm, view_bounds) {
+            continue;
+        }
+        if entry.derived.is_none() {
+            #[cfg(test)]
+            {
+                cache.derive_calls += 1;
+            }
+            let derived = entry.record.on(view.target).derive(view).ok();
+            if let Some(derived) = &derived {
+                entry.bounds_nm = contour_bounds(derived.contour.boundary());
+            }
+            entry.derived = Some(derived);
+        }
+        let Some(Some(derived)) = entry.derived.as_ref() else { continue };
+        if !bounds_overlap(entry.bounds_nm, view_bounds) {
+            continue;
+        }
+        draw(entry.record, entry.layer, derived);
+    }
+}
+
 /// Paint visible tracks with round ends at their physical width and draw the active layer above
 /// other layers. Selected segments rise above ordinary tracks so overlapping hits can be seen.
 /// Via rings remain above track copper. A route committed this frame is
@@ -1511,6 +1695,8 @@ pub(super) fn paint(
     camera: &Camera,
     view: BoardView<'_>,
     state: &State,
+    teardrops: &mut TeardropCache,
+    source: Option<ViewInput>,
     active: Option<&str>,
     hidden: &BTreeSet<String>,
     appearance: &Appearance,
@@ -1583,27 +1769,7 @@ pub(super) fn paint(
             labels.track(ends, width, name, color);
         }
     }
-    for record in view.teardrops() {
-        let Ok(derived) = record.on(view.target).derive(view) else { continue };
-        let layer_id = derived.layer.to_string();
-        if hidden.contains(&layer_id) {
-            continue;
-        }
-        let color = net_colors.and_then(|palette| palette.track(&record.track)).unwrap_or_else(|| layer_color(view, appearance, &layer_id));
-        let emphasized = focus.map(|focus| focus.contains_copper(&record.track));
-        let fill = pcbcraft_chrome::board::copper_emphasis(color, emphasized);
-        for cell in derived.contour.convex_cells() {
-            let pts: Vec<_> = cell.iter().map(|&point| camera.screen(point, rect)).collect();
-            painter.add(egui::Shape::convex_polygon(pts, fill, egui::Stroke::NONE));
-        }
-        let selected = state.selected.contains(&record.track)
-            || record.host_track.is_some_and(|host| state.selected.contains(&host))
-            || record.via.is_some_and(|via| state.selected.contains(&via));
-        if selected && emphasized.is_none() {
-            let outline: Vec<_> = derived.contour.boundary().iter().map(|&point| camera.screen(point, rect)).collect();
-            painter.add(egui::Shape::closed_line(outline, egui::Stroke::new(1.5, pcbcraft_chrome::Tokens::get().accent)));
-        }
-    }
+    paint_teardrops(&painter, rect, camera, view, state, teardrops, source, hidden, appearance, focus, net_colors);
     if let Some(committed) = &state.committed {
         for (layer, a, b) in &committed.segments {
             if !hidden.contains(layer) {

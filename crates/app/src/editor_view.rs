@@ -216,6 +216,7 @@ pub(super) struct BoardState {
     pub(super) drawing: crate::board_drawing::State,
     pub(super) zones: crate::board_drawing::State,
     pub(super) tracks: crate::board_tracks::State,
+    pub(super) teardrops: crate::board_tracks::TeardropCache,
     pub(super) router_settings_open: bool,
     pub(super) router_settings_collapsed: bool,
     /// The last design rules check run from this view, with its card and focused finding.

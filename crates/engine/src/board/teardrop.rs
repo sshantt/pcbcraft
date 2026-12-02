@@ -134,7 +134,7 @@ pub struct Intent {
 #[derive(Clone, Debug)]
 pub struct Derived {
     pub layer: Uuid,
-    pub(crate) contour: Contour,
+    pub contour: Contour,
 }
 
 impl PartialEq for Derived {

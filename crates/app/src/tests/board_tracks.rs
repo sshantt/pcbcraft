@@ -3035,6 +3035,83 @@ fn junction_teardrop_gui_author_inspect_recover_and_command_parity() {
     assert_eq!(h.state().session.project().unwrap().board_view(target).unwrap().teardrops().len(), 1);
 }
 
+/// Teardrop painting filters hidden copper layers and off-screen viewport bounds before deriving
+/// contours, caches derived contours per board revision across frames, and invalidates on edits.
+#[test]
+fn teardrop_paint_cache_skips_hidden_and_offscreen_and_reuses_same_revision() {
+    use pcbcraft_engine::{
+        ADD_DRAWING, ADD_TRACKS,
+        board::{setup::LayerPurpose, teardrop::EDIT_TEARDROPS},
+    };
+
+    let mut h = routable();
+    let target = h.state().session.project().unwrap().board_target().unwrap();
+    let top = layer_named(&h, "Top");
+    let outline = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .board_view(target)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == LayerPurpose::Outline)
+        .unwrap()
+        .id;
+    let corners = [(-5_000_000, -5_000_000), (60_000_000, -5_000_000), (60_000_000, 60_000_000), (-5_000_000, 60_000_000)]
+        .map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    let rev = h.state().session.revision();
+    h.state_mut().run(ADD_DRAWING, &json!({"board": target.board, "layer": outline, "points": corners, "closed": true, "expected_revision": rev}));
+    let rev = h.state().session.revision();
+    let host_pts = [Point { x_nm: 5_000_000, y_nm: 5_000_000 }, Point { x_nm: 11_000_000, y_nm: 5_000_000 }];
+    h.state_mut().run(ADD_TRACKS, &json!({"layer": top, "width_nm": 500_000, "points": host_pts, "expected_revision": rev}));
+    let rev = h.state().session.revision();
+    let stem_pts = [Point { x_nm: 8_000_000, y_nm: 5_000_000 }, Point { x_nm: 8_000_000, y_nm: 9_000_000 }];
+    h.state_mut().run(ADD_TRACKS, &json!({"layer": top, "width_nm": 250_000, "points": stem_pts, "expected_revision": rev}));
+    let all = tracks(&h);
+    let host = all.iter().find(|t| t.start.x_nm == 5_000_000).unwrap().id;
+    let stem = all.iter().find(|t| t.start.x_nm == 8_000_000).unwrap().id;
+    let mut params = {
+        let board = h.state().session.project().unwrap().board_view(target).unwrap();
+        crate::board_panels::properties::add_junction_teardrop_params(board, stem, host)
+    };
+    params["board"] = json!(target.board);
+    params["expected_revision"] = json!(h.state().session.revision());
+    h.state_mut().session.execute(EDIT_TEARDROPS, &params).unwrap();
+
+    // Hide the teardrop's copper layer before the first paint: derivation must be skipped.
+    h.state_mut().views.active.board.hidden_layers.insert(top.clone());
+    h.run();
+    h.run();
+    assert_eq!(h.state().views.active.board.teardrops.derive_calls(), 0);
+
+    // Unhide the layer and center the camera far off-screen: viewport culling skips derivation.
+    h.state_mut().views.active.board.hidden_layers.remove(&top);
+    h.state_mut().views.active.camera.set_zoom(4.0);
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 500_000_000, y_nm: 500_000_000 });
+    h.run();
+    assert_eq!(h.state().views.active.board.teardrops.derive_calls(), 0);
+
+    // Center on the T-junction: derives exactly once, and repeated frames reuse the cached contour.
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 8_000_000, y_nm: 6_000_000 });
+    h.run();
+    let after_first = h.state().views.active.board.teardrops.derive_calls();
+    assert_eq!(after_first, 1);
+    for _ in 0..5 {
+        h.run();
+    }
+    assert_eq!(h.state().views.active.board.teardrops.derive_calls(), after_first);
+
+    // Editing the board (undo + redo) advances revision and refreshes the cache once on demand.
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(h.state().views.active.board.teardrops.derive_calls(), after_first);
+    h.state_mut().run("edit.redo", &json!({}));
+    h.run();
+    assert_eq!(h.state().views.active.board.teardrops.derive_calls(), after_first + 1);
+}
+
 /// Merge Tracks is enabled only by two selected track segments: a selected via or a stale id
 /// never counts as the second one.
 #[test]

@@ -701,6 +701,8 @@ pub(super) fn show(
         camera,
         project,
         &state.tracks,
+        &mut state.teardrops,
+        source,
         state.active_layer.as_deref(),
         &state.hidden_layers,
         appearance,

@@ -170,7 +170,7 @@ fn command_adds_eight_reports_two_and_round_trips_intent() {
     let mut wrong_version = saved.clone();
     board_json["format"] = json!("pcbcraft-board/19");
     wrong_version.insert(path, serde_json::to_vec(&board_json).unwrap());
-    assert!(matches!(decode_documents(&wrong_version), Err(error) if error.contains("teardrops require board format 37 or 38")));
+    assert!(matches!(decode_documents(&wrong_version), Err(error) if error.contains("teardrops require board format 37 or 41")));
     assert_eq!(view(&session).require_linear_copper().unwrap_err(), crate::board::teardrop::UNSUPPORTED);
     let groups = view(&session).setup().unwrap().layer_groups();
     assert_eq!(
@@ -428,7 +428,8 @@ fn schema_and_runtime_align_on_integer_numbers_and_combined_limit() {
 
     // Schema publishes exact combined-limit clauses for add_junctions counts 1..=128.
     let schema = command::schema();
-    let all_of = schema["allOf"].as_array().expect("combined limit allOf");
+    assert_eq!(schema["if"]["required"], json!(["add_junctions"]));
+    let all_of = schema["then"]["allOf"].as_array().expect("combined limit allOf");
     assert_eq!(all_of.len(), MAX_JUNCTIONS);
     assert_eq!(all_of[0]["if"]["properties"]["add_junctions"]["minItems"], json!(1));
     assert_eq!(all_of[0]["then"]["properties"]["add"]["maxItems"], json!(MAX_INTENTS - 1));
