@@ -173,6 +173,27 @@ the current chain; unchanged chains release their slots. If either limit is
 exceeded, or strong gloss cannot establish a fixed point within its bounded
 search, gloss returns `cap_exceeded` without edits. Gloss fewer tracks at once.
 
+`pcb.retrace_tracks` takes an explicit `board`, `expected_revision`, and 1–512 selected
+straight track UUIDs. It reapplies the effective preferred width without moving centerlines.
+When the preferred width does not fit, it reports the largest legal width and the blocker;
+a width edit that would detach copper or cannot meet the minimum is refused. Every selected
+track is planned against the same state (tracks that must narrow are narrowed first), so the
+result does not depend on selection or UUID order; when two selected tracks would both grow
+into the same gap, both keep their narrowed-or-current width and report the clash. Locked tracks
+are unchanged. Boards containing circular arc tracks or teardrops are refused with `unavailable`
+without edits. Optional `widen: {"steps_nm":{"<copper-layer-uuid>":[300000,400000]}}`
+must be that object (a positional array is refused), names each layer once (spellings of one
+UUID that differ only in case are refused), takes at most 16 distinct sizes per layer and
+sorts each list if needed. Steps above the preferred width stop at clearance, outline, or a
+joined pad/via width; each step is tried for all tracks at once, and a narrowed track does not
+widen. The default `widen_scope: "segment"` keeps partial gains; `"whole_track"` rolls back a
+failed step for its complete selected, unbranched endpoint-connected run. A locked segment
+splits such a run, so the unlocked parts on each side widen as separate runs. A dry run returns
+the same report without changing the revision; apply is one undo step prepared on the copper
+worker. Reports exceeding 1 MiB are refused with `cap_exceeded` without edits. The report lists
+per-track widths, steps and stop reasons, preferred-width narrowings, and skipped locked tracks.
+This base does not supply a maximum-width rule, cleanup exemption flag, or same-net spacing rule.
+
 `pcb.add_tracks` also accepts optional `remove_loops` and `dry_run` booleans.
 When `remove_loops` is true, routing a new path that closes a cycle with existing
 copper on the same island removes the redundant old segments (and redundant

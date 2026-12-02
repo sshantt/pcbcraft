@@ -24,6 +24,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | DELETE_TRACKS
             | MERGE_TRACKS
             | GLOSS_TRACKS
+            | RETRACE_TRACKS
             | unroute::UNROUTE_CONNECTION
     )
 }
@@ -147,6 +148,8 @@ pub struct CopperEditJob {
     gloss: Option<gloss::Planner>,
     gloss_report_budget: usize,
     gloss_sweep_limit: usize,
+    retrace: Option<retrace::Planner>,
+    retrace_report_budget: usize,
     report: Option<Value>,
     work: usize,
     result: Option<Result<PreparedCopperEdit, CommandError>>,
@@ -292,6 +295,8 @@ impl Session {
             gloss: None,
             gloss_report_budget: GLOSS_REPORT_MAX_BYTES,
             gloss_sweep_limit: gloss::MAX_STRONG_SWEEPS,
+            retrace: None,
+            retrace_report_budget: RETRACE_REPORT_MAX_BYTES,
             report: None,
             work: 0,
             result: None,
@@ -343,6 +348,13 @@ impl Session {
         let mut job = self.prepare_copper_edit(GLOSS_TRACKS, params)?;
         job.gloss_report_budget = report_budget;
         job.gloss_sweep_limit = sweep_limit;
+        Ok(job)
+    }
+
+    /// Prepare a track retrace with an explicit report byte budget.
+    pub(super) fn prepare_retrace_tracks_within(&self, params: &Value, report_budget: usize) -> Result<CopperEditJob, CommandError> {
+        let mut job = self.prepare_copper_edit(RETRACE_TRACKS, params)?;
+        job.retrace_report_budget = report_budget;
         Ok(job)
     }
     /// Consume an engine-validated candidate in one shared history transaction. Another session,
@@ -455,6 +467,38 @@ impl CopperEditJob {
         Ok(true)
     }
 
+    /// Advance fixed-centerline track retracing in bounded resumable units: first prepare
+    /// the shared clearance query incrementally, then step the retrace/widen planner.
+    fn advance_retrace(&mut self, budget: usize) -> Result<bool, CommandError> {
+        if self.retrace.is_none() {
+            let query = match self.context.replacement_source.try_lock() {
+                Ok(mut pending) => pending.step(budget)?,
+                Err(TryLockError::WouldBlock) => return Ok(false),
+                Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Retrace obstacle preparation failed.".into())),
+            };
+            let Some(query) = query else { return Ok(false) };
+            let source = &self.context.source;
+            self.retrace = Some(retrace::Planner::new(
+                source.snapshot.clone(),
+                source.target(),
+                source.revision(),
+                query,
+                self.params.clone(),
+                self.retrace_report_budget,
+            ));
+        }
+        let planner = self.retrace.as_mut().ok_or_else(|| CommandError::Unavailable("Retrace planner unavailable.".into()))?;
+        let prepared = planner.step(budget);
+        self.work = planner.completed();
+        let Some(prepared) = prepared else { return Ok(false) };
+        self.retrace = None;
+        let retrace::PreparedRetrace { candidate, report } = prepared?;
+        self.candidate = candidate.map(Arc::new);
+        self.report = Some(report);
+        self.finish_prepared()?;
+        Ok(true)
+    }
+
     /// Captured source authority; the host also owns and validates its input generation.
     pub fn source(&self) -> &Source {
         &self.context.source
@@ -466,6 +510,9 @@ impl CopperEditJob {
         }
         if self.command == GLOSS_TRACKS && self.phase == 0 {
             return Progress { stage: "Glossing tracks", completed: self.work, total: self.work.saturating_add(1) };
+        }
+        if self.command == RETRACE_TRACKS && self.phase == 0 {
+            return Progress { stage: "Retracing tracks", completed: self.work, total: self.work.saturating_add(1) };
         }
         if self.phase == 5 {
             return Progress { stage: "Removing redundant loops", completed: self.work, total: self.work.saturating_add(1) };
@@ -532,7 +579,7 @@ impl CopperEditJob {
     fn finish_prepared(&mut self) -> Result<(), CommandError> {
         let mut candidate = self.candidate.take();
         let (remove_loops, mut dry_run) = add_tracks_loop_flags(self.command, &self.params);
-        if matches!(self.command, MERGE_TRACKS | GLOSS_TRACKS) {
+        if matches!(self.command, MERGE_TRACKS | GLOSS_TRACKS | RETRACE_TRACKS) {
             dry_run = self.params["dry_run"].as_bool().unwrap_or(false);
         }
         let loop_removal = self.loop_removal.take().or_else(|| {
@@ -548,7 +595,7 @@ impl CopperEditJob {
             }
         });
         let mut prepared_highest = None;
-        if (matches!(self.command, MERGE_TRACKS | GLOSS_TRACKS) || (self.command == ADD_TRACKS && (remove_loops || dry_run)))
+        if (matches!(self.command, MERGE_TRACKS | GLOSS_TRACKS | RETRACE_TRACKS) || (self.command == ADD_TRACKS && (remove_loops || dry_run)))
             && let Some(project) = candidate.take()
         {
             let (prepared, highest) = Session::prepare_change_from_snapshot(
@@ -637,6 +684,9 @@ impl CopperEditJob {
         }
         if self.command == GLOSS_TRACKS && self.phase == 0 {
             return self.advance_gloss(budget);
+        }
+        if self.command == RETRACE_TRACKS && self.phase == 0 {
+            return self.advance_retrace(budget);
         }
         if self.phase == 0 && self.command == RESHAPE_TRACKS && self.params.get("mode").is_some() && self.displacements.is_none() {
             return self.advance_drag(budget);

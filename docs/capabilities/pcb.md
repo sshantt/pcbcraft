@@ -73,6 +73,8 @@
   free shared ends in one undo step.
 - [`pcb.gloss_tracks`](../automation/headless-mcp.md) shortens selected unlocked track chains
   without crossing obstacles or detaching copper. It supports a dry run and applies in one undo step.
+- [`pcb.retrace_tracks`](../automation/headless-mcp.md) reapplies rule widths to selected
+  tracks without moving their centerlines, with optional widening steps and dry-run reports.
 - Loop removal after re-route in the same undo step: `pcb.add_tracks` with `remove_loops` and
   optional `dry_run` keeps and reports wider old paths, paths with locked copper, and paths
   with internal vias that have an explicit net assignment or a test-point mark. The flags

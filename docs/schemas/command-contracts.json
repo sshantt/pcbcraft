@@ -8393,6 +8393,75 @@
         "type": "object"
       }
     },
+    "pcb.retrace_tracks": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tracks": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 512,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "widen": {
+            "additionalProperties": false,
+            "properties": {
+              "steps_nm": {
+                "additionalProperties": {
+                  "items": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  },
+                  "maxItems": 16,
+                  "minItems": 1,
+                  "type": "array",
+                  "uniqueItems": true
+                },
+                "maxProperties": 32,
+                "minProperties": 1,
+                "propertyNames": {
+                  "format": "uuid"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "steps_nm"
+            ],
+            "type": "object"
+          },
+          "widen_scope": {
+            "enum": [
+              "segment",
+              "whole_track"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "tracks"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.route_rules": {
       "params": {
         "additionalProperties": false,

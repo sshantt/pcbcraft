@@ -55,8 +55,8 @@ pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, DELETE_TRACKS, GLOSS_TRACKS, MERGE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE,
-    UNROUTE_CONNECTION,
+    ADD_TRACKS, ADD_VIA, DELETE_TRACKS, GLOSS_TRACKS, MERGE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, RETRACE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH,
+    SET_VIA_SIZE, UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use session_scope::{SessionScope, is_read_command};
@@ -229,6 +229,9 @@ enum ParamKind {
     PreviousRoute,
     TrackWidth,
     TrackIds,
+    RetraceIds,
+    RetraceWiden,
+    RetraceScope,
     LayerChanges,
     TrackEnds,
     ArcTracks,
@@ -459,6 +462,13 @@ impl ParamKind {
             Self::TrackIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
             }
+            Self::RetraceIds => {
+                let mut schema = Self::TrackIds.schema();
+                schema["maxItems"] = json!(board::track::retrace::MAX_SELECTION);
+                schema
+            }
+            Self::RetraceWiden => board::track::retrace::widen_schema(),
+            Self::RetraceScope => json!({"type":"string","enum":["segment","whole_track"]}),
             Self::Closed | Self::Locked => json!({"type":"boolean"}),
             Self::RoutePosture => board::route::posture_schema(),
             Self::DragMode => json!({"type":"string","enum":["shove","shove_vias","walkaround","highlight"]}),
@@ -796,6 +806,9 @@ impl ParamKind {
             {
                 Ok(())
             }
+            Self::RetraceIds if board::track::retrace::valid_track_ids(value) => Ok(()),
+            Self::RetraceWiden if board::track::retrace::valid_widen(value) => Ok(()),
+            Self::RetraceScope if matches!(value.as_str(), Some("segment" | "whole_track")) => Ok(()),
             Self::LayerChanges
                 if serde_json::from_value::<Vec<board::track::LayerChange>>(value.clone())
                     .is_ok_and(|changes| changes.len() <= board::track::MAX_PATH_POINTS) =>
@@ -931,6 +944,9 @@ impl ParamKind {
             Self::TrackWidth => Err("must be a track width from 10000 to 10000000 nanometers"),
             Self::TrackIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_TRACKS) => Err("must list at most 65536 IDs"),
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
+            Self::RetraceIds => Err("must contain 1 to 512 unique non-nil track UUIDs"),
+            Self::RetraceWiden => Err("must contain per-layer lists of unique supported widths"),
+            Self::RetraceScope => Err("must be segment or whole_track"),
             Self::DrawingPoints => Err("must contain 2–2048 bounded vertices"),
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
             Self::Closed | Self::Locked => Err("must be a boolean"),
@@ -2715,6 +2731,29 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: RETRACE_TRACKS,
+        title: "Retrace Tracks",
+        summary: "Reapply preferred track widths without moving selected centerlines, reporting every narrowing and optional widening step. Supports dry run and one undo step.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "tracks", required: true, summary: "Selected track UUIDs", kind: ParamKind::RetraceIds },
+            Param {
+                name: "widen",
+                required: false,
+                summary: "Optional steps_nm mapping copper layer UUIDs to widths in nm",
+                kind: ParamKind::RetraceWiden,
+            },
+            Param {
+                name: "widen_scope",
+                required: false,
+                summary: "Segment (default) or selected unbranched whole_track",
+                kind: ParamKind::RetraceScope,
+            },
+            Param { name: "dry_run", required: false, summary: "Report without changing revision or history", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
         id: SET_TRACK_WIDTH,
         title: "Set Track Width",
         summary: "Give addressed track segments one width, in one undo step. Refused if wider copper would join two different nets.",
@@ -4209,6 +4248,7 @@ impl Session {
             | RESHAPE_TRACKS
             | MERGE_TRACKS
             | GLOSS_TRACKS
+            | RETRACE_TRACKS
             | SET_TRACK_WIDTH
             | SET_VIA_NET
             | SET_VIA_SIZE
@@ -4536,6 +4576,9 @@ impl Session {
         if id == GLOSS_TRACKS {
             return self.gloss_tracks(params);
         }
+        if id == RETRACE_TRACKS {
+            return self.retrace_tracks(params);
+        }
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
         }
@@ -4742,6 +4785,7 @@ impl Session {
                 | RESHAPE_TRACKS
                 | MERGE_TRACKS
                 | GLOSS_TRACKS
+                | RETRACE_TRACKS
                 | SET_TRACK_WIDTH
                 | SET_VIA_NET
                 | SET_VIA_SIZE
@@ -5145,6 +5189,9 @@ impl Session {
             }
             GLOSS_TRACKS => {
                 self.gloss_tracks(params)?;
+            }
+            RETRACE_TRACKS => {
+                self.retrace_tracks(params)?;
             }
             ADD_TRACKS | ADD_VIA | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS => {
                 self.edit_tracks(id, params)?

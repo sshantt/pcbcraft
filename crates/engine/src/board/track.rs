@@ -32,6 +32,8 @@ pub const MOVE_TRACKS: &str = "pcb.move_tracks";
 pub const RESHAPE_TRACKS: &str = "pcb.reshape_tracks";
 /// Change the width of addressed track segments.
 pub const SET_TRACK_WIDTH: &str = "pcb.set_track_width";
+/// Reapply current width rules without moving selected centerlines.
+pub const RETRACE_TRACKS: &str = "pcb.retrace_tracks";
 /// Change the pad diameter and drill of addressed vias.
 pub const SET_VIA_SIZE: &str = "pcb.set_via_size";
 /// Remove addressed track segments and vias without changing footprints or other copper.
@@ -51,6 +53,8 @@ pub const MERGE_REPORT_MAX_BYTES: usize = 15 << 20;
 /// Largest encoded `gloss_tracks` report, checked before anything is published. It leaves
 /// 1 MiB of the 16 MiB live editor reply limit for the reply wrapper and the revision.
 pub const GLOSS_REPORT_MAX_BYTES: usize = 15 << 20;
+/// Largest encoded `retrace_tracks` report, checked before anything is published.
+pub const RETRACE_REPORT_MAX_BYTES: usize = 1024 * 1024;
 
 pub(crate) mod chains;
 pub(crate) mod gloss;
@@ -59,6 +63,7 @@ mod loops;
 mod merge;
 pub mod preparation;
 pub mod replacements;
+pub(crate) mod retrace;
 /// A directly dragged segment retains its source UUID, layer and width.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,6 +85,8 @@ mod lock_tests;
 mod loop_tests;
 #[cfg(test)]
 mod merge_tests;
+#[cfg(test)]
+mod retrace_tests;
 
 /// The width the PCB route tool starts with, 0.25 mm.
 pub const DEFAULT_WIDTH_NM: i64 = 250_000;
