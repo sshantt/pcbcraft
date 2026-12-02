@@ -32,11 +32,22 @@ pub(crate) const ORIENTATION_FORMAT: &str = "pcbcraft-footprint/7";
 pub(crate) const PADSTACK_FORMAT: &str = "pcbcraft-footprint/8";
 /// General per-layer copper lands and independent process apertures.
 pub(crate) const LAYER_PADSTACK_FORMAT: &str = "pcbcraft-footprint/9";
+/// Format for definitions with polygonal copper lands.
+pub(crate) const POLYGON_PAD_FORMAT: &str = "pcbcraft-footprint/10";
 /// Native format for all newly authored footprints: format 7 plus optional explicit pad stacks.
 pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/14";
 /// Every native footprint format this build reads, oldest first.
-pub(crate) const FORMATS: [&str; 8] =
-    [LEGACY_FORMAT, NPTH_FORMAT, SLOT_FORMAT, MIXED_HOLES_FORMAT, ORIENTATION_FORMAT, PADSTACK_FORMAT, LAYER_PADSTACK_FORMAT, CURRENT_FORMAT];
+pub(crate) const FORMATS: [&str; 9] = [
+    LEGACY_FORMAT,
+    NPTH_FORMAT,
+    SLOT_FORMAT,
+    MIXED_HOLES_FORMAT,
+    ORIENTATION_FORMAT,
+    PADSTACK_FORMAT,
+    LAYER_PADSTACK_FORMAT,
+    POLYGON_PAD_FORMAT,
+    CURRENT_FORMAT,
+];
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "resistor-0402",
@@ -119,13 +130,57 @@ fn zero(value: &i64) -> bool {
 }
 
 /// Shapes supported by this schema. Unsupported kinds fail instead of becoming marker geometry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PadShape {
     Rectangle,
     RoundedRectangle,
     Circle,
     Oval,
+    /// Convex land outline relative to the pad anchor, with an optional round boundary stroke.
+    Polygon {
+        points: Arc<[Point]>,
+        stroke_nm: i64,
+    },
+}
+
+impl PadShape {
+    /// Whether this shape requires the polygon pad format.
+    pub fn is_polygon(&self) -> bool {
+        matches!(self, Self::Polygon { .. })
+    }
+
+    /// Transform polygon vertices while leaving parameterized shapes unchanged.
+    pub fn map_polygon(&self, map: impl Fn(Point) -> Point) -> Self {
+        match self {
+            Self::Polygon { points, stroke_nm } => Self::Polygon { points: points.iter().copied().map(map).collect(), stroke_nm: *stroke_nm },
+            _ => self.clone(),
+        }
+    }
+
+    /// Reflect local polygon coordinates for an authored orientation change. The angle
+    /// update already accounts for the transformed local X axis.
+    pub(crate) fn reflected_local(&self, t: crate::library_graphics::Transform) -> Self {
+        if t.mirror_x != t.mirror_y { self.map_polygon(|p| Point { y_nm: -p.y_nm, ..p }) } else { self.clone() }
+    }
+
+    /// Build a convex outline with unique vertices and no degenerate or crossed edges.
+    pub fn valid_polygon(points: &[Point], stroke_nm: i64) -> bool {
+        if !(3..=32).contains(&points.len())
+            || !(0..=MAX_OFFSET_NM).contains(&stroke_nm)
+            || !points.iter().all(|p| (-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&p.x_nm) && (-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&p.y_nm))
+        {
+            return false;
+        }
+        let cross = |a: Point, b: Point, p: Point| {
+            i128::from(b.x_nm - a.x_nm) * i128::from(p.y_nm - a.y_nm) - i128::from(b.y_nm - a.y_nm) * i128::from(p.x_nm - a.x_nm)
+        };
+        let side = cross(points[0], points[1], points[2]).signum();
+        side != 0
+            && points.iter().copied().zip(points.iter().copied().cycle().skip(1)).enumerate().all(|(i, (a, b))| {
+                points.iter().copied().enumerate().all(|(j, p)| j == i || j == (i + 1) % points.len() || cross(a, b, p).signum() == side)
+            })
+    }
 }
 
 /// Copper binding distinguishes a component-side surface land from a plated through-hole land.
@@ -246,8 +301,8 @@ pub struct FootprintDefinition {
     /// Optional local displacement of the default reference from the automatic anchor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_offset: Option<Point>,
-    /// Optional assembly orientation statement. Formats 7, 8, 9 and 14 can carry it; older formats
-    /// read without one keep their format and bytes.
+    /// Optional assembly orientation statement. Formats 7, 8, 9, 10 and 14 can carry it; older
+    /// formats read without one keep their format and bytes.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "orientation_object")]
     pub orientation: Option<Orientation>,
 }
@@ -323,13 +378,64 @@ pub(super) fn rectangle(center: Point, width: i64, height: i64, rotation: u16) -
 }
 
 impl RectPad {
+    /// Construct a numbered surface pad from footprint-local vertices. The centered anchor
+    /// does not change the drawn copper. Convexity and bounds are checked before insertion.
+    pub fn polygon(number: String, vertices: &[Point]) -> Result<Self, String> {
+        if !PadShape::valid_polygon(vertices, 0) {
+            return Err("Draw a convex pad with 3 to 32 distinct vertices.".into());
+        }
+        let extent = |axis: fn(&Point) -> i64| {
+            let min = vertices.iter().map(axis).min().unwrap_or_default();
+            let max = vertices.iter().map(axis).max().unwrap_or_default();
+            let center = (min + max) / 2;
+            (center, 2 * (max - center).max(center - min))
+        };
+        let (x_nm, width_nm) = extent(|p| p.x_nm);
+        let (y_nm, height_nm) = extent(|p| p.y_nm);
+        let center = Point { x_nm, y_nm };
+        let points = vertices.iter().map(|p| Point { x_nm: p.x_nm - x_nm, y_nm: p.y_nm - y_nm }).collect();
+        let pad = Self {
+            number,
+            center,
+            width_nm,
+            height_nm,
+            rotation: 0,
+            shape: PadShape::Polygon { points, stroke_nm: 0 },
+            copper: CopperBinding::ComponentSide,
+            corner_radius_nm: 0,
+            drill_nm: None,
+            plated_slot: None,
+            opposite_copper: None,
+            pad_stack: None,
+        };
+        if pad.valid() { Ok(pad) } else { Err("The polygon exceeds footprint pad bounds.".into()) }
+    }
+
+    /// Refresh the rectangular UI envelope after editing polygon coordinates or its stroke.
+    pub fn update_polygon_envelope(&mut self) {
+        if let PadShape::Polygon { points, stroke_nm } = &self.shape {
+            let span = |axis: fn(&Point) -> i64| {
+                points.iter().map(|point| axis(point).saturating_abs()).max().unwrap_or_default().saturating_mul(2).saturating_add(*stroke_nm)
+            };
+            self.width_nm = span(|point| point.x_nm);
+            self.height_nm = span(|point| point.y_nm);
+        }
+    }
+
+    /// Check the default land and all explicit layers for polygon geometry.
+    pub(crate) fn has_polygon(&self) -> bool {
+        self.shape.is_polygon()
+            || self.opposite_copper.as_ref().is_some_and(|land| land.shape.is_polygon())
+            || self.pad_stack.as_ref().is_some_and(|stack| stack.has_polygon())
+    }
+
     /// Get the reusable shape shared by simple pads and individual padstack lands.
     pub fn land(&self) -> super::padstack::LandGeometry {
         super::padstack::LandGeometry {
             width_nm: self.width_nm,
             height_nm: self.height_nm,
             rotation: self.rotation,
-            shape: self.shape,
+            shape: self.shape.clone(),
             corner_radius_nm: self.corner_radius_nm,
         }
     }
@@ -338,8 +444,8 @@ impl RectPad {
     pub fn mounting_land(&self) -> Option<super::padstack::OffsetLand> {
         use super::padstack::{CopperSelector, LayerFeature, OffsetLand};
         match self.pad_stack.as_ref().and_then(|stack| stack.copper.iter().find(|entry| entry.layer == CopperSelector::Mounting)) {
-            Some(entry) => match entry.feature {
-                LayerFeature::Shape { land } => Some(land),
+            Some(entry) => match &entry.feature {
+                LayerFeature::Shape { land } => Some(land.clone()),
                 LayerFeature::Omitted => None,
             },
             None => Some(OffsetLand { geometry: self.land(), offset: Point { x_nm: 0, y_nm: 0 } }),
@@ -363,7 +469,7 @@ impl RectPad {
         }
     }
 
-    /// Require a supported land and exactly one enclosed hole on each plated through-hole pad.
+    /// Require an enclosed anchor for SMD polygons and exactly one enclosed opening on plated pads.
     pub(crate) fn valid(&self) -> bool {
         let land = self.land();
         if let Some(stack) = &self.pad_stack
@@ -371,11 +477,22 @@ impl RectPad {
         {
             return false;
         }
-        match (self.copper, self.drill_nm, self.plated_slot, self.opposite_copper) {
-            (CopperBinding::ComponentSide, None, None, None) => land.valid(self.center),
+        match (self.copper, self.drill_nm, self.plated_slot, self.opposite_copper.clone()) {
+            (CopperBinding::ComponentSide, None, None, None) => {
+                land.valid(self.center)
+                    && match &self.shape {
+                        PadShape::Polygon { points, stroke_nm } => {
+                            super::geometry::Contour::polygon(points.clone(), *stroke_nm).boundary_margin_nm(Point { x_nm: 0, y_nm: 0 }) >= 0.
+                        }
+                        _ => true,
+                    }
+            }
             // Keep the authored-dimension check for uniform pads saved by older versions.
             (CopperBinding::AllCopper, Some(diameter), None, None) => {
-                land.valid(self.center) && diameter > 0 && diameter < self.width_nm.min(self.height_nm)
+                land.valid(self.center)
+                    && diameter > 0
+                    && diameter < self.width_nm.min(self.height_nm)
+                    && (!self.shape.is_polygon() || land.place(self.center, &|p| p).contour().boundary_margin_nm(self.center) > diameter as f64 / 2.)
             }
             (CopperBinding::AllCopper, Some(diameter), None, Some(opposite)) => {
                 opposite != land && super::padstack::PlatedPadStack::new(self.center, land, Some(opposite), diameter).is_ok()
@@ -388,42 +505,58 @@ impl RectPad {
     /// Copper must enclose the complete opening, not only its width. Positive but small
     /// rings are permitted here and reported by the board's annular-ring rule.
     fn encloses_slot(&self, slot: super::slot::PlatedSlot) -> bool {
-        let land =
-            super::geometry::Contour::pad(self.center, self.local_corners(), self.shape, self.corner_radius_nm, (self.width_nm, self.height_nm));
+        let land = self.land().place(self.center, &|p| p).contour();
         slot.resolve(self.center, 0, false).is_some_and(|hole| hole.annular_ring_nm(&land) > 0.)
     }
 
     /// The same pad in the shared record. A rotation in degrees becomes millidegrees; a
     /// drill becomes a plated circular hole and a slot a plated obround one. Any format-8
-    /// opposite-face override or format-9 per-layer pad stack is reflected in the lands and
-    /// mask/paste openings.
+    /// opposite-face override, format-9 per-layer pad stack, or format-10 polygon land
+    /// outline (its vertices; boundary `stroke_nm` remains on `RectPad`) is reflected in
+    /// the lands and mask/paste openings.
     pub(super) fn stacked(&self) -> StackedPad {
         use super::padstack::{CopperSelector, LandGeometry, LayerFeature};
-        use pad_stack::{Hole, HoleShape, IndexedLand, Land, LandKind, LandRule, LandShape, Lands, Opening, OpeningMode, Openings, Plating};
-        let to_shape = |geometry: LandGeometry, offset: Point| {
-            let shape = match geometry.shape {
-                PadShape::Rectangle => LandKind::Rect,
-                PadShape::RoundedRectangle => LandKind::Roundrect,
-                PadShape::Circle => LandKind::Circle,
-                PadShape::Oval => LandKind::Oval,
+        use pad_stack::{Hole, HoleShape, IndexedLand, Land, LandKind, LandRule, LandShape, Lands, Opening, OpeningMode, Openings, Plating, Vertex};
+        let to_shape = |geometry: &LandGeometry, offset: Point| {
+            let (shape, radius_nm) = match &geometry.shape {
+                PadShape::Rectangle => (LandKind::Rect, None),
+                PadShape::RoundedRectangle => (LandKind::Roundrect, Some(geometry.corner_radius_nm)),
+                PadShape::Circle => (LandKind::Circle, None),
+                PadShape::Oval => (LandKind::Oval, None),
+                PadShape::Polygon { points, .. } => {
+                    return LandShape {
+                        shape: LandKind::Polygon,
+                        size_x_nm: None,
+                        size_y_nm: None,
+                        rotation_mdeg: u32::from(geometry.rotation) * 1000,
+                        offset_x_nm: offset.x_nm,
+                        offset_y_nm: offset.y_nm,
+                        radius_nm: None,
+                        radius_ratio_ppm: None,
+                        chamfer_nm: None,
+                        chamfer_ratio_ppm: None,
+                        chamfered_corners: Vec::new(),
+                        vertices: points.iter().map(|p| Vertex { x_nm: p.x_nm, y_nm: p.y_nm, arc_mdeg: 0 }).collect(),
+                    };
+                }
             };
             LandShape {
                 shape,
                 rotation_mdeg: u32::from(geometry.rotation) * 1000,
                 offset_x_nm: offset.x_nm,
                 offset_y_nm: offset.y_nm,
-                radius_nm: (geometry.shape == PadShape::RoundedRectangle).then_some(geometry.corner_radius_nm),
+                radius_nm,
                 ..LandShape::rect(geometry.width_nm, geometry.height_nm)
             }
         };
-        let to_opening = |feature: Option<LayerFeature>| match feature {
+        let to_opening = |feature: Option<&LayerFeature>| match feature {
             None => Opening::default(),
             Some(LayerFeature::Omitted) => Opening { mode: OpeningMode::None, ..Opening::default() },
             Some(LayerFeature::Shape { land }) => {
-                Opening { mode: OpeningMode::Shapes, shapes: vec![to_shape(land.geometry, land.offset)], ..Opening::default() }
+                Opening { mode: OpeningMode::Shapes, shapes: vec![to_shape(&land.geometry, land.offset)], ..Opening::default() }
             }
         };
-        let land = to_shape(self.land(), Point { x_nm: 0, y_nm: 0 });
+        let land = to_shape(&self.land(), Point { x_nm: 0, y_nm: 0 });
         let hole = match (self.drill_nm, self.plated_slot) {
             (Some(diameter), _) => Some(Hole::circle(diameter, Plating::Plated)),
             (None, Some(slot)) => {
@@ -442,16 +575,16 @@ impl RectPad {
         let unconnected_inner =
             if self.copper == CopperBinding::AllCopper && mounting_overridden { Land::Shape(Box::new(land.clone())) } else { Land::default() };
         let mut lands = Lands { component_side: Land::Shape(Box::new(land)), inner: other.clone(), opposite_side: other, inner_by_index: Vec::new() };
-        if let Some(opposite) = self.opposite_copper {
+        if let Some(opposite) = &self.opposite_copper {
             lands.opposite_side = Land::Shape(Box::new(to_shape(opposite, Point { x_nm: 0, y_nm: 0 })));
         }
         let mut mask = Openings::default();
         let mut paste = Openings::default();
         if let Some(stack) = &self.pad_stack {
             for entry in &stack.copper {
-                let converted = match entry.feature {
+                let converted = match &entry.feature {
                     LayerFeature::Omitted => Land::Rule(LandRule::None),
-                    LayerFeature::Shape { land } => Land::Shape(Box::new(to_shape(land.geometry, land.offset))),
+                    LayerFeature::Shape { land } => Land::Shape(Box::new(to_shape(&land.geometry, land.offset))),
                 };
                 match entry.layer {
                     CopperSelector::Mounting => lands.component_side = converted,
@@ -460,8 +593,8 @@ impl RectPad {
                 }
             }
             lands.inner_by_index.sort_by_key(|entry| entry.index);
-            mask = Openings { component_side: to_opening(stack.mounting_mask), opposite_side: to_opening(stack.opposite_mask) };
-            paste = Openings { component_side: to_opening(stack.mounting_paste), opposite_side: to_opening(stack.opposite_paste) };
+            mask = Openings { component_side: to_opening(stack.mounting_mask.as_ref()), opposite_side: to_opening(stack.opposite_mask.as_ref()) };
+            paste = Openings { component_side: to_opening(stack.mounting_paste.as_ref()), opposite_side: to_opening(stack.opposite_paste.as_ref()) };
         }
         StackedPad {
             number: Some(self.number.clone()),
@@ -669,10 +802,21 @@ impl FootprintDefinition {
     }
 
     /// Preserve historical feature requirements. Only the current format carries explicit stacks;
-    /// formats 7, 8, 9 and 14 can carry an orientation statement. Format 8 is used only when a pad
-    /// has distinct opposite copper and format 9 only when a pad has a per-layer pad stack.
+    /// formats 7, 8, 9, 10 and 14 can carry an orientation statement. Format 8 is used only when a
+    /// pad has distinct opposite copper, format 9 only when a pad has a per-layer pad stack, and
+    /// format 10 only when a pad has polygonal copper geometry.
     /// Pad and hole dimensions are validated separately.
     pub(crate) fn validate_format(&self) -> Result<(), String> {
+        let has_polygon = self.pads.iter().any(RectPad::has_polygon);
+        if (self.format == POLYGON_PAD_FORMAT) != has_polygon {
+            return Err("footprint format does not match its polygon pad geometry".into());
+        }
+        if has_polygon {
+            if !self.pad_stacks.is_empty() {
+                return Err("pad stacks need the pad-stack footprint format".into());
+            }
+            return Ok(());
+        }
         let has_legacy_stack = self.pads.iter().any(|pad| pad.opposite_copper.is_some());
         let has_layer_stack = self.pads.iter().any(|pad| pad.pad_stack.is_some());
         if (self.format == PADSTACK_FORMAT) != has_legacy_stack || (self.format == LAYER_PADSTACK_FORMAT) != has_layer_stack {

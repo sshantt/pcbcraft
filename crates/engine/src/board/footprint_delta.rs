@@ -90,7 +90,14 @@ impl MaterialAperture {
                 ResolvedOpening::Closed => continue,
             };
             let (width_nm, height_nm) = view.size_nm;
-            sides.push(Self { side, shape: view.shape, width_nm, height_nm, corner_radius_nm: view.corner_radius_nm, contour: land_contour(view)? });
+            sides.push(Self {
+                side,
+                shape: view.shape.clone(),
+                width_nm,
+                height_nm,
+                corner_radius_nm: view.corner_radius_nm,
+                contour: land_contour(view)?,
+            });
         }
         Ok(sides)
     }
@@ -98,8 +105,7 @@ impl MaterialAperture {
 
 /// Use board-coordinate outlines for comparison, keeping odd edges and symmetric rotations consistent.
 fn land_contour(pad: &PadView) -> Result<Contour, CommandError> {
-    let corners = pad.copper.ok_or_else(|| CommandError::InvalidParams("Preview requires a physical pad land".into()))?;
-    Ok(Contour::pad(pad.center, corners, pad.shape, pad.corner_radius_nm, pad.size_nm))
+    pad.copper_contour().ok_or_else(|| CommandError::InvalidParams("Preview requires a physical pad land".into()))
 }
 
 impl<'a> Land<'a> {
@@ -276,7 +282,7 @@ pub(crate) fn compare<'a>(
 /// Equal radii then give the same outline, including point and segment cores.
 fn same_outline(a: &Contour, b: &Contour) -> bool {
     let corners = |outline: &Contour| {
-        let mut points = outline.core.map(|point| (point.x_nm, point.y_nm));
+        let mut points: Vec<_> = outline.vertices().iter().map(|point| (point.x_nm, point.y_nm)).collect();
         points.sort_unstable();
         points
     };
@@ -298,7 +304,7 @@ fn describe(before: Option<&Land<'_>>, after: Option<&Land<'_>>) -> (Vec<Change>
     let moved = a.center != b.center;
     let resized = (a.width_nm, a.height_nm) != (b.width_nm, b.height_nm);
     let rotated = a.rotation != b.rotation;
-    let shape = (a.shape, a.corner_radius_nm) != (b.shape, b.corner_radius_nm);
+    let shape = (&a.shape, a.corner_radius_nm) != (&b.shape, b.corner_radius_nm);
     // Odd dimensions can move an integer edge by a nanometer even at an apparently
     // symmetric angle. The projected contour is also the one used for contact tests.
     let profile = !same_outline(&before.contour, &after.contour);

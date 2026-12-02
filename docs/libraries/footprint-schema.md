@@ -30,6 +30,7 @@ original formats and addresses.
 | Historical footprint with an optional assembly orientation statement | `pcbcraft-footprint/7` | [Format 7 schema](../schemas/footprint-v7.schema.json) |
 | Footprint definition with an opposite-face copper land | `pcbcraft-footprint/8` | [Format 8 schema](../schemas/footprint-v8.schema.json) |
 | Footprint definition with per-layer pad stacks | `pcbcraft-footprint/9` | [Format 9 schema](../schemas/footprint-v9.schema.json) |
+| Footprint definition with polygon pads | `pcbcraft-footprint/10` | [Format 10 schema](../schemas/footprint-v10.schema.json) |
 | Current footprint definition, with optional assembly orientation and pad stacks | `pcbcraft-footprint/14` | [Format 14 schema](../schemas/footprint-v14.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
@@ -102,14 +103,14 @@ also accept `null` for some optional Rust fields as a compatibility input.
 | `name`, `license` | Nonempty trimmed strings, at most 200 UTF-8 bytes each | Display name and license declaration |
 | `source` | Required `kind`, `reference`, `locator` strings | Provenance, preserved when pinned |
 | `pads` | Up to 1,024 distinct numbered pads. May be empty in formats 4, 6, 7 and 14 with at least one non-plated hole, in formats 7 and 14 with artwork or silkscreen, or in format 14 with explicit pad stacks | Physical lands with optional plated circular or obround holes |
-| `non_plated_holes` | 1…128 entries when present. Required in format 4, optional in formats 5, 6, 7, 8, 9 and 14, forbidden in format 1 | Circular mechanical holes with a local `center` and positive finished `diameter_nm` |
+| `non_plated_holes` | 1…128 entries when present. Required in format 4, optional in formats 5, 6, 7, 8, 9, 10 and 14, forbidden in format 1 | Circular mechanical holes with a local `center` and positive finished `diameter_nm` |
 | `pad_stacks` | 1…1,024 entries when present, allowed only in format 14 | Pads and mechanical holes in the shared hole and pad-stack record; see [Pad stacks and the hole record](#pad-stacks-and-the-hole-record) |
 | `graphics` | 0…64 rectangles | Fabrication, silkscreen or courtyard geometry |
 | `artwork` | Optional 1…256 parameterized objects | Lines, rectangles, circles, arcs, polylines or stroke text |
 | `silkscreen` | Optional 1…64 centerline paths | Physical paths clipped against pad clearance |
 | `reference` | Optional `pcbcraft-stroke-1` or `pcbcraft-technical-1` | Enable generated reference text using this font |
 | `reference_offset` | Optional nonzero local point | Displace the generated reference from its automatic anchor |
-| `orientation` | Optional in formats 7, 8, 9 and 14, forbidden in earlier formats | Polarity, pin 1 pad and stated zero orientation for assembly |
+| `orientation` | Optional in formats 7, 8, 9, 10 and 14, forbidden in earlier formats | Polarity, pin 1 pad and stated zero orientation for assembly |
 
 Source strings are nonempty, trimmed and free of control characters. Their UTF-8
 byte limits are 64 for `kind`, 2,048 for `reference` and 1,024 for `locator`.
@@ -119,7 +120,7 @@ Pad numbers and mapping identifiers retain their spelling, including `01`.
 They contain 1…8 ASCII letters, digits, `+`, `-` or `_`. The
 [footprint guide](footprint-library.md#definition-and-placement-contract)
 defines the existing land shapes, copper bindings and drill relationships.
-In formats 5, 6, 7, 8, 9 and 14 a pad may use `plated_slot` in place of `drill_nm`, only with
+In formats 5, 6, 7, 8, 9, 10 and 14 a pad may use `plated_slot` in place of `drill_nm`, only with
 `copper: "all_copper"`. Its anchor is the pad centre. `width_nm` is the finished
 opening width and `length_nm` is the full end-to-end length, including both
 round caps. Both use the existing footprint dimension bounds and length must be
@@ -445,7 +446,7 @@ change an existing adoption.
 
 IPC-7351 section 7.3.1 asks that a device's orientation and polarity be defined in
 the CAD data, and section 16 defines placement rotations from the library's zero
-component orientation. Formats 7, 8, 9 and 14 can state both in `orientation`:
+component orientation. Formats 7, 8, 9, 10 and 14 can state both in `orientation`:
 
 | Field | Type and constraint | Meaning |
 | --- | --- | --- |
@@ -478,6 +479,24 @@ common way to break the symmetry.
 `pcb.check_assembly` reports a warning for each polarized package placed on a board
 that shows no mark and states no `zero`; see
 [assembly orientation check](../automation/board-commands.md#assembly-orientation-check).
+
+## Polygon pads
+
+A polygon land stores 3–32 distinct, strictly convex vertices in nanometres
+relative to the pad anchor before rotation. Its optional visual expansion is
+the authored `stroke_nm` diameter, with zero for a sharp boundary. The filled
+land and the round boundary stroke together define the Gerber aperture, flashed
+at the pad anchor. The default surface-mount land must contain that anchor.
+The same contour is used for clearance, routing contact, and zone refill.
+Gerber export can omit a narrow core outline when the stroke covers the core.
+If the outline is too narrow for Gerber and the stroke cannot cover it, export
+reports the pad location.
+
+In the Footprint Editor, choose **Polygon pad**, click the vertices, and press
+Enter or click the first vertex to close. The editor assigns the next free pad
+number. If the outline is invalid, press Backspace to remove the last vertex
+and continue drawing. Open **More properties** to enter precise vertex
+coordinates and a boundary stroke.
 
 ## Per-layer pad stacks
 
@@ -520,8 +539,8 @@ other fields or project state.
   distinct endpoints, rectangles have ordered corners, and polyline segments
   have distinct consecutive points. Text is nonblank and control-free.
 - An `orientation` statement appears only in `pcbcraft-footprint/7`,
-  `pcbcraft-footprint/8`, `pcbcraft-footprint/9`, or `pcbcraft-footprint/14`;
-  `pin_1`, when given, names a pad or numbered stack.
+  `pcbcraft-footprint/8`, `pcbcraft-footprint/9`, `pcbcraft-footprint/10`, or
+  `pcbcraft-footprint/14`; `pin_1`, when given, names a pad or numbered stack.
 - Metadata meets the UTF-8 byte limits and trimming rules. JSON Schema's string
   lengths count Unicode characters, so its bounds alone cannot establish this.
 - Placement IDs and component references resolve in the owning board/project.
@@ -555,16 +574,18 @@ Format 14 is the current write format for ordinary footprints, whether or not
 the footprint uses explicit `pad_stacks`. It accepts all fields from format 7
 and adds the optional `pad_stacks` array. New ordinary exports still write
 format 14 after a slot or non-plated hole is removed; footprints using per-pad
-opposite-face copper or per-layer pad overrides write format 8 or format 9
-respectively. Older readers reject format 14 rather than dropping fields.
+opposite-face copper, per-layer pad overrides or polygonal copper lands write
+format 8, format 9 or format 10 respectively. Older readers reject format 14
+rather than dropping fields.
 
-Formats 1, 4, 5, 6, 7, 8 and 9 remain readable and their saved revisions are not upgraded.
+Formats 1, 4, 5, 6, 7, 8, 9 and 10 remain readable and their saved revisions are not upgraded.
 Format 1 accepts surface and round plated lands. Format 4 requires a circular
 non-plated hole and excludes plated slots. Format 5 requires at least one plated
 slot and permits circular non-plated holes. Format 6 accepts any mix of these.
 Format 7 adds optional `orientation` and artwork-only footprints; format 8 adds
-opposite-face copper overrides and format 9 adds per-layer pad overrides. None of
-these earlier formats accepts explicit `pad_stacks`.
+opposite-face copper overrides, format 9 adds per-layer pad overrides, and
+format 10 adds polygonal copper lands. None of these earlier formats accepts
+explicit `pad_stacks`.
 
 Slot-bearing editor drafts use `pcbcraft-library-item/4`. Schematic and board
 clipboard envelopes carrying slots use `pcbcraft-clipboard/7` and `/8`
