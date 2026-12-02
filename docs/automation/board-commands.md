@@ -100,6 +100,10 @@ never mutates design rules, copper geometry, materials or output recipes, and ch
 (`SessionScope::Edit`) and an open project with a board. Board pinning and unpinning,
 including a repeated pin, are unavailable on boards with copper arcs or active teardrops.
 
+The desktop prepares profile edits on its snapshot worker. It checks native document size in
+batches and publishes only if the request still has commit authority for the captured board
+and revision. Cancellation before publication leaves the project and Undo history unchanged.
+
 Inspection exposes project `fabrication_profiles` (`heads`, optional `revision_watermarks`
 and retained `revisions`) and per-board `fabrication_profile` (`null` when unpinned, or
 `{"profile","revision","digest"}` when pinned). Cleanup releases only unpinned superseded

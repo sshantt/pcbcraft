@@ -2806,6 +2806,18 @@ fn fabrication_profiles_pin_through_headless_and_live_mcp() {
         "params": {"expected_revision": rev, "profile": id, "content": content},
         "inspect": false
     });
+    let assert_denied = |editor: &mut OpenEditor, request: &Value| {
+        let before = editor.0.snapshot().unwrap();
+        let inspection = editor.0.inspect();
+        let err = crate::live::call_editor_with_package_commit(editor, &json!({"method":"engine.execute","params":request}), || {
+            Err(crate::Failure::new(pcbcraft_engine::error_codes::ErrorCode::Cancelled, "commit denied"))
+        })
+        .unwrap_err();
+        assert_eq!(err.message(), "commit denied");
+        assert!(std::sync::Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+        assert_eq!(editor.0.inspect(), inspection);
+    };
+    assert_denied(&mut editor, &set_req);
     assert_eq!(
         headless.call("engine.execute", set_req.clone()).unwrap(),
         call_editor(&mut editor, &json!({"method": "engine.execute", "params": set_req})).unwrap()
@@ -2817,6 +2829,7 @@ fn fabrication_profiles_pin_through_headless_and_live_mcp() {
         "params": {"board": board, "expected_revision": rev, "pin": {"profile": id, "revision": 1}},
         "inspect": false
     });
+    assert_denied(&mut editor, &pin_req);
     assert_eq!(
         headless.call("engine.execute", pin_req.clone()).unwrap(),
         call_editor(&mut editor, &json!({"method": "engine.execute", "params": pin_req})).unwrap()

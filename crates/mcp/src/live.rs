@@ -355,6 +355,16 @@ fn call_editor_with_commit_limit(
             {
                 return result.map_err(Failure::from);
             }
+            if matches!(id, pcbcraft_engine::SET_FABRICATION_PROFILE | pcbcraft_engine::PIN_FABRICATION_PROFILE) {
+                check_deferred_version(id, params)?;
+                let edit = editor.session().prepare_profile_edit(id, params["params"].clone())?.finish()?;
+                if edit.is_effectful() {
+                    authorize()?;
+                }
+                let session = editor.session();
+                let revision = session.commit_profile_edit(edit)?;
+                return Ok(if params["inspect"].as_bool() == Some(false) { json!({"revision": revision}) } else { session.inspect() });
+            }
             if id == pcbcraft_engine::COMPLETE_PACKAGES {
                 check_deferred_version(id, params)?;
                 let prepared = editor.session().prepare_package_completion(&params["params"])?.finish()?;

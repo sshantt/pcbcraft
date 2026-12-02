@@ -2213,15 +2213,11 @@ impl DocumentsEncoder {
         }
     }
 
-    /// Preflight only the entry point using the save writer, without serializing the board or sheets.
-    pub(crate) fn check_entry_size(project: Arc<Project>) -> Result<(), String> {
-        let mut encoder = Self::new(project);
-        while !encoder.documents.contains_key(ENTRY_POINT) {
-            if encoder.step(1)?.is_some() {
-                break;
-            }
-        }
-        Ok(())
+    /// Advance native size preflight one batch, stopping once the affected documents are complete.
+    pub(crate) fn step_profile_preflight(&mut self, budget: usize, board: bool) -> Result<bool, String> {
+        Ok(self.step(budget)?.is_some()
+            || (self.documents.contains_key(ENTRY_POINT)
+                && (!board || self.project.board_document_path().is_some_and(|path| self.documents.contains_key(&path)))))
     }
 
     /// Number of grouped rows checked before writing the first component.

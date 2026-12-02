@@ -4675,6 +4675,10 @@ impl Session {
             self.join_wires(params)?;
             return Ok(self.revision);
         }
+        if matches!(id, SET_FABRICATION_PROFILE | PIN_FABRICATION_PROFILE) {
+            let edit = self.prepare_profile_edit(id, params.clone())?.finish()?;
+            return self.commit_profile_edit(edit);
+        }
         let before = self.revision;
         let revision = self.apply_command(id, params)?;
         if revision != before && !board::track::preparation::can_prepare_copper_edit(id, params) {
@@ -4761,6 +4765,11 @@ impl Session {
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
+        self.validate_project_state(id, params)
+    }
+
+    /// Shared geometry and availability policy, independent of potentially large wire payloads.
+    fn validate_project_state(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let check_copper_geometry = id.starts_with("pcb.")
             && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | SET_FABRICATION_PROFILE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
         if check_copper_geometry
@@ -5189,8 +5198,6 @@ impl Session {
             SET_RULES => self.set_rules(params)?,
             SET_PLACEMENT_ORIGIN => self.set_placement_origin(params)?,
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,
-            SET_FABRICATION_PROFILE => self.set_fabrication_profile(params)?,
-            PIN_FABRICATION_PROFILE => self.pin_fabrication_profile(params)?,
             SET_OUTPUT_RECIPE => self.set_output_recipe(params)?,
             ADOPT_ASSEMBLY_PROFILE => self.adopt_assembly_profile(params)?,
             PREVIEW_ASSEMBLY_PROFILE => return Err(CommandError::Unavailable("Use execute for an assembly profile preview.".into())),
@@ -5756,8 +5763,19 @@ impl Session {
     pub(crate) fn prepare_change_from_snapshot(
         previous: Option<&Arc<Project>>,
         defer_net_reconciliation: bool,
+        project: Project,
+        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+    ) -> Result<(Project, u64), CommandError> {
+        Self::prepare_with_board_preflight(previous, defer_net_reconciliation, project, reconcile, persistence::check_board_document_size)
+    }
+
+    /// The profile worker supplies its own metered native encoder before returning a publishable candidate.
+    fn prepare_with_board_preflight(
+        previous: Option<&Arc<Project>>,
+        defer_net_reconciliation: bool,
         mut project: Project,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+        check_board_size: impl FnOnce(&Project) -> Result<(), String>,
     ) -> Result<(Project, u64), CommandError> {
         #[cfg(test)]
         annotation::tests::count_work(|work| work.preparations += 1);
@@ -5861,7 +5879,7 @@ impl Session {
                 || project.board.has_test_points()
                 || project.board.fabrication_profile.is_some())
         {
-            persistence::check_board_document_size(&project).map_err(CommandError::InvalidParams)?;
+            check_board_size(&project).map_err(CommandError::InvalidParams)?;
         } else {
             board::zones::validate(&project).map_err(CommandError::InvalidParams)?;
             board::teardrop::validate(&project).map_err(CommandError::InvalidParams)?;

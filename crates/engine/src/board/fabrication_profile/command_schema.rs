@@ -38,9 +38,13 @@ pub(super) fn constraints() -> Value {
     through["permitted_spans"] = spans.clone();
     through["stacked"] = policy.clone();
     through["staggered"] = policy.clone();
-    let micro = build(json!({"supported":{"type":"boolean"}, "min_diameter_nm":positive, "max_diameter_nm":positive,
+    let mut micro = build(json!({"supported":{"type":"boolean"}, "min_diameter_nm":positive, "max_diameter_nm":positive,
         "min_land_diameter_nm":positive, "min_annular_ring_nm":clearance, "max_aspect_ratio":aspect,
         "permitted_spans":spans, "stacked":policy, "staggered":policy, "max_stacked_levels":integer(1, i64::from(MAX_MICROVIA_STACK_LEVELS))}));
+    micro["if"] = json!({"properties":{"supported":{"const":true}}});
+    micro["then"] = json!({"required":["min_diameter_nm", "min_land_diameter_nm", "max_aspect_ratio", "permitted_spans"],
+        "properties":{"permitted_spans":{"minItems":1}}});
+    micro["else"] = json!({"propertyNames":{"enum":["supported", "permitted_spans"]}, "properties":{"permitted_spans":{"maxItems":0}}});
     object(json!({"copper":copper, "holes":holes, "silkscreen":silk,
         "via_capabilities":object(json!({"through":through_schema, "blind_buried":build(through), "microvia":micro}))}))
 }

@@ -13,8 +13,9 @@ use std::{
 
 use craft_control::loopback::{AcceptedPeer, Listener, Token};
 use pcbcraft_engine::{
-    APPLY_FOOTPRINT_REVISION, CommandError, Session,
+    APPLY_FOOTPRINT_REVISION, CommandError, PIN_FABRICATION_PROFILE, SET_FABRICATION_PROFILE, Session,
     board::{
+        fabrication_profile::preparation::{PreparedProfile, ProfileJob},
         track::preparation::{CopperEditJob, PreparedCopperEdit, can_prepare_copper_edit},
         work::{Progress, Source},
     },
@@ -285,11 +286,13 @@ pub(super) struct RemoteCopper {
 enum RemoteEditJob {
     Copper(Box<CopperEditJob>),
     Footprint(Box<FootprintRevisionJob>),
+    Profile(Box<ProfileJob>),
 }
 
 enum PreparedRemoteEdit {
     Copper(Box<PreparedCopperEdit>),
     Footprint(Box<PreparedFootprintRevision>),
+    Profile(Box<PreparedProfile>),
 }
 
 impl crate::board_drc::jobs::Work for RemoteEditJob {
@@ -299,6 +302,7 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
         match self {
             Self::Copper(job) => job.source(),
             Self::Footprint(job) => job.source(),
+            Self::Profile(job) => job.source(),
         }
     }
 
@@ -306,6 +310,7 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
         match self {
             Self::Copper(job) => job.progress(),
             Self::Footprint(job) => job.progress(),
+            Self::Profile(job) => job.progress(),
         }
     }
 
@@ -313,12 +318,14 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
         match self {
             Self::Copper(job) => job.step(budget),
             Self::Footprint(job) => job.step(budget),
+            Self::Profile(job) => job.step(budget),
         }
     }
 
     fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
         Ok(match self {
             Self::Copper(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemoteEdit::Copper(Box::new(edit)))),
+            Self::Profile(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemoteEdit::Profile(Box::new(edit)))),
             Self::Footprint(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemoteEdit::Footprint(Box::new(edit)))),
         }
         .transpose())
@@ -331,6 +338,7 @@ impl PreparedRemoteEdit {
         match self {
             Self::Copper(edit) => edit.is_effectful(),
             Self::Footprint(_) => true,
+            Self::Profile(edit) => edit.is_effectful(),
         }
     }
 
@@ -338,6 +346,7 @@ impl PreparedRemoteEdit {
     fn commit(self, session: &mut Session) -> Result<(u64, Option<Value>), CommandError> {
         match self {
             Self::Copper(edit) => session.commit_copper_edit_with_report(*edit),
+            Self::Profile(edit) => session.commit_profile_edit(*edit).map(|revision| (revision, None)),
             Self::Footprint(edit) => session.commit_footprint_revision(*edit).map(|revision| (revision, None)),
         }
     }
@@ -345,7 +354,11 @@ impl PreparedRemoteEdit {
 
 /// Preserve the existing copper diagnostics and distinguish footprint preparation.
 fn edit_subject(command: &str) -> &'static str {
-    if command == APPLY_FOOTPRINT_REVISION { "Footprint revision" } else { "Copper preparation" }
+    match command {
+        APPLY_FOOTPRINT_REVISION => "Footprint revision",
+        SET_FABRICATION_PROFILE | PIN_FABRICATION_PROFILE => "Fabrication profile edit",
+        _ => "Copper preparation",
+    }
 }
 
 struct CancelOnDrop(Arc<AtomicBool>);
@@ -502,9 +515,10 @@ impl PcbApp {
     pub(super) fn defer_copper(&self, body: &Value) -> bool {
         let call = &body["params"];
         body["method"] == "engine.execute"
-            && call["command"]
-                .as_str()
-                .is_some_and(|command| command == APPLY_FOOTPRINT_REVISION || can_prepare_copper_edit(command, &call["params"]))
+            && call["command"].as_str().is_some_and(|command| {
+                matches!(command, APPLY_FOOTPRINT_REVISION | SET_FABRICATION_PROFILE | PIN_FABRICATION_PROFILE)
+                    || can_prepare_copper_edit(command, &call["params"])
+            })
     }
 
     /// Capture a read-only preparation job after policy checks, without executing a mutation.
@@ -528,7 +542,9 @@ impl PcbApp {
             request.answer(Err(failure));
             return;
         }
-        let job = if command == APPLY_FOOTPRINT_REVISION {
+        let job = if matches!(command.as_str(), SET_FABRICATION_PROFILE | PIN_FABRICATION_PROFILE) {
+            self.session.prepare_profile_edit(&command, request.take_command_params()).map(|job| RemoteEditJob::Profile(Box::new(job)))
+        } else if command == APPLY_FOOTPRINT_REVISION {
             self.session.prepare_footprint_revision(&request.body()["params"]["params"]).map(|job| RemoteEditJob::Footprint(Box::new(job)))
         } else {
             let prepared = if command == pcbcraft_engine::MERGE_TRACKS {
@@ -1279,6 +1295,58 @@ mod copper_tests {
             authority,
         )
     }
+    /// A native pin request can be canceled after more than one batch on a 10k-track board.
+    #[test]
+    fn fabrication_profile_edit_yields_before_board_size_preflight_finishes() {
+        use pcbcraft_engine::persistence::{decode_documents, encode_documents};
+
+        let (mut app, ctx, copper) = fixture();
+        app.session.apply(pcbcraft_engine::ADD_TRACKS, &copper["params"]["params"]).unwrap();
+        let profile = "00000000-0000-0000-0000-0000000000fa";
+        let set = json!({"expected_revision":app.session.revision(),"profile":profile,"content":{
+            "id":profile,"format":"pcbcraft-fabrication-profile/1","revision":1,"name":"Test","version_date":"2024-02-29",
+            "provenance":{"document":"Test table"},"units":{"length":"nm","ratio":"1"},"constraints":{}}});
+        let set_call = json!({"method":"engine.execute","params":{"command":SET_FABRICATION_PROFILE,"params":set}});
+        assert!(app.defer_copper(&set_call));
+        app.session.apply(SET_FABRICATION_PROFILE, &set).unwrap();
+        let snapshot = app.session.snapshot().unwrap();
+        let path = snapshot.board_document_path().unwrap();
+        let mut files = encode_documents(snapshot).unwrap();
+        let mut board: Value = serde_json::from_slice(&files[&path]).unwrap();
+        let seed: pcbcraft_engine::board::track::Track = serde_json::from_value(board["tracks"][0].clone()).unwrap();
+        board["tracks"] = json!(
+            (1..=10_000u32)
+                .map(|i| {
+                    let mut track = seed.clone();
+                    track.id = uuid::Uuid::from_u128(i.into());
+                    track.start.y_nm += 100_000 * i64::from(i);
+                    track.end.y_nm += 100_000 * i64::from(i);
+                    track
+                })
+                .collect::<Vec<_>>()
+        );
+        files.insert(path, serde_json::to_vec(&board).unwrap());
+        app.session.open_snapshot(decode_documents(&files).unwrap());
+        let before = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        let body = json!({"method":"engine.execute","params":{"command":PIN_FABRICATION_PROFILE,"inspect":false,
+            "params":{"board":before.board_target().unwrap().board,"pin":{"profile":profile,"revision":1},"expected_revision":revision}}});
+        assert!(app.defer_copper(&body));
+        let (job, reply, authority) = request(&app, body);
+        app.start_remote_copper(&ctx, job, false);
+        for _ in 0..3 {
+            app.poll_remote_copper(&ctx);
+            assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Empty));
+        }
+        authority.cancel();
+        app.poll_remote_copper(&ctx);
+        assert_eq!(reply.try_recv().unwrap()["code"], "cancelled");
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+        assert!(!app.session.available("edit.undo"));
+        assert!(!app.session.available("edit.redo"));
+    }
+
     /// The native request path captures large Apply jobs without a synchronous commit. In the
     /// test scheduler one poll runs at most one 256-record batch, and disconnects cannot publish.
     #[test]

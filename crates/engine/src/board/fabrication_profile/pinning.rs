@@ -9,7 +9,7 @@ use super::{
     BoundedWriter, CANONICAL_LENGTH_UNIT, CANONICAL_RATIO_UNIT, CANONICAL_SIZE_ERROR, CURRENT_FORMAT, FabricationProfile, MAX_OFFERED_STACKUPS,
     MAX_PROFILE_BYTES, keyed_list,
 };
-use crate::{CommandError, Project, Session, board::BoardView};
+use crate::{CommandError, Project, board::BoardView};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -334,9 +334,12 @@ impl Catalog {
     /// Release unreferenced superseded or retired payloads while retaining every active head and
     /// any board-pinned revision. Older Undo snapshots keep their own shared `Arc` payloads.
     fn cleanup(&mut self, adoption: Option<&Adoption>) {
+        let heads = &self.heads;
         self.revisions.retain(|record| {
             adoption.is_some_and(|pin| pin.profile == record.id && pin.revision == record.revision)
-                || self.head(record.id).is_some_and(|head| !head.removed && head.revision == record.revision)
+                || heads
+                    .binary_search_by_key(&record.id, |head| head.profile)
+                    .is_ok_and(|i| !heads[i].removed && heads[i].revision == record.revision)
         });
     }
 }
@@ -398,6 +401,7 @@ pub(crate) fn profile_schema() -> Value {
             {"not": {"pattern": r"^[\s\u0085]|[\s\u0085]$"}}, {"not": {"pattern": r"[\u0000-\u001f\u007f-\u009f]"}}
         ]})
     };
+    let locator = json!({"allOf":[text(1024), {"not":{"pattern":r"^([fF][iI][lL][eE]:|[/\\]|~[/\\]|[A-Za-z]:[/\\])|^(?:(?!://).)*://[^/?#]*@"}}]});
     json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -409,7 +413,7 @@ pub(crate) fn profile_schema() -> Value {
                     "name": text(80),
                     "fabricator": text(80),
                     "process": text(80),
-                    "version_date": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+                    "version_date": {"type": "string", "format":"date", "pattern": "^(19[0-9]{2}|[2-9][0-9]{3})-[0-9]{2}-[0-9]{2}$"},
                     "provenance": {
                         "type": "object",
                         "additionalProperties": false,
@@ -417,7 +421,7 @@ pub(crate) fn profile_schema() -> Value {
                         "properties": {
                             "document": text(200),
                             "revision": text(80),
-                            "locator": text(1024)
+                            "locator": locator
                         }
                     },
                     "units": {
@@ -536,19 +540,17 @@ pub(crate) fn parse_pin(value: &Value) -> Result<Option<PinRequest>, String> {
     Ok(Some(PinRequest { profile, revision, digest }))
 }
 
-impl Session {
+impl Project {
     /// Pin an immutable fabrication profile revision in the project catalog or retire an identity.
     /// Identical `(id, revision)` content is a strict no-op; conflicting content or reissued
     /// revisions are refused. Retiring an identity leaves an active board pin valid.
-    pub(crate) fn set_fabrication_profile(&mut self, params: &Value) -> Result<(), CommandError> {
-        self.check_revision(params)?;
-        let project = self.open_project()?;
+    pub(super) fn profile_candidate(&self, params: &Value) -> Result<Option<Self>, CommandError> {
         let id: Uuid = serde_json::from_value(params["profile"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
         if id.is_nil() {
             return Err(CommandError::InvalidParams("Fabrication profile ID must be a non-nil UUID.".into()));
         }
         let content = parse_command_content(&params["content"]).map_err(CommandError::InvalidParams)?;
-        let mut candidate = project.clone();
+        let mut candidate = self.clone();
         let catalog = Arc::make_mut(&mut candidate.fabrication_profiles);
         match content {
             Some(record) => {
@@ -557,7 +559,7 @@ impl Session {
                 }
                 if let Some(existing) = catalog.get(id, record.revision) {
                     return if existing == &record {
-                        Ok(())
+                        Ok(None)
                     } else {
                         Err(CommandError::InvalidParams(
                             "Fabrication profile content conflict: the same ID and revision already have different content.".into(),
@@ -587,31 +589,27 @@ impl Session {
                     .find(|h| h.profile == id)
                     .ok_or_else(|| CommandError::InvalidParams("Name an existing fabrication profile to retire.".into()))?;
                 if head.removed {
-                    return Ok(());
+                    return Ok(None);
                 }
                 head.removed = true;
             }
         }
         catalog.cleanup(candidate.board.fabrication_profile.as_ref());
-        catalog.validate(candidate.board.fabrication_profile.as_ref()).map_err(CommandError::InvalidParams)?;
+        // The native preflight validates retained revisions in batches before this candidate can be published.
         if candidate.layout.is_none() {
             candidate = candidate.with_board_folders(".").map_err(CommandError::InvalidParams)?;
         }
         if !candidate.has_sheet_occurrences() {
             candidate = candidate.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
         }
-        // Fabrication profiles grow the project entry point, which the board-size preflight does
-        // not cover. Check exact native save bounds before publishing so saved projects always reopen.
-        crate::persistence::DocumentsEncoder::check_entry_size(Arc::new(candidate.clone())).map_err(CommandError::InvalidParams)?;
-        self.change(candidate)
+        Ok(Some(candidate))
     }
 
     /// Pin one exact fabrication profile revision from the project catalog on the addressed board,
     /// or clear the board's pin when `pin` is null. One command and one undo step; never mutates
     /// design rules, copper geometry, materials or output recipes.
-    pub(crate) fn pin_fabrication_profile(&mut self, params: &Value) -> Result<(), CommandError> {
-        self.check_revision(params)?;
-        let project = self.open_project()?;
+    pub(super) fn pin_candidate(&self, params: &Value) -> Result<Option<Self>, CommandError> {
+        let project = self;
         let _board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let request = parse_pin(&params["pin"]).map_err(CommandError::InvalidParams)?;
         let target = match request {
@@ -628,7 +626,7 @@ impl Session {
                 }
                 let adoption = Adoption { profile: req.profile, revision: req.revision, digest };
                 if project.board.fabrication_profile.as_ref() == Some(&adoption) {
-                    return Ok(());
+                    return Ok(None);
                 }
                 if project.fabrication_profiles.head(req.profile).is_some_and(|head| head.removed) {
                     return Err(CommandError::InvalidParams("A retired fabrication profile cannot be newly pinned to a board.".into()));
@@ -637,7 +635,7 @@ impl Session {
             }
             None => {
                 if project.board.fabrication_profile.is_none() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 None
             }
@@ -646,9 +644,7 @@ impl Session {
         Arc::make_mut(&mut candidate.board).fabrication_profile = target;
         let catalog = Arc::make_mut(&mut candidate.fabrication_profiles);
         catalog.cleanup(candidate.board.fabrication_profile.as_ref());
-        catalog.validate(candidate.board.fabrication_profile.as_ref()).map_err(CommandError::InvalidParams)?;
-        // The common change path checks the board document size before publishing a pin.
-        self.change(candidate)
+        Ok(Some(candidate))
     }
 }
 

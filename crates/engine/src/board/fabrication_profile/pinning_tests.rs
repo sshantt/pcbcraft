@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    CommandError, INITIALIZE_BOARD_SETUP, SET_ASSEMBLY_PROFILE, SET_OUTPUT_RECIPE, SET_RULES, Session, SessionScope,
+    CommandError, INITIALIZE_BOARD_SETUP, Project, SET_ASSEMBLY_PROFILE, SET_OUTPUT_RECIPE, SET_RULES, Session, SessionScope,
     board::{BoardView, materials::Source, zones::PourKeepout},
     persistence::{
         CURRENT_BOARD_FORMAT, CURRENT_PROJECT_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT, FABRICATION_PROFILE_BOARD_FORMAT,
@@ -165,7 +165,7 @@ fn pin_save_reload_reports_same_profile_id_revision_and_digest() {
     let packed = encode_packed(session.snapshot().unwrap()).unwrap();
     let unpacked = decode_packed(&packed).unwrap();
     let mut packed_session = Session::default();
-    packed_session.open_snapshot(unpacked);
+    packed_session.open_snapshot(unpacked.project);
     assert_eq!(board_view(&packed_session).fabrication_profile(), Some(&expected_adoption));
     assert_eq!(board_view(&packed_session).pinned_fabrication_profile(), Some(&decoded));
 }
@@ -412,7 +412,7 @@ fn persistence_refuses_tampered_digests_wrong_versions_and_legacy_single_file() 
     pin_profile(&mut session, board, json!({"profile": id, "revision": 1})).unwrap();
 
     // Legacy single-file encoder refuses projects with fabrication profiles.
-    assert!(encode(session.project().unwrap()).is_err());
+    assert!(encode(session.snapshot().unwrap()).is_err());
 
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let bpath = board_path(&saved);
@@ -524,7 +524,7 @@ fn command_validation_limits_and_scope_refusals() {
     // Stale expected_revision refused.
     let err =
         session.apply(PIN_FABRICATION_PROFILE, &json!({"board": board, "expected_revision": 0, "pin": {"profile": id, "revision": 1}})).unwrap_err();
-    assert!(matches!(err, CommandError::Conflict(_)), "{err:?}");
+    assert!(matches!(err, CommandError::StaleRevision { .. }), "{err:?}");
 
     assert_unchanged(&session, &initial);
     // Read-only session refuses both commands while allowing inspect.
@@ -560,6 +560,9 @@ fn integral_command_numbers_are_canonical_but_malformed_values_are_atomic_refusa
     pin_profile(&mut s, board, json!({"profile":id,"revision":1.0})).unwrap();
     let before = state(&s);
     for (key, bad) in [
+        ("version_date", json!("2025-02-29")),
+        ("provenance", json!({"document":"Table","locator":"file:local"})),
+        ("constraints", json!({"via_capabilities":{"microvia":{"supported":true}}})),
         ("revision", json!(1.1)),
         ("name", json!(" padded")),
         ("fabricator", json!("a\nb")),

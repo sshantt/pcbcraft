@@ -18,6 +18,7 @@ mod command_schema;
 mod pinning;
 #[cfg(test)]
 mod pinning_tests;
+pub mod preparation;
 #[cfg(test)]
 pub(crate) use pinning_tests::install_test_profile;
 #[cfg(test)]
