@@ -14,6 +14,7 @@ pub(super) enum SubjectKey<'a> {
     Terminal { part: &'a Reference, package: &'a str, terminal: &'a str, source: &'a CaptureSource },
     PackagePad { part: &'a Reference, package: &'a str, number: &'a str, source: &'a CaptureSource },
     Hole { footprint: &'a Reference, hole: u64, source: &'a CaptureSource },
+    Footprint { footprint: &'a Reference, source: &'a CaptureSource },
 }
 
 impl<'a> SubjectKey<'a> {
@@ -24,6 +25,7 @@ impl<'a> SubjectKey<'a> {
             Subject::Terminal { part, package, terminal, source } => Self::Terminal { part, package, terminal, source },
             Subject::PackagePad { part, package, number, source } => Self::PackagePad { part, package, number, source },
             Subject::Hole { footprint, hole, source } => Self::Hole { footprint, hole: *hole, source },
+            Subject::Footprint { footprint, source } => Self::Footprint { footprint, source },
         }
     }
 }

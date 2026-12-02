@@ -186,6 +186,8 @@ fn finding_text(finding: &Value) -> String {
     let text = |field| subject[field].as_str().unwrap_or_default();
     let target = if subject["kind"] == "hole" {
         format!("{} · hole {}", identity("footprint"), subject["hole"])
+    } else if subject["kind"] == "footprint" {
+        identity("footprint")
     } else if subject["footprint"].is_object() {
         format!("{} · pad {}", identity("footprint"), text("number"))
     } else {
@@ -293,7 +295,10 @@ mod tests {
                 "license": "MIT OR Apache-2.0",
                 "source": {"kind": "original", "reference": id, "locator": id},
                 "pads": pads,
-                "graphics": []
+                "graphics": [
+                    {"purpose":"courtyard", "center":{"x_nm":12_400_000,"y_nm":12_400_000}, "width_nm":27_000_000, "height_nm":27_000_000, "rotation":0},
+                    {"purpose":"silkscreen", "center":{"x_nm":-400_000,"y_nm":0}, "width_nm":50_000, "height_nm":50_000, "rotation":0}
+                ]
             }))
             .unwrap()
                 + "\n"
@@ -353,7 +358,11 @@ mod tests {
         let footprint = json!({
             "format": "pcbcraft-footprint/7", "library": "acme", "id": "qfn16-ep", "revision": 1, "name": "QFN-16",
             "license": "MIT OR Apache-2.0", "source": {"kind": "original", "reference": "qfn16-ep", "locator": "qfn16-ep"},
-            "pads": pads, "graphics": []
+            "pads": pads,
+            "graphics": [
+                {"purpose":"courtyard", "center":{"x_nm":4_500_000,"y_nm":0}, "width_nm":9_000_000, "height_nm":2_000_000, "rotation":0},
+                {"purpose":"silkscreen", "center":{"x_nm":100_000,"y_nm":0}, "width_nm":50_000, "height_nm":50_000, "rotation":0}
+            ]
         });
         fs::write(dir("footprints").join("qfn16-ep.json"), footprint.to_string()).unwrap();
         let mapping: serde_json::Map<String, Value> = (1..=16).map(|n| (n.to_string(), json!([n.to_string()]))).collect();
@@ -416,6 +425,15 @@ mod tests {
             finding_text(&hole),
             "warning · hole.annular_ring.non_plated: acme/fp r1 · hole 2 (0.100 mm, min 0.150 mm · IPC-2221A 9.1.2 Table 9-2)"
         );
+        let courtyard = json!({
+            "rule": "footprint.courtyard.enclosure",
+            "severity": "warning",
+            "subject": {"kind":"footprint","footprint":fp,"source":src},
+            "measured": {"value":-1,"unit":"nm"},
+            "limit": {"value":0,"unit":"nm","comparator":"min"},
+            "basis": {"kind":"standard","doc":"IPC-7351","edition":"2005","clause":"3.1.5.4"}
+        });
+        assert_eq!(finding_text(&courtyard), "warning · footprint.courtyard.enclosure: acme/fp r1 (-0.000001 mm, min 0.000 mm · IPC-7351 3.1.5.4)");
         let paste = json!({
             "rule": "pad.paste.area_ratio",
             "severity": "warning",

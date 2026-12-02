@@ -443,6 +443,30 @@
             "additionalProperties": false,
             "maxProperties": 64,
             "properties": {
+              "footprint.courtyard.enclosure": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "info"
+                ],
+                "type": "string"
+              },
+              "footprint.courtyard.missing": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "info"
+                ],
+                "type": "string"
+              },
+              "footprint.pin1.missing": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "info"
+                ],
+                "type": "string"
+              },
               "hole.annular_ring.non_plated": {
                 "enum": [
                   "error",
@@ -495,6 +519,14 @@
                 "type": "string"
               },
               "pad.paste.area_ratio": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "info"
+                ],
+                "type": "string"
+              },
+              "pad.silkscreen.overlap": {
                 "enum": [
                   "error",
                   "warning",

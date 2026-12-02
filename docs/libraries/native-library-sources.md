@@ -463,14 +463,15 @@ real terminals still produce findings. Invalid JSON, unknown fields and
 repeated keys in the files the check reads are `invalid_params` errors, never a
 clean report. Invalid assignments, an unsupported or mismatched format, an
 unresolved reference, more than 1024 pads in one footprint, more than 128
-non-plated holes in one footprint, or more than 64
-packages in one part or 1024 terminals or pads in one package also return
+non-plated holes, 64 technical rectangles, 256 artwork objects or 64 silkscreen
+paths in one footprint, or more than 64 packages in one part or 1024 terminals
+or pads in one package also return
 `invalid_params`, as does any document over the 1 MiB file limit.
 
 One check also has an aggregate limit of 1,073,741,824 work units (32 work units
 per byte of the 32 MiB native source limit). Work units account for captured
-entries and text, counting every mapping occurrence and each traversal of the
-symbol terminals. A footprint is indexed by pad number once per exact capture.
+entries and text, counting every mapping occurrence, each traversal of the
+symbol terminals and the geometry preparation and overlap checks. A footprint is indexed by pad number once per exact capture.
 Each resolved symbol is decoded once, and its terminal list is shared by the
 packages that reference it. Symbol-backed packages also account for each distinct
 pad they check for coverage. The checker charges and packs the assignments of one
@@ -479,10 +480,9 @@ A part's identity (its reference, file path and symbol reference) is charged
 once per part, not once per package. The densest element, a mapping entry with
 one-character terminal and pad, costs 21.6 work units per byte, so a library's
 own text costs at most 22 work units per byte, about 738 million units at
-32 MiB. Any library that loads natively therefore fits in one check, including
-desktop **Check library** on a registered folder, with at least 335 million
-units left for the catalog definitions it references (roughly 900 distinct
-1,024-pad footprints). In release builds, full 32 MiB libraries used at most
+32 MiB, before the geometry checks and referenced catalog definitions. A complex
+set of footprints can exhaust the work budget even when its source bytes fit.
+In earlier release measurements, full 32 MiB libraries used at most
 18.71 work units per byte (packages mapping each of 1,024 terminals to its own
 pad) and 6.61 with the longest IDs and file names the formats allow. On the Linux
 release fixtures, the dense mapping check added 91 MiB of peak resident memory,
@@ -519,7 +519,7 @@ omitted, is clean. Findings are sorted by rule and exact identity, independent
 of the order in which documents are read. Hole identity includes its index in
 the authored footprint: reordering holes can change which measurement is listed
 first. Each finding has `rule`, its `severity` in this run, a
-`subject` (`kind` is `pad`, `terminal`, `package_pad` or `hole`, with its exact
+`subject` (`kind` is `pad`, `terminal`, `package_pad`, `hole` or `footprint`, with its exact
 footprint or part reference and a `source` whose `kind` is `document` with its
 `path`, `draft` or `catalog`; a `hole` is named by its authored `hole` index),
 the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the
@@ -539,7 +539,11 @@ the `condition` the limit applies to.
 | `package.pad.repeated` | A package assigns the same pad number more than once. |
 | `pad.annular_ring.plated` | A plated through-hole land leaves less than 0.050 mm of copper around its circular drill or slot on an external face (IPC-2221A 2003, 9.1.2, Table 9-2, external supported hole). |
 | `hole.annular_ring.non_plated` | A land whose copper contains the centre of a non-plated hole leaves less than 0.150 mm around it (IPC-2221A 2003, 9.1.2, Table 9-2, external unsupported hole). |
-| `pad.paste.area_ratio` | A surface land's resolved paste aperture has an area ratio of 0.66 or less (IPC-7525 May 2000, 3.2.1.1). |
+| `pad.paste.area_ratio` | A resolved paste aperture has an area ratio of 0.66 or less (IPC-7525 May 2000, 3.2.1.1). |
+| `footprint.courtyard.missing` | A footprint has no closed, positive-area courtyard outline (IPC-7351 2005, 3.1.5.4). |
+| `footprint.courtyard.enclosure` | A nominal external copper land or fabrication outline protrudes beyond the courtyard (IPC-7351 2005, 3.1.5.4). |
+| `pad.silkscreen.overlap` | A nominal solderable land overlaps footprint silkscreen ink on the mounting side (IPC-2221A 2003, 4.6). |
+| `footprint.pin1.missing` | A footprint with at least three pads and a unique pin `1` or `A1` has neither a distinct land shape nor an unambiguous orientation mark (IPC-2221A 2003, 10.2.4). |
 
 The checker compares before rounding down reported rings to whole nanometres
 and ratios to thousandths. An annular ring exactly at its minimum passes;
@@ -562,10 +566,22 @@ ordinary surface pad. Explicitly closed paste apertures produce no paste
 finding. Lands without the positive size the format requires are not measured;
 strict loading reports them.
 
+The courtyard check uses the union of positive-area technical rectangles,
+artwork rectangles, circles and closed polylines. It skips enclosure if the
+courtyard is missing. A negative reported margin indicates a protrusion; a
+zero margin is allowed because the footprint does not specify an IPC-7351
+density level. For compound outlines the measured margin is an estimate.
+Silkscreen uses each artwork's stroke and fill, and a nominal 0.15 mm stroke
+where a legacy path or rectangle has no authored width. Curved and text strokes
+use the drawing paths. The checker does not use a board's manufacturing
+expansions. Pin-1 marks are inferred from a distinct land shape or a local
+silkscreen or fabrication mark nearest to pin 1; this does not recognize a
+symbol, glyph or annotation as pin 1 by its spelling.
+
 Every rule has a severity (`error`, `warning` or `info`), the stages it runs at
 (`edit`, `publish` and `place`) and whether it is required. The five map and
-repetition rules above are required errors and the three annular-ring and paste
-area-ratio rules are optional warnings, so they do not block publication at
+repetition rules above are required errors and the seven geometry and marking
+rules are optional warnings, so they do not block publication at
 their default severity; every rule runs at every stage. The optional `stage` parameter
 (default `edit`) runs only the rules for that stage. `blocks_publish` is true
 when a finding is an error from a rule that also runs at `publish`.

@@ -49,8 +49,8 @@ fn footprint_editor() -> crate::authoring::Session {
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
     let courtyard = GraphicRect {
         purpose: GraphicPurpose::Courtyard,
-        center: Point { x_nm: 6_000_000, y_nm: 0 },
-        width_nm: 16_000_000,
+        center: Point { x_nm: 8_000_000, y_nm: 0 },
+        width_nm: 20_000_000,
         height_nm: 4_000_000,
         rotation: 0,
     };
@@ -1208,7 +1208,11 @@ fn aggregate_report_lists_a_prefix_and_counts_the_rest() -> Result<(), Box<dyn s
             "package.pad.repeated": 0,
             "pad.annular_ring.plated": 0,
             "hole.annular_ring.non_plated": 0,
-            "pad.paste.area_ratio": 0
+            "pad.paste.area_ratio": 0,
+            "footprint.courtyard.missing": 0,
+            "footprint.courtyard.enclosure": 0,
+            "pad.silkscreen.overlap": 0,
+            "footprint.pin1.missing": 0
         })
     );
     assert!(serde_json::to_vec(&two)?.len() <= limit);
@@ -1588,7 +1592,7 @@ fn command_severity_schema_matches_runtime_without_edits() {
     let manifest = publishing::new_library(LIBRARY, "Check workshop", "MIT OR Apache-2.0").unwrap();
     let documents = json!({"library.json":manifest});
     let rule = "pad.number.repeated";
-    let optional_rule = "pad.paste.area_ratio";
+    let optional_rule = "footprint.courtyard.missing";
     for (id, value, accepted) in [
         ("not-a-rule", json!("warning"), false),
         (rule, json!("info"), false),
@@ -1785,7 +1789,10 @@ fn bga_1024_footprint_json(library: &str, id: &str, labels: &[String], pretty: b
         "license": "MIT OR Apache-2.0",
         "source": {"kind": "original", "reference": id, "locator": id},
         "pads": pads,
-        "graphics": []
+        "graphics": [
+            {"purpose":"courtyard", "center":{"x_nm":12_400_000,"y_nm":12_400_000}, "width_nm":27_000_000, "height_nm":27_000_000, "rotation":0},
+            {"purpose":"silkscreen", "center":{"x_nm":-400_000,"y_nm":0}, "width_nm":50_000, "height_nm":50_000, "rotation":0}
+        ]
     });
     if pretty { serde_json::to_string_pretty(&value).unwrap() + "\n" } else { value.to_string() }
 }
@@ -2574,8 +2581,9 @@ fn non_plated_hole_capture_enforces_max_holes() {
         edited(&fixture, |text| {
             let mut value: Value = serde_json::from_str(text).unwrap();
             value["format"] = json!(NPTH_FORMAT);
-            value["non_plated_holes"] =
-                Value::Array((0..count).map(|i| json!({"center":{"x_nm": (i as i64) * 500_000,"y_nm": 5_000_000},"diameter_nm": 1_000_000})).collect());
+            value["non_plated_holes"] = Value::Array(
+                (0..count).map(|i| json!({"center":{"x_nm": (i as i64) * 500_000,"y_nm": 5_000_000},"diameter_nm": 1_000_000})).collect(),
+            );
             value.to_string()
         })
     };
@@ -2620,9 +2628,10 @@ fn geometry_findings_truncate_cleanly_within_report_budget() {
     let capture = Capture::new_bounded(&documents, None, None, &Catalog::default(), &mut work, &mut output).unwrap();
     let report = check(&capture);
     assert!(report.truncated());
-    assert_eq!(report.findings().len() + report.omitted(), 100);
+    assert_eq!(report.findings().len() + report.omitted(), 101);
     assert_eq!(report.totals()[&RuleId::PadPasteAreaRatio], 100);
-    assert_eq!(report.counts().warning, 100);
+    assert_eq!(report.totals()[&RuleId::FootprintCourtyardMissing], 1);
+    assert_eq!(report.counts().warning, 101);
     assert!(!report.blocks_publish());
     assert!(serde_json::to_vec(&report).unwrap().len() <= 16 * 1024);
 }
@@ -2667,6 +2676,21 @@ fn missing_courtyard_and_silkscreen_on_pad_give_two_findings() {
     let draft = check(&Capture::from_item(&item).unwrap());
     assert_eq!(rules(&draft), [RuleId::FootprintCourtyardMissing, RuleId::PadSilkscreenOverlap]);
     assert_eq!(draft.findings()[1].measured.value, -325_000);
+}
+
+/// Evaluate geometry from a real draft under the same aggregate budget as the command.
+#[test]
+fn courtyard_sweep_observes_work_budget_and_cancellation() {
+    let capture = Capture::from_item(&footprint_editor().snapshot()).unwrap();
+    let footprint = &capture.footprints()[0];
+    let mut report = Budget::report(MAX_REPORT_BYTES);
+    let mut listing = Listing::new(&mut report).unwrap();
+    let mut work = Budget::work(3);
+    assert!(matches!(courtyard_findings(footprint, &mut work, &mut listing), Err(CheckError::TooLarge { limit: 3, .. })));
+    let cancelled = Arc::new(AtomicBool::new(true));
+    let mut work = Budget::work(MAX_WORK).with_cancel(Some(cancelled));
+    assert_eq!(courtyard_findings(footprint, &mut work, &mut listing), Err(CheckError::Cancelled));
+    assert!(listing.finish().0.is_empty());
 }
 
 /// Courtyard enclosure is exact at the zero-protrusion boundary: touching the outermost land and
@@ -2830,6 +2854,14 @@ fn pin_one_marker_requires_distinct_land_or_unambiguous_mark_on_multi_pad_footpr
     let right_bar = SilkPath { points: vec![Point { x_nm: 1_100_000, y_nm: -200_000 }, Point { x_nm: 1_100_000, y_nm: 200_000 }], closed: false };
     symmetric.execute(symmetric.revision(), Action::Insert { primitive: Primitive::Silkscreen { path: left_bar } }).unwrap();
     symmetric.execute(symmetric.revision(), Action::Insert { primitive: Primitive::Silkscreen { path: right_bar } }).unwrap();
+    assert_eq!(rules(&check(&Capture::from_item(&symmetric.snapshot()).unwrap())), [RuleId::FootprintPin1Missing]);
+
+    let duplicate = SilkPath { points: vec![Point { x_nm: -1_100_000, y_nm: 200_000 }, Point { x_nm: -1_100_000, y_nm: -200_000 }], closed: false };
+    symmetric.execute(symmetric.revision(), Action::Insert { primitive: Primitive::Silkscreen { path: duplicate } }).unwrap();
+    for (start, end) in [(-200_000, 0), (0, 200_000)] {
+        let partial = SilkPath { points: vec![Point { x_nm: -1_100_000, y_nm: start }, Point { x_nm: -1_100_000, y_nm: end }], closed: false };
+        symmetric.execute(symmetric.revision(), Action::Insert { primitive: Primitive::Silkscreen { path: partial } }).unwrap();
+    }
     assert_eq!(rules(&check(&Capture::from_item(&symmetric.snapshot()).unwrap())), [RuleId::FootprintPin1Missing]);
 
     // Adding a silkscreen artwork dot near pad 1 breaks the symmetry and clears the finding.
