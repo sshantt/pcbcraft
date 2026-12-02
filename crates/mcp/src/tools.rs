@@ -18,15 +18,19 @@ enum Effect {
     Edits,
 }
 
-fn tool(name: &str, title: &str, desc: &str, props: Value, required: &[&str], effect: Effect) -> Value {
+fn tool_with_schema(name: &str, title: &str, desc: &str, input_schema: Value, effect: Effect) -> Value {
     let read_only = matches!(effect, Effect::ReadOnly);
     json!({
         "name": name,
         "title": title,
         "description": desc,
-        "inputSchema": {"type": "object", "properties": props, "required": required, "additionalProperties": false},
+        "inputSchema": input_schema,
         "annotations": {"title": title, "readOnlyHint": read_only, "destructiveHint": !read_only, "idempotentHint": read_only, "openWorldHint": false},
     })
+}
+
+fn tool(name: &str, title: &str, desc: &str, props: Value, required: &[&str], effect: Effect) -> Value {
+    tool_with_schema(name, title, desc, json!({"type": "object", "properties": props, "required": required, "additionalProperties": false}), effect)
 }
 
 /// Every tool, as `tools/list` gives them.
@@ -57,12 +61,11 @@ pub fn tool_definitions() -> Vec<Value> {
             Effect::Edits,
         ),
         #[cfg(not(target_arch = "wasm32"))]
-        tool(
+        tool_with_schema(
             crate::design_check::METHOD,
             "Run a cancellable PCB design check",
             "Start pcb.check_design with optional command params, then poll or cancel with the returned job ticket. Poll reports the current stage or the finished design_check. Nothing is saved or edited.",
-            json!({"action": {"type":"string", "enum":["start", "poll", "cancel"]}, "params":{"type":"object"}, "job":{"type":"string"}}),
-            &["action"],
+            crate::design_check::input_schema(),
             Effect::ReadOnly,
         ),
         tool(

@@ -15,6 +15,41 @@ use crate::Failure;
 /// Tool and live control method for ticketed `pcb.check_design`.
 pub const METHOD: &str = "design_check_job";
 
+/// Discoverable input schema matching [`Request::parse`]'s exact action-dependent shapes.
+pub fn input_schema() -> Value {
+    let ticket = json!({"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-fA-F]{64}$"});
+    json!({
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["start", "poll", "cancel"]},
+            "params": {"type": "object"},
+            "job": ticket,
+        },
+        "required": ["action"],
+        "additionalProperties": false,
+        "oneOf": [
+            {
+                "type": "object",
+                "properties": {
+                    "action": {"const": "start"},
+                    "params": {"type": "object"},
+                },
+                "required": ["action"],
+                "additionalProperties": false,
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["poll", "cancel"]},
+                    "job": ticket,
+                },
+                "required": ["action", "job"],
+                "additionalProperties": false,
+            },
+        ],
+    })
+}
+
 /// A validated lifecycle request. Only start takes parameters for the engine command.
 pub enum Request<'a> {
     Start(&'a Value),
