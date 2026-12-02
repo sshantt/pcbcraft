@@ -3117,6 +3117,7 @@ pub(crate) struct BoardSizeCheck {
     checks: BoardChecks,
     checks_steps: usize,
     header: BoardHeaderSteps,
+    format: Option<&'static str>,
     baseline: crate::board::update::BaselineEncoding,
     baseline_steps: usize,
     rows: BoardRows,
@@ -3139,6 +3140,7 @@ impl BoardSizeCheck {
             checks: BoardChecks { skip_zone_rows: true, skip_teardrops: !validate_teardrops, ..BoardChecks::default() },
             checks_steps: 0,
             header: BoardHeaderSteps::default(),
+            format: None,
             baseline: crate::board::update::BaselineEncoding::default(),
             baseline_steps: 0,
             rows: BoardRows::default(),
@@ -3220,7 +3222,8 @@ impl BoardSizeCheck {
                     }
                 }
                 SIZE_HEADER => {
-                    let done = self.header.step(&mut self.bytes, project, self.checks.board_format(board))?;
+                    let format = *self.format.get_or_insert_with(|| self.checks.board_format(board));
+                    let done = self.header.step(&mut self.bytes, project, format)?;
                     self.unit(&mut budget);
                     if done {
                         self.phase = SIZE_BASELINE;
@@ -3484,6 +3487,7 @@ struct BoardChecks {
     phase: u8,
     index: usize,
     zones: crate::board::zones::ZoneValidation,
+    keepouts: crate::board::zones::PourKeepoutSteps,
     copper_ids: BTreeSet<uuid::Uuid>,
     teardrop_sites: BTreeSet<crate::board::teardrop::Site>,
     junctions: usize,
@@ -3527,13 +3531,15 @@ impl BoardChecks {
             .saturating_add(footprints)
     }
 
-    /// Check one row's board ownership and validity, or release one membership entry.
+    /// Check one pour-keepout edge batch or topology, check one board row, or release one membership entry.
     fn step(&mut self, project: &Project) -> Result<bool, String> {
         let board = &project.board;
         match self.phase {
             0 => {
                 self.zones.check_count(project)?;
-                crate::board::zones::validate_pour_keepouts(project)?;
+                if !self.keepouts.step(project)? {
+                    return Ok(false);
+                }
                 self.copper_order = board.setup.as_ref().map(crate::board::padstack::copper_order);
                 self.advance();
             }
