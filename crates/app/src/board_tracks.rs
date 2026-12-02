@@ -1580,6 +1580,17 @@ fn teardrop_entry(record: Record, tracks: &[Track], vias: &[Via]) -> Option<Cach
     Some(CachedTeardrop { record, layer: stem.layer, bounds_nm: bounds, derived: None })
 }
 
+/// Append both triangles of a convex contour cell to the shared frame mesh.
+fn append_teardrop_cell(mesh: &mut egui::Mesh, points: [Pos2; 4], fill: egui::Color32) {
+    // Even the maximum number of junction and straight contours fits a u32 frame index.
+    let Ok(start) = u32::try_from(mesh.vertices.len()) else { return };
+    for point in points {
+        mesh.colored_vertex(point, fill);
+    }
+    mesh.add_triangle(start, start + 1, start + 2);
+    mesh.add_triangle(start, start + 2, start + 3);
+}
+
 /// Paint visible on-screen teardrops using revision-cached contours, layer-UUID filtering and
 /// board-space viewport culling so hidden or off-screen teardrops skip derivation and allocation.
 #[allow(clippy::too_many_arguments)]
@@ -1619,15 +1630,17 @@ fn paint_teardrops(
         corner_a.x_nm.max(corner_b.x_nm),
         corner_a.y_nm.max(corner_b.y_nm),
     ];
-    let draw = |record: Record, layer: Uuid, derived: &Derived| {
+    let mut mesh = egui::Mesh::default();
+    // Keep selected outlines above the batched copper fill.
+    let fill_slot = painter.add(egui::Shape::Noop);
+    let mut draw = |record: Record, layer: Uuid, derived: &Derived| {
         let color = net_colors
             .and_then(|palette| palette.track(&record.track))
             .unwrap_or_else(|| layer_colors.get(&layer).copied().unwrap_or(fallback_color));
         let emphasized = focus.map(|focus| focus.contains_copper(&record.track));
         let fill = pcbcraft_chrome::board::copper_emphasis(color, emphasized);
         for cell in derived.contour.convex_cells() {
-            let pts = cell.map(|point| camera.screen(point, rect)).to_vec();
-            painter.add(egui::Shape::convex_polygon(pts, fill, egui::Stroke::NONE));
+            append_teardrop_cell(&mut mesh, cell.map(|point| camera.screen(point, rect)), fill);
         }
         let selected = state.selected.contains(&record.track)
             || record.host_track.is_some_and(|host| state.selected.contains(&host))
@@ -1638,24 +1651,11 @@ fn paint_teardrops(
         }
     };
     let (tracks, vias) = (view.tracks(), view.vias());
-    let Some(input) = source else {
-        cache.clear();
-        for &record in records {
-            let Some(entry) = teardrop_entry(record, tracks, vias) else { continue };
-            if hidden_layers.contains(&entry.layer) || !bounds_overlap(entry.bounds_nm, view_bounds) {
-                continue;
-            }
-            let Ok(derived) = record.on(view.target).derive(view) else { continue };
-            if !bounds_overlap(contour_bounds(derived.contour.boundary()), view_bounds) {
-                continue;
-            }
-            draw(record, entry.layer, &derived);
-        }
-        return;
-    };
-    if cache.key != Some((input, view.target)) {
-        cache.entries = records.iter().filter_map(|&record| teardrop_entry(record, tracks, vias)).collect();
-        cache.key = Some((input, view.target));
+    let key = source.map(|input| (input, view.target));
+    if key.is_none() || cache.key != key {
+        cache.entries.clear();
+        cache.entries.extend(records.iter().filter_map(|&record| teardrop_entry(record, tracks, vias)));
+        cache.key = key;
     }
     for entry in &mut cache.entries {
         if hidden_layers.contains(&entry.layer) || !bounds_overlap(entry.bounds_nm, view_bounds) {
@@ -1677,6 +1677,9 @@ fn paint_teardrops(
             continue;
         }
         draw(entry.record, entry.layer, derived);
+    }
+    if !mesh.is_empty() {
+        painter.set(fill_slot, egui::Shape::mesh(mesh));
     }
 }
 
@@ -2000,6 +2003,18 @@ pub(super) fn paint_draft(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn teardrop_cells_share_one_mesh_without_cross_cell_triangles() {
+        let mut mesh = egui::Mesh::default();
+        let points = [egui::pos2(0., 0.), egui::pos2(1., 0.), egui::pos2(1., 1.), egui::pos2(0., 1.)];
+        append_teardrop_cell(&mut mesh, points, egui::Color32::RED);
+        append_teardrop_cell(&mut mesh, points.map(|p| p + egui::vec2(1., 0.)), egui::Color32::BLUE);
+        assert_eq!(mesh.indices, [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
+        assert_eq!(mesh.vertices.len(), 8);
+        assert!(mesh.vertices[..4].iter().all(|v| v.color == egui::Color32::RED));
+        assert!(mesh.vertices[4..].iter().all(|v| v.color == egui::Color32::BLUE));
+    }
 
     #[test]
     fn large_arc_clips_to_visible_sweep_in_both_directions() {
