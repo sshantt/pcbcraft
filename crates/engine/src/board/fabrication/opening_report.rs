@@ -74,10 +74,7 @@ impl Session {
                 let opening = if mask { &stacked.stack.mask.component_side } else { &stacked.stack.paste.component_side };
                 let mode = opening.mode;
                 let source = if mode == OpeningMode::Rule { "default" } else { "pad" };
-                let resolved_land = match pad.aperture_override(side, paste) {
-                    Some(override_land) => override_land,
-                    None => copper_land,
-                };
+                let resolved_land = pad.aperture_override(side, paste).unwrap_or(copper_land);
                 let (metrics, area) = summarize(mode, source, resolved_land).map_err(CommandError::Unavailable)?;
                 return Ok((metrics, Some(area)));
             }
