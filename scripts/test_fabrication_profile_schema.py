@@ -13,7 +13,9 @@ class FabricationProfileSchema(unittest.TestCase):
         commands = json.loads(contracts.read_text())['commands']
         schema = commands['pcb.set_fabrication_profile']['params']
         cls.validator = Draft202012Validator(schema, format_checker=FormatChecker())
-        cls.inline_schema = commands['pcb.check_design']['params']['properties']['fabrication_profile']
+        check_params = commands['pcb.check_design']['params']
+        cls.check_validator = Draft202012Validator(check_params, format_checker=FormatChecker())
+        cls.inline_schema = check_params['properties']['fabrication_profile']
 
     def test_check_profile_matches_pinned_content_but_not_retirement(self):
         branches = self.validator.schema['properties']['content']['oneOf']
@@ -31,7 +33,10 @@ class FabricationProfileSchema(unittest.TestCase):
         cases = Path(__file__).resolve().parents[1] / 'crates/engine/tests/fixtures/profile-via-capabilities.json'
         for expected, vias in json.loads(cases.read_text()):
             with self.subTest(vias=vias):
-                self.assertEqual(valid(constraints={'via_capabilities': vias}), expected)
+                constraints = {'via_capabilities': vias}
+                self.assertEqual(valid(constraints=constraints), expected)
+                check = {'board': profile, 'fabrication_profile': {**content, 'constraints': constraints}}
+                self.assertEqual(self.check_validator.is_valid(check), expected)
         self.assertTrue(valid(version_date='2024-02-29'))
         self.assertTrue(valid(constraints={'via_capabilities': {'microvia': {'supported': False}}}))
         self.assertTrue(valid(provenance={'document': 'Table', 'locator': 'https://example.invalid/a@b'}))
