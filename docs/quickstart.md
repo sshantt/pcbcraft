@@ -69,7 +69,9 @@ fixture intact.
 
 [![Save Project As offers a working project folder or a packed .pc project.](book/images/save-as.png)](book/images/save-as.png)
 
-**View → Fit** brings the circuit into view. On desktop, use the
+A sheet with a drawing fits its paper and contents the first time you open it.
+Returning to an open sheet keeps its pan and zoom. **View → Fit** frames it
+again. On desktop, use the
 house button to return to Home: **Recent projects** lists successful opens and
 saves as compact cards with saved schematic previews, including this copy. The
 previews adjust their height to the card width as the window resizes. Clicking
@@ -644,10 +646,13 @@ closure across drawings, edge clearance or manufacturing validity.
 The interactive route tool supports straight segments only. `pcb.set_arc_tracks`
 replaces the board's complete list of exact circular records in the open project.
 Save the project separately to write those changes to disk. Boards containing
-arcs display an unsupported-geometry explanation instead of an incomplete PCB
-view; DRC, queries, clipboard and fabrication refuse them.
-See [circular copper records](pcb/circular-copper-records.md) before trying that
-storage command. Undo or remove the records to resume ordinary PCB editing.
+arcs support viewing and navigation in PCB Layout when they have no saved teardrop
+intents. A board containing both displays an unsupported-geometry notice.
+The shared clearance query and DRC check arcs on their copper layers. Canvas
+editing, clipboard, default fabrication exports and recipes that select copper
+layers remain unavailable on arc boards. See
+[circular copper records](pcb/circular-copper-records.md) for the command and
+supported operations. Undo or remove the records to resume ordinary PCB editing.
 
 To route a track, activate a copper layer and press **X**. The crosshair follows
 the pointer, and the target marker shows nearby grid points and copper contacts.

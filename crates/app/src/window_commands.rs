@@ -110,6 +110,53 @@ impl PcbApp {
             }
         }
     }
+
+    /// Frame the addressed view on its own selection: the selected objects on its schematic
+    /// sheet, including a selected sheet symbol or hierarchical label, or the selected objects on
+    /// its board. Label names are measured as drawn, so a long or offset name stays in view. This
+    /// is view state only; the project, its history and other views stay unchanged. Fails, leaving
+    /// the camera alone, when the view closed or shows no sheet or board, when nothing in it is
+    /// selected, or before its first paint.
+    pub(super) fn zoom_to_selection(&mut self, ctx: &Context, id: crate::ViewId) -> Result<(), String> {
+        let session = &self.session;
+        let view = self.views.view_mut(id).ok_or("The addressed view closed")?;
+        let project = view.snapshot(session).ok_or("The addressed view must show a schematic sheet or a board")?;
+        let framed = if view.workspace == crate::Workspace::Board {
+            let project = session.snapshot().unwrap_or(project);
+            let selection = crate::board_clipboard::selection(&view.board, &project);
+            view.board
+                .target
+                .and_then(|target| project.board_view(target))
+                .is_some_and(|board| view.camera.zoom_to_board_selection(board, &selection))
+        } else {
+            let painter = ctx.debug_painter();
+            let (selection, hierarchy) = (&view.schematic.selection, view.schematic.selected_hierarchy);
+            let measure = |camera: &crate::canvas_camera::Camera| {
+                let labels = project.net_labels().iter().filter(|label| selection.net_labels.contains(&label.object_id()));
+                labels
+                    .map(|label| crate::net_labels::bounds(&painter, camera, egui::Rect::ZERO, label))
+                    .chain(hierarchy.map(|(kind, id)| crate::hierarchy::bounds(&painter, &project, camera, egui::Rect::ZERO, kind, id)))
+                    .fold(camera.selection_bounds(&project, selection), egui::Rect::union)
+            };
+            // Label names appear only above a zoom threshold and label outlines keep a minimum
+            // size far out, so the drawn extent does not scale with the zoom. Frame twice, so a
+            // name shown at the framed zoom is measured, then reframe on the measured extent until
+            // it fits the usable canvas. Shrinking the zoom converges on the minimum-size outline;
+            // the pass limit ends an alternation at the name threshold and a selection that does
+            // not fit at the smallest zoom.
+            let mut passes = 0;
+            loop {
+                if !view.camera.frame_bounds(measure(&view.camera)) {
+                    break false;
+                }
+                passes += 1;
+                if passes >= 2 && view.camera.shows(measure(&view.camera)) || passes == 8 {
+                    break true;
+                }
+            }
+        };
+        framed.then_some(()).ok_or_else(|| "Select something in this view first".into())
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -964,6 +1011,12 @@ mod live {
             params: &[VIEW],
         },
         WindowCommand {
+            id: "view.zoom_to_selection",
+            title: "Zoom to Selection",
+            summary: "Zoom and pan so the view's selected schematic or board objects fill it, clear of the visible panels. Fails when nothing in the view is selected.",
+            params: &[VIEW],
+        },
+        WindowCommand {
             id: "view.center",
             title: "Center View",
             summary: "Pan so a schematic point is at the middle of the view's uncovered canvas, keeping the zoom.",
@@ -1375,12 +1428,21 @@ mod live {
             }],
         },
         WindowCommand {
+            id: "file.import_kicad",
+            title: "Import KiCad Project",
+            summary: "Import a KiCad project file with its companions, or a root KiCad schematic and its child sheets, into a new unsaved project. Refuses to replace unsaved changes. Track the background result using file.operation.id and file.last in inspect_editor.",
+            params: &[
+                Param { name: "path", summary: "Absolute path of a .kicad_pro or root .kicad_sch", required: true, kind: Kind::Path },
+                Param { name: "board", summary: "Absolute path of the matching .kicad_pcb", required: false, kind: Kind::Path },
+            ],
+        },
+        WindowCommand {
             id: "file.abandon",
             title: "Stop waiting",
-            summary: "Stop waiting for a running open, such as one stalled on an unresponsive disk, so other commands can run. Its late result is discarded and the current project is unchanged; file.last reports it abandoned. Saves are refused, since they may still be writing; the person can close PCBCraft without waiting in the editor.",
+            summary: "Stop waiting for a running open or KiCad import, such as one stalled on an unresponsive disk, so other commands can run. Its late result is discarded and the current project is unchanged; file.last reports it abandoned. Saves are refused, since they may still be writing; the person can close PCBCraft without waiting in the editor.",
             params: &[Param {
                 name: "operation",
-                summary: "The file.operation.id inspect_editor reported for the stalled open; a different running job is left alone",
+                summary: "The file.operation.id inspect_editor reported for the open or import; a different running job is left alone",
                 required: true,
                 kind: Kind::Integer { min: 1, max: i64::MAX, step: 1 },
             }],
@@ -1950,6 +2012,7 @@ mod live {
                         self.fit_view(view);
                     }
                 }
+                ("view.zoom_to_selection", Some((view, _)), _) => self.zoom_to_selection(ctx, view)?,
                 ("view.center", Some((view, _)), _) => {
                     let at = point(&params["at"]).ok_or("`at` must be a point")?;
                     if let Some(view) = self.views.view_mut(view) {
@@ -2256,6 +2319,14 @@ mod live {
                     self.files.save_to(&self.session, format, path, ctx)?;
                     self.message = None;
                     self.file_notice = None;
+                }
+                ("file.import_kicad", _, _) => {
+                    if self.files.dirty(&self.session) {
+                        return Err("Save the open project's changes before importing a KiCad file.".into());
+                    }
+                    let path = std::path::PathBuf::from(params["path"].as_str().unwrap_or_default());
+                    let board = params["board"].as_str().map(std::path::PathBuf::from);
+                    self.begin_kicad_import(crate::project_files::KiCadInput::Paths { schematic: path, board }, ctx)?;
                 }
                 ("file.abandon", _, _) => self.stop_waiting_for_file(params["operation"].as_u64())?,
                 ("file.open", _, _) => {

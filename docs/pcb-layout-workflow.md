@@ -132,10 +132,12 @@ connection in this example.
 ### Export and review fabrication files
 
 After checking the board, open **Manufacture → Fabrication → Output Setup**.
-Choose which Gerber layers and drill files to include, then select **Generate ZIP**
+Choose which Gerber layers and drill files to include, and tick **Gerber X3
+assembly layers** to add the component outlines and pin flashes of each side to
+the same package. Select **Generate ZIP**
 and save the package. Open the **Manufacturing** workspace and choose **Open ZIP**
 to inspect the package you saved. Toggle layers separately to review copper,
-silkscreen, the board outline and drill hits.
+silkscreen, the board outline, drill hits and the assembly layers.
 
 [![Manufacturing preview of the LED flasher ZIP showing the verified package, preflight, layer toggles, and plated drill sizes and counts.](book/images/manufacturing-review.png)](book/images/manufacturing-review.png)
 
@@ -163,15 +165,15 @@ Metal adapter.
 The preview shows the substrate from a closed Board Outline, including cutouts
 and supported round through holes. It uses the declared finished stackup
 thickness or displays a nominal 1.6 mm when no thickness is specified.
-The board faces show straight exterior tracks, footprint pads and through-via
+The board faces show straight and circular exterior tracks, footprint pads and through-via
 rings. Completed copper pours appear on their assigned layers, with clearance gaps and
 physical drill openings. The 3D view follows **Pour copper** and **Remove pours** in PCB Layout.
 Round plated pad and via holes show copper on their inner walls.
 Toggle the **Board substrate**, copper, solder mask and silkscreen layers independently in
 **Layers** below the compass. The front and back solder mask show pad openings and authored
 mask artwork. Covered exterior tracks, vias and pours subtly warm the mask color
-on their side of the board. Silkscreen shows footprint references, footprint artwork and board drawings on
-their assigned face. Hide the substrate and exterior layers to inspect inner copper at evenly
+on their side of the board. Silkscreen shows footprint references, footprint artwork, board drawings
+and board text on their assigned face. Hide the substrate and exterior layers to inspect inner copper at evenly
 spaced preview depths. **Visibility filters** controls tracks, copper pours, surface-mount pads, through-hole
 pads, vias and plating. These controls apply to the current pane and keep its
 camera in place. Mask and silkscreen use their PCB Layout layer colors.

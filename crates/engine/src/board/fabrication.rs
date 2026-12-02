@@ -142,10 +142,24 @@ impl Archive {
         Ok(Self { bytes: zip(outputs)? })
     }
 
+    /// Keep exactly these archive bytes once the Manufacturing reader, `Package::read`, accepts
+    /// them, so what a caller saves is what the review saw. Returns the reader's reason otherwise.
+    pub(crate) fn reviewed(bytes: Vec<u8>) -> Result<Self, String> {
+        review::Package::read(&bytes)?;
+        Ok(Self { bytes })
+    }
+
     /// The complete deterministic ZIP, independent of its destination filename.
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
+}
+
+/// The files of one export and, for a package with assembly layers, the archive the Manufacturing
+/// reader accepted, exactly as a caller saves it.
+struct Captured {
+    fabrication: Fabrication,
+    archive: Option<Archive>,
 }
 
 /// The suggested archive name, using the same portable project-name rules as its members.
@@ -154,7 +168,7 @@ pub fn archive_name(project: &str) -> String {
 }
 
 /// Shape and geometry of an aperture, independent of its use.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Aperture {
     Circle(i64),
     Rectangle(i64, i64),
@@ -164,6 +178,11 @@ enum Aperture {
     Rounded {
         diameter: i64,
         core: RoundedCore,
+        fill: RoundedFill,
+    },
+    Polygon {
+        vertices: Box<[MacroPoint]>,
+        stroke_nm: i64,
         fill: RoundedFill,
     },
 }
@@ -313,7 +332,8 @@ impl Gerber {
     /// A drawn copper obround is deliberately not identified as a fabrication pad (§§5.6.10, 6.4).
     /// Rounded rectangles flash their rounded land core when the macro can represent it and
     /// its emitted radius is within 1 nm of the authored radius; otherwise keep the resolved region.
-    fn pad(&mut self, pad: PadLand, cardinal: bool, function: ApertureFunction) -> Result<(), String> {
+    fn pad(&mut self, pad: impl std::borrow::Borrow<PadLand>, cardinal: bool, function: ApertureFunction) -> Result<(), String> {
+        let pad = pad.borrow();
         let corners = pad.corners;
         if pad.shape == PadShape::RoundedRectangle {
             let contour = pad.contour();
@@ -356,7 +376,30 @@ impl Gerber {
         }
         let side = |a: Point, b: Point| (((b.x_nm - a.x_nm) as f64).hypot((b.y_nm - a.y_nm) as f64)).round() as i64;
         let (w, h) = (side(corners[0], corners[1]), side(corners[1], corners[2]));
-        match pad.shape {
+        match &pad.shape {
+            PadShape::Polygon { points, stroke_nm } => {
+                let relative: Vec<_> = points.iter().map(|p| Point { x_nm: p.x_nm - pad.center.x_nm, y_nm: pad.center.y_nm - p.y_nm }).collect();
+                if !PadShape::valid_polygon(&relative, *stroke_nm) {
+                    return Err(format!(
+                        "Cannot export polygon pad at ({}, {}) mm: its projected outline is not strictly convex.",
+                        mm(pad.center.x_nm, 6),
+                        mm(pad.center.y_nm, 6)
+                    ));
+                }
+                let vertices: Box<_> = relative.into_iter().map(|p| (p.x_nm, p.y_nm)).collect();
+                let fill = if polygon_outline_is_robust(&vertices) {
+                    RoundedFill::Outline
+                } else if strips_cover_core(&vertices, *stroke_nm) {
+                    RoundedFill::StripsOnly
+                } else {
+                    return Err(format!(
+                        "Cannot export polygon pad at ({}, {}) mm: its outline is too narrow for Gerber and its stroke cannot cover the core.",
+                        mm(pad.center.x_nm, 6),
+                        mm(pad.center.y_nm, 6)
+                    ));
+                };
+                self.flash(pad.center, Aperture::Polygon { vertices, stroke_nm: *stroke_nm, fill }, function);
+            }
             PadShape::Rectangle => self.region(&corners, function),
             PadShape::RoundedRectangle => self.region(&rounded(&corners, pad.corner_radius_nm.min(w.min(h) / 2)), function),
             PadShape::Circle => self.stroke(&[pad.center], w.min(h), Some(function)),
@@ -408,8 +451,10 @@ impl Gerber {
         text.push_str("%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n");
         for ((aperture, aperture_function), code) in &self.apertures {
             // Define a macro template first, so the function attribute directly precedes its AD.
-            if let Aperture::Rounded { diameter, core, fill } = *aperture {
-                write_rounded_macro(&mut text, *code, diameter, core, fill);
+            match aperture {
+                Aperture::Rounded { diameter, core, fill } => write_rounded_macro(&mut text, *code, *diameter, *core, *fill),
+                Aperture::Polygon { vertices, stroke_nm, fill } => write_polygon_macro(&mut text, *code, vertices, *stroke_nm, *fill),
+                _ => {}
             }
             if let Some(function) = aperture_function {
                 function.set(&mut text);
@@ -428,6 +473,9 @@ impl Gerber {
                 Aperture::Rounded { .. } => {
                     let _ = writeln!(text, "%ADD{code}RoundRect{code}*%");
                 }
+                Aperture::Polygon { .. } => {
+                    let _ = writeln!(text, "%ADD{code}PolyPad{code}*%");
+                }
             }
             if aperture_function.is_some() {
                 text.push_str(DELETE_APERTURE_FUNCTION);
@@ -437,6 +485,39 @@ impl Gerber {
         text.push_str("M02*\n");
         text
     }
+}
+
+/// Check that each vertex stays clear of every nonincident edge under Gerber §4.14.2.
+fn polygon_outline_is_robust(vertices: &[MacroPoint]) -> bool {
+    vertices.iter().enumerate().all(|(i, &vertex)| {
+        vertices
+            .iter()
+            .copied()
+            .zip(vertices.iter().copied().cycle().skip(1))
+            .enumerate()
+            .all(|(j, (a, b))| i == j || i == (j + 1) % vertices.len() || perturbed_edges_separate(vertex, vertex, a, b))
+    })
+}
+
+/// Flash the proven fill and the optional round stroke as one macro.
+fn write_polygon_macro(text: &mut String, code: usize, vertices: &[MacroPoint], stroke_nm: i64, fill: RoundedFill) {
+    let _ = writeln!(text, "%AMPolyPad{code}*");
+    let pair = |(x, y)| format!("{},{}", mm(x, 6), mm(y, 6));
+    if fill == RoundedFill::Outline {
+        let _ = write!(text, "4,1,{}", vertices.len());
+        for &point in vertices.iter().chain(&vertices[..1]) {
+            let _ = write!(text, ",{}", pair(point));
+        }
+        text.push_str(",0*\n");
+    }
+    if stroke_nm > 0 {
+        let diameter = mm(stroke_nm, 6);
+        for (&a, &b) in vertices.iter().zip(vertices.iter().cycle().skip(1)) {
+            let _ = writeln!(text, "20,1,{diameter},{},{},0*", pair(a), pair(b));
+            let _ = writeln!(text, "1,1,{diameter},{},0*", pair(a));
+        }
+    }
+    text.push_str("%\n");
 }
 
 /// Add a strip along each edge and a circle at each vertex, and fill the inner polygon unless
@@ -510,13 +591,12 @@ fn perturbed_edges_separate(a: MacroPoint, b: MacroPoint, c: MacroPoint, d: Macr
 /// They do when every vertex stays strictly within the reduced diameter of some edge's line even
 /// after opposite edges move apart by the full perturbation box projection: each interior point is
 /// then still within half a reduced diameter of its nearest edge, with no gap between opposite strips.
-fn strips_cover_core(points: &[MacroPoint; 4], diameter: i64) -> bool {
+fn strips_cover_core(points: &[MacroPoint], diameter: i64) -> bool {
     let Some(effective_diameter) = diameter.checked_sub(SIZE_TOLERANCE_NM) else {
         return false;
     };
     effective_diameter > OUTLINE_CLEARANCE_NM
-        && (0..4).any(|i| {
-            let (a, b) = (points[i], points[(i + 1) % 4]);
+        && points.iter().copied().zip(points.iter().copied().cycle().skip(1)).any(|(a, b)| {
             let (dx, dy) = (i128::from(b.0 - a.0), i128::from(b.1 - a.1));
             let margin = i128::from(OUTLINE_CLEARANCE_NM) * (dx.abs() + dy.abs());
             let limit = i128::from(effective_diameter).pow(2) * (dx * dx + dy * dy);
@@ -603,7 +683,21 @@ fn board_graphics(gerber: &mut Gerber, view: BoardView<'_>, purpose: LayerPurpos
     for drawing in view.drawings().into_iter().filter(|drawing| {
         layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == purpose && layer.side == side && selection.layer(layer.id))
     }) {
+        if drawing.text.is_some() {
+            if let Some(width) = drawing.stroke_nm {
+                for path in drawing.text_paths() {
+                    gerber.stroke(&path, width, Some(ApertureFunction::Material));
+                }
+            }
+            continue;
+        }
         let mut points = drawing.points;
+        if drawing.filled {
+            gerber.region(&points, ApertureFunction::Material);
+            if drawing.stroke_nm.is_none() {
+                continue;
+            }
+        }
         if drawing.closed
             && let Some(first) = points.first().copied()
         {
@@ -663,6 +757,11 @@ impl Selection<'_> {
     fn drill(self) -> bool {
         self.0.is_none_or(|content| content.drill)
     }
+
+    /// Only a configured run can add Gerber X3 assembly layers, and only after the drill files.
+    fn assembly_layers(self) -> bool {
+        self.0.is_some_and(|content| content.assembly_layers)
+    }
 }
 
 impl BoardView<'_> {
@@ -691,6 +790,10 @@ impl BoardView<'_> {
 
     /// Produce exactly the selected output kinds, with a consistent coordinate frame.
     /// Resolve layer IDs at generation time so stale selections cannot silently omit files.
+    /// A configuration that selects assembly layers appends one Gerber X3 component layer per
+    /// populated side, in this frame and under the configuration's file stem. When such a layer
+    /// cannot be generated the whole set is refused and no file is returned. Reading the package
+    /// back, once it is a ZIP, is [`Session::fabrication`]'s step.
     fn fabrication_selection(self, selection: Selection<'_>) -> Result<Fabrication, String> {
         let layers = self.layers();
         if let Some(content) = selection.0 {
@@ -799,7 +902,7 @@ impl BoardView<'_> {
                 let function = if pad.through_hole { ApertureFunction::ThroughHolePad } else { ApertureFunction::SmdPad };
                 let pin = outer.then_some(if *has_pin { pad.number.as_str() } else { "" });
                 gerber.object(Object { net: Some(net), component: reference.as_ref().map(|reference| (reference.as_ref(), pin)) }, |gerber| {
-                    gerber.pad(land, *placed_cardinal && land.cardinal, function)
+                    gerber.pad(&land, *placed_cardinal && land.cardinal, function)
                 })?;
             }
             let mut tracks: Vec<_> = self.tracks().iter().filter(|track| track.layer == layer.id).collect();
@@ -836,7 +939,7 @@ impl BoardView<'_> {
             for (pad, placed_cardinal, ..) in &pads {
                 let inherited = || layer.and_then(|layer| pad.copper_land_on(layer));
                 if let Some(land) = pad.aperture_override(surface, false).unwrap_or_else(inherited) {
-                    gerber.pad(land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
+                    gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Mask, Some(surface), selection);
@@ -851,7 +954,7 @@ impl BoardView<'_> {
             for (pad, placed_cardinal, ..) in &pads {
                 let inherited = || layer.filter(|_| !pad.through_hole).and_then(|layer| pad.copper_land_on(layer));
                 if let Some(land) = pad.aperture_override(surface, true).unwrap_or_else(inherited) {
-                    gerber.pad(land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
+                    gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection);
@@ -896,6 +999,11 @@ impl BoardView<'_> {
                     contents: drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated),
                 });
             }
+        }
+        if selection.assembly_layers() {
+            // Same snapshot, origin and frame identity as the files above, so one package reads
+            // back registered; a refusal here discards the whole set.
+            files.extend(self.part_layers_in(origin, base, Some(&frame_id), true)?.files);
         }
         unique_file_names(&mut files, copper_count);
         Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
@@ -1007,8 +1115,23 @@ pub fn zip(outputs: &[Output]) -> Result<Vec<u8>, String> {
     zip_selection(outputs, false)
 }
 
+// Test-only count of the archives compressed on this thread, so a test can pin that one export
+// builds its package once.
+#[cfg(test)]
+thread_local! {
+    static ARCHIVE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Archives compressed on this thread so far.
+#[cfg(test)]
+pub(crate) fn archive_builds() -> usize {
+    ARCHIVE_BUILDS.with(std::cell::Cell::get)
+}
+
 /// Pack outputs with the same member integrity records and an optional selection marker.
 fn zip_selection(outputs: &[Output], selected_outputs: bool) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    ARCHIVE_BUILDS.with(|count| count.set(count.get() + 1));
     use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
     const MANIFEST_NAME: &str = "manifest.json";
     if outputs.iter().any(|output| output.name.eq_ignore_ascii_case(MANIFEST_NAME)) {
@@ -1033,18 +1156,28 @@ fn zip_selection(outputs: &[Output], selected_outputs: bool) -> Result<Vec<u8>, 
 impl Session {
     /// Generate the addressed board's fabrication files without editing anything.
     pub fn export_fabrication(&self, params: &Value) -> Result<Vec<Output>, CommandError> {
-        self.fabrication(params).map(|fabrication| fabrication.files)
+        self.fabrication(params).map(|captured| captured.fabrication.files)
     }
 
     /// Capture the addressed board's outputs and their manifest in one ZIP without editing.
+    /// A package with assembly layers is returned as the exact bytes its read-back accepted, so
+    /// that archive is built and reviewed once.
     pub fn export_fabrication_archive(&self, params: &Value) -> Result<Archive, CommandError> {
-        let fabrication = self.fabrication(params)?;
-        let bytes = zip_selection(&fabrication.files, has_selection(params)).map_err(CommandError::Unavailable)?;
-        Ok(Archive { bytes })
+        let captured = self.fabrication(params)?;
+        match captured.archive {
+            Some(archive) => Ok(archive),
+            None => {
+                zip_selection(&captured.fabrication.files, has_selection(params)).map(|bytes| Archive { bytes }).map_err(CommandError::Unavailable)
+            }
+        }
     }
 
-    /// Generate the addressed board's fabrication files and the origin they use, without editing.
-    fn fabrication(&self, params: &Value) -> Result<Fabrication, CommandError> {
+    /// Generate the addressed board's files and the origin they use, without editing. A package
+    /// with assembly layers is built once, as the ZIP a caller would save, and read back through
+    /// `Package::read` before anything is returned: Manufacturing parses a whole package under
+    /// one shared budget, and one it could not open is refused here with the reader's reason. That
+    /// archive is kept, so the caller saves the bytes the review accepted.
+    fn fabrication(&self, params: &Value) -> Result<Captured, CommandError> {
         let project = self.open_project()?;
         let content = params.get("configuration").map(output_recipe::parse).transpose().map_err(CommandError::InvalidParams)?.flatten();
         let board = params.get("board").and_then(Value::as_str);
@@ -1054,13 +1187,23 @@ impl Session {
             return Err(CommandError::InvalidParams("The output configuration belongs to a different board.".into()));
         }
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        view.fabrication_selection(Selection(content.as_ref())).map_err(CommandError::Unavailable)
+        let fabrication = view.fabrication_selection(Selection(content.as_ref())).map_err(CommandError::Unavailable)?;
+        let archive = match content.as_ref().filter(|content| content.assembly_layers) {
+            Some(_) => {
+                let bytes = zip_selection(&fabrication.files, has_selection(params)).map_err(CommandError::Unavailable)?;
+                Some(Archive::reviewed(bytes).map_err(|error| {
+                    CommandError::Unavailable(format!("Manufacturing cannot open this package, so no files were generated: {error}"))
+                })?)
+            }
+            None => None,
+        };
+        Ok(Captured { fabrication, archive })
     }
 
     /// Return file text, resolved origin, the drill chart, the outline view and the same member
     /// records as the ZIP manifest.
     pub(crate) fn fabrication_report(&self, params: &Value) -> Result<Value, CommandError> {
-        let fabrication = self.fabrication(params)?;
+        let fabrication = self.fabrication(params)?.fabrication;
         let manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
         Ok(json!({
             "files": fabrication.files,

@@ -17,6 +17,8 @@ use pcbcraft_engine::{
 };
 use std::collections::BTreeSet;
 
+pub(super) const ARC_CANVAS_NOTICE: &str = "PCB Layout is view-only on boards with circular tracks.";
+
 /// A local transform draft retains its originating input authority until completion or cancellation.
 #[derive(Clone, Debug)]
 pub(super) struct Draft {
@@ -203,19 +205,20 @@ pub(super) fn show(
     markers: &[(Point, bool)],
     unit: pcbcraft_chrome::units::Unit,
 ) -> Interaction {
+    let circular = !project.arc_tracks().is_empty();
     if let Err(error) = project.require_linear_copper() {
         state.tracks.take_key_requests();
         // A Delete pressed while the ruler owns input must not act once linear copper returns.
         state.zones.delete_requested = false;
         state.drawing.delete_requested = false;
-        ui.label(error);
-        if project.teardrops().is_empty() {
-            ui.label("Exact arc records are preserved. Board display, picking and edits are unavailable until circular copper is supported.");
-        } else {
+        if !project.teardrops().is_empty() {
+            ui.label(error);
             ui.label("Remove the saved teardrop intents with pcb.edit_teardrops to resume board editing.");
+            return Interaction::default();
         }
-        return Interaction::default();
+        ui.label(ARC_CANVAS_NOTICE);
     }
+    let owner_enabled = owner_enabled && !circular;
     let idle = !crate::board_clipboard::busy(state);
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, Sense::CLICK | Sense::DRAG);
@@ -677,8 +680,8 @@ pub(super) fn show(
         connectivity.as_deref().and_then(|data| CopperFocus::new(data, state.tracks.route_contact(), out.net_probe.unwrap_or(highlighted_net)));
     let context = board::context_painter(&p, focus.is_some());
     crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette);
-    crate::board_drawing::paint(&context, rect, camera, project, &state.zones, state.tracks.width_nm, &state.hidden_layers, appearance, palette);
-    crate::board_drawing::paint(&context, rect, camera, project, &state.drawing, state.tracks.width_nm, &state.hidden_layers, appearance, None);
+    crate::board_drawing::paint(&context, rect, camera, project, &mut state.zones, state.tracks.width_nm, &state.hidden_layers, appearance, palette);
+    crate::board_drawing::paint(&context, rect, camera, project, &mut state.drawing, state.tracks.width_nm, &state.hidden_layers, appearance, None);
     // A transform committed in this frame is painted at its new pose. The engine applies it after
     // this pass, so painting the stored pose here would make the footprint spring back for a frame.
     // Tracks on its pads are painted where the move carries them.
@@ -888,6 +891,7 @@ pub(super) fn show(
         && project.zones().is_empty()
         && project.drawings().is_empty()
         && project.tracks().is_empty()
+        && project.arc_tracks().is_empty()
         && project.vias().is_empty()
         && state.zones.tool.is_none()
         && state.zones.source().is_none()
@@ -898,7 +902,7 @@ pub(super) fn show(
         board::empty(&p, rect);
     }
     out.placement = place_group(ui, &response, project, camera, state, source, appearance, placement_enabled, visible, color, rotation);
-    if let Some(source) = source.filter(|_| idle && state.context_menu_allowed && !crate::board_clipboard::busy(state)) {
+    if let Some(source) = source.filter(|_| !circular && idle && state.context_menu_allowed && !crate::board_clipboard::busy(state)) {
         if response.secondary_clicked() {
             state.vertex_menu = response.interact_pointer_pos().and_then(|pointer| {
                 [(&state.zones, filters.zones), (&state.drawing, filters.graphics)]
@@ -907,7 +911,7 @@ pub(super) fn show(
                     .find_map(|(outline, _)| crate::board_drawing::vertex_menu(outline, project, &state.hidden_layers, pointer, camera, rect, source))
             });
         }
-        pcbcraft_chrome::menu::context(&response, |ui| {
+        pcbcraft_chrome::menu::named_context(&response, format!("canvas_menu:{}:board", source.view().0), |ui| {
             use crate::board_clipboard::Action;
             use pcbcraft_chrome::menu::MenuItem;
             if let Some(menu) = &state.vertex_menu {
@@ -949,7 +953,7 @@ pub(super) fn show(
     if state.draft.is_some() || state.placement.is_some() || state.reference_drag.is_some() {
         response.on_hover_cursor(egui::CursorIcon::Grabbing);
     }
-    out
+    if circular { Interaction::default() } else { out }
 }
 
 /// At overview scales, draw ordinary references as atlas text at their ink's
@@ -1051,6 +1055,7 @@ fn place_group(
             for pad in &mut footprint.pads {
                 pad.center = transform(pad.center);
                 pad.copper = pad.copper.map(|p| p.map(transform));
+                pad.shape = pad.shape.map_polygon(transform);
                 if let Some(stack) = &mut pad.stack {
                     stack.transform(transform, |layer| layer, false);
                 }
@@ -1366,6 +1371,7 @@ fn preview(footprint: &mut FootprintView<'_>, draft: &Draft, setup: Option<&pcbc
     for pad in &mut footprint.pads {
         pad.center = transform(pad.center);
         pad.copper = pad.copper.map(|points| points.map(transform));
+        pad.shape = pad.shape.map_polygon(transform);
         if let Some(stack) = &mut pad.stack {
             let remap = |layer| {
                 if !flip {
@@ -1499,6 +1505,25 @@ pub(super) fn visible_pad_land(pad: &PadView, colors: &FootprintColors) -> Optio
     Some((land, color))
 }
 
+/// Map physical pad geometry to the shared board painter without changing its dimensions.
+pub(super) fn pad_ink(
+    shape: &pcbcraft_engine::board::definition::PadShape,
+    corner_radius_nm: i64,
+    scale: f32,
+    at: impl Fn(Point) -> egui::Pos2,
+) -> board::PadContour {
+    use pcbcraft_engine::board::definition::PadShape;
+    match shape {
+        PadShape::Rectangle => board::PadContour::Rectangle,
+        PadShape::RoundedRectangle => board::PadContour::RoundedRectangle { radius: corner_radius_nm as f32 * scale },
+        PadShape::Circle => board::PadContour::Circle,
+        PadShape::Oval => board::PadContour::Oval,
+        PadShape::Polygon { points, stroke_nm } => {
+            board::PadContour::Polygon { points: points.iter().copied().map(at).collect(), radius: *stroke_nm as f32 * scale / 2. }
+        }
+    }
+}
+
 /// Project physical geometry without deriving dimensions or copper membership from UI state.
 /// Engine memberships drive pad color/visibility; technical graphics retain their layer-role visibility.
 fn drawing(
@@ -1521,23 +1546,21 @@ fn drawing(
             } else if pad.copper.is_none() && !legacy_visible {
                 return None;
             }
-            let shape = resolved.map_or(pad.shape, |(land, _)| land.shape);
-            let corner_radius = resolved.map_or(pad.corner_radius_nm, |(land, _)| land.corner_radius_nm);
+            let shape = resolved.as_ref().map_or(&pad.shape, |(land, _)| &land.shape);
+            let corner_radius = resolved.as_ref().map_or(pad.corner_radius_nm, |(land, _)| land.corner_radius_nm);
             Some(board::PadDrawing {
                 number: pad.number.clone(),
                 center: camera.screen(pad.center, rect),
-                copper: resolved.map(|(land, _)| land.corners.map(|point| camera.screen(point, rect))),
-                color: resolved.map(|(_, color)| color),
-                contour: match shape {
-                    pcbcraft_engine::board::definition::PadShape::Rectangle => board::PadContour::Rectangle,
-                    pcbcraft_engine::board::definition::PadShape::RoundedRectangle => board::PadContour::RoundedRectangle {
-                        radius: (camera.screen(Point { x_nm: pad.center.x_nm + corner_radius, y_nm: pad.center.y_nm }, rect)
-                            - camera.screen(pad.center, rect))
-                        .length(),
-                    },
-                    pcbcraft_engine::board::definition::PadShape::Circle => board::PadContour::Circle,
-                    pcbcraft_engine::board::definition::PadShape::Oval => board::PadContour::Oval,
-                },
+                copper: resolved.as_ref().map(|(land, _)| land.corners.map(|point| camera.screen(point, rect))),
+                color: resolved.as_ref().map(|(_, color)| *color),
+                contour: pad_ink(
+                    shape,
+                    corner_radius,
+                    (camera.screen(Point { x_nm: pad.center.x_nm + 1_000_000, y_nm: pad.center.y_nm }, rect) - camera.screen(pad.center, rect))
+                        .length()
+                        / 1_000_000.,
+                    |point| camera.screen(point, rect),
+                ),
                 drill_radius: pad.drill_nm.map(|diameter| {
                     (camera.screen(Point { x_nm: pad.center.x_nm + diameter, y_nm: pad.center.y_nm }, rect) - camera.screen(pad.center, rect))
                         .length()
@@ -1627,7 +1650,15 @@ fn geometry_for_box(
         .drawings()
         .into_iter()
         .filter(|d| filters.graphics && !state.hidden_layers.contains(&d.layer.to_string()))
-        .filter(|d| stroke(d.points.iter().map(|p| camera.screen(*p, rect)).collect(), d.closed, d.stroke_nm.map_or(0., radius)))
+        .filter(|d| {
+            let width = d.stroke_nm.map_or(0., radius);
+            if d.text.is_some() {
+                let paths = d.text_paths();
+                let mut hits = paths.iter().map(|points| stroke(points.iter().map(|p| camera.screen(*p, rect)).collect(), points.len() == 1, width));
+                return !paths.is_empty() && if crossing { hits.any(|hit| hit) } else { hits.all(|hit| hit) };
+            }
+            stroke(d.points.iter().map(|p| camera.screen(*p, rect)).collect(), d.closed, width)
+        })
         .map(|d| d.id)
         .collect();
     let tracks = project
@@ -1641,7 +1672,11 @@ fn geometry_for_box(
         .zones()
         .iter()
         .filter(|z| filters.zones && !state.hidden_layers.contains(&z.layer.to_string()))
-        .filter(|z| stroke(z.points.iter().map(|p| camera.screen(*p, rect)).collect(), true, 0.))
+        .filter(|zone| {
+            let mut rings = std::iter::once(zone.points.as_slice()).chain(zone.holes.iter().map(Vec::as_slice));
+            let hits = |ring: &[Point]| stroke(ring.iter().map(|point| camera.screen(*point, rect)).collect(), true, 0.);
+            if crossing { rings.any(hits) } else { rings.all(hits) }
+        })
         .map(|z| z.id)
         .collect();
     let visible_copper = project.layers().iter().any(|l| l.purpose == LayerPurpose::Copper && !state.hidden_layers.contains(&l.id.to_string()));

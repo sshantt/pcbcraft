@@ -40,6 +40,7 @@ def validate(definitions: list[Path], placements: list[Path], placement_version:
             "footprint-v7.schema.json",
             "footprint-v8.schema.json",
             "footprint-v9.schema.json",
+            "footprint-v10.schema.json",
             "footprint-v14.schema.json",
             f"footprint-placement-v{placement_version}.schema.json",
             "library-common-v1.schema.json",
@@ -50,7 +51,7 @@ def validate(definitions: list[Path], placements: list[Path], placement_version:
     registry = Registry().with_resources(
         (schema["$id"], Resource.from_contents(schema)) for schema in schemas
     )
-    legacy, npth, slots, current, oriented, padstack, layer_padstack, stacks, placement, _common = [Draft202012Validator(schema, registry=registry) for schema in schemas]
+    legacy, npth, slots, current, oriented, padstack, layer_padstack, polygon_pad, stacks, placement, _common = [Draft202012Validator(schema, registry=registry) for schema in schemas]
     # Other or malformed format fields are rejected by the format-1 validator.
     by_format = {
         "pcbcraft-footprint/4": npth,
@@ -59,6 +60,7 @@ def validate(definitions: list[Path], placements: list[Path], placement_version:
         "pcbcraft-footprint/7": oriented,
         "pcbcraft-footprint/8": padstack,
         "pcbcraft-footprint/9": layer_padstack,
+        "pcbcraft-footprint/10": polygon_pad,
         "pcbcraft-footprint/14": stacks,
     }
     bundled = sorted((root / "libraries/basic-components/footprints").glob("*.json"))
