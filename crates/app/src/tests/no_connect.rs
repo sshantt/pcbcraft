@@ -1335,7 +1335,13 @@ fn wide_erc_app(parts: usize) -> PcbApp {
     let sheet = app.session.project().unwrap().sheet_target();
     app.run(
         pcbcraft_engine::sheets::page::SET_PAGE,
-        &json!({"sheet": sheet.id(), "paper": "a2", "orientation": "landscape", "expected_revision": app.session.revision()}),
+        &json!({
+            "sheet": sheet.id(),
+            "paper": "a2",
+            "orientation": "landscape",
+            "at": {"x_nm": -228_600_000, "y_nm": -105_410_000},
+            "expected_revision": app.session.revision()
+        }),
     );
     app.session
         .execute(
@@ -1565,7 +1571,13 @@ fn late_target_erc_project(total_components: usize, late_findings: usize) -> Arc
     session
         .apply(
             pcbcraft_engine::sheets::page::SET_PAGE,
-            &json!({"sheet": root.id(), "paper": "a0", "orientation": "landscape", "expected_revision": session.revision()}),
+            &json!({
+                "sheet": root.id(),
+                "paper": "a0",
+                "orientation": "landscape",
+                "at": {"x_nm": -254_000_000, "y_nm": -254_000_000},
+                "expected_revision": session.revision()
+            }),
         )
         .unwrap();
     for (source, library, item, x_nm) in [("erc-fixture-clean", clean_lib, &clean_item, 0), ("erc-fixture-open", open_lib, &open_item, 10 * GRID_NM)]
@@ -1691,16 +1703,6 @@ fn erc_dialog_lists_and_navigates_drafting_findings() {
     app.run("project.new", &json!({}));
     let root = app.session.project().unwrap().sheet_target();
     let revision = app.session.revision();
-    app.run(
-        DRAW_WIRE,
-        &json!({
-            "from": {"x_nm": 0, "y_nm": 0},
-            "to": {"x_nm": 10 * GRID_NM + GRID_NM / 2, "y_nm": 0},
-            "bends": [],
-            "expected_revision": revision
-        }),
-    );
-    let revision = app.session.revision();
     app.run(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": 200 * GRID_NM, "y_nm": 0, "expected_revision": revision}));
     let revision = app.session.revision();
     app.run(
@@ -1714,18 +1716,16 @@ fn erc_dialog_lists_and_navigates_drafting_findings() {
         &json!({"sheet": child.id(), "name": "PORT", "direction": "input", "x_nm": 0, "y_nm": GRID_NM / 2, "expected_revision": revision}),
     );
     let outside_id = app.session.project().unwrap().symbols()[0].id();
-    let wire = app.session.project().unwrap().wires()[0].id();
     for view in app.views.all_mut() {
         view.filters_open = false;
     }
+    // 5 rows total (2 unconnected pins + 3 drafting rows) fit inside ScrollArea::show_rows without scrolling.
     let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
     let (report, _) = h.state().session.erc_report().unwrap();
-    assert_eq!(report.drafting(erc::OFF_GRID.id).unwrap().total_findings, 3);
+    assert_eq!(report.drafting(erc::OFF_GRID.id).unwrap().total_findings, 2);
     assert_eq!(report.drafting(erc::OUTSIDE_SHEET.id).unwrap().total_findings, 1);
-    let junction_id = report.drafting(erc::OFF_GRID.id).unwrap().findings[0].object.clone();
-    h.get_by_label(&format!("{junction_id} · Off connection grid"));
     h.get_by_label("Child · Off connection grid");
     h.get_by_label("PORT · Off connection grid");
     h.get_by_label("R1 · Outside sheet frame");
@@ -1737,8 +1737,41 @@ fn erc_dialog_lists_and_navigates_drafting_findings() {
     assert!(canvas.contains(h.state().views.active.camera.screen(Point { x_nm: 200 * GRID_NM, y_nm: 0 }, canvas)));
 
     open_erc(&mut h);
-    click(&mut h, &format!("Show {junction_id}"));
-    assert_eq!(h.state().views.active.schematic.selection.single_wire(), Some(wire.as_str()));
+    click(&mut h, "Show PORT");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(crate::editor_view::DocumentTarget::Sheet(child)));
+
+    // Separate compact case (4 rows total: 1 floating wire, 2 dangling ends, 1 off-grid junction).
+    let mut wire_app = PcbApp::default();
+    wire_app.parts.open = false;
+    wire_app.properties_open = false;
+    wire_app.run("project.new", &json!({}));
+    let revision = wire_app.session.revision();
+    wire_app.run(
+        DRAW_WIRE,
+        &json!({
+            "from": {"x_nm": 0, "y_nm": 0},
+            "to": {"x_nm": 10 * GRID_NM + GRID_NM / 2, "y_nm": 0},
+            "bends": [],
+            "expected_revision": revision
+        }),
+    );
+    let wire = wire_app.session.project().unwrap().wires()[0].id();
+    for view in wire_app.views.all_mut() {
+        view.filters_open = false;
+    }
+    let mut wh = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), wire_app);
+    wh.run();
+    open_erc(&mut wh);
+    let (wire_report, _) = wh.state().session.erc_report().unwrap();
+    assert_eq!(wire_report.drafting(erc::OFF_GRID.id).unwrap().total_findings, 1);
+    assert_eq!(wire_report.drafting(erc::OUTSIDE_SHEET.id).unwrap().total_findings, 0);
+    let junction_id = wire_report.drafting(erc::OFF_GRID.id).unwrap().findings[0].object.clone();
+    wh.get_by_label(&format!("{junction_id} · Off connection grid"));
+    assert!(wh.query_by_label("Remove marker").is_none());
+    click(&mut wh, &format!("Show {junction_id}"));
+    assert!(matches!(wh.state().dialog, Dialog::None));
+    assert_eq!(wh.state().views.active.schematic.selection.single_wire(), Some(wire.as_str()));
 }
 
 /// Drive the real ERC dialog at the project symbol cap (4,096 symbols + 130 off-grid wires)
