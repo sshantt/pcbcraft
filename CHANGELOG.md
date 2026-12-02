@@ -1,6 +1,6 @@
 # Release notes
 
-## 0.1.0 (unreleased)
+## 0.1.1 (unreleased)
 
 `pcb.edit_teardrops` supports curved teardrops at axis-aligned track T-junctions via
 `add_junctions`. Board DRC, snapshot clearance queries and Gerber use the same
@@ -291,7 +291,7 @@ preserves multi-pad/explicitly unconnected-pad mappings, and accepted baseline
 format 2 retains those maps. Older builds reject these new formats. Existing
 single-unit/native records keep their low-level encoding when unchanged; the
 ordinary first-save board-folder migration remains in effect. These additions
-remain within the unreleased 0.1.0 version. High-pin-count devices, KiCad import,
+are included in the unreleased 0.1.1 version. High-pin-count devices, KiCad import,
 vendor APIs and general pad stacks remain separate work.
 
 Each sheet now has a stable occurrence UUID, with one shared circuit use for the
