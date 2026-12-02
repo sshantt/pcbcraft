@@ -22,10 +22,7 @@ pub const EDIT_TEARDROPS: &str = "pcb.edit_teardrops";
 
 const EDITS_ERROR: &str = "`edits` must contain bounded add and remove lists with valid teardrop dimensions";
 
-pub(crate) struct Batch {
-    add: Vec<Record>,
-    remove: Vec<Uuid>,
-}
+pub(crate) struct Batch;
 
 /// Normalize integer-valued JSON numbers in command teardrop parameters (e.g. `100.0` -> `100`)
 /// without altering fractional numbers, so runtime validation matches the JSON Schema `integer`
@@ -91,21 +88,18 @@ impl Batch {
         let add_values = object.get("add").and_then(Value::as_array).ok_or_else(|| CommandError::InvalidParams(EDITS_ERROR.into()))?;
         let junction_values = object.get("add_junctions").and_then(Value::as_array);
         let remove_values = object.get("remove").and_then(Value::as_array).ok_or_else(|| CommandError::InvalidParams(EDITS_ERROR.into()))?;
-        let mut add = Vec::with_capacity(add_values.len() + junction_values.map_or(0, Vec::len));
         for value in add_values {
-            add.push(parse_record(value, false)?);
+            parse_record(value, false)?;
         }
         if let Some(junctions) = junction_values {
             for value in junctions {
-                add.push(parse_record(value, true)?);
+                parse_record(value, true)?;
             }
         }
-        let mut remove = Vec::with_capacity(remove_values.len());
         for value in remove_values {
-            let id: Uuid = serde_json::from_value(value.clone()).map_err(|_| CommandError::InvalidParams(EDITS_ERROR.into()))?;
-            remove.push(id);
+            let _: Uuid = serde_json::from_value(value.clone()).map_err(|_| CommandError::InvalidParams(EDITS_ERROR.into()))?;
         }
-        Ok(Self { add, remove })
+        Ok(Self)
     }
 }
 

@@ -26,7 +26,6 @@ pub use overlay::{ObstacleId, Overlay, OverlayDecision, OverlayResults};
 pub(crate) struct Cached {
     snapshot: Weak<Project>,
     target: BoardTarget,
-    base_only: bool,
     geometry: Arc<BoardGeometry>,
 }
 
@@ -207,44 +206,26 @@ impl Session {
     /// Capture saved board defaults, or diagnostic overrides that cannot weaken authored limits.
     /// Rule changes invalidate the returned authority just like copper or connectivity changes.
     pub fn clearance_query_with_rules(&self, target: BoardTarget, overrides: &serde_json::Value) -> Result<ClearanceQuery, CommandError> {
-        self.clearance_query_impl(target, overrides, false)
-    }
-
-    /// Capture only underlying objects. The teardrop command must project its own retained intents.
-    pub(super) fn teardrop_base_query(&self, target: BoardTarget) -> Result<ClearanceQuery, CommandError> {
-        self.clearance_query_impl(target, &serde_json::json!({}), true)
-    }
-
-    /// Share immutable geometry and policy; only the teardrop command supplies its own polygons.
-    fn clearance_query_impl(
-        &self,
-        target: BoardTarget,
-        overrides: &serde_json::Value,
-        teardrop_projection: bool,
-    ) -> Result<ClearanceQuery, CommandError> {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
-        if teardrop_projection || !view.teardrops().is_empty() {
+        if !view.teardrops().is_empty() {
             view.require_no_arcs().map_err(CommandError::Unavailable)?;
         }
         let rules = view.resolve_rules(overrides)?;
-        let base_only = teardrop_projection && !view.teardrops().is_empty();
         let geometry = self.clearance_cache.try_lock().ok().and_then(|cache| {
             cache
                 .as_ref()
-                .filter(|c| c.target == target && c.base_only == base_only && Weak::ptr_eq(&c.snapshot, &Arc::downgrade(&snapshot)))
+                .filter(|c| c.target == target && Weak::ptr_eq(&c.snapshot, &Arc::downgrade(&snapshot)))
                 .map(|c| c.geometry.clone())
         });
         let geometry = if let Some(geometry) = geometry {
             geometry
         } else {
             let mut geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?;
-            if !base_only {
-                geometry.append_teardrops(view, view.teardrops()).map_err(CommandError::Unavailable)?;
-            }
+            geometry.append_teardrops(view, view.teardrops()).map_err(CommandError::Unavailable)?;
             let geometry = Arc::new(geometry);
             if let Ok(mut cache) = self.clearance_cache.try_lock() {
-                *cache = Some(Cached { snapshot: Arc::downgrade(&snapshot), target, base_only, geometry: geometry.clone() });
+                *cache = Some(Cached { snapshot: Arc::downgrade(&snapshot), target, geometry: geometry.clone() });
             }
             geometry
         };
