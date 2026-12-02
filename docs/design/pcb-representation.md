@@ -399,9 +399,13 @@ project settings may provide default fabrication/profile choices, while each
 board owns its adopted pinned process/profile, stackup, local refinements and
 output recipes. Changing a project default does not mutate previously adopted
 board setups. Electrical rule defaults use explicit precedence and per-board
-resolution. The engine already imports and exports standalone
-[`pcbcraft-fabrication-profile/1` JSON](../formats/fabrication-profiles.md).
-Attaching, adopting and pinning a profile on a board remain planned.
+resolution. The engine imports and exports standalone
+[`pcbcraft-fabrication-profile/1` JSON](../formats/fabrication-profiles.md),
+pins immutable revisions in the project catalog (`pcbcraft-project/72`) via
+`pcb.set_fabrication_profile`, and pins one exact `(profile, revision, digest)` on
+a board (`pcbcraft-board/79`) via `pcb.pin_fabrication_profile` in one command and
+one undo step. Rule-floor resolution, re-pin rule diff previews and profile-backed
+DRC checks remain planned.
 
 The portable profile schema covers these groups:
 

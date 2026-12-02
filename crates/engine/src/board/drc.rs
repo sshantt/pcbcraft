@@ -229,13 +229,9 @@ fn mm(nm: f64) -> String {
 /// Extract a finding citation when `field` was tightened by a validated fabrication profile.
 fn profile_citation(sources: &BTreeMap<String, super::rules::Source>, field: &str) -> Option<ProfileCitation> {
     match sources.get(field) {
-        Some(super::rules::Source::FabricationProfile { profile, revision, name, entry, provenance }) => Some(ProfileCitation {
-            profile: *profile,
-            revision: *revision,
-            name: name.clone(),
-            entry: entry.clone(),
-            provenance: provenance.clone(),
-        }),
+        Some(super::rules::Source::FabricationProfile { profile, revision, name, entry, provenance }) => {
+            Some(ProfileCitation { profile: *profile, revision: *revision, name: name.clone(), entry: entry.clone(), provenance: provenance.clone() })
+        }
         _ => None,
     }
 }
@@ -307,11 +303,7 @@ fn capture_class_rules(
 
 impl BoardView<'_> {
     /// Native and isolated browser zone diagnostics share the same stable finding mapping.
-    fn add_zone_problems(
-        problems: Vec<super::fill::Problem>,
-        sources: &BTreeMap<String, super::rules::Source>,
-        found: &mut Findings,
-    ) {
+    fn add_zone_problems(problems: Vec<super::fill::Problem>, sources: &BTreeMap<String, super::rules::Source>, found: &mut Findings) {
         use super::fill::ProblemKind;
         let clearance_profile = profile_citation(sources, "clearance_nm");
         let edge_profile = profile_citation(sources, "edge_clearance_nm");
@@ -389,9 +381,7 @@ impl BoardView<'_> {
             }
             if let Some(i) = decision.first {
                 let (a, b) = (&items[i], &items[decision.second]);
-                let profile = (decision.gap_nm > 0. && decision.clearance_nm == rules.clearance_nm)
-                    .then(|| clearance_profile.clone())
-                    .flatten();
+                let profile = (decision.gap_nm > 0. && decision.clearance_nm == rules.clearance_nm).then(|| clearance_profile.clone()).flatten();
                 let message = with_profile_citation(clearance_message(a, b, decision.gap_nm, decision.clearance_nm), profile.as_ref());
                 let mut names = vec![a.name.clone(), b.name.clone()];
                 names.sort();
@@ -516,10 +506,8 @@ impl BoardView<'_> {
             let minimum = context.map_or(rules, |context| context.limits_for(&key, rules)).min_annular_ring_nm;
             if ring < minimum as f64 {
                 let profile = (minimum == rules.min_annular_ring_nm).then(|| ring_profile.clone()).flatten();
-                let message = with_profile_citation(
-                    format!("{kind} annular ring is {}, below the {} minimum", mm(ring), mm(minimum as f64)),
-                    profile.as_ref(),
-                );
+                let message =
+                    with_profile_citation(format!("{kind} annular ring is {}, below the {} minimum", mm(ring), mm(minimum as f64)), profile.as_ref());
                 found.push(Violation { kind: Kind::AnnularRing, message, at: land.center, items: vec![key], nets: Vec::new(), profile });
             }
         }
@@ -733,9 +721,7 @@ impl BoardView<'_> {
                 distance < required
             };
             if crosses || below {
-                let profile = (!crosses && object_rules.edge_clearance_nm == rules.edge_clearance_nm)
-                    .then(|| edge_profile.clone())
-                    .flatten();
+                let profile = (!crosses && object_rules.edge_clearance_nm == rules.edge_clearance_nm).then(|| edge_profile.clone()).flatten();
                 let raw = if crosses {
                     format!("{subject} crosses the Board Outline")
                 } else {
@@ -1105,20 +1091,20 @@ impl Session {
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         view.require_no_teardrops().map_err(CommandError::Unavailable)?;
-        let mut overrides = params.clone();
-        if overrides.is_null() {
-            overrides = json!({});
-        }
-        let profile = match overrides.as_object_mut().and_then(|fields| fields.remove("fabrication_profile")) {
-            Some(value) => Some(super::fabrication_profile::FabricationProfile::from_value(&value).map_err(CommandError::InvalidParams)?),
-            None => None,
+        let overrides = match params {
+            Value::Null => json!({}),
+            Value::Object(fields) => Value::Object(
+                fields.iter().filter(|(k, _)| !matches!(k.as_str(), "board" | "fabrication_profile")).map(|(k, v)| (k.clone(), v.clone())).collect(),
+            ),
+            _ => return Err(CommandError::InvalidParams("design check requires an object".into())),
         };
-        if let Some(fields) = overrides.as_object_mut() {
-            fields.remove("board");
-        }
         let mut effective = view.resolve_rules(&overrides)?;
-        if let Some(profile) = &profile {
+        if let Some(profile) = view.pinned_fabrication_profile() {
             effective.apply_fabrication_profile(profile);
+        }
+        if let Some(value) = params.get("fabrication_profile") {
+            let profile = super::fabrication_profile::parse_check_profile(value).map_err(CommandError::InvalidParams)?;
+            effective.apply_fabrication_profile(&profile);
         }
         Ok((view, effective))
     }

@@ -537,6 +537,17 @@ fn board_document_budget_refuses_addition_locking_and_via_assignment_atomically(
     let track_ids: Vec<_> = board.tracks()[locks..locks + 8].iter().map(|track| track.id).collect();
     let via_ids: Vec<_> = board.vias().iter().filter(|via| via.net_assignment.is_none()).take(8).map(|via| via.id).collect();
     let board = board.target.board;
+    let mut pin_session = Session::default();
+    pin_session.open_snapshot(s.snapshot().unwrap());
+    let profile = crate::board::fabrication_profile::install_test_profile(&mut pin_session);
+    check_atomic_refusals(
+        &mut pin_session,
+        &[(
+            crate::PIN_FABRICATION_PROFILE,
+            json!({"board":board,"pin":{"profile":profile,"revision":1}}),
+            "board document exceeds the 16 MiB limit".to_owned(),
+        )],
+    );
     s.apply(SET_COPPER_LOCKED, &json!({"board":board,"tracks":[track_ids[0]],"locked":true,"expected_revision":s.revision()})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap()[&path].len(), saved[&path].len() + lock_growth);
     s.apply("edit.undo", &Value::Null).unwrap();

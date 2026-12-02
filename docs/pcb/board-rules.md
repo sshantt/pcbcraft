@@ -43,11 +43,12 @@ Changing values retains the saved rule UUID; identical values and repeated reset
 do not create history steps. Changes are atomic and undoable.
 
 `pcb.check_design` and `Session::clearance_query_with_rules` accept request-local
-hard-limit overrides. `pcb.check_design` also accepts an optional validated
+hard-limit overrides. `pcb.check_design` applies the board's pinned fabrication profile, if any.
+It also accepts an optional validated
 `fabrication_profile` (`pcbcraft-fabrication-profile/1`), tightening any looser
 hard minimum for that check only and citing the profile entry and offline
 provenance on findings triggered by the profile without weakening stronger
-board, net-class or request limits or changing saved rules. On a board with authored defaults, minimums may only
+pinned profile, board, net-class or request limits or changing saved rules. On a board with authored defaults, minimums may only
 increase and maximums may only decrease; contradictions are refused. Such an
 override does not change the saved values or routing preferences. Without authored
 defaults, diagnostic thresholds retain the earlier coordinate-range validation,

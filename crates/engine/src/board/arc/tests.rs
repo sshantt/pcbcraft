@@ -240,6 +240,16 @@ fn unsupported_consumers_refuse_curves_instead_of_using_the_chord() {
     assert_unavailable(super::super::movement::MovePlan::new(s.snapshot().unwrap(), target, selection.clone()).err().unwrap(), UNSUPPORTED);
     assert_unavailable(super::super::clipboard::BoardFragment::capture(s.project().unwrap(), &selection, false).err().unwrap(), UNSUPPORTED);
     assert_unavailable(fragment.preview(s.project().unwrap(), 1_000, &Default::default()).err().unwrap(), UNSUPPORTED);
+    let before = s.snapshot().unwrap();
+    let history = (s.revision(), s.undo.len(), s.redo.len());
+    for pin in [serde_json::Value::Null, json!({"profile":uuid::Uuid::from_u128(5),"revision":1})] {
+        assert_unavailable(
+            s.apply(crate::PIN_FABRICATION_PROFILE, &json!({"board":target.board,"pin":pin,"expected_revision":s.revision()})).unwrap_err(),
+            UNSUPPORTED,
+        );
+    }
+    assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+    assert_eq!((s.revision(), s.undo.len(), s.redo.len()), history);
     let original = encode_documents(s.snapshot().unwrap()).unwrap();
     let groups = view(&s).setup().unwrap().layer_groups();
     assert_eq!(

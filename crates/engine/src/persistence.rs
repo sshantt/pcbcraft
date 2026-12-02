@@ -25,9 +25,9 @@ pub mod layout;
 mod part_group_storage;
 pub use documents::{
     CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT,
-    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, OLDEST_READABLE_PROJECT_FORMAT, convert_legacy_documents, decode_documents,
-    encode_documents, is_document_path, migrate_board_layout, project_board_path, project_instances_path, project_layout_root,
-    project_registered_board_id,
+    FABRICATION_PROFILE_BOARD_FORMAT, FABRICATION_PROFILE_PROJECT_FORMAT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES,
+    OLDEST_READABLE_PROJECT_FORMAT, convert_legacy_documents, decode_documents, encode_documents, is_document_path, migrate_board_layout,
+    project_board_path, project_instances_path, project_layout_root, project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -573,6 +573,8 @@ impl Encoder {
             || project.board.placement_origin.is_some()
             || !project.board.assembly_profiles.is_empty()
             || !project.assembly_profiles.is_empty()
+            || project.board.fabrication_profile.is_some()
+            || !project.fabrication_profiles.is_empty()
             || project.board.setup.is_some()
             || !project.board.definitions.is_empty()
             || project
@@ -1121,6 +1123,7 @@ fn validate_with_hierarchy(
         net_classes: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
+        fabrication_profiles: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
         part_groups: Arc::default(),

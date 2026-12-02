@@ -244,9 +244,7 @@ impl CheckJob {
                             && d.clearance_violation
                         {
                             let (a, b) = (&g.items[i], &g.items[j]);
-                            let profile = (d.gap_nm > 0. && d.clearance_nm == rules.clearance_nm)
-                                .then(|| clearance_profile.clone())
-                                .flatten();
+                            let profile = (d.gap_nm > 0. && d.clearance_nm == rules.clearance_nm).then(|| clearance_profile.clone()).flatten();
                             let message = super::with_profile_citation(super::clearance_message(a, b, d.gap_nm, d.clearance_nm), profile.as_ref());
                             let mut names = vec![a.name.clone(), b.name.clone()];
                             names.sort();

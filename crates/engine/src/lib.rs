@@ -48,6 +48,7 @@ pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFI
 pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, SET_DRAWING};
 pub use board::drc::CHECK_DESIGN;
 pub use board::fabrication::EXPORT_FABRICATION;
+pub use board::fabrication_profile::{PIN_FABRICATION_PROFILE, SET_FABRICATION_PROFILE};
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
 pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
@@ -239,7 +240,7 @@ enum ParamKind {
     BoardSide,
     RuleLength,
     BoardRules,
-    FabricationProfile,
+    CheckProfile,
     PlacementOrigin,
     TestPointTarget,
     PlacedPadProperties,
@@ -312,6 +313,12 @@ enum ParamKind {
     PinTableDelimiter,
     /// Optional column-index mapping for pin-table preview.
     PinTableMapping,
+    /// Non-nil fabrication profile UUID.
+    FabricationProfileId,
+    /// Complete portable fabrication profile object, or null to retire an identity.
+    FabricationProfile,
+    /// Board fabrication profile pin (`{profile, revision, digest?}`), or null to clear.
+    FabricationProfilePin,
 }
 
 impl ParamKind {
@@ -448,7 +455,7 @@ impl ParamKind {
             Self::FootprintPitch => json!({"type":"integer","minimum":1,"maximum":board::transform::MAX_FOOTPRINT_PITCH_NM}),
             Self::BoardSide => json!({"type":"string","enum":["front","back"]}),
             Self::BoardRules => board::rules::schema(),
-            Self::FabricationProfile => board::fabrication_profile::schema(),
+            Self::CheckProfile => board::fabrication_profile::profile_schema(),
             Self::PlacementOrigin => board::origin::schema(),
             Self::TestPointTarget => board::test_points::target_schema(),
             Self::PlacedPadProperties => {
@@ -462,6 +469,9 @@ impl ParamKind {
             Self::OutputRecipeContent => board::output_recipe::schema(),
             Self::AssemblyProfile => board::assembly_profile::schema(),
             Self::AssemblyProfileRevision => json!({"type":["integer","null"],"minimum":1,"maximum":u32::MAX}),
+            Self::FabricationProfileId => non_nil_uuid_schema(),
+            Self::FabricationProfile => board::fabrication_profile::content_schema(),
+            Self::FabricationProfilePin => board::fabrication_profile::pin_schema(),
             Self::ClassRules => net_classes::rules_schema(),
             Self::ClassSet => net_classes::set_schema(),
             Self::ClassTarget => nets::class_target_schema(),
@@ -913,10 +923,16 @@ impl ParamKind {
                 Ok(())
             }
             Self::AssemblyProfileRevision => Err("must be a positive content revision or null"),
+            Self::FabricationProfileId if board::fabrication_profile::command_uuid(value).is_some() => Ok(()),
+            Self::FabricationProfileId => Err("must identify a fabrication profile by non-nil UUID"),
+            Self::FabricationProfile if board::fabrication_profile::parse_command_content(value).is_ok() => Ok(()),
+            Self::FabricationProfile => Err("must be a valid fabrication profile document or null to retire the profile"),
+            Self::FabricationProfilePin if board::fabrication_profile::parse_pin(value).is_ok() => Ok(()),
+            Self::FabricationProfilePin => Err("must be a pin object with profile and positive revision, or null to unpin"),
             Self::RuleLength if value.as_i64().is_some_and(|n| (0..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::RuleLength => Err("must be a length from 0 to the board coordinate range"),
-            Self::FabricationProfile if board::fabrication_profile::FabricationProfile::from_value(value).is_ok() => Ok(()),
-            Self::FabricationProfile => Err("must be a valid portable fabrication profile (pcbcraft-fabrication-profile/1)"),
+            Self::CheckProfile if board::fabrication_profile::parse_check_profile(value).is_ok() => Ok(()),
+            Self::CheckProfile => Err("must be a fabrication profile document"),
             Self::BoardSide if matches!(value.as_str(), Some("front" | "back")) => Ok(()),
             Self::BoardSide => Err("must be front or back"),
             Self::ViaMoves => {
@@ -2876,6 +2892,41 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: SET_FABRICATION_PROFILE,
+        title: "Set Fabrication Profile",
+        summary: "Pin an immutable fabrication profile revision in the project, or retire a profile identity without invalidating an existing board pin.",
+        params: &[
+            Param { required: true, ..EXPECTED_REVISION },
+            Param {
+                name: "profile",
+                required: true,
+                summary: "Stable fabrication profile UUID matching content.id, or the profile identity to retire",
+                kind: ParamKind::FabricationProfileId,
+            },
+            Param {
+                name: "content",
+                required: true,
+                summary: "Complete portable fabrication profile document, or null to retire the profile identity",
+                kind: ParamKind::FabricationProfile,
+            },
+        ],
+    },
+    Command {
+        id: PIN_FABRICATION_PROFILE,
+        title: "Pin Fabrication Profile",
+        summary: "Pin one exact fabrication profile revision on the addressed board in one undo step, or pass null to clear the board's pin.",
+        params: &[
+            Param { required: true, ..BOARD },
+            Param { required: true, ..EXPECTED_REVISION },
+            Param {
+                name: "pin",
+                required: true,
+                summary: "Exact {profile, revision} pin (with optional SHA-256 digest check), or null to unpin",
+                kind: ParamKind::FabricationProfilePin,
+            },
+        ],
+    },
+    Command {
         id: board::class_rules::ROUTE_RULES,
         title: "Inspect Routing Rules",
         summary: "Inspect scoped net-class routing defaults, hard limits, origins and conflicts at a current copper contact without editing.",
@@ -3041,8 +3092,8 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "fabrication_profile",
                 required: false,
-                summary: "Optional portable fabrication profile (pcbcraft-fabrication-profile/1) whose stricter minimums apply for this check only",
-                kind: ParamKind::FabricationProfile,
+                summary: "Optional fabrication profile whose minimums can tighten, but never weaken, pinned profile limits for this check",
+                kind: ParamKind::CheckProfile,
             },
         ],
     },
@@ -3566,6 +3617,8 @@ pub struct Project {
     parameters: Arc<parameters::Parameters>,
     /// Immutable profile payloads are shared across project snapshots and history.
     assembly_profiles: Arc<board::assembly_profile::Catalog>,
+    /// Immutable fabrication capability profiles shared across snapshots and history.
+    fabrication_profiles: Arc<board::fabrication_profile::Catalog>,
     /// Offline lifecycle assessments are authored independently of immutable definitions.
     lifecycle: Arc<library::sources::lifecycle::Assessments>,
     /// Authored fabrication selections, sorted by stable recipe ID and shared by Undo.
@@ -4215,6 +4268,8 @@ impl Session {
             | board::arc::SET_ARCS
             | board::teardrop::EDIT_TEARDROPS
             | SET_ASSEMBLY_PROFILE
+            | SET_FABRICATION_PROFILE
+            | PIN_FABRICATION_PROFILE
             | SET_OUTPUT_RECIPE
             | PREVIEW_ASSEMBLY_PROFILE
             | ADOPT_ASSEMBLY_PROFILE
@@ -4311,7 +4366,8 @@ impl Session {
                 "id": p.id(),
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
-                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
+                "fabrication_profiles":p.fabrication_profiles(),
+                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles(), "fabrication_profile":board.fabrication_profile()})).collect::<Vec<_>>(),
                 "sheets": p.sheets().map(|sheet| json!({"id":sheet.target.sheet, "name":sheet.name, "parent":p.parent_sheet(sheet.target).map(|s|s.id()), "file":format!("sheets/{}.json",sheet.target.sheet), "page":p.for_sheet(sheet.target).and_then(|sheet|sheet.page()).map(sheets::page::Page::inspect), "schematic":p.for_sheet(sheet.target).map(|sheet|sheet.inspect_schematic())})).collect::<Vec<_>>(),
                 "netlist":p.electrical_connectivity().inspect(),
                 "components": p.components.values().map(|part| {
@@ -4705,8 +4761,8 @@ impl Session {
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
-        let check_copper_geometry =
-            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
+        let check_copper_geometry = id.starts_with("pcb.")
+            && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | SET_FABRICATION_PROFILE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
         if check_copper_geometry
             && !matches!(
                 id,
@@ -4750,6 +4806,7 @@ impl Session {
                 | SET_PLACEMENT_ORIGIN
                 | PREVIEW_ASSEMBLY_PROFILE
                 | ADOPT_ASSEMBLY_PROFILE
+                | PIN_FABRICATION_PROFILE
                 | SET_SILKSCREEN
                 | board::zones::ADD_ZONE
                 | board::zones::SET_ZONE
@@ -4800,6 +4857,7 @@ impl Session {
             );
         if !handler_checks_state && !self.available(id) {
             return Err(CommandError::Unavailable(match id {
+                SET_FABRICATION_PROFILE if self.project.is_some() => "the project has no registered board".to_owned(),
                 sheets::CREATE_SHEET
                 | sheets::RENAME_SHEET
                 | sheets::page::SET_PAGE
@@ -4874,6 +4932,8 @@ impl Session {
                 | SET_PLACEMENT_ORIGIN
                 | PREVIEW_ASSEMBLY_PROFILE
                 | ADOPT_ASSEMBLY_PROFILE
+                | SET_FABRICATION_PROFILE
+                | PIN_FABRICATION_PROFILE
                 | SET_SILKSCREEN
                 | DRAW_WIRE
                 | DELETE_WIRE
@@ -4933,6 +4993,7 @@ impl Session {
                     net_classes: Arc::default(),
                     parameters: Arc::default(),
                     assembly_profiles: Arc::default(),
+                    fabrication_profiles: Arc::default(),
                     lifecycle: Arc::default(),
                     output_recipes: Arc::default(),
                     part_groups: Arc::default(),
@@ -5128,6 +5189,8 @@ impl Session {
             SET_RULES => self.set_rules(params)?,
             SET_PLACEMENT_ORIGIN => self.set_placement_origin(params)?,
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,
+            SET_FABRICATION_PROFILE => self.set_fabrication_profile(params)?,
+            PIN_FABRICATION_PROFILE => self.pin_fabrication_profile(params)?,
             SET_OUTPUT_RECIPE => self.set_output_recipe(params)?,
             ADOPT_ASSEMBLY_PROFILE => self.adopt_assembly_profile(params)?,
             PREVIEW_ASSEMBLY_PROFILE => return Err(CommandError::Unavailable("Use execute for an assembly profile preview.".into())),
@@ -5795,7 +5858,8 @@ impl Session {
                 || !project.board.vias.is_empty()
                 || !project.board.assignments.is_empty()
                 || project.board.footprints().iter().any(|footprint| footprint.mapping.is_some())
-                || project.board.has_test_points())
+                || project.board.has_test_points()
+                || project.board.fabrication_profile.is_some())
         {
             persistence::check_board_document_size(&project).map_err(CommandError::InvalidParams)?;
         } else {
@@ -5871,7 +5935,8 @@ impl Session {
                     && previous.same_document(project)
                 {
                     let project = Project::with_allocation_watermark(project.clone(), previous.numeric_id_high_water);
-                    self.project = Some(Project::with_assembly_profile_watermarks(project, previous));
+                    let project = Project::with_assembly_profile_watermarks(project, previous);
+                    self.project = Some(Project::with_fabrication_profile_watermarks(project, previous));
                 }
                 to.push(HistoryEntry::Project(prior));
                 self.revision += 1;
@@ -5908,6 +5973,7 @@ fn assert_same_content(expected: &Arc<Project>, actual: &Arc<Project>) {
     assert!(actual.numeric_id_high_water.unwrap_or(0) >= expected.numeric_id_high_water.unwrap_or(0));
     let expected = Project::with_allocation_watermark(expected.clone(), actual.numeric_id_high_water);
     let expected = Project::with_assembly_profile_watermarks(expected, actual);
+    let expected = Project::with_fabrication_profile_watermarks(expected, actual);
     assert_eq!(persistence::encode_documents(expected).unwrap(), persistence::encode_documents(actual.clone()).unwrap());
 }
 
@@ -5941,6 +6007,10 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
             value.is_object().then_some(()).ok_or_else(|| "Pin remap item must be an object.".into())
         } else if matches!(param.kind, ParamKind::PinRemaps) {
             authoring::remap::decode(value).map(|_| ())
+        } else if matches!(param.kind, ParamKind::FabricationProfile) {
+            board::fabrication_profile::parse_command_content(value).map(|_| ())
+        } else if matches!(param.kind, ParamKind::FabricationProfilePin) {
+            board::fabrication_profile::parse_pin(value).map(|_| ())
         } else if matches!(param.kind, ParamKind::PartMetadata) {
             // Name the broken field rule rather than only saying the metadata is invalid.
             param.kind.validate(value).map_err(|shape| {

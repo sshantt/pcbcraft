@@ -460,6 +460,8 @@ pub(crate) struct Board {
     pub(crate) placement_origin: Option<origin::Origin>,
     /// Explicit pinned assembly output profile revisions, sorted by profile identity.
     pub(crate) assembly_profiles: Vec<assembly_profile::Adoption>,
+    /// Single pinned fabrication capability profile revision and digest, if any.
+    pub(crate) fabrication_profile: Option<fabrication_profile::Adoption>,
     /// Copper segments in stable ID order; an empty array is omitted on save.
     pub(crate) tracks: Vec<track::Track>,
     /// Through vias in stable ID order, saved beside tracks.

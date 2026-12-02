@@ -2749,6 +2749,88 @@ fn assembly_output_profiles_preview_through_headless_and_live() {
     assert_eq!(headless.call("project.inspect", json!({})).unwrap(), editor.0.inspect());
 }
 
+/// Fabrication profiles pin and report identically across headless and live MCP dispatch.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fabrication_profiles_pin_through_headless_and_live_mcp() {
+    use crate::{
+        Backend,
+        live::{Editor, call_editor},
+    };
+    struct OpenEditor(Session);
+    impl Editor for OpenEditor {
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        fn refusal(&self, _command: &str) -> Option<String> {
+            None
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            vec![]
+        }
+        fn inspect(&self) -> Value {
+            json!({})
+        }
+        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), crate::Failure> {
+            Err("not a window operation".into())
+        }
+    }
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board": true})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap().board;
+    let id = "00000000-0000-0000-0000-0000000000a1";
+    let content = json!({
+        "format": "pcbcraft-fabrication-profile/1",
+        "id": id,
+        "revision": 1,
+        "name": "MCP Fab Profile",
+        "version_date": "2026-12-01",
+        "provenance": {"document": "Synthetic Fab Spec"},
+        "units": {"length": "nm", "ratio": "1"},
+        "constraints": {"copper": {"min_trace_width_nm": 100_000}}
+    });
+
+    let snapshot = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut live = Session::default();
+    live.open_snapshot(snapshot);
+    let mut editor = OpenEditor(live);
+
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    assert_ne!(call(&mut server, "describe_command", json!({"command": pcbcraft_engine::SET_FABRICATION_PROFILE}))["isError"], true);
+    assert_ne!(call(&mut server, "describe_command", json!({"command": pcbcraft_engine::PIN_FABRICATION_PROFILE}))["isError"], true);
+
+    let rev = headless.call("project.inspect", json!({})).unwrap()["revision"].clone();
+    let set_req = json!({
+        "command": pcbcraft_engine::SET_FABRICATION_PROFILE,
+        "params": {"expected_revision": rev, "profile": id, "content": content},
+        "inspect": false
+    });
+    assert_eq!(
+        headless.call("engine.execute", set_req.clone()).unwrap(),
+        call_editor(&mut editor, &json!({"method": "engine.execute", "params": set_req})).unwrap()
+    );
+
+    let rev = headless.call("project.inspect", json!({})).unwrap()["revision"].clone();
+    let pin_req = json!({
+        "command": pcbcraft_engine::PIN_FABRICATION_PROFILE,
+        "params": {"board": board, "expected_revision": rev, "pin": {"profile": id, "revision": 1}},
+        "inspect": false
+    });
+    assert_eq!(
+        headless.call("engine.execute", pin_req.clone()).unwrap(),
+        call_editor(&mut editor, &json!({"method": "engine.execute", "params": pin_req})).unwrap()
+    );
+
+    let h_inspected = headless.call("project.inspect", json!({})).unwrap();
+    let l_inspected = editor.0.inspect();
+    assert_eq!(h_inspected, l_inspected);
+    let pin = &h_inspected["project"]["boards"][0]["fabrication_profile"];
+    assert_eq!(pin["profile"], id);
+    assert_eq!(pin["revision"], 1);
+    assert_eq!(pin["digest"].as_str().unwrap().len(), 64);
+}
+
 /// A netlist export with inspect:false still returns its file and leaves the project unchanged.
 #[test]
 fn netlist_file_survives_suppressed_project_inspection() {

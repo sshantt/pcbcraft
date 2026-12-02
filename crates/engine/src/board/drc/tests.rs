@@ -554,9 +554,7 @@ fn fab_profile_json(copper: Value, holes: Value, locator: Option<&str>) -> Value
     })
 }
 
-/// Build a synthetic board with saved clearance rule `board_clearance_nm` and two different-net
-/// tracks separated by an exact edge-to-edge gap of `gap_nm` (both 0.2 mm wide, well inside the
-/// outline).
+/// Offset a track between two pad edges 0.45 mm apart to make one exact test gap.
 fn board_with_two_net_gap(board_clearance_nm: i64, gap_nm: i64) -> Session {
     let mut s = routed_fixture();
     outline(&mut s);
@@ -565,26 +563,9 @@ fn board_with_two_net_gap(board_clearance_nm: i64, gap_nm: i64) -> Session {
     s.apply(crate::SET_RULES, &json!({"board": board, "rules": rules, "expected_revision": s.revision()})).unwrap();
     let front = copper_layers(&s)[0];
     let (a, b) = two_net_pads(&s);
-    // Bring two 0.2 mm tracks from pad `a` (net A) and pad `b` (net B) into a parallel corridor at
-    // y = 20..24 mm with exact centreline spacing `width + gap_nm` so edge-to-edge gap is `gap_nm`.
-    let width = 200_000_i64;
-    let x1 = 10_000_000_i64;
-    let x2 = x1 + width + gap_nm;
-    let route_track = |s: &mut Session, pts: &[Point]| {
-        s.apply(
-            ADD_TRACKS,
-            &json!({"layer": front, "width_nm": width, "points": pts, "expected_revision": s.revision()}),
-        )
-        .unwrap();
-    };
-    route_track(
-        &mut s,
-        &[a, Point { x_nm: a.x_nm, y_nm: 18_000_000 }, Point { x_nm: x1, y_nm: 18_000_000 }, Point { x_nm: x1, y_nm: 24_000_000 }],
-    );
-    route_track(
-        &mut s,
-        &[b, Point { x_nm: b.x_nm, y_nm: 16_000_000 }, Point { x_nm: x2, y_nm: 16_000_000 }, Point { x_nm: x2, y_nm: 24_000_000 }],
-    );
+    let width = 180_000;
+    let x = (a.x_nm + b.x_nm) / 2 - (450_000 - width) / 2 + gap_nm;
+    s.apply(ADD_TRACKS, &json!({"layer":front,"width_nm":width,"points":[{"x_nm":x,"y_nm":a.y_nm-2_000_000},{"x_nm":x,"y_nm":a.y_nm+2_000_000}],"expected_revision":s.revision()})).unwrap();
     s
 }
 
@@ -594,7 +575,7 @@ fn board_with_two_net_gap(board_clearance_nm: i64, gap_nm: i64) -> Session {
 /// saved project bytes, revision and undo history stay untouched.
 #[test]
 fn fabrication_profile_tightens_clearance_and_cites_entry_and_source_url() {
-    let s = board_with_two_net_gap(80_000, 85_000);
+    let mut s = board_with_two_net_gap(80_000, 85_000);
     let board = view(&s).target.board;
     let before = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     let revision = s.revision();
@@ -635,6 +616,30 @@ fn fabrication_profile_tightens_clearance_and_cites_entry_and_source_url() {
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
 
+#[test]
+fn fabrication_profile_board_pin_is_a_floor_even_with_inline_limits() {
+    use crate::board::fabrication_profile::{PIN_FABRICATION_PROFILE, SET_FABRICATION_PROFILE};
+    let mut s = board_with_two_net_gap(80_000, 85_000);
+    let board = view(&s).target.board;
+    let url = "https://example.invalid/pinned";
+    let pinned = fab_profile_json(json!({"min_copper_spacing_nm": 90_000}), Value::Null, Some(url));
+    let id = &pinned["id"];
+    s.apply(SET_FABRICATION_PROFILE, &json!({"profile": id, "content": pinned, "expected_revision": s.revision()})).unwrap();
+    s.apply(PIN_FABRICATION_PROFILE, &json!({"board":board, "pin":{"profile":id, "revision":1}, "expected_revision":s.revision()})).unwrap();
+    let before = (s.revision(), s.undo.len(), s.redo.len());
+    let mut inline = fab_profile_json(json!({"min_copper_spacing_nm":82_000.0}), Value::Null, None);
+    inline["id"] = json!(Uuid::from_u128(7));
+    for params in [json!({"board":board}), json!({"board":board,"fabrication_profile":inline})] {
+        let report = s.execute(CHECK_DESIGN, &params).unwrap()["design_check"].clone();
+        assert_eq!(report["counts"]["clearance"], 1);
+        assert_eq!(report["sources"]["clearance_nm"]["provenance"]["locator"], url);
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(json!(job.take_report().unwrap()), report);
+    }
+    assert_eq!((s.revision(), s.undo.len(), s.redo.len()), before);
+}
+
 /// Equality with the profile minimum passes; a stronger saved board rule is never weakened by a
 /// looser profile and does not attach a profile citation.
 #[test]
@@ -643,7 +648,7 @@ fn fabrication_profile_respects_equality_and_stronger_board_rules() {
     let profile = fab_profile_json(json!({"min_copper_spacing_nm": 90_000}), Value::Null, Some(url));
 
     // Gap == 0.090 mm with 0.090 mm profile passes.
-    let equal = board_with_two_net_gap(80_000, 90_000);
+    let mut equal = board_with_two_net_gap(80_000, 90_000);
     let board = view(&equal).target.board;
     let res = equal.execute(CHECK_DESIGN, &json!({"board": board, "fabrication_profile": profile.clone()})).unwrap();
     assert_eq!(res["design_check"]["counts"].get("clearance"), None, "{res:#}");
@@ -651,7 +656,7 @@ fn fabrication_profile_respects_equality_and_stronger_board_rules() {
 
     // Saved board rule 0.12 mm is stronger than 0.09 mm profile: 0.10 mm gap fails under board rule
     // with no profile citation.
-    let stronger = board_with_two_net_gap(120_000, 100_000);
+    let mut stronger = board_with_two_net_gap(120_000, 100_000);
     let board = view(&stronger).target.board;
     let res = stronger.execute(CHECK_DESIGN, &json!({"board": board, "fabrication_profile": profile})).unwrap();
     let report = &res["design_check"];
@@ -738,8 +743,9 @@ fn fabrication_profile_tightens_other_dimensions_and_falls_back_to_document_sour
 /// changing snapshot, revision or undo history.
 #[test]
 fn invalid_fabrication_profile_is_refused_without_mutating_session() {
-    let s = routed_fixture();
+    let mut s = routed_fixture();
     let board = view(&s).target.board;
+    let history = (s.undo.len(), s.redo.len());
     let before = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     let revision = s.revision();
 
@@ -755,13 +761,14 @@ fn invalid_fabrication_profile_is_refused_without_mutating_session() {
     let mut unknown_field = fab_profile_json(json!({"min_copper_spacing_nm": 90_000}), Value::Null, Some("https://example.invalid/p"));
     unknown_field["unexpected"] = json!(true);
 
-    let float_nm = fab_profile_json(json!({"min_copper_spacing_nm": 90000.0}), Value::Null, Some("https://example.invalid/p"));
+    let float_nm = fab_profile_json(json!({"min_copper_spacing_nm": 90000.5}), Value::Null, Some("https://example.invalid/p"));
 
     for bad in [Value::Null, json!("not-an-object"), bad_format, nil_id, local_locator, cred_locator, unknown_field, float_nm] {
         let params = json!({"board": board, "fabrication_profile": bad});
         assert!(s.execute(CHECK_DESIGN, &params).is_err(), "execute must refuse {params}");
         assert!(s.design_check_job(&params).is_err(), "design_check_job must refuse {params}");
     }
+    assert_eq!((s.undo.len(), s.redo.len()), history);
     assert_eq!(s.revision(), revision);
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
@@ -771,7 +778,7 @@ fn invalid_fabrication_profile_is_refused_without_mutating_session() {
 /// and cites the profile entry and source URL.
 #[test]
 fn fabrication_profile_composes_with_request_overrides_without_weakening() {
-    let s = board_with_two_net_gap(80_000, 85_000);
+    let mut s = board_with_two_net_gap(80_000, 85_000);
     let board = view(&s).target.board;
     let url = "https://example.invalid/capabilities/4l-standard";
     let profile = fab_profile_json(json!({"min_copper_spacing_nm": 90_000}), Value::Null, Some(url));

@@ -71,6 +71,40 @@ offline save/reopen and Undo/Redo. Undo shares immutable payloads. Profiles chan
 no board geometry or fabrication output. No placement exporter, import/export
 wrapper or profile-management UI is provided here.
 
+## Fabrication profiles
+
+`pcb.set_fabrication_profile` pins an immutable
+[`pcbcraft-fabrication-profile/1`](../formats/fabrication-profiles.md) revision into the
+project catalog (`project.fabrication_profiles`), or retires a profile identity with
+`content: null`. It requires `expected_revision`, `profile` (a non-nil UUID matching
+`content.id` when `content` is an object, or the profile identity to retire when `content`
+is `null`) and `content`. The command accepts integer-valued numbers (`1`, `1.0`, `1e0`)
+without rounding fractional inputs. It normalizes those command values to integer tokens
+before applying the portable file codec: whole integer nanometres, canonical units (`"nm"`, `"1"`), valid ISO calendar date, offline provenance
+without local paths or URL credentials, keyed records only and a `1 MiB` canonical export
+cap. Re-submitting identical `(id, revision)` content is a strict no-op; conflicting content
+or a revision at or below the identity's issued watermark (including across Undo/Redo) is
+refused. Retiring an identity leaves an active board pin valid offline. Catalog limits are
+`64` profile identities (`MAX_PROFILES`), `64` retained revisions (`MAX_REVISIONS`) and
+`8 MiB` of combined canonical JSON (`MAX_CATALOG_BYTES`), plus the `16 MiB` native
+`project.json` limit checked before publishing.
+
+`pcb.pin_fabrication_profile` pins one exact `(profile, revision)` from the project catalog
+on the addressed `board`, or clears the board's pin with `pin: null`. It requires `board`,
+`expected_revision` and `pin` (`null` or `{"profile":"<uuid>","revision":<u32>,"digest":"<optional 64-hex sha256>"}`).
+If `digest` is provided, it must match the lowercase 64-hex SHA-256 digest of the pinned
+revision's canonical JSON export. Retired profiles cannot be newly pinned (re-pinning the
+board's already-active pin is a strict no-op). Pinning is one command and one undo step,
+never mutates design rules, copper geometry, materials or output recipes, and checks the
+`16 MiB` board document limit before publishing. Both commands require an edit session
+(`SessionScope::Edit`) and an open project with a board. Board pinning and unpinning,
+including a repeated pin, are unavailable on boards with copper arcs or active teardrops.
+
+Inspection exposes project `fabrication_profiles` (`heads`, optional `revision_watermarks`
+and retained `revisions`) and per-board `fabrication_profile` (`null` when unpinned, or
+`{"profile","revision","digest"}` when pinned). Cleanup releases only unpinned superseded
+or retired payloads while Undo snapshots retain shared immutable payloads.
+
 ## Assembly orientation check
 
 `pcb.check_assembly` checks the addressed board, or the only board when `board` is
