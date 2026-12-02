@@ -875,6 +875,25 @@ impl Item {
             Kind::Footprint => MAX_FOOTPRINT_OBJECTS,
         }
     }
+
+    /// Count pad primitives in this footprint item.
+    pub(super) fn pad_count(&self) -> usize {
+        self.objects.values().filter(|p| matches!(p, Primitive::Pad { .. })).count()
+    }
+
+    /// Count distinct logical terminal numbers across the active unit and all inactive units.
+    pub(super) fn distinct_terminal_count(&self) -> usize {
+        self.objects
+            .values()
+            .chain(self.other_units.values().flat_map(BTreeMap::values))
+            .filter_map(|p| match p {
+                Primitive::Pin { number, .. } => Some(number.as_str()),
+                _ => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    }
+
     /// Bound the editor envelope as well as the derived native geometry and electrical metadata.
     pub fn validate(&self) -> Result<(), String> {
         let all_objects: Vec<_> = self.objects.iter().chain(self.other_units.values().flat_map(|objects| objects.iter())).collect();
@@ -904,8 +923,6 @@ impl Item {
             || self.other_units.len() >= 32
             || unique.len() != all_objects.len()
             || all_objects.iter().any(|(id, _)| **id == 0 || **id > self.allocation.object)
-            || self.other_units.values().any(|objects| objects.len() > limit)
-            || self.objects.len() > limit
             || self.objects.contains_key(&0)
             || self.objects.keys().any(|id| *id > self.allocation.object)
             || self.revision > self.allocation.revision
@@ -917,6 +934,15 @@ impl Item {
             || self.default_value.len() > 256
             || self.unit.len() > 64
             || (self.kind == Kind::Symbol && self.reference_offset.is_some())
+        {
+            return Err("Invalid or oversized native library item.".into());
+        }
+        match self.kind {
+            Kind::Footprint => crate::limits::check("pads", footprint::MAX_PADS, self.pad_count())?,
+            Kind::Symbol => crate::limits::check("terminals", library::MAX_TERMINALS, self.distinct_terminal_count())?,
+        }
+        if self.other_units.values().any(|objects| objects.len() > limit)
+            || self.objects.len() > limit
             || serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?.len() >= MAX_BYTES
         {
             return Err("Invalid or oversized native library item.".into());
@@ -1191,12 +1217,21 @@ impl Session {
                             if columns == 0 || rows == 0 {
                                 return Err(format!("Array exceeds the definition's {limit} primitive limit."));
                             }
-                            if next.kind == Kind::Footprint {
-                                let pad_originals = originals.iter().filter(|p| matches!(p, Primitive::Pad { .. })).count();
-                                if pad_originals > 0 {
-                                    let existing_pads = next.objects.values().filter(|p| matches!(p, Primitive::Pad { .. })).count();
-                                    let attempted_pads = existing_pads.saturating_add(count.saturating_sub(1).saturating_mul(pad_originals));
-                                    crate::limits::check("pads", footprint::MAX_PADS, attempted_pads)?;
+                            match next.kind {
+                                Kind::Footprint => {
+                                    let pad_originals = originals.iter().filter(|p| matches!(p, Primitive::Pad { .. })).count();
+                                    if pad_originals > 0 {
+                                        let attempted_pads = next.pad_count().saturating_add(count.saturating_sub(1).saturating_mul(pad_originals));
+                                        crate::limits::check("pads", footprint::MAX_PADS, attempted_pads)?;
+                                    }
+                                }
+                                Kind::Symbol => {
+                                    let pin_originals = originals.iter().filter(|p| matches!(p, Primitive::Pin { .. })).count();
+                                    if pin_originals > 0 {
+                                        let attempted_terminals =
+                                            next.distinct_terminal_count().saturating_add(count.saturating_sub(1).saturating_mul(pin_originals));
+                                        crate::limits::check("terminals", library::MAX_TERMINALS, attempted_terminals)?;
+                                    }
                                 }
                             }
                             if count > limit || next.objects.len().saturating_add(count.saturating_sub(1).saturating_mul(originals.len())) > limit {

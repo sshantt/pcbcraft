@@ -521,3 +521,20 @@ fn raised_limits_accept_the_last_good_value_and_refuse_the_next() {
     assert!(project.no_connect_count() <= crate::no_connect::MAX_MARKERS);
     assert_eq!(project.validate_no_connects(), Err("No-connect intent exceeds its terminal or project limits.".to_string()));
 }
+
+/// Pinned dependency storage and saved-part reopening report `limit document_bytes` on overflow.
+#[test]
+fn pinned_dependency_document_limit_names_document_bytes() {
+    let maximum = crate::persistence::MAX_DOCUMENT_BYTES;
+    let over = maximum + 1;
+    let path = "library/parts/grid/bga-1024.r1.json".to_owned();
+    let mut documents = crate::persistence::Documents::new();
+    let insert_error = crate::part_instances::storage::insert(&mut documents, path.clone(), vec![b' '; over]).unwrap_err();
+    assert_eq!(insert_error, format!("{path}: limit document_bytes ({maximum}) exceeded: count {over}"));
+    assert!(crate::limits::reports_document_overflow(&insert_error));
+    assert!(documents.is_empty());
+
+    let read_error = crate::library::parts::PartDefinition::read_saved(&" ".repeat(over)).unwrap_err();
+    assert_eq!(read_error, format!("limit document_bytes ({maximum}) exceeded: count {over}"));
+    assert!(crate::limits::reports_document_overflow(&read_error));
+}

@@ -104,11 +104,20 @@ pub(super) fn selected(item: &Item, objects: &[u64]) -> Result<Vec<Primitive>, S
 }
 /// Allocate a bounded batch into a temporary candidate, giving copied electrical objects unused numbers.
 pub(super) fn paste(item: &mut Item, primitives: &[Primitive], offset: Point, cursor: &mut u64) -> Result<(), String> {
-    if item.kind == Kind::Footprint && !primitives.is_empty() {
-        let added_pads = primitives.iter().filter(|p| matches!(p, Primitive::Pad { .. })).count();
-        if added_pads > 0 {
-            let existing_pads = item.objects.values().filter(|p| matches!(p, Primitive::Pad { .. })).count();
-            crate::limits::check("pads", footprint::MAX_PADS, existing_pads.saturating_add(added_pads))?;
+    if !primitives.is_empty() {
+        match item.kind {
+            Kind::Footprint => {
+                let added_pads = primitives.iter().filter(|p| matches!(p, Primitive::Pad { .. })).count();
+                if added_pads > 0 {
+                    crate::limits::check("pads", footprint::MAX_PADS, item.pad_count().saturating_add(added_pads))?;
+                }
+            }
+            Kind::Symbol => {
+                let added_pins = primitives.iter().filter(|p| matches!(p, Primitive::Pin { .. })).count();
+                if added_pins > 0 {
+                    crate::limits::check("terminals", library::MAX_TERMINALS, item.distinct_terminal_count().saturating_add(added_pins))?;
+                }
+            }
         }
     }
     let limit = item.max_objects();
@@ -162,8 +171,7 @@ pub(super) fn ball_grid_array(item: &mut Item, objects: &[u64], spec: BallGridSp
         return Err("Ball-grid dimensions must both be at least 1.".into());
     }
     let grid_total = usize::from(rows).checked_mul(usize::from(columns)).ok_or("Ball-grid pad count overflow.")?;
-    let existing_pads = item.objects.values().filter(|p| matches!(p, Primitive::Pad { .. })).count();
-    crate::limits::check("pads", footprint::MAX_PADS, existing_pads.saturating_add(grid_total.saturating_sub(1)))?;
+    crate::limits::check("pads", footprint::MAX_PADS, item.pad_count().saturating_add(grid_total.saturating_sub(1)))?;
     let limit = item.max_objects();
     if item.objects.len().saturating_add(grid_total.saturating_sub(1)) > limit {
         return Err(format!("Array exceeds the definition's {limit} primitive limit."));
