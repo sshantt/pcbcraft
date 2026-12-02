@@ -860,8 +860,9 @@ pub(super) fn resolve_pad_stack(
     Some(ResolvedPadStack { copper: vec![(layer, Some(land))], ..ResolvedPadStack::default() })
 }
 
-/// Resolve non-zero single-land `pad_stacks` mask/paste expansions into the shared
-/// `ResolvedPadStack.apertures` surface so 3D rendering, Gerber export and previews agree.
+/// Resolve non-zero single-land `pad_stacks` mask/paste expansions and explicit `none`
+/// suppressions into the shared `ResolvedPadStack.apertures` surface so 3D rendering,
+/// Gerber export and previews agree.
 fn resolve_single_land_apertures(
     pad_view: &PadView,
     footprint: &super::Footprint,

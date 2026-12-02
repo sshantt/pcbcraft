@@ -64,9 +64,21 @@ fn none_suppresses_only_the_authored_pad_opening_on_either_side() -> Result<(), 
         let result = view(&suppressed).fabrication_outputs()?;
         let [copper, mask, paste] = surface_files(bottom);
         let [other_copper, other_mask, other_paste] = surface_files(!bottom);
+        let (active, opposite) = if bottom { (Side::Back, Side::Front) } else { (Side::Front, Side::Back) };
         let footprint = view(&suppressed).footprints().next().ok_or("missing plotted footprint")?;
+        let pad_view = |number: &str| footprint.pads.iter().find(|pad| pad.number == number).ok_or("missing plotted pad");
+        let p1 = pad_view("1")?;
+        let p2 = pad_view("2")?;
+        assert_eq!(p1.aperture_override(active, false), Some(None));
+        assert_eq!(p1.aperture_override(active, true), None);
+        assert_eq!(p2.aperture_override(active, false), None);
+        assert_eq!(p2.aperture_override(active, true), Some(None));
+        for pad in [p1, p2] {
+            assert_eq!(pad.aperture_override(opposite, false), None);
+            assert_eq!(pad.aperture_override(opposite, true), None);
+        }
         let center = |number: &str| {
-            let pad = footprint.pads.iter().find(|pad| pad.number == number).ok_or("missing plotted pad")?;
+            let pad = pad_view(number)?;
             Ok::<_, String>(Point { x_nm: pad.center.x_nm, y_nm: -pad.center.y_nm })
         };
         let (pad_1, pad_2) = (center("1")?, center("2")?);
@@ -93,6 +105,44 @@ fn none_suppresses_only_the_authored_pad_opening_on_either_side() -> Result<(), 
         for layer in [other_copper, other_mask, other_paste] {
             assert!(flashes(&baseline, layer).is_empty());
             assert!(flashes(&result, layer).is_empty());
+        }
+    }
+    Ok(())
+}
+
+/// Suppressing both mask and paste on the same pad omits both apertures in Gerber export and
+/// `BoardView::aperture_override` while leaving copper and the sibling pad unchanged.
+#[test]
+fn none_on_both_mask_and_paste_suppresses_both_openings_and_keeps_copper() -> Result<(), String> {
+    let suppress_both: StackEdit = |number, stack| {
+        if number == "1" {
+            stack.mask.component_side.mode = OpeningMode::None;
+            stack.paste.component_side.mode = OpeningMode::None;
+        }
+    };
+    let (definition, document) = material_definition(Some(suppress_both))?;
+    for bottom in [false, true] {
+        let ordinary = fixture(false, bottom)?;
+        let suppressed =
+            place_fixture_definition(&definition, document.clone(), (90, bottom), Point { x_nm: 30_000_001, y_nm: -25_000_003 }, None, None);
+        let (active, opposite) = if bottom { (Side::Back, Side::Front) } else { (Side::Front, Side::Back) };
+        let footprint = view(&suppressed).footprints().next().ok_or("missing plotted footprint")?;
+        let p1 = footprint.pads.iter().find(|pad| pad.number == "1").ok_or("missing pad 1")?;
+        let p2 = footprint.pads.iter().find(|pad| pad.number == "2").ok_or("missing pad 2")?;
+        assert_eq!(p1.aperture_override(active, false), Some(None));
+        assert_eq!(p1.aperture_override(active, true), Some(None));
+        assert_eq!(p1.aperture_override(opposite, false), None);
+        assert_eq!(p1.aperture_override(opposite, true), None);
+        assert!(p2.stack.is_none());
+        let baseline = view(&ordinary).fabrication_outputs()?;
+        let result = view(&suppressed).fabrication_outputs()?;
+        let [copper, mask, paste] = surface_files(bottom);
+        assert_eq!(file(&result, copper.0), file(&baseline, copper.0));
+        let pad_2 = Point { x_nm: p2.center.x_nm, y_nm: -p2.center.y_nm };
+        for layer in [mask, paste] {
+            let flashes = read_gerber(&result, layer).flashes;
+            assert_eq!(flashes.len(), 1, "{} (back placement: {bottom})", layer.0);
+            assert_eq!(flashes[0].0, pad_2, "{} (back placement: {bottom})", layer.0);
         }
     }
     Ok(())

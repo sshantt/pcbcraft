@@ -410,4 +410,115 @@ mod tests {
             }
         }
     }
+
+    /// Explicit `none` mask suppression covers the pad in the 3D solder mask while leaving an
+    /// unsuppressed sibling pad open, on both front and flipped back placements.
+    #[test]
+    fn explicit_none_mask_covers_pad_in_3d_solder_mask_on_front_and_back() {
+        use serde_json::json;
+
+        let license = "MIT OR Apache-2.0";
+        let rect_land = json!({"shape": "rect", "size_x_nm": 1_000_000, "size_y_nm": 1_000_000});
+        let footprint_doc = json!({
+            "format": "pcbcraft-footprint/14",
+            "library": "surface-mask-none-test",
+            "id": "mask-none",
+            "revision": 1,
+            "name": "Mask none",
+            "license": license,
+            "source": {"kind": "original", "reference": "Surface mask none test", "locator": "synthetic"},
+            "pads": [],
+            "pad_stacks": [
+                {"number": "1", "center": {"x_nm": -1_500_000, "y_nm": 0}, "stack": {"lands": {"component_side": rect_land, "inner": "none", "opposite_side": "none"}, "mask": {"component_side": {"mode": "none"}}}},
+                {"number": "2", "center": {"x_nm": 1_500_000, "y_nm": 0}, "stack": {"lands": {"component_side": rect_land, "inner": "none", "opposite_side": "none"}, "paste": {"component_side": {"mode": "none"}}}}
+            ],
+            "graphics": []
+        });
+        let manifest = json!({
+            "format": pcbcraft_engine::library::LIBRARY_FORMAT,
+            "id": "surface-mask-none-test",
+            "name": "Surface mask none test",
+            "license": license
+        });
+
+        for configured in [true, false] {
+            let mut session = pcbcraft_engine::Session::default();
+            session.apply("project.new", &json!({"create_board": true})).unwrap();
+            if configured {
+                session
+                    .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": session.revision()}))
+                    .unwrap();
+            }
+            session
+                .execute(
+                    "library.load_source",
+                    &json!({
+                        "source": "surface-mask-none-test",
+                        "documents": {
+                            "library.json": manifest.to_string(),
+                            "footprints/mask-none.json": footprint_doc.to_string(),
+                        }
+                    }),
+                )
+                .unwrap();
+            session
+                .apply(
+                    pcbcraft_engine::PLACE_SYMBOL,
+                    &json!({"definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()}),
+                )
+                .unwrap();
+            let component = session.project().unwrap().components().next().unwrap().id();
+            session
+                .apply(
+                    pcbcraft_engine::ASSIGN_FOOTPRINT,
+                    &json!({
+                        "component": component,
+                        "library": "surface-mask-none-test",
+                        "definition": "mask-none",
+                        "definition_revision": 1,
+                        "mapping": {"1": "1", "2": "2"},
+                        "expected_revision": session.revision()
+                    }),
+                )
+                .unwrap();
+            session
+                .apply(
+                    pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,
+                    &json!({"component": component, "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()}),
+                )
+                .unwrap();
+
+            let footprint_id = session.project().unwrap().boards().next().unwrap().footprints().next().unwrap().id;
+            for (bottom, active, opposite) in [(false, Side::Front, Side::Back), (true, Side::Back, Side::Front)] {
+                if bottom {
+                    session
+                        .apply(
+                            pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+                            &json!({"footprint": footprint_id, "x_nm": 0, "y_nm": 0, "rotation": 0, "side": "back", "expected_revision": session.revision()}),
+                        )
+                        .unwrap();
+                }
+                let view = session.project().unwrap().boards().next().unwrap();
+                let layers = scene::layers(view);
+                let copper_for =
+                    |side: Side| layers.iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(side)).map(|layer| layer.id);
+                let footprint = view.footprints().next().unwrap();
+                let active_copper = copper_for(active);
+                let opposite_copper = copper_for(opposite);
+                assert_eq!(outer_pad_land(&footprint.pads[0], footprint.bottom, active, active_copper), None);
+                assert_eq!(outer_pad_land(&footprint.pads[0], footprint.bottom, opposite, opposite_copper), None);
+                let p2_land = outer_pad_land(&footprint.pads[1], footprint.bottom, active, active_copper).unwrap();
+                assert_eq!(p2_land.size_nm, (1_000_000, 1_000_000));
+                assert_eq!(outer_pad_land(&footprint.pads[1], footprint.bottom, opposite, opposite_copper), None);
+
+                let (core, radius) = p2_land.rounded_core();
+                let openings = vec![Regions::rounded_core(&core.map(board1_xy), radius).unwrap()];
+                let stock =
+                    Regions::polygon(&[[-5_000_000, -5_000_000], [5_000_000, -5_000_000], [5_000_000, 5_000_000], [-5_000_000, 5_000_000]]).unwrap();
+                let mask = cut(&stock, &openings).unwrap();
+                assert_eq!(mask.contains(board1_xy(footprint.pads[0].center)).unwrap(), Some(true));
+                assert_eq!(mask.contains(board1_xy(footprint.pads[1].center)).unwrap(), Some(false));
+            }
+        }
+    }
 }
