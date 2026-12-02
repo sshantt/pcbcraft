@@ -129,6 +129,7 @@ pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
 /// Closed silkscreen paths can carry an authored fill.
 pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
 pub(crate) const ZONE_HOLES_BOARD_FORMAT: &str = "pcbcraft-board/63";
+pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -406,6 +407,8 @@ struct BoardDocument {
     teardrops: Option<Vec<crate::board::teardrop::Record>>,
     #[serde(default, deserialize_with = "present")]
     zones: Option<Vec<Box<serde_json::value::RawValue>>>,
+    #[serde(default, deserialize_with = "present")]
+    pour_keepouts: Option<Vec<crate::board::zones::PourKeepout>>,
     #[serde(default, deserialize_with = "present")]
     rules: Option<crate::board::rules::Settings>,
     #[serde(default, deserialize_with = "present")]
@@ -1105,6 +1108,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         BoardDocument {
             format: BOARD_FORMAT.into(),
             zones: None,
+            pour_keepouts: None,
             rules: None,
             placement_origin: None,
             assembly_profiles: None,
@@ -1126,7 +1130,15 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
     let supports_junctions = board.format == JUNCTION_TEARDROP_BOARD_FORMAT;
-    let supports_zone_holes = supports_junctions || board.format == ZONE_HOLES_BOARD_FORMAT;
+    let supports_pour_keepouts = supports_junctions || board.format == POUR_KEEPOUT_BOARD_FORMAT;
+    let has_pour_keepouts = board.pour_keepouts.as_ref().is_some_and(|areas| !areas.is_empty());
+    if (has_pour_keepouts && !supports_pour_keepouts)
+        || (board.format == POUR_KEEPOUT_BOARD_FORMAT && !has_pour_keepouts)
+        || board.pour_keepouts.as_ref().is_some_and(Vec::is_empty)
+    {
+        return Err("board.json: a nonempty pour_keepouts array requires board format 64, and format 64 requires a pour keepout".into());
+    }
+    let supports_zone_holes = supports_pour_keepouts || board.format == ZONE_HOLES_BOARD_FORMAT;
     let supports_filled = supports_zone_holes || board.format == FILLED_DRAWING_BOARD_FORMAT;
     let has_filled = board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled));
     if (has_filled && !supports_filled) || (board.format == FILLED_DRAWING_BOARD_FORMAT && !has_filled) {
@@ -1460,6 +1472,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let setup = match (board.format.as_str(), board.setup) {
         (
             JUNCTION_TEARDROP_BOARD_FORMAT
+            | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
             | FILLED_DRAWING_BOARD_FORMAT
             | BOARD_ONLY_FORMAT
@@ -1472,6 +1485,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         ) => Some(decode_setup(&value, false)?),
         (
             JUNCTION_TEARDROP_BOARD_FORMAT
+            | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
             | FILLED_DRAWING_BOARD_FORMAT
             | BOARD_ONLY_FORMAT
@@ -1815,7 +1829,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         return Err("board.json: board format 63 requires an authored zone hole".into());
     }
     zones.sort_by_key(|zone| zone.id);
-    Arc::make_mut(&mut project_data.board).zones = zones;
+    let board_data = Arc::make_mut(&mut project_data.board);
+    board_data.zones = zones;
+    board_data.pour_keepouts = board.pour_keepouts.unwrap_or_default();
+    crate::board::zones::validate_pour_keepouts(project_data).map_err(|e| format!("board.json: {e}"))?;
     crate::board::padstack::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
     validate_watermark(&project)?;
@@ -3509,6 +3526,7 @@ impl BoardChecks {
         match self.phase {
             0 => {
                 self.zones.check_count(project)?;
+                crate::board::zones::validate_pour_keepouts(project)?;
                 self.copper_order = board.setup.as_ref().map(crate::board::padstack::copper_order);
                 self.advance();
             }
@@ -3636,6 +3654,8 @@ impl BoardChecks {
     fn board_format(&self, board: &crate::board::Board) -> &'static str {
         if self.junctions != 0 {
             JUNCTION_TEARDROP_BOARD_FORMAT
+        } else if !board.pour_keepouts.is_empty() {
+            POUR_KEEPOUT_BOARD_FORMAT
         } else if board.zones.iter().any(|zone| !zone.holes.is_empty()) {
             ZONE_HOLES_BOARD_FORMAT
         } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled)) {
@@ -3741,7 +3761,8 @@ impl BoardRows {
                     self.advance();
                 }
             }
-            10 => {
+            10 => self.optional_rows(bytes, b"  \"pour_keepouts\": [\n", &board.pour_keepouts)?,
+            11 => {
                 let open: &[u8] = if board.assignments.is_empty() { b"  \"footprints\": [\n" } else { b"  \"assignments\": [\n" };
                 bytes.write_all(open).map_err(|error| error.to_string())?;
                 return Ok(true);

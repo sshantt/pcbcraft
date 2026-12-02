@@ -365,11 +365,16 @@ Normal board saves and packed exports use `pcbcraft-board/59` (or `/70` with a [
 no zones are present. Board-local Pad Properties use `pcbcraft-board/60`
 and store a `pad_overrides` object on each affected footprint, keyed by its
 physical pad number. Reset removes the override and retains the board's format.
-Boards with an authored copper-zone hole use `pcbcraft-board/63`. It includes
-the fields from board/62 and adds an optional, nonempty `holes` array on each
-zone. Each entry is a closed polygon without a repeated endpoint. Holes must
-be strictly enclosed by the zone exterior, disjoint, and unnested. Boards
-without holes keep the format required by their other records.
+Boards with copper-pour keepouts use `pcbcraft-board/64` and a nonempty
+`pour_keepouts` array with a display name, copper layer IDs, an exterior
+polygon, and optional interior holes. These board-local rule areas apply
+to derived zone copper on the stated layers.
+
+Boards with authored copper-zone holes use `pcbcraft-board/63`, or
+`pcbcraft-board/64` if they also have a copper-pour keepout. Both formats allow an
+optional, nonempty `holes` array on each zone. Each entry is a closed polygon
+without a repeated endpoint. Holes must be strictly enclosed by the zone
+exterior, disjoint, and unnested.
 
 Boards with board-only footprints use `pcbcraft-board/61`. A board-only
 placement stores its designator in `board_reference` and omits `component`.
@@ -421,11 +426,11 @@ group is removed. Formats 27–33, 36 and 38–40 remain unsupported.
 ### Teardrop intents
 
 Historical `pcbcraft-board/37` requires a copper board setup and a nonempty
-`teardrops` array of straight-via intents. Formats 41, 42, 43 and 59–63 can carry
+`teardrops` array of straight-via intents. Formats 41, 42, 43 and 59–64 can carry
 via intents as an optional array. A board with one or more T-junction intents
-uses `pcbcraft-board/70`, which includes the fields from format 63 and adds the
+uses `pcbcraft-board/70`, which includes the fields from format 64 and adds the
 new attachment type. Removing the last junction returns the board to the format
-required by its remaining records (59, or 60–63 when those records are present)
+required by its remaining records (59, or 60–64 when those records are present)
 on canonical save, even if via intents remain.
 
 Each intent stores a stable UUID, a `track` UUID, either a `via` UUID or
