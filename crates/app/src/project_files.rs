@@ -14,7 +14,8 @@ use pcbcraft_engine::persistence::Encoding;
 use pcbcraft_engine::{
     Project, Session,
     persistence::{
-        CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, ENTRY_POINT, project_board_path,
+        CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, ENTRY_POINT, STYLE_BOARD_FORMAT,
+        project_board_path,
     },
 };
 
@@ -41,19 +42,26 @@ mod stand_in;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
-/// Check a stored header before retaining raw bytes during a save.
-fn has_document_format(documents: &Documents, path: &str, expected: &str) -> bool {
+/// Read the stored header before retaining raw bytes during a save.
+fn document_format(documents: &Documents, path: &str) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct Header {
         format: String,
     }
-    documents.get(path).and_then(|bytes| serde_json::from_slice::<Header>(bytes).ok()).is_some_and(|header| header.format == expected)
+    documents.get(path).and_then(|bytes| serde_json::from_slice::<Header>(bytes).ok()).map(|header| header.format)
+}
+
+/// Check whether a document has the exact write format for its snapshot.
+fn has_document_format(documents: &Documents, path: &str, expected: &str) -> bool {
+    document_format(documents, path).as_deref() == Some(expected)
 }
 
 /// Reuse the full source only when its managed documents use current write formats.
 fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> bool {
     has_document_format(documents, ENTRY_POINT, CURRENT_PROJECT_FORMAT)
-        && snapshot.board_document_path().is_none_or(|path| has_document_format(documents, &path, CURRENT_BOARD_FORMAT))
+        && snapshot
+            .board_document_path()
+            .is_none_or(|path| matches!(document_format(documents, &path).as_deref(), Some(CURRENT_BOARD_FORMAT | STYLE_BOARD_FORMAT)))
         && snapshot.instances_document_path().is_none_or(|path| has_document_format(documents, &path, CURRENT_INSTANCES_FORMAT))
         && snapshot.sheets().all(|sheet| has_document_format(documents, &format!("sheets/{}.json", sheet.target.id()), CURRENT_SHEET_FORMAT))
 }
@@ -76,10 +84,11 @@ fn retain_unchanged_documents(
         }
         let (comparison, source) = if Some(path.as_str()) == new_board {
             let source = old_board.unwrap_or(path);
-            if !has_document_format(original, source, CURRENT_BOARD_FORMAT) {
+            let comparison = canonical_board.as_deref().unwrap_or(path);
+            if !document_format(canonical, comparison).is_some_and(|format| has_document_format(original, source, &format)) {
                 continue;
             }
-            (canonical_board.as_deref().unwrap_or(path), source)
+            (comparison, source)
         } else {
             (path.as_str(), path.as_str())
         };

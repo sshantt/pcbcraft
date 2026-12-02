@@ -988,6 +988,52 @@ fn legacy_board_save_migrates_once_and_groups_keep_the_current_format() {
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&cleared_docs[&path]).unwrap()["format"], CURRENT_BOARD_FORMAT);
 }
 
+/// Folder and archive saves recognize a styled board's current header, preserving its original
+/// board bytes on both a no-op and an unrelated schematic edit.
+#[test]
+fn styled_zone_keeps_board_bytes_on_native_saves() {
+    use pcbcraft_engine::{
+        INITIALIZE_BOARD_SETUP,
+        board::zones::{ADD_ZONE, Connection, Options},
+        persistence::STYLE_BOARD_FORMAT,
+        schematic::Point,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = session();
+    apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let project = s.project().unwrap();
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let layer = view.setup().unwrap().copper_stack().next().unwrap().layer;
+    let ratsnest = view.ratsnest().unwrap();
+    let line = &ratsnest.lines[0];
+    let pad = format!("{}:{}", line.from.footprint, line.from.pad.inspect()["pad"].as_str().unwrap());
+    let target = view.net_class_target_for_copper(&pad).unwrap().unwrap();
+    let points = [[0, 0], [10_000_000, 0], [10_000_000, 10_000_000], [0, 10_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let options = Options { via_connection: Some(Connection::None), ..Options::default() };
+    apply(&mut s, ADD_ZONE, json!({"target":target,"layer":layer,"points":points,"options":options}));
+    let snapshot = s.snapshot().unwrap();
+    let path = snapshot.board_document_path().unwrap();
+    let mut custom = encode_documents(snapshot).unwrap();
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&custom[&path]).unwrap()["format"], STYLE_BOARD_FORMAT);
+    custom.get_mut(&path).unwrap().extend_from_slice(b" \t\n");
+    let root = dir.path().join("styled");
+    let packed = dir.path().join("styled.pc");
+    folder::save(&root, None, &custom, &mut |_| Ok(())).unwrap();
+    fs::write(&packed, encode_packed_documents(custom.clone()).unwrap()).unwrap();
+    for target in [&root, &packed] {
+        let loaded = load(target).unwrap();
+        assert!(!loaded.target.needs_upgrade());
+        let same = working_documents(&loaded.snapshot, Some(&loaded.snapshot), loaded.target.documents.as_deref()).unwrap();
+        assert_eq!(same, custom);
+        s.open_snapshot(loaded.snapshot.clone());
+        apply(&mut s, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":30_000_000,"y_nm":30_000_000}));
+        let updated = s.snapshot().unwrap();
+        let saved = working_documents(&updated, Some(&loaded.snapshot), loaded.target.documents.as_deref()).unwrap();
+        assert_ne!(saved, same);
+        assert_eq!(saved[&path], custom[&path]);
+    }
+}
+
 /// The shared headless reader accepts the same folder, entry point and archive as desktop.
 #[test]
 fn headless_and_desktop_read_the_same_split_project() {

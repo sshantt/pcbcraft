@@ -221,10 +221,15 @@ use the open board geometry, including edits before Save.
 | 5. Push-and-shove | none | — |
 | Placed-footprint lock metadata | [board/59](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
 | Named layer groups | [board/59](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
+| Zone connection styles per object kind | [board/78](formats/native-project-storage.md#zone-connection-styles-per-object-kind) | Optional via, SMD or through-hole connection style |
 
-Current saves use board/59 even when no zone uses connection-based island
-removal. Board/43 and earlier supported boards load with the option off and
-adopt board/59 on Save. Subsequent no-op saves preserve current bytes. See the
+Current saves select the board format required by the board's records in
+precedence order: board/78 for per-kind zone connection styles, board/64 for
+copper-pour keepouts, board/63 for zone holes, board/62 for filled drawings,
+board/61 for board-only footprints, board/60 for pad overrides, and board/59
+otherwise.
+Board/43 and earlier supported boards load with unconnected island removal off
+and adopt board/59 on Save unless a later optional record requires 60–64 or 78. Subsequent no-op saves preserve current bytes. See the
 [native board format](formats/native-project-storage.md#current-board-records).
 
 Standalone vias can retain an explicit net through placement and Properties; see

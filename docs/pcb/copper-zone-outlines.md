@@ -89,11 +89,16 @@ class or zone minimum, with a 2 nm numerical reserve. Higher-priority zones are
 filled first; equal-priority foreign zones clear each other's authored outlines.
 Thermal connections use up to four board-axis spokes, retaining only spokes that
 reach the remaining material. Solid connects pads directly; None leaves gaps.
-A spoke counts toward its pad only when one unbroken piece of it touches the pad
+A zone can set its own style for each kind of same-net copper: `via_connection`,
+`smd_connection` and `through_hole_connection`, each `thermal`, `solid` or `none`.
+Omitted, vias join the fill directly as before, and surface-mount and through-hole
+pads follow `connection`. One zone can join its vias directly and relieve its
+pads. A relieved via gets the same spokes and finding as a pad.
+A spoke counts only when one unbroken piece of it touches the pad or via
 and reaches past the thermal gap into copper that survives minimum-area removal.
-A pad that one spoke reaches still joins the zone, and DRC reports it as
-`thermal_spokes` with the found and required counts. A pad that no spoke reaches
-gets no copper from the zone, and its airwire stays. Minimum-area removal reports
+An object that one spoke reaches still joins the zone, and DRC reports it as
+`thermal_spokes` with the found and required counts. An object that no spoke
+reaches gets no copper from the zone, and its airwire stays. Minimum-area removal reports
 affected pad islands in DRC. **Remove unconnected islands** in zone Properties
 also removes any island that touches no pad, via or track of the zone's net,
 whatever its size; it is off by default. Fill inspection lists every removed
@@ -204,11 +209,14 @@ snapshot and history unchanged.
 
 Options contain `priority`, optional `clearance_nm`, `thermal_gap_nm`,
 `spoke_width_nm`, `connection` (`thermal`, `solid`, `none`),
-`min_island_area_nm2` and optional `remove_unconnected_islands`. Omitted options
+`min_island_area_nm2` and optional `remove_unconnected_islands`,
+`via_connection`, `smd_connection` and `through_hole_connection`. Omitted options
 on creation use priority 0, inherited clearance, 0.3 mm gap/spoke width, thermal
-connections, zero minimum area and no unconnected island removal.
+pad connections, solid via connections, zero minimum area and no unconnected
+island removal.
 An omitted `clearance_nm` within a replacement options object restores inherited
-clearance. Explicit stored null is not an alternate encoding.
+clearance, and an omitted per-kind style restores the default for that kind.
+Explicit stored null is not an alternate encoding.
 
 `pcb.unfill_zones` removes derived copper until the next explicit pour, without
 deleting zone records. `pcb.refill_zones` accepts an optional explicit `board` and replaces only derived
@@ -230,12 +238,19 @@ is a polygon in board coordinates. Pass an empty array to clear existing holes.
 
 ## Storage and limits
 
-Current board files use [format 59](../formats/native-project-storage.md#current-board-records).
+Board saves select [format 78](../formats/native-project-storage.md#zone-connection-styles-per-object-kind)
+when at least one zone sets a per-kind connection style; otherwise they select
+the format required by the remaining board records
+([format 64](../formats/native-project-storage.md#current-board-records) for
+copper-pour keepouts, 63 for zone holes, 62 for filled silkscreen drawings, 61
+for board-only footprints, 60 for pad overrides, or 59 otherwise).
 Each zone is one JSON line in UUID order and contains only authored intent,
-including whether to remove unconnected islands. Older boards load with that
-option off.
-Removing the final zone omits the array. Historical format 20 requires a
-nonempty `zones` array. Folder and archive codecs, recovery, and Undo/Redo
+including whether to remove unconnected islands. Boards at format 43 or earlier
+load with that option off.
+Removing the final zone omits the `zones` array and writes the format selected
+by the remaining board records (64 for copper-pour keepouts, 62 for filled
+drawings, 61 for board-only footprints, 60 for pad overrides, or 59 otherwise). Historical
+format 20 requires a nonempty `zones` array. Folder and archive codecs, recovery, and Undo/Redo
 use the authored records. Fill and preview are derived in memory.
 
 A board allows 256 zones and 8,192 total vertices, with 3–256 distinct bounded

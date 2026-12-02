@@ -361,20 +361,33 @@ same historical records.
 
 ### Current board records
 
-Normal board saves and packed exports use `pcbcraft-board/59`, even when
-no zones are present. Board-local Pad Properties use `pcbcraft-board/60`
+Board saves and packed exports choose their header by the highest-precedence
+optional record present on the board:
+
+1. `pcbcraft-board/78` for a [per-kind zone connection style](#zone-connection-styles-per-object-kind);
+2. `pcbcraft-board/64` for a copper-pour keepout;
+3. `pcbcraft-board/63` for an authored copper-zone hole;
+4. `pcbcraft-board/62` for a filled silkscreen drawing;
+5. `pcbcraft-board/61` for a board-only footprint placement;
+6. `pcbcraft-board/60` for board-local pad overrides (or a board that retains its pad-override format after reset);
+7. `pcbcraft-board/59` otherwise, even when no zones are present.
+
+Board-local Pad Properties use `pcbcraft-board/60`
 and store a `pad_overrides` object on each affected footprint, keyed by its
 physical pad number. Reset removes the override and retains the board's format.
-Boards with copper-pour keepouts use `pcbcraft-board/64` and a nonempty
-`pour_keepouts` array with a display name, copper layer IDs, an exterior
-polygon, and optional interior holes. These board-local rule areas apply
-to derived zone copper on the stated layers.
+Boards with copper-pour keepouts (and no per-kind zone connection style) use
+`pcbcraft-board/64` and a nonempty `pour_keepouts` array with a display name,
+copper layer IDs, an exterior polygon, and optional interior holes. These
+board-local rule areas apply to derived zone copper on the stated layers.
+Boards that combine copper-pour keepouts with per-kind zone connection styles
+use `pcbcraft-board/78`.
 
-Boards with authored copper-zone holes use `pcbcraft-board/63`, or
-`pcbcraft-board/64` if they also have a copper-pour keepout. Both formats allow an
-optional, nonempty `holes` array on each zone. Each entry is a closed polygon
-without a repeated endpoint. Holes must be strictly enclosed by the zone
-exterior, disjoint, and unnested.
+Boards with authored copper-zone holes use `pcbcraft-board/63`,
+`pcbcraft-board/64` if they also have a copper-pour keepout, or
+`pcbcraft-board/78` if they also set a per-kind zone connection style. All
+three formats allow an optional, nonempty `holes` array on each zone. Each
+entry is a closed polygon without a repeated endpoint. Holes must be strictly
+enclosed by the zone exterior, disjoint, and unnested.
 
 Boards with board-only footprints use `pcbcraft-board/61`. A board-only
 placement stores its designator in `board_reference` and omits `component`.
@@ -389,8 +402,10 @@ may be empty. Setup is optional, so a bare board or an older marker board can
 save without acquiring a stackup. Authored rules, zones, copper, locks, origin,
 profiles, groups and package records keep their existing prerequisites.
 Explicitly stored optional arrays that require content, such as tracks, vias,
-zones and named groups, remain nonempty. Clearing any of those records keeps
-the board header at version 59.
+zones and named groups, remain nonempty. Clearing those records writes the
+format selected by the remaining board records (78 for per-kind zone styles, 64
+for copper-pour keepouts, 63 for zone holes, 62 for filled drawings, 61 for
+board-only footprints, 60 for pad overrides, or 59 otherwise).
 
 The first Save, Save As or browser Download of a board at version 43 or an
 earlier supported version writes version 59 to its registered path. Pinned
@@ -420,8 +435,22 @@ least one named group in `setup.stackup.layer_groups`. It retains every earlier 
 circular copper and footprint locks. Within `setup.stackup`, `layer_groups` stores
 only authored named groups (group UUID, name and copper-layer UUIDs); derived
 groups are computed and never stored. Earlier headers reject `layer_groups`, even
-when empty. In formats 42, 43 and 59 the field is optional and disappears when the last
-group is removed. Formats 27–33, 36 and 38–40 remain unsupported.
+when empty. In formats 42, 43, 59–64 and 78 the field is optional and disappears
+when the last group is removed. Formats 27–33, 36 and 38–40 remain unsupported.
+
+### Zone connection styles per object kind
+
+`pcbcraft-board/78` also supports copper-pour keepouts, zone holes, filled
+graphics, board-only footprints and pad overrides from formats 60–64. It retains
+the board/59 vocabulary, including the required `remove_unconnected_islands`
+setting on each saved zone. It is written only when at least one zone sets
+`options.via_connection`, `options.smd_connection` or
+`options.through_hole_connection`, and requires such a zone. Unset styles are
+omitted; stored nulls and earlier headers refuse these fields. Clearing the last
+per-kind style restores the format selected by the remaining
+[current board records](#current-board-records) (64 for copper-pour keepouts, 63
+for zone holes, 62 for filled drawings, 61 for board-only footprints, 60 for pad
+overrides, or 59 otherwise).
 
 ### Straight-via teardrop intents
 
@@ -432,7 +461,7 @@ parameters. Vertices, net membership and rule reports are never written to the
 board. Encoding orders the records by UUID; decoding rejects duplicate
 identities/sites, dangling attachments and unrepresentable parameters or shapes.
 Older board formats reject the new array. Format 37 does not permit circular
-tracks. Formats 42, 43 and 59 store teardrops as an optional array.
+tracks. Formats 42, 43, 59–64 and 78 store teardrops as an optional array.
 See [straight via teardrops](../pcb/teardrop-records.md) for the command and current limits.
 
 ### Placed-footprint lock metadata
@@ -443,15 +472,15 @@ Repeated `locked` members, null and nonboolean `locked` values are refused.
 Format 34 works with or without setup when the other records allow it. For example,
 material reports, via assignments, stack fields, assembly profile adoptions,
 origin, rules, zones, silkscreen and copper retain their existing validation.
-Formats 34, 35, 37, 41, 42, 43 and 59 accept active locks. Readers of other formats
-accept an explicit `false` on an otherwise valid placement. Fresh canonical
-encoding omits false. Native Save can retain an unchanged current board
-document verbatim, including explicit false.
+Formats 34, 35, 37, 41, 42, 43, 59–64 and 78 accept active locks. Readers of other
+formats accept an explicit `false` on an otherwise valid placement. Fresh
+canonical encoding omits false. Native Save can retain an unchanged current
+board document verbatim, including explicit false.
 
 Historical format 26 requires [circular copper records](../pcb/circular-copper-records.md)
 and rejects active footprint locks. Format 34 requires an active footprint lock
-and rejects arcs. Format 35 requires both features. Formats 42, 43 and 59 allow them
-to be added or removed independently.
+and rejects arcs. Format 35 requires both features. Formats 42, 43, 59–64 and 78
+allow them to be added or removed independently.
 
 The codecs store the flag alongside the existing placement ID, pose and pinned
 definition reference. Geometry and connectivity use the same resolution paths
@@ -527,7 +556,7 @@ content. It supports optional origin, rules, zones and earlier fields. Extended
 stack fields, explicit via assignments, material reports, circular copper arcs
 and footprint locks require at least formats 23, 24, 25, 26 and 34, respectively.
 These higher formats accept adoptions, and headers before 22 reject them.
-Adoptions are optional in formats 42, 43 and 59.
+Adoptions are optional in formats 42, 43, 59–64 and 78.
 
 The project retains at most 64 identities (including retired watermarks), 128
 content revisions and 4096 corrections across retained revisions. An edit retires
@@ -546,8 +575,8 @@ Board format `pcbcraft-board/23` adds the stack fields: copper-stratum roles, ba
 copper and the tolerance and basis of finished copper thickness, and the stackup's
 declared finished board thickness, tolerance and minimum. It accepts a placement
 origin, assembly profile adoptions, board rules and every earlier physical field, and requires at least one of
-the new fields. Older headers, including 21, reject them. Formats 42, 43 and 59 support
-these fields when present. The [current setup profile format](../pcb/board-materials.md#silkscreen-and-portable-setup-profiles)
+the new fields. Older headers, including 21, reject them. Formats 42, 43,
+59–64 and 78 support these fields when present. The [current setup profile format](../pcb/board-materials.md#silkscreen-and-portable-setup-profiles)
 also supports them as optional records. Historical profile versions 2, 3 and 5
 retain their original validation rules.
 
@@ -555,7 +584,7 @@ Board format `pcbcraft-board/24` adds optional scoped `net_assignment` objects t
 vias and requires at least one assignment. It accepts optional assembly profile
 adoptions, extended stack fields and earlier board fields; no derived membership
 is saved. Earlier headers, including assembly-profile board/22 and stack board/23,
-reject via intent. Formats 42, 43 and 59 omit the assignment in Automatic mode.
+reject via intent. Formats 42, 43, 59–64 and 78 omit the assignment in Automatic mode.
 Null and nil addresses are refused. Historical unresolved
 targets remain readable. See [via net assignments](../pcb/via-net-assignments.md).
 
@@ -563,7 +592,7 @@ Board format `pcbcraft-board/25` adds thermal conductivity, thermal expansion,
 dielectric strength and CTI reports to embedded materials. It supports every earlier
 field, including stack fields, assigned via intent, assembly profiles, a placement origin and board rules, and
 requires at least one such report. Older headers reject them. Formats 26, 34 and
-35 can retain reports. Reports are optional in formats 42, 43 and 59.
+35 can retain reports. Reports are optional in formats 42, 43, 59–64 and 78.
 Historical setup profile version 3 requires at least one report. Current
 setup profiles make them optional. See [thermal and insulation reports](../pcb/board-materials.md#thermal-and-insulation-reports).
 
@@ -573,8 +602,8 @@ Board format `pcbcraft-board/20` adds a required nonempty `zones` array and acce
 all board/19 fields, with board rules optional. A zone board with a placement
 origin uses at least format 21; assembly profiles, extended stack fields, assigned
 vias, material reports, circular copper arcs and footprint locks require at least
-historical formats 22, 23, 24, 25, 26 and 34, respectively. Formats 42, 43 and 59 preserve
-all of these records when present. An absent array in board/20, an empty or
+historical formats 22, 23, 24, 25, 26 and 34, respectively. Formats 42, 43,
+59–64 and 78 preserve all of these records when present. An absent array in board/20, an empty or
 null zone array in any supported format,
 or zones in a format below 20, is refused. Zones are
 UUID-sorted, one authored record per line, with `id`, `layer`, `net`, `points` and
@@ -585,8 +614,8 @@ and retired identities. Inspection reports their state without retargeting them.
 The [zone guide](../pcb/copper-zone-outlines.md#storage-and-limits) defines the integer
 geometry and settings bounds. Options require priority, thermal gap, spoke width,
 connection style and minimum island area; omitted clearance inherits the board's
-rules. Format 59 also requires the island-removal boolean, even when false.
-Format 43 and earlier formats do not accept that field and load with
+rules. Formats 59–64 and 78 also require the island-removal boolean, even when
+false. Format 43 and earlier formats do not accept that field and load with
 connection-based island removal off. Explicit stored null and unknown fields
 are refused. Diagnostic single-file encoding refuses zone intent; folders,
 archives and recovery use the production split codec. Deleting the last zone removes the extension without dropping the
@@ -595,8 +624,9 @@ registry's retained identities.
 ### Test-point records
 
 Board format `pcbcraft-board/43` introduced an optional `test_points` array
-to the format 42 vocabulary. Format 59 retains it unchanged. It is written only when at least one placed
-pad or via carries a test-point mark, and is never stored empty. Each record has
+to the format 42 vocabulary. Formats 59–64 and 78 retain it unchanged. It is written
+only when at least one placed pad or via carries a test-point mark, and is never
+stored empty. Each record has
 a `target` of the form
 `{"kind":"pad","footprint":"footprint-7","pad":"1"}` or
 `{"kind":"via","via":"<via-uuid>"}` and `flags` with `assembly`, `fabrication`,
@@ -1217,7 +1247,7 @@ format instead of dropping retained physical state.
 
 Board format 11 retains that baseline while allowing desired assignments to differ
 from accepted placements. Format 11 requires pending package intent.
-Formats 42, 43 and 59 support both states. Apply or resetting intent removes the difference. Desired
+Formats 42, 43, 59–64 and 78 support both states. Apply or resetting intent removes the difference. Desired
 mappings validate against live logical terminals and pinned package pads, while
 accepted footprint mappings validate independently against historical terminals.
 `pcb.apply_footprint_revision` replaces one matching desired and accepted package
@@ -1250,7 +1280,7 @@ The radius is derived from center/start, not stored. Each arc occupies one line
 in UUID order, at most 4,096 per board. End radial error is at most 1 nm inclusive;
 zero radius, zero sweep, full circles, invalid dimensions/layers and duplicate
 copper IDs are rejected with exact integer predicates. Formats 26 and 35 require
-nonempty `arcs`. Formats 41, 42, 43 and 59 support arcs as an optional array.
+nonempty `arcs`. Formats 41, 42, 43, 59–64 and 78 support arcs as an optional array.
 Native documents and archives round-trip the exact records; the diagnostic
 single-file writer refuses them. Copper connectivity, ratsnest, via inspection
 and engine short detection evaluate exact circular contact geometry; clearance,
@@ -1274,7 +1304,11 @@ spans every copper layer and needs a setup with at least two; a board holds at m
 16,384 (2,048 in earlier releases), within the native board document size limit.
 Format 13 requires at least one via, and its `tracks` array is optional. Either
 array is omitted when empty, and formats before 12 reject both fields.
-Deleting the last track or via leaves the current header at format 59.
+Deleting the last track or via does not affect the save format: the writer
+keeps the format selected by the remaining [current board records](#current-board-records)
+(78 for per-kind zone styles, 64 for copper-pour keepouts, 63 for zone holes, 62
+for filled drawings, 61 for board-only footprints, 60 for pad overrides, or 59
+otherwise).
 Net membership is not stored; it is derived from copper geometry and the accepted nets.
 Legacy single-file export refuses tracks and vias.
 
@@ -1310,7 +1344,10 @@ explicit nulls are rejected. The format carries every field supported by format
 stroked graphic. Older formats reject the new field. Graphics reference existing
 non-copper layer UUIDs; conductive copper linework uses the existing track records
 and their connectivity/DRC/export rules. Removing the last stroked graphic
-leaves the current header at format 59.
+keeps the format selected by the remaining [current board records](#current-board-records)
+(78 for per-kind zone styles, 64 for copper-pour keepouts, 63 for zone holes, 62
+for filled drawings, 61 for board-only footprints, 60 for pad overrides, or 59
+otherwise).
 
 Board format 18 adds optional `locked: true` on track and via records and
 requires at least one authored lock. It is a superset of format 17, including

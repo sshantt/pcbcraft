@@ -3432,6 +3432,13 @@
               "remove_unconnected_islands": {
                 "type": "boolean"
               },
+              "smd_connection": {
+                "enum": [
+                  "thermal",
+                  "solid",
+                  "none"
+                ]
+              },
               "spoke_width_nm": {
                 "maximum": 10000000,
                 "minimum": 10000,
@@ -3441,6 +3448,20 @@
                 "maximum": 10000000,
                 "minimum": 10000,
                 "type": "integer"
+              },
+              "through_hole_connection": {
+                "enum": [
+                  "thermal",
+                  "solid",
+                  "none"
+                ]
+              },
+              "via_connection": {
+                "enum": [
+                  "thermal",
+                  "solid",
+                  "none"
+                ]
               }
             },
             "required": [
@@ -10758,6 +10779,13 @@
               "remove_unconnected_islands": {
                 "type": "boolean"
               },
+              "smd_connection": {
+                "enum": [
+                  "thermal",
+                  "solid",
+                  "none"
+                ]
+              },
               "spoke_width_nm": {
                 "maximum": 10000000,
                 "minimum": 10000,
@@ -10767,6 +10795,20 @@
                 "maximum": 10000000,
                 "minimum": 10000,
                 "type": "integer"
+              },
+              "through_hole_connection": {
+                "enum": [
+                  "thermal",
+                  "solid",
+                  "none"
+                ]
+              },
+              "via_connection": {
+                "enum": [
+                  "thermal",
+                  "solid",
+                  "none"
+                ]
               }
             },
             "required": [

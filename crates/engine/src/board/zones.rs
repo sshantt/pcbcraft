@@ -48,6 +48,26 @@ pub struct Options {
     /// Remove filled islands that touch no pad, via or track of the zone's net.
     #[serde(default)]
     pub remove_unconnected_islands: bool,
+    /// Connection of same-net vias. Omitted, vias join the fill directly whatever `connection` says.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "style")]
+    pub via_connection: Option<Connection>,
+    /// Connection of same-net surface-mount pads. Omitted, they follow `connection`.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "style")]
+    pub smd_connection: Option<Connection>,
+    /// Connection of same-net through-hole pads. Omitted, they follow `connection`.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "style")]
+    pub through_hole_connection: Option<Connection>,
+}
+/// Which kind of same-net copper a connection style applies to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectKind {
+    Via,
+    SmdPad,
+    ThroughHolePad,
+}
+/// Omission inherits the zone default; explicit stored null is refused.
+fn style<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Connection>, D::Error> {
+    Connection::deserialize(de).map(Some)
 }
 /// Omission inherits board clearance; explicit stored null is refused.
 fn clearance<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<i64>, D::Error> {
@@ -63,10 +83,25 @@ impl Default for Options {
             connection: Connection::Thermal,
             min_island_area_nm2: 0,
             remove_unconnected_islands: false,
+            via_connection: None,
+            smd_connection: None,
+            through_hole_connection: None,
         }
     }
 }
 impl Options {
+    /// The connection style that applies to one kind of same-net copper.
+    pub fn connection_for(&self, kind: ObjectKind) -> Connection {
+        match kind {
+            ObjectKind::Via => self.via_connection.unwrap_or(Connection::Solid),
+            ObjectKind::SmdPad => self.smd_connection.unwrap_or(self.connection),
+            ObjectKind::ThroughHolePad => self.through_hole_connection.unwrap_or(self.connection),
+        }
+    }
+    /// Whether any per-kind style is set, which needs its own board format.
+    pub fn has_kind_styles(&self) -> bool {
+        self.via_connection.is_some() || self.smd_connection.is_some() || self.through_hole_connection.is_some()
+    }
     /// Refuse unbounded/unsupported fill intent before a transaction can publish it.
     pub fn validate(&self) -> Result<(), String> {
         let dimension = |n: i64| (super::track::MIN_WIDTH_NM..=super::track::MAX_WIDTH_NM).contains(&n);
@@ -385,7 +420,7 @@ impl Session {
 /// Shared command schema for complete settings; runtime validation enforces the same bounds.
 pub(crate) fn options_schema() -> Value {
     let dimension = json!({"type":"integer","minimum":super::track::MIN_WIDTH_NM,"maximum":super::track::MAX_WIDTH_NM});
-    json!({"type":"object","additionalProperties":false,"required":["priority","thermal_gap_nm","spoke_width_nm","connection","min_island_area_nm2"],"properties":{"priority":{"type":"integer","minimum":0,"maximum":1000},"clearance_nm":dimension,"thermal_gap_nm":dimension,"spoke_width_nm":dimension,"connection":{"enum":["thermal","solid","none"]},"min_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"remove_unconnected_islands":{"type":"boolean"}}})
+    json!({"type":"object","additionalProperties":false,"required":["priority","thermal_gap_nm","spoke_width_nm","connection","min_island_area_nm2"],"properties":{"priority":{"type":"integer","minimum":0,"maximum":1000},"clearance_nm":dimension,"thermal_gap_nm":dimension,"spoke_width_nm":dimension,"connection":{"enum":["thermal","solid","none"]},"min_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"remove_unconnected_islands":{"type":"boolean"},"via_connection":{"enum":["thermal","solid","none"]},"smd_connection":{"enum":["thermal","solid","none"]},"through_hole_connection":{"enum":["thermal","solid","none"]}}})
 }
 
 #[cfg(test)]

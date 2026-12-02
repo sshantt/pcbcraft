@@ -1188,3 +1188,324 @@ fn a_pad_is_not_credited_when_its_only_spoke_lands_on_a_removed_island() {
     assert!(report.violations.iter().any(|v| v.kind == Kind::ZoneDisconnected && v.items.contains(&pad)));
     assert_eq!(report.counts.get(&Kind::ThermalSpokes).copied().unwrap_or(0), 0);
 }
+
+/// A board with one same-net surface-mount pad, through-hole pad and via in one front zone.
+/// The footprint's pads 1 (SMD) and 2 (through-hole) both carry GND, pad 3 has no net, and
+/// the GND via stands clear of the footprint.
+fn object_kinds(options: Options) -> Session {
+    use super::super::definition::{CopperBinding, PadShape};
+    use crate::authoring::{Action, Item, Kind, Primitive};
+    let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    editor.execute(editor.revision(), Action::Delete { objects: vec![2, 3] }).unwrap();
+    let Primitive::Pad { pad: template } = editor.snapshot().objects[&1].clone() else { panic!("pad") };
+    for index in 0..3_i64 {
+        let mut pad = template.clone();
+        pad.number = (index + 1).to_string();
+        pad.center = Point { x_nm: (index - 1) * 4_000_000, y_nm: 0 };
+        pad.shape = PadShape::Rectangle;
+        pad.corner_radius_nm = 0;
+        pad.width_nm = 1_600_000;
+        pad.height_nm = 1_600_000;
+        pad.rotation = 0;
+        if index == 1 {
+            pad.copper = CopperBinding::AllCopper;
+            pad.drill_nm = Some(800_000);
+        }
+        let primitive = Primitive::Pad { pad };
+        let action = if index == 0 { Action::Replace { object: 1, primitive } } else { Action::Insert { primitive } };
+        editor.execute(editor.revision(), action).unwrap();
+    }
+    let item = editor.snapshot().clone();
+    let footprint = item.export_native().unwrap();
+    let manifest = json!({"format":crate::library::LIBRARY_FORMAT,"id":item.library,"name":"Object kinds","license":item.license});
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"object-kinds","documents":{"library.json":manifest.to_string(),"footprints/kinds.json":footprint.to_string()}}),
+    )
+    .unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let project = s.project().unwrap();
+    let component = project.components().next().unwrap().id();
+    let pin = project.symbols()[0].pins()[0];
+    s.apply(crate::net_labels::ADD, &json!({"name":"GND","style":"global","x_nm":pin.x_nm,"y_nm":pin.y_nm,"expected_revision":s.revision()}))
+        .unwrap();
+    s.apply(
+        crate::ASSIGN_FOOTPRINT,
+        &json!({"component":component,"library":item.library,"definition":item.id,"definition_revision":item.revision,
+        "mapping":{"1":["1","2"],"2":"3"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":10_000_000,"y_nm":10_000_000,"expected_revision":s.revision()}))
+        .unwrap();
+    super::super::drc::tests::outline(&mut s);
+    let pad = format!("{}:1", view(&s).footprints().next().unwrap().id);
+    let target = view(&s).net_class_target_for_copper(&pad).unwrap().unwrap();
+    s.apply(crate::ADD_VIA, &json!({"at":{"x_nm":10_000_000,"y_nm":20_000_000},"target":target,"expected_revision":s.revision()})).unwrap();
+    let layer = copper_layers(&s)[0];
+    let points = [[-5_000_000, -5_000_000], [25_000_000, -5_000_000], [25_000_000, 35_000_000], [-5_000_000, 35_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(ADD_ZONE, &json!({"layer":layer,"target":target,"points":points,"options":options,"expected_revision":s.revision()})).unwrap();
+    s
+}
+
+/// Probe the fill around each same-net object of one kind, halfway across the thermal gap:
+/// four points on the axes, where spokes run, and four on the diagonals, between them. A
+/// probe on a material boundary counts as neither.
+fn around(s: &Session, kind: ObjectKind) -> (usize, usize) {
+    let v = view(s);
+    let filled = compute(v).unwrap();
+    let zone = &filled.zones[0];
+    let geometry = BoardGeometry::new(v);
+    let objects = obstacles(v, &geometry).unwrap();
+    let object = objects.iter().find(|o| o.kind == Some(kind) && o.net == Some(zone.net)).unwrap();
+    let [x0, y0, x1, y1] = object.object.contour.bounds();
+    let (cx, cy, hx, hy) = ((x0 + x1) / 2., (y0 + y1) / 2., (x1 - x0) / 2., (y1 - y0) / 2.);
+    let half_gap = v.zones()[0].options.thermal_gap_nm as f64 / 2.;
+    let (ax, ay) = (hx + half_gap, hy + half_gap);
+    // A round via's diagonal probes sit at the same distance from its edge as the axis ones;
+    // a square pad's sit just off its corners.
+    let (dx, dy) = if kind == ObjectKind::Via { ((hx + half_gap) / 2_f64.sqrt(), (hy + half_gap) / 2_f64.sqrt()) } else { (ax, ay) };
+    let material = |x: f64, y: f64| zone.islands.iter().any(|i| i.region.contains([x as i64, y as i64]).unwrap() == Some(true));
+    let axes = [(ax, 0.), (-ax, 0.), (0., ay), (0., -ay)].into_iter().filter(|(x, y)| material(cx + x, cy + y)).count();
+    let diagonals = [(dx, dy), (-dx, dy), (dx, -dy), (-dx, -dy)].into_iter().filter(|(x, y)| material(cx + x, cy + y)).count();
+    (axes, diagonals)
+}
+
+/// One zone joins its vias directly and its surface-mount and through-hole pads by thermal
+/// relief: fill touches the via all around, and each pad has an empty gap ring crossed by
+/// spokes on its axes. A kind set to no connection is ringed by an empty gap with no spokes.
+#[test]
+fn vias_direct_smd_and_through_hole_relief_in_one_zone_each_verified_geometrically() {
+    let styled = |via, smd, through_hole| {
+        object_kinds(Options {
+            connection: Connection::Thermal,
+            via_connection: Some(via),
+            smd_connection: Some(smd),
+            through_hole_connection: Some(through_hole),
+            ..Options::default()
+        })
+    };
+    let s = styled(Connection::Solid, Connection::Thermal, Connection::Thermal);
+    {
+        let v = view(&s);
+        let geometry = BoardGeometry::new(v);
+        let objects = obstacles(v, &geometry).unwrap();
+        let net = v.zones()[0].net;
+        let kinds: BTreeSet<_> = objects.iter().filter(|o| o.net == Some(net)).filter_map(|o| o.kind.map(|k| format!("{k:?}"))).collect();
+        assert_eq!(kinds, BTreeSet::from(["SmdPad", "ThroughHolePad", "Via"].map(String::from)));
+        let filled = compute(v).unwrap();
+        assert!(filled.problems.is_empty(), "{:?}", filled.problems);
+    }
+    assert_eq!(around(&s, ObjectKind::Via), (4, 4), "a direct via touches fill all around");
+    for kind in [ObjectKind::SmdPad, ObjectKind::ThroughHolePad] {
+        let (spokes, corners) = around(&s, kind);
+        assert!(spokes >= super::MIN_THERMAL_SPOKES, "{kind:?} has {spokes} spokes");
+        assert_eq!(corners, 0, "{kind:?} keeps its thermal gap between spokes");
+    }
+
+    // Swapping the styles moves the geometry with them.
+    let swapped = styled(Connection::Thermal, Connection::None, Connection::Solid);
+    let (spokes, corners) = around(&swapped, ObjectKind::Via);
+    assert!(spokes >= super::MIN_THERMAL_SPOKES && corners == 0, "a relieved via: {spokes} spokes, {corners} corners");
+    assert_eq!(around(&swapped, ObjectKind::SmdPad), (0, 0), "an isolated pad has no spokes");
+    assert_eq!(around(&swapped, ObjectKind::ThroughHolePad), (4, 4), "a solid pad touches fill all around");
+}
+
+/// Omitted styles keep the earlier behavior: vias solid, pads following the zone connection.
+#[test]
+fn omitted_object_styles_inherit_the_zone_connection_and_solid_vias() {
+    let defaults = Options { connection: Connection::None, ..Options::default() };
+    assert!(!defaults.has_kind_styles());
+    assert_eq!(defaults.connection_for(ObjectKind::Via), Connection::Solid);
+    assert_eq!(defaults.connection_for(ObjectKind::SmdPad), Connection::None);
+    assert_eq!(defaults.connection_for(ObjectKind::ThroughHolePad), Connection::None);
+    let s = object_kinds(defaults);
+    assert_eq!(around(&s, ObjectKind::Via), (4, 4));
+    assert_eq!(around(&s, ObjectKind::SmdPad), (0, 0));
+    assert_eq!(around(&s, ObjectKind::ThroughHolePad), (0, 0));
+}
+
+/// Other-net copper hems in a relieved via until only one spoke reaches the fill. The
+/// via still joins the zone, and the design check reports it with both counts and exact items.
+#[test]
+fn a_relieved_via_reached_by_one_spoke_is_reported_at_the_drc_boundary() {
+    use super::super::drc::Kind;
+    let mut s = object_kinds(Options { connection: Connection::Solid, via_connection: Some(Connection::Thermal), ..Options::default() });
+    let (zone_id, via_id, via_at, reach) = {
+        let v = view(&s);
+        let via = &v.vias()[0];
+        (v.zones()[0].id, via.id, via.at, via.diameter_nm / 2 + 500_000)
+    };
+    let (cx, cy) = (via_at.x_nm, via_at.y_nm);
+    let north = [Point { x_nm: cx - 200_000, y_nm: cy + reach }, Point { x_nm: cx + 200_000, y_nm: cy + reach }];
+    let south = [Point { x_nm: cx - 200_000, y_nm: cy - reach }, Point { x_nm: cx + 200_000, y_nm: cy - reach }];
+    let west = [Point { x_nm: cx - reach, y_nm: cy - 200_000 }, Point { x_nm: cx - reach, y_nm: cy + 200_000 }];
+    let thermal = |s: &Session| {
+        let v = view(s);
+        let report = v.check_design(v.effective_rules().values);
+        let found: Vec<_> = report.violations.into_iter().filter(|violation| violation.kind == Kind::ThermalSpokes).collect();
+        let count = report.counts.get(&Kind::ThermalSpokes).copied().unwrap_or(0);
+        assert_eq!(count, found.len());
+        let airwires = v.ratsnest_with_copper(&compute(v).unwrap().copper).unwrap().lines.len();
+        (found, count, airwires)
+    };
+
+    // Four spokes, then two spokes once north and south are blocked: both meet the minimum.
+    assert!(thermal(&s).0.is_empty());
+    block_thermal_spoke(&mut s, north);
+    block_thermal_spoke(&mut s, south);
+    let (found, count, airwires) = thermal(&s);
+    assert!(found.is_empty() && count == 0, "{found:?}");
+
+    block_thermal_spoke(&mut s, west);
+    assert_eq!(around(&s, ObjectKind::Via), (1, 0), "only the east spoke remains on the via");
+    let (found, count, hemmed_airwires) = thermal(&s);
+    assert_eq!(count, 1);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].kind, Kind::ThermalSpokes);
+    assert_eq!(found[0].items, vec![zone_id.to_string(), via_id.to_string()]);
+    assert_eq!(found[0].message, format!("Via {via_id} reaches the zone with 1 of 2 required thermal spokes."));
+    assert_eq!(found[0].at, via_at);
+    assert_eq!(hemmed_airwires, airwires, "the single spoke still joins the via");
+}
+
+/// A board with multiple optional records chooses the styled board format (78) while styled,
+/// and falls back to the format required by its remaining records (64 for pour keepouts, 63 for
+/// zone holes, 62 for filled silkscreen).
+#[test]
+fn styled_zone_and_filled_silkscreen_round_trip_together() {
+    use super::super::zones::{DELETE_ZONES, SET_ZONE};
+    use crate::persistence::{STYLE_BOARD_FORMAT, decode_documents, encode_documents, test_board_path};
+    let mut s = object_kinds(Options { via_connection: Some(Connection::None), ..Options::default() });
+    let zone = view(&s).zones()[0].id;
+    let layer = view(&s).zones()[0].layer;
+    let silk = view(&s).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Silkscreen).unwrap().id;
+    let points = [[0, 0], [3_000_000, 0], [0, 1_000_000]].map(|[x_nm, y_nm]| crate::schematic::Point { x_nm, y_nm });
+    s.apply(crate::ADD_DRAWING, &json!({"layer":silk,"points":points,"closed":true,"filled":true,"expected_revision":s.revision()})).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = test_board_path(&saved);
+    let board: serde_json::Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(board["format"], STYLE_BOARD_FORMAT);
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+
+    // Adding a zone hole keeps format 78; adding a pour keepout also keeps format 78.
+    let hole = [[-2_000_000, 26_000_000], [2_000_000, 26_000_000], [2_000_000, 30_000_000], [-2_000_000, 30_000_000]]
+        .map(|[x_nm, y_nm]| crate::schematic::Point { x_nm, y_nm });
+    s.apply(SET_ZONE, &json!({"zone":zone,"holes":[hole],"expected_revision":s.revision()})).unwrap();
+    let with_hole = encode_documents(s.snapshot().unwrap()).unwrap();
+    let board: serde_json::Value = serde_json::from_slice(&with_hole[&path]).unwrap();
+    assert_eq!(board["format"], STYLE_BOARD_FORMAT);
+    assert_eq!(encode_documents(decode_documents(&with_hole).unwrap()).unwrap(), with_hole);
+
+    let keepout = json!({
+        "name": "Keepout",
+        "layers": [layer],
+        "points": [
+            {"x_nm": -1_000_000, "y_nm": 27_000_000},
+            {"x_nm": 1_000_000, "y_nm": 27_000_000},
+            {"x_nm": 1_000_000, "y_nm": 29_000_000},
+            {"x_nm": -1_000_000, "y_nm": 29_000_000},
+        ],
+    });
+    let mut with_keepout_json = board.clone();
+    with_keepout_json["pour_keepouts"] = json!([keepout]);
+    let mut with_keepout_docs = with_hole.clone();
+    with_keepout_docs.insert(path.clone(), serde_json::to_vec(&with_keepout_json).unwrap());
+    let styled_with_keepout = decode_documents(&with_keepout_docs).unwrap();
+    assert_eq!(styled_with_keepout.board.pour_keepouts.len(), 1);
+    let reencoded_keepout = encode_documents(styled_with_keepout).unwrap();
+    let reencoded_board: serde_json::Value = serde_json::from_slice(&reencoded_keepout[&path]).unwrap();
+    assert_eq!(reencoded_board["format"], STYLE_BOARD_FORMAT);
+    assert_eq!(encode_documents(decode_documents(&reencoded_keepout).unwrap()).unwrap(), reencoded_keepout);
+
+    // An empty pour_keepouts array is refused even under format 78, and pour_keepouts under
+    // format 63 is refused.
+    let mut empty_keepouts_json = board;
+    empty_keepouts_json["pour_keepouts"] = json!([]);
+    let mut empty_keepouts_docs = with_hole.clone();
+    empty_keepouts_docs.insert(path.clone(), serde_json::to_vec(&empty_keepouts_json).unwrap());
+    assert!(decode_documents(&empty_keepouts_docs).unwrap_err().contains("pour_keepouts"));
+    let mut keepout_on_63_json = with_keepout_json;
+    keepout_on_63_json["format"] = json!("pcbcraft-board/63");
+    let mut keepout_on_63_docs = with_hole;
+    keepout_on_63_docs.insert(path.clone(), serde_json::to_vec(&keepout_on_63_json).unwrap());
+    assert!(decode_documents(&keepout_on_63_docs).unwrap_err().contains("pour_keepouts"));
+
+    // Clearing the style while retaining the pour keepout, zone hole and filled silkscreen
+    // falls back to format 64.
+    let mut keepout_session = Session::default();
+    keepout_session.open_snapshot(decode_documents(&reencoded_keepout).unwrap());
+    keepout_session.apply(SET_ZONE, &json!({"zone":zone,"options":Options::default(),"expected_revision":keepout_session.revision()})).unwrap();
+    let keepout_only = encode_documents(keepout_session.snapshot().unwrap()).unwrap();
+    let board: serde_json::Value = serde_json::from_slice(&keepout_only[&path]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/64");
+    assert_eq!(encode_documents(decode_documents(&keepout_only).unwrap()).unwrap(), keepout_only);
+
+    // Clearing the style without a pour keepout falls back to format 63 for the zone hole.
+    s.apply(SET_ZONE, &json!({"zone":zone,"options":Options::default(),"expected_revision":s.revision()})).unwrap();
+    let hole_only = encode_documents(s.snapshot().unwrap()).unwrap();
+    let board: serde_json::Value = serde_json::from_slice(&hole_only[&path]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/63");
+    assert_eq!(encode_documents(decode_documents(&hole_only).unwrap()).unwrap(), hole_only);
+
+    // Removing the final zone omits zones and falls back to format 62 for the filled silkscreen.
+    s.apply(DELETE_ZONES, &json!({"zones":[zone],"expected_revision":s.revision()})).unwrap();
+    let filled_only = encode_documents(s.snapshot().unwrap()).unwrap();
+    let board: serde_json::Value = serde_json::from_slice(&filled_only[&path]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/62");
+    assert!(board.get("zones").is_none());
+    assert_eq!(encode_documents(decode_documents(&filled_only).unwrap()).unwrap(), filled_only);
+}
+
+/// A styled zone preserves the board/59 island-removal option and optional test-point records.
+/// The current writer refuses incompatible old headers, missing policy and explicit null styles.
+#[test]
+fn object_style_storage_round_trips_and_is_validated() {
+    use crate::persistence::{CURRENT_BOARD_FORMAT, STYLE_BOARD_FORMAT, decode_documents, encode_documents, test_board_path};
+    let plain = encode_documents(object_kinds(Options::default()).snapshot().unwrap()).unwrap();
+    let path = test_board_path(&plain);
+    let plain_board: serde_json::Value = serde_json::from_slice(&plain[&path]).unwrap();
+    assert_eq!(plain_board["format"], CURRENT_BOARD_FORMAT);
+    assert!(plain_board["zones"][0]["options"].get("smd_connection").is_none());
+
+    let mut s = object_kinds(Options { smd_connection: Some(Connection::Solid), remove_unconnected_islands: true, ..Options::default() });
+    let via = view(&s).vias()[0].id;
+    let board_id = s.project().unwrap().board_target().unwrap().board;
+    s.apply(
+        crate::SET_TEST_POINT,
+        &json!({"board":board_id,"target":{"kind":"via","via":via},"purpose":"assembly","sides":"top","expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let board: serde_json::Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(board["format"], STYLE_BOARD_FORMAT);
+    assert_eq!(STYLE_BOARD_FORMAT, "pcbcraft-board/78");
+    assert_eq!(board["zones"][0]["options"]["smd_connection"], "solid");
+    assert_eq!(board["zones"][0]["options"]["remove_unconnected_islands"], true);
+    assert!(board["zones"][0]["options"].get("via_connection").is_none());
+    assert_eq!(board["test_points"], json!([{"target":{"kind":"via","via":via},"flags":{"assembly":"top"}}]));
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.board.zones[0].options.smd_connection, Some(Connection::Solid));
+    assert!(reopened.board.zones[0].options.remove_unconnected_islands);
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    let decode_board = |mut documents: crate::persistence::Documents, value: serde_json::Value| {
+        documents.insert(path.clone(), serde_json::to_vec(&value).unwrap());
+        decode_documents(&documents).unwrap_err()
+    };
+    let mut older = board.clone();
+    older["format"] = plain_board["format"].clone();
+    assert!(decode_board(saved.clone(), older).contains("connection styles per object kind require board format"));
+    let mut unused = plain_board;
+    unused["format"] = board["format"].clone();
+    assert!(decode_board(plain, unused).contains("which requires a zone that uses them"));
+    let mut missing_policy = board.clone();
+    missing_policy["zones"][0]["options"].as_object_mut().unwrap().remove("remove_unconnected_islands");
+    assert!(decode_board(saved.clone(), missing_policy).contains("remove_unconnected_islands is required"));
+    let mut null = board;
+    null["zones"][0]["options"]["smd_connection"] = serde_json::Value::Null;
+    assert!(decode_board(saved, null).contains("board.json:"));
+}
