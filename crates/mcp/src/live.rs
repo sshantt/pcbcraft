@@ -365,6 +365,14 @@ pub(crate) fn call_editor_with_commit_limit(
                 }
                 return editor.session().commit_package_completion(prepared).map_err(Failure::from);
             }
+            if pcbcraft_engine::part_groups::is_rebind(id, &params["params"]) {
+                check_deferred_version(id, params)?;
+                let session = editor.session();
+                let prepared = session.prepare_group_rebind(&params["params"])?.finish()?;
+                authorize()?;
+                let revision = session.commit_group_rebind(prepared)?;
+                return Ok(if params["inspect"].as_bool() == Some(false) { json!({"revision": revision}) } else { session.inspect() });
+            }
             if id == pcbcraft_engine::part_instances::SET_FIELDS {
                 check_deferred_version(id, params)?;
                 return editor.session().set_part_fields_with_commit(&params["params"], |reply, effectful| {

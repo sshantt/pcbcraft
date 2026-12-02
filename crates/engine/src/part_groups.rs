@@ -3,6 +3,8 @@
 
 mod candidates;
 mod commands;
+mod rebind;
+pub use rebind::{GroupRebindJob, PreparedGroupRebind, is_rebind};
 #[cfg(test)]
 mod tests;
 
@@ -211,13 +213,21 @@ impl Memberships {
 
     /// Move every membership of a removed group to its replacement, merging duplicate entries.
     /// Untouched per-instance sets remain shared with Undo; only changed sets are allocated.
-    pub(crate) fn rebind(&mut self, old: Uuid, replacement: Uuid) {
+    fn rebind(&mut self, old: Uuid, replacement: Uuid, mut cancelled: impl FnMut() -> bool) -> bool {
         for (_, groups) in &mut self.by_part_instance {
-            if groups.binary_search(&old).is_ok() {
-                let rebound: BTreeSet<_> = groups.iter().map(|group| if *group == old { replacement } else { *group }).collect();
-                *groups = rebound.into_iter().collect();
+            if cancelled() {
+                return false;
+            }
+            if let Ok(position) = groups.binary_search(&old) {
+                let mut rebound = groups.to_vec();
+                rebound.remove(position);
+                if let Err(position) = rebound.binary_search(&replacement) {
+                    rebound.insert(position, replacement);
+                }
+                *groups = rebound.into();
             }
         }
+        true
     }
 
     /// The shared set of one part instance, if it is grouped.

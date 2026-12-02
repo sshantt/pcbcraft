@@ -279,6 +279,26 @@ fn part_group_removal_refusals_keep_structured_references_through_mcp() {
     }
 }
 
+/// A synchronous editor host must authorize a rebind after preparing it, too.
+#[test]
+fn live_rebind_denied_by_host_keeps_the_source() {
+    use pcbcraft_engine::{error_codes::ErrorCode, part_groups as groups};
+    let mut session = circuit(2);
+    for name in ["First", "Second"] {
+        apply(&mut session, groups::CREATE, json!({"name":name}));
+    }
+    let snapshot = session.snapshot().unwrap();
+    let ids = &snapshot.part_groups().groups;
+    let revision = session.revision();
+    let wire = json!({"method":"engine.execute","params":{"command":groups::REMOVE,"inspect":false,
+        "params":{"group":ids[0].id,"rebind":ids[1].id,"expected_revision":revision}}});
+    let mut editor = OpenEditor { session, blocked: false };
+    let denied = crate::live::call_editor_with_package_commit(&mut editor, &wire, || Err(Failure::new(ErrorCode::Cancelled, "denied"))).unwrap_err();
+    assert_eq!(denied.message(), "denied");
+    assert_eq!(editor.session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+}
+
 /// Exercise the production Remote, authenticated loopback framing, live adapter and final
 /// MCP wrapper, without claiming an OS window. Each finite exchange joins its client and
 /// drops its socket/listener; a missing connection has a bounded acceptance deadline.

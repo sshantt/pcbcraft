@@ -156,6 +156,12 @@ membership omits its field and keeps the current project and instance headers.
 
 ### Rebind copies and history
 
+In the desktop live endpoint, an explicit rebind captures the open snapshot and
+prepares its replacement on a background worker. Reconstruction checks for
+cancellation between part instances. The editor rechecks the source and request
+authority before publishing the prepared edit as a single Undo step. A dry run
+lists references without building a replacement.
+
 A rebind copies the membership index and only the per-part sets that actually
 change; untouched sets stay shared across Undo snapshots. A current maximum of
 4,096 instances times 256 groups has 1,048,576 UUID memberships, or **16 MiB of

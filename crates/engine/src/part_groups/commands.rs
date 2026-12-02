@@ -32,6 +32,23 @@ impl Project {
         }
         Ok(candidate)
     }
+
+    /// Build an unpublished candidate. Only matching rows replace their shared group set.
+    pub(super) fn removed_group(&self, source: Uuid, replacement: Option<Uuid>, cancelled: impl Fn() -> bool) -> Result<Option<Self>, CommandError> {
+        if cancelled() {
+            return Ok(None);
+        }
+        let mut candidate = self.group_candidate()?;
+        let catalog = Arc::make_mut(&mut candidate.part_groups);
+        catalog.groups.retain(|group| group.id != source);
+        catalog.validate().map_err(CommandError::InvalidParams)?;
+        if let Some(replacement) = replacement
+            && !Arc::make_mut(&mut candidate.part_group_memberships).rebind(source, replacement, cancelled)
+        {
+            return Ok(None);
+        }
+        Ok(Some(candidate))
+    }
 }
 
 impl Session {
@@ -46,11 +63,14 @@ impl Session {
             return Ok(());
         }
         let original = self.open_project()?;
+        if let Some(removal) = removal {
+            let candidate = original
+                .removed_group(removal.source, removal.replacement, || false)?
+                .ok_or_else(|| CommandError::Unavailable("Group removal canceled.".into()))?;
+            return self.change(candidate);
+        }
         let mut catalog = (*original.part_groups).clone();
-        let mut rebound = None;
-        let id = if let Some(removal) = &removal {
-            removal.source
-        } else if command == CREATE {
+        let id = if command == CREATE {
             if catalog.groups.len() >= MAX_GROUPS {
                 return Err(CommandError::Unavailable("Part-group catalog is full.".into()));
             }
@@ -58,37 +78,23 @@ impl Session {
         } else {
             parse_group(&params["group"])?
         };
-        if let Some(removal) = removal {
-            if let Some(replacement) = removal.replacement
-                && original.part_group_memberships.referencing_parts(id).next().is_some()
-            {
-                let mut memberships = (*original.part_group_memberships).clone();
-                memberships.rebind(id, replacement);
-                rebound = Some(memberships);
-            }
-            catalog.groups.retain(|group| group.id != id);
+        let name = params["name"].as_str().ok_or_else(|| CommandError::InvalidParams("Missing group name.".into()))?.to_owned();
+        crate::named_catalog::validate_name("group", &name).map_err(CommandError::InvalidParams)?;
+        let revision = if command == CREATE {
+            1
         } else {
-            let name = params["name"].as_str().ok_or_else(|| CommandError::InvalidParams("Missing group name.".into()))?.to_owned();
-            crate::named_catalog::validate_name("group", &name).map_err(CommandError::InvalidParams)?;
-            let revision = if command == CREATE {
-                1
-            } else {
-                let previous = catalog.get(id).ok_or_else(|| CommandError::InvalidParams("Unknown part group.".into()))?;
-                if previous.name == name {
-                    return Ok(());
-                }
-                previous.revision.checked_add(1).ok_or_else(|| CommandError::Unavailable("Group revision exhausted.".into()))?
-            };
-            catalog.groups.retain(|group| group.id != id);
-            catalog.groups.push(PartGroup { id, revision, name });
-        }
+            let previous = catalog.get(id).ok_or_else(|| CommandError::InvalidParams("Unknown part group.".into()))?;
+            if previous.name == name {
+                return Ok(());
+            }
+            previous.revision.checked_add(1).ok_or_else(|| CommandError::Unavailable("Group revision exhausted.".into()))?
+        };
+        catalog.groups.retain(|group| group.id != id);
+        catalog.groups.push(PartGroup { id, revision, name });
         catalog.groups.sort_by_key(|group| group.id);
         catalog.validate().map_err(CommandError::InvalidParams)?;
         let mut candidate = original.group_candidate()?;
         candidate.part_groups = Arc::new(catalog);
-        if let Some(memberships) = rebound {
-            candidate.part_group_memberships = Arc::new(memberships);
-        }
         self.change(candidate)
     }
 
