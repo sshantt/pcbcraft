@@ -361,6 +361,36 @@ fn ball_grid_array_wraps_past_z_when_jedec_skip_is_disabled() {
     assert!(numbers.contains(&"AB2"));
 }
 
+/// A valid two-cell grid reuses its seed but still needs one free pad slot.
+#[test]
+fn ball_grid_append_reports_total_pads_atomically() {
+    let mut definition = Item::new(Kind::Footprint).unwrap().footprint().unwrap();
+    let seed = definition.pads[0].clone();
+    definition.pads = (0..footprint::MAX_PADS)
+        .map(|i| footprint::RectPad {
+            number: (i + 1).to_string(),
+            center: p((i % 32) as i64 * 2_000_000, (i / 32) as i64 * 2_000_000),
+            ..seed.clone()
+        })
+        .collect();
+    let mut s = Session::new(Item::from_footprint(&definition).unwrap(), false).unwrap();
+    let before = s.snapshot();
+    let action = Action::Array {
+        objects: vec![1],
+        columns: 2,
+        rows: 1,
+        column_step: p(800_000, 0),
+        row_step: p(0, 0),
+        numbering: Some(ArrayNumbering::BallGrid { skip_jedec: true }),
+    };
+    let expected = "limit pads (1024) exceeded: count 1025";
+    assert_eq!(s.preview(0, action.clone()).unwrap_err(), expected);
+    assert_eq!(s.execute(0, action).unwrap_err(), expected);
+    assert!(Arc::ptr_eq(&s.snapshot(), &before));
+    assert_eq!(s.revision(), 0);
+    assert!(!s.can_undo() && !s.can_redo());
+}
+
 /// Invalid ball-grid requests (zero dimensions, oversized grids, zero steps, non-pad or multi-object
 /// selections, symbol documents and pad-name collisions) fail atomically with zero state change.
 #[test]

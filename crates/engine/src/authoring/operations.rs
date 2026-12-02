@@ -158,9 +158,7 @@ pub(super) fn ball_grid_array(item: &mut Item, objects: &[u64], spec: BallGridSp
         return Err(format!("Array exceeds the definition's {limit} primitive limit."));
     }
     let existing_pads = item.objects.values().filter(|p| matches!(p, Primitive::Pad { .. })).count();
-    if existing_pads.saturating_add(count.saturating_sub(1)) > footprint::MAX_PADS {
-        return Err(format!("Array exceeds the footprint's {} pad limit.", footprint::MAX_PADS));
-    }
+    crate::limits::check("pads", footprint::MAX_PADS, existing_pads.saturating_add(count.saturating_sub(1)))?;
     let existing_other: std::collections::BTreeSet<&str> = item
         .objects
         .iter()

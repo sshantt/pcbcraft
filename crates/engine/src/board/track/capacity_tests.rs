@@ -646,6 +646,19 @@ fn count_overflows_refuse_before_classified_source_geometry() {
     FORBID_SYNCHRONOUS_GEOMETRY.set(false);
 }
 
+/// A new segment fits alone, but splitting an existing segment in the same route needs one more slot.
+#[test]
+fn compound_route_counts_replacement_growth_atomically() {
+    let (project, _, source, [front, _]) = classified_capacity_board(MAX_TRACKS - 1);
+    let original = &project.board.tracks[0];
+    let path = [original.start, at(original.start.x_nm + 100_000, original.start.y_nm), original.end];
+    let params = json!({"layer":front,"width_nm":200_000,"points":[source,at(source.x_nm + MM, source.y_nm)],
+        "replacements":[{"track":original.id,"points":path}]});
+    let mut s = Session::default();
+    s.open_snapshot(Arc::new(project));
+    check_atomic_refusals_with(&mut s, &[(ADD_TRACKS, params, "limit tracks (65536) exceeded: count 65537")], |reason, expected| reason == *expected);
+}
+
 /// Fill to within one track record of the native board document ceiling. Straight-copper
 /// edits and an exact arc record exhaust the remaining bytes without publishing an unsaveable board.
 #[test]

@@ -59,11 +59,9 @@ pub(super) fn apply(
     replacements: &[Replacement],
     changed: &mut BTreeSet<Uuid>,
 ) -> Result<BTreeMap<Uuid, Uuid>, CommandError> {
-    let positions: BTreeMap<_, _> = tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
     let count = tracks.len() + replacements.iter().map(|r| r.points.len() - 2).sum::<usize>();
-    if count > MAX_TRACKS {
-        return Err(CommandError::InvalidParams("The replacement paths exceed the board track limit.".into()));
-    }
+    crate::limits::check("tracks", MAX_TRACKS, count).map_err(CommandError::InvalidParams)?;
+    let positions: BTreeMap<_, _> = tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
     for replacement in replacements {
         let index = positions.get(&replacement.track).ok_or_else(|| CommandError::InvalidParams("Unknown replacement track.".into()))?;
         if tracks[*index].locked {
