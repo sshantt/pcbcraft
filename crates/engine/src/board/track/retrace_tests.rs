@@ -1,7 +1,7 @@
 //! Rule retrace and widening on authored geometry through the production command.
 use super::{Track, retrace::MAX_SELECTION, tests::view};
 use crate::{
-    ADD_TRACKS, ADD_VIA, CommandError, INITIALIZE_BOARD_SETUP, RETRACE_TRACKS, SET_COPPER_LOCKED, SET_RULES, Session,
+    ADD_DRAWING, ADD_TRACKS, ADD_VIA, CommandError, INITIALIZE_BOARD_SETUP, RETRACE_TRACKS, SET_COPPER_LOCKED, SET_RULES, Session,
     board::{rules::Values as RuleValues, setup::LayerPurpose},
     persistence::encode_documents,
     schematic::Point,
@@ -481,4 +481,150 @@ fn retrace_large_board_uses_spatial_index_without_full_scan() {
     assert_eq!(r["segments"].as_array().unwrap().len(), MAX_SELECTION);
     assert!(chosen.iter().all(|&id| track(&s, id).width_nm == 450_000));
     assert_eq!(track(&s, ids[MAX_SELECTION]).width_nm, 200_000);
+}
+
+/// Add a closed rectangular Board Outline on the board's outline layer.
+fn add_outline(s: &mut Session, board: Uuid, x0: i64, y0: i64, x1: i64, y1: i64) {
+    let outline = view(s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    s.apply(ADD_DRAWING, &json!({"board":board,"layer":outline,"points":corners,"closed":true,"expected_revision":s.revision()})).unwrap();
+}
+
+/// A board carrying active teardrops is refused with `Unavailable` on both execute and prepared
+/// paths (dry run and apply), leaving revision and snapshot unchanged.
+#[test]
+fn retrace_refuses_board_with_teardrops() {
+    use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record};
+
+    let (mut s, b, l) = fixture(300_000);
+    add_outline(&mut s, b, -5_000_000, -5_000_000, 15_000_000, 15_000_000);
+    let at = Point { x_nm: 2_000_000, y_nm: 2_000_000 };
+    s.apply(ADD_VIA, &json!({"board":b,"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
+    let chosen = add(&mut s, b, l, 200_000, &[(2_000_000, 2_000_000), (5_000_000, 2_000_000)]);
+    let via = view(&s).vias()[0].id;
+    let record = Record {
+        id: Uuid::from_u128(0x7ea1),
+        via,
+        track: chosen[0],
+        parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+    };
+    s.apply(EDIT_TEARDROPS, &json!({"board":b,"expected_revision":s.revision(),"edits":{"add":[record],"remove":[]}})).unwrap();
+    assert_eq!(view(&s).teardrops().len(), 1);
+
+    let before = s.snapshot().unwrap();
+    let rev = s.revision();
+    for dry_run in [true, false] {
+        let params = json!({"board": b, "tracks": chosen, "dry_run": dry_run, "expected_revision": rev});
+        assert!(matches!(s.execute(RETRACE_TRACKS, &params), Err(CommandError::Unavailable(_))));
+        assert!(matches!(s.prepare_copper_edit(RETRACE_TRACKS, &params), Err(CommandError::Unavailable(_))));
+        assert_eq!(s.revision(), rev);
+        assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+    }
+}
+
+/// `widen_scope: "whole_track"` refuses a branched selected run without editing the board.
+#[test]
+fn widen_whole_track_refuses_branched_run() {
+    let (mut s, b, l) = fixture(250_000);
+    let mut chosen = add(&mut s, b, l, 250_000, &[(0, 0), (3_000_000, 0), (6_000_000, 0)]);
+    chosen.extend(add(&mut s, b, l, 250_000, &[(3_000_000, 0), (3_000_000, 3_000_000)]));
+    assert_eq!(chosen.len(), 3);
+
+    let before = s.snapshot().unwrap();
+    let rev = s.revision();
+    for dry_run in [true, false] {
+        let mut p = basic(&s, b, &chosen);
+        p["widen"] = json!({"steps_nm":{(l.to_string()):[400_000]}});
+        p["widen_scope"] = json!("whole_track");
+        p["dry_run"] = json!(dry_run);
+        let result = s.execute(RETRACE_TRACKS, &p);
+        assert!(matches!(&result, Err(CommandError::InvalidParams(msg)) if msg.contains("unbranched")), "{result:?}");
+        assert_eq!(s.revision(), rev);
+        assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+    }
+}
+
+/// Both preferred-width retracing and widening stop at the Board Outline edge clearance
+/// and report an `outline` stop without a copper blocker.
+#[test]
+fn retrace_and_widen_stop_at_board_outline() {
+    // Default edge clearance is 0.30 mm; centerline at y = 0.50 mm caps width at 0.40 mm.
+    let (mut s, b, l) = fixture(500_000);
+    add_outline(&mut s, b, -2_000_000, 0, 10_000_000, 10_000_000);
+    let chosen = add(&mut s, b, l, 250_000, &[(1_000_000, 500_000), (6_000_000, 500_000)]);
+    let p = basic(&s, b, &chosen);
+    let r = run(&mut s, &p);
+    assert_eq!(r["narrowed"][0]["preferred_nm"], 500_000);
+    assert_eq!(r["narrowed"][0]["retrace_width_nm"], 400_000);
+    assert_eq!(r["narrowed"][0]["stop"]["reason"], "outline");
+    assert!(r["narrowed"][0]["stop"].get("blocker").is_none());
+    assert_eq!(r["segments"][0]["stop"], r["narrowed"][0]["stop"]);
+    assert_eq!(track(&s, chosen[0]).width_nm, 400_000);
+
+    // Stepped widening also stops cleanly at the outline edge clearance.
+    let (mut s, b, l) = fixture(250_000);
+    add_outline(&mut s, b, -2_000_000, 0, 10_000_000, 10_000_000);
+    let chosen = add(&mut s, b, l, 250_000, &[(1_000_000, 500_000), (6_000_000, 500_000)]);
+    let mut p = basic(&s, b, &chosen);
+    p["widen"] = json!({"steps_nm":{(l.to_string()):[350_000, 400_000, 450_000]}});
+    let r = run(&mut s, &p);
+    assert_eq!(r["narrowed"], json!([]));
+    assert_eq!(r["segments"][0]["steps_taken_nm"], json!([350_000, 400_000]));
+    assert_eq!(r["segments"][0]["stop"]["reason"], "outline");
+    assert!(r["segments"][0]["stop"].get("blocker").is_none());
+    assert_eq!(track(&s, chosen[0]).width_nm, 400_000);
+}
+
+/// Retracing refuses when narrowing would disconnect an original copper contact, when even the
+/// minimum width violates clearance, or when a joined land cap lies below the minimum width;
+/// every refusal leaves revision and snapshot unchanged.
+#[test]
+fn retrace_refuses_contact_disconnect_and_unmeetable_minimum_width() {
+    // Shrinking a 0.60 mm track to 0.25 mm disconnects a branch touching at y = 0.35 mm.
+    let (mut s, b, l) = fixture(250_000);
+    let chosen = add(&mut s, b, l, 600_000, &[(0, 0), (5_000_000, 0)]);
+    let _branch = add(&mut s, b, l, 200_000, &[(2_000_000, 350_000), (2_000_000, 2_000_000)]);
+    let before = s.snapshot().unwrap();
+    let rev = s.revision();
+    for dry_run in [true, false] {
+        let mut p = basic(&s, b, &chosen);
+        p["dry_run"] = json!(dry_run);
+        let result = s.execute(RETRACE_TRACKS, &p);
+        assert!(matches!(&result, Err(CommandError::InvalidParams(msg)) if msg.contains("disconnect")), "{result:?}");
+        assert_eq!(s.revision(), rev);
+        assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+    }
+
+    // Two 0.20 mm tracks at 0.30 mm pitch (0.10 mm gap < 0.13 mm rule) cannot meet minimum width.
+    let (mut s, b, l) = fixture(300_000);
+    let chosen = add(&mut s, b, l, 200_000, &[(0, 0), (5_000_000, 0)]);
+    let _blocker = add(&mut s, b, l, 200_000, &[(0, 300_000), (5_000_000, 300_000)]);
+    let before = s.snapshot().unwrap();
+    let rev = s.revision();
+    for dry_run in [true, false] {
+        let mut p = basic(&s, b, &chosen);
+        p["dry_run"] = json!(dry_run);
+        let result = s.execute(RETRACE_TRACKS, &p);
+        assert!(matches!(&result, Err(CommandError::InvalidParams(msg)) if msg.contains("minimum width")), "{result:?}");
+        assert_eq!(s.revision(), rev);
+        assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+    }
+
+    // A joined 0.50 mm via land caps width below a 0.60 mm minimum-width rule.
+    let (mut s, b, l) = fixture(500_000);
+    let chosen = add(&mut s, b, l, 250_000, &[(0, 0), (5_000_000, 0)]);
+    s.apply(ADD_VIA, &json!({"board":b,"at":{"x_nm":0,"y_nm":0},"via_diameter_nm":500_000,"via_drill_nm":250_000,"expected_revision":s.revision()}))
+        .unwrap();
+    let stricter = RuleValues { min_track_width_nm: 600_000, preferred_track_width_nm: 700_000, clearance_nm: 130_000, ..RuleValues::default() };
+    s.apply(SET_RULES, &json!({"board":b,"expected_revision":s.revision(),"rules":stricter})).unwrap();
+    let before = s.snapshot().unwrap();
+    let rev = s.revision();
+    for dry_run in [true, false] {
+        let mut p = basic(&s, b, &chosen);
+        p["dry_run"] = json!(dry_run);
+        let result = s.execute(RETRACE_TRACKS, &p);
+        assert!(matches!(&result, Err(CommandError::InvalidParams(msg)) if msg.contains("joined pad limit")), "{result:?}");
+        assert_eq!(s.revision(), rev);
+        assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+    }
 }
