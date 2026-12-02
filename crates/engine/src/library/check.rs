@@ -236,7 +236,7 @@ pub enum RuleId {
     /// A land around a non-plated hole leaves less copper around it than the minimum ring.
     #[serde(rename = "hole.annular_ring.non_plated")]
     HoleAnnularRingNonPlated,
-    /// A surface land's resolved paste aperture is too small for its stencil walls to release paste.
+    /// A resolved paste aperture has too little opening area relative to its stencil wall area.
     #[serde(rename = "pad.paste.area_ratio")]
     PadPasteAreaRatio,
     /// A footprint defines no courtyard outline.

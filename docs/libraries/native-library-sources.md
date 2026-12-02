@@ -539,7 +539,7 @@ the `condition` the limit applies to.
 | `package.pad.repeated` | A package assigns the same pad number more than once. |
 | `pad.annular_ring.plated` | A plated through-hole land leaves less than 0.050 mm of copper around its circular drill or slot on an external face (IPC-2221A 2003, 9.1.2, Table 9-2, external supported hole). |
 | `hole.annular_ring.non_plated` | A land whose copper contains the centre of a non-plated hole leaves less than 0.150 mm around it (IPC-2221A 2003, 9.1.2, Table 9-2, external unsupported hole). |
-| `pad.paste.area_ratio` | A resolved paste aperture has an area ratio of 0.66 or less (IPC-7525 May 2000, 3.2.1.1). |
+| `pad.paste.area_ratio` | A resolved paste aperture has an area ratio of 0.66 or less, including an explicit format-9 aperture on either side of a through-hole pad (IPC-7525 May 2000, 3.2.1.1). |
 | `footprint.courtyard.missing` | A footprint has no closed, positive-area courtyard outline (IPC-7351 2005, 3.1.5.4). |
 | `footprint.courtyard.enclosure` | A nominal external copper land or fabrication outline protrudes beyond the courtyard (IPC-7351 2005, 3.1.5.4). |
 | `pad.silkscreen.overlap` | A nominal solderable land overlaps footprint silkscreen ink on the mounting side (IPC-2221A 2003, 4.6). |

@@ -145,7 +145,7 @@ requires a complete pad map, pins the exact replacement and leaves copper in
 place. Undo restores the old package in one step.
 The shared read-only `library.check` command reports repeated footprint pad
 numbers, incomplete or inconsistent package maps, plated and non-plated annular
-rings below the IPC-2221A minimums, resolved paste area ratios of 0.66 or less
+rings below the IPC-2221A minimums, resolved paste apertures with an area ratio of 0.66 or less
 (IPC-7525), missing or non-enclosing courtyards, silkscreen over mounting lands
 and missing pin-1 markers, in transported library documents, a footprint draft
 or a part draft. Each finding names its rule, exact subject, authored pad
