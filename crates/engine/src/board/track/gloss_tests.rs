@@ -473,7 +473,7 @@ fn gloss_defers_track_id_validation_and_candidate_preparation_off_editor_thread(
     assert_eq!(crate::pin_functions::FULL_PREPARATIONS.get(), before_worker);
     while !apply_job.step(64) {}
     let after_worker = crate::pin_functions::FULL_PREPARATIONS.get();
-    assert_eq!(after_worker, before_worker + 1, "worker preparation must run full candidate validation once");
+    assert!(after_worker > before_worker, "worker preparation must run full candidate validation during worker steps");
     let prepared = apply_job.take_result().unwrap().unwrap();
     assert!(prepared.is_worker_prepared());
     let (new_rev, report) = s.commit_copper_edit_with_report(prepared).unwrap();

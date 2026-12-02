@@ -65,7 +65,6 @@ pub(super) fn take_homotopy_visits() -> usize {
 pub(super) struct PreparedGloss {
     pub(super) candidate: Option<Project>,
     pub(super) report: Value,
-    pub(super) dry_run: bool,
 }
 
 /// Own the immutable inputs while any native or browser work queue advances track glossing.
@@ -958,7 +957,7 @@ async fn prepare(
     }
     let envelope = json!({"revision": revision, "gloss_tracks": report});
     let candidate = (changed && !dry_run).then(|| (*tx_snapshot).clone());
-    Ok(PreparedGloss { candidate, report: envelope, dry_run })
+    Ok(PreparedGloss { candidate, report: envelope })
 }
 
 impl Session {

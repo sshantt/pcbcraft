@@ -448,7 +448,7 @@ impl CopperEditJob {
         self.work = planner.completed();
         let Some(prepared) = prepared else { return Ok(false) };
         self.gloss = None;
-        let gloss::PreparedGloss { candidate, report, .. } = prepared?;
+        let gloss::PreparedGloss { candidate, report } = prepared?;
         self.candidate = candidate.map(Arc::new);
         self.report = Some(report);
         self.finish_prepared()?;
