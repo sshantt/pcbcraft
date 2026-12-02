@@ -583,10 +583,19 @@ fn newer_document_formats_are_refused_as_newer() {
     });
     assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::STYLE_BOARD_FORMAT));
 
-    // Retired or skipped older numbers keep their own refusal.
-    let mut skipped = saved.clone();
-    edit(&mut skipped, &board, |value| value["format"] = json!("pcbcraft-board/30"));
-    assert!(!decode_documents(&skipped).unwrap_err().contains("newer"));
+    // Retired or skipped older numbers keep their own refusal rather than being reported as newer.
+    for skipped_format in ["pcbcraft-board/30", "pcbcraft-board/65"] {
+        let mut skipped = saved.clone();
+        edit(&mut skipped, &board, |value| value["format"] = json!(skipped_format));
+        assert!(!decode_documents(&skipped).unwrap_err().contains("newer"), "{skipped_format}");
+    }
+    let mut skipped_gap = saved.clone();
+    edit(&mut skipped_gap, &board, |value| {
+        value["format"] = json!("pcbcraft-board/65");
+        value["footprints"] = json!([]);
+    });
+    let skipped_gap_error = decode_documents(&skipped_gap).unwrap_err();
+    assert!(skipped_gap_error.contains("unsupported board format") && !skipped_gap_error.contains("newer"), "{skipped_gap_error}");
 
     // A packed project from a newer release names its container format the same way, whether
     // its files sit at the archive root or under one top-level folder, and when the newer
