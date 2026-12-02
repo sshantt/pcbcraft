@@ -2832,12 +2832,13 @@ fn pad_opening_inspection_reports_stack_modes_and_coverage() -> Result<(), Strin
     Ok(())
 }
 
-/// Through-hole pads report mask openings on outer copper faces with no pad-derived paste,
-/// and a single-layer board reports no openings on its absent back copper face.
+/// Through-hole pads report mask openings on both outer copper faces with no pad-derived
+/// paste across supported even-layer board setups (2-layer and 4-layer), leaving project
+/// state unchanged.
 #[test]
-fn pad_opening_inspection_handles_through_hole_and_single_layer_boards() -> Result<(), String> {
+fn pad_opening_inspection_handles_through_hole_pads_on_outer_layers() -> Result<(), String> {
     use pcbcraft_engine::{ASSIGN_FOOTPRINT, INITIALIZE_BOARD_SETUP, INSPECT_PAD_OPENINGS, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, SessionScope};
-    for copper_layers in [2u32, 1u32] {
+    for copper_layers in [2u32, 4u32] {
         let mut setup = Session::default();
         setup.apply("project.new", &json!({"create_board":true})).map_err(|e| e.to_string())?;
         setup
@@ -2863,33 +2864,30 @@ fn pad_opening_inspection_handles_through_hole_and_single_layer_boards() -> Resu
         let board = project.board_target().ok_or("missing board")?;
         let footprint = project.board_view(board).and_then(|view| view.footprint_ids().next()).ok_or("missing footprint")?;
         let mut server = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, Some(project))));
-        let front = body(&call(
-            &mut server,
-            "execute",
-            json!({"command":INSPECT_PAD_OPENINGS,
-            "params":{"board":board.board,"target":{"footprint":footprint,"pad":"1"},"side":"front"},"inspect":false}),
-        ));
-        assert_eq!(front["openings"]["mask"]["mode"], "rule");
-        assert_eq!(front["openings"]["mask"]["source"], "default");
-        assert_eq!(front["openings"]["mask"]["area_nm2"], 2_890_000_000_000u64);
-        assert!(front["openings"]["paste"]["mode"].is_null());
-        assert_eq!(front["openings"]["paste"]["area_nm2"], 0);
-        assert!(front["openings"]["paste_coverage_ppm"].is_null());
-        let back = body(&call(
-            &mut server,
-            "execute",
-            json!({"command":INSPECT_PAD_OPENINGS,
-            "params":{"board":board.board,"target":{"footprint":footprint,"pad":"1"},"side":"back"},"inspect":false}),
-        ));
-        if copper_layers == 2 {
-            assert_eq!(back["openings"]["mask"]["mode"], "rule");
-            assert_eq!(back["openings"]["mask"]["area_nm2"], 2_890_000_000_000u64);
-        } else {
-            assert!(back["openings"]["mask"]["mode"].is_null());
-            assert_eq!(back["openings"]["mask"]["area_nm2"], 0);
+        let before = body(&call(&mut server, "inspect_project", json!({})));
+        for (pad, shape, expected_area) in [("1", "rectangle", 2_890_000_000_000u64), ("2", "circle", 2_269_800_692_219u64)] {
+            for side in ["front", "back"] {
+                let response = call(
+                    &mut server,
+                    "execute",
+                    json!({"command":INSPECT_PAD_OPENINGS,
+                    "params":{"board":board.board,"target":{"footprint":footprint,"pad":pad},"side":side},"inspect":false}),
+                );
+                assert_ne!(response["isError"], true, "{copper_layers}-layer pad {pad} {side}: {response}");
+                let result = body(&response);
+                assert_eq!(result["revision"], before["revision"]);
+                assert_eq!(result["openings"]["mask"]["mode"], "rule");
+                assert_eq!(result["openings"]["mask"]["source"], "default");
+                assert_eq!(result["openings"]["mask"]["geometry"]["shape"], shape);
+                assert_eq!(result["openings"]["mask"]["area_nm2"], expected_area);
+                assert!(result["openings"]["paste"]["mode"].is_null());
+                assert!(result["openings"]["paste"]["source"].is_null());
+                assert!(result["openings"]["paste"]["geometry"].is_null());
+                assert_eq!(result["openings"]["paste"]["area_nm2"], 0);
+                assert!(result["openings"]["paste_coverage_ppm"].is_null());
+            }
         }
-        assert!(back["openings"]["paste"]["mode"].is_null());
-        assert!(back["openings"]["paste_coverage_ppm"].is_null());
+        assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
     }
     Ok(())
 }

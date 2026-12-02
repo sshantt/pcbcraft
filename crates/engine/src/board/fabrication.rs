@@ -120,8 +120,8 @@ pub struct Manifest {
     pub selected_outputs: bool,
 }
 
-/// Resolve the physical outer copper layer for one board face in stackup order.
-/// A single-layer board has only a front outer copper layer.
+/// Resolve the physical outer copper layer for one board face in stackup order,
+/// returning `None` for `Side::Back` if fewer than two copper strata exist.
 pub(super) fn outer_copper_layer(setup: &super::setup::BoardSetup, side: Side) -> Option<Uuid> {
     let mut layers = setup.stackup().strata.iter().filter_map(|stratum| match stratum {
         Stratum::Copper { layer, .. } => Some(*layer),
