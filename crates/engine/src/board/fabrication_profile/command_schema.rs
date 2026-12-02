@@ -25,7 +25,8 @@ pub(super) fn constraints() -> Value {
     let spans = json!({"type":"array", "maxItems":MAX_VIA_SPANS, "uniqueItems":true, "items":{
         "type":"object", "additionalProperties":false, "required":["start_copper_index", "end_copper_index"],
         "properties":{"start_copper_index":copper_index, "end_copper_index":copper_index}}});
-    let aspect = json!({"type":"string", "pattern":r"^(100|[1-9][0-9]?|([1-9][0-9]?|0)\.[0-9]*[1-9])$"});
+    // Require the actual end of the value; some schema validators match `$` before a final newline.
+    let aspect = json!({"type":"string", "pattern":r"^(100|[1-9][0-9]?|([1-9][0-9]?|0)\.[0-9]{0,17}[1-9])(?![\s\S])"});
     let policy = json!({"enum":["allowed", "restricted", "prohibited"]});
     let build = |properties: Value| {
         let mut result = object(properties);

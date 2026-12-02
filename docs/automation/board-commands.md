@@ -92,7 +92,9 @@ refused. Retiring an identity leaves an active board pin valid offline. Catalog 
 In `constraints.via_capabilities`, an unsupported through via accepts only `supported: false`.
 An unsupported blind/buried via also accepts an explicit empty `permitted_spans` list.
 A supported blind/buried via requires at least one span, a minimum land diameter and at least
-one of `min_drill_nm` or `min_finished_hole_nm`. The command also checks relationships between
+one of `min_drill_nm` or `min_finished_hole_nm`. A `max_aspect_ratio` is a canonical decimal
+string greater than zero and at most `100`, with at most 18 fractional digits and no trailing
+fractional zero. The command also checks relationships between
 field values, such as the land diameter exceeding the hole diameter.
 
 `pcb.pin_fabrication_profile` pins one exact `(profile, revision)` from the project catalog
