@@ -13,6 +13,7 @@ use std::sync::Arc;
 pub struct Contour {
     pub(crate) core: [Point; 4],
     pub(crate) radius: f64,
+    polygon: Option<Arc<[Point]>>,
     pub(super) arc: Option<Box<ArcGeometry>>,
     taper: Option<Arc<super::teardrop::Taper>>,
     teardrop: bool,
@@ -20,8 +21,23 @@ pub struct Contour {
 
 impl Contour {
     /// Return the convex core and expansion radius in nanometres, or no core for an arc or taper.
-    pub fn rounded_core(&self) -> Option<([Point; 4], f64)> {
-        (self.arc.is_none() && self.taper.is_none()).then_some((self.core, self.radius))
+    pub fn rounded_core(&self) -> Option<(&[Point], f64)> {
+        (self.arc.is_none() && self.taper.is_none()).then(|| (self.vertices(), self.radius))
+    }
+
+    /// Return a copy of the compact core for consumers with fixed-width cache keys.
+    pub(crate) fn compact_core(&self) -> Option<[Point; 4]> {
+        (self.arc.is_none() && self.polygon.is_none() && self.taper.is_none()).then_some(self.core)
+    }
+
+    /// Use an already validated convex pad outline and its optional round stroke.
+    pub(crate) fn polygon(points: Arc<[Point]>, stroke_nm: i64) -> Self {
+        Self { core: [points[0]; 4], radius: stroke_nm as f64 / 2., polygon: Some(points), arc: None, taper: None, teardrop: false }
+    }
+
+    /// Build an unexpanded polygon with four inline points.
+    pub(super) fn quadrilateral(core: [Point; 4]) -> Self {
+        Self { core, radius: 0., polygon: None, arc: None, taper: None, teardrop: false }
     }
 
     /// Capture the exact sweep of a validated native arc for candidate enumeration and probes.
@@ -36,7 +52,7 @@ impl Contour {
 
     /// Store the sweep and an authored centerline anchor for outline containment.
     pub(super) fn from_arc(arc: ArcGeometry) -> Self {
-        Self { core: [arc.start_point(); 4], radius: arc.half_width(), arc: Some(Box::new(arc)), taper: None, teardrop: false }
+        Self { core: [arc.start_point(); 4], radius: arc.half_width(), polygon: None, arc: Some(Box::new(arc)), taper: None, teardrop: false }
     }
 
     /// Normalize numerical equality for comparisons involving a circular sweep.
@@ -46,7 +62,7 @@ impl Contour {
 
     /// Construct a trusted, unrounded convex quadrilateral.
     pub(super) fn quad(core: [Point; 4]) -> Self {
-        Self { core, radius: 0., arc: None, taper: None, teardrop: false }
+        Self::quadrilateral(core)
     }
 
     /// The straight-via region retains its derived-copper origin for DRC.
@@ -61,7 +77,7 @@ impl Contour {
 
     /// A checked taper carries a boundary and a non-overlapping convex decomposition.
     pub(super) fn taper(taper: Arc<super::teardrop::Taper>) -> Self {
-        Self { core: [taper.start(); 4], radius: 0., arc: None, taper: Some(taper), teardrop: true }
+        Self { core: [taper.start(); 4], radius: 0., polygon: None, arc: None, taper: Some(taper), teardrop: true }
     }
 
     /// First logical vertex. A taper stores its first boundary vertex in every core slot.
@@ -71,7 +87,11 @@ impl Contour {
 
     /// Logical core vertices in boundary order, without an extra closing vertex.
     pub(crate) fn vertices(&self) -> &[Point] {
-        self.taper.as_ref().map_or(self.core.as_slice(), |taper| taper.boundary())
+        if let Some(taper) = &self.taper {
+            taper.boundary()
+        } else {
+            self.polygon.as_deref().unwrap_or(&self.core)
+        }
     }
 
     /// Boundary vertices in clockwise order, without an extra closing vertex.
@@ -87,22 +107,32 @@ impl Contour {
     /// Resolve a trusted pad through the same contour used for copper connectivity.
     /// `size_nm` is the authored width and height before rotation. A circle takes its radius
     /// from that diameter, so rounding its rotated bounds cannot make it depend on the angle.
-    pub(super) fn pad(center: Point, corners: [Point; 4], shape: super::definition::PadShape, corner_radius_nm: i64, size_nm: (i64, i64)) -> Self {
+    pub(super) fn pad(
+        center: Point,
+        corners: [Point; 4],
+        shape: impl std::borrow::Borrow<super::definition::PadShape>,
+        corner_radius_nm: i64,
+        size_nm: (i64, i64),
+    ) -> Self {
         use super::definition::PadShape;
-        if shape == PadShape::Rectangle {
-            return Self::quad(corners);
+        let shape = shape.borrow();
+        if let PadShape::Polygon { points, stroke_nm } = shape {
+            return Self::polygon(points.clone(), *stroke_nm);
+        }
+        if *shape == PadShape::Rectangle {
+            return Self::quadrilateral(corners);
         }
         let c = &corners;
         let (ux, uy) = ((c[1].x_nm - c[0].x_nm) as f64, (c[1].y_nm - c[0].y_nm) as f64);
         let (vx, vy) = ((c[3].x_nm - c[0].x_nm) as f64, (c[3].y_nm - c[0].y_nm) as f64);
         let (w, h) = (ux.hypot(uy), vx.hypot(vy));
         let radius = match shape {
-            PadShape::Rectangle => 0.,
+            PadShape::Rectangle | PadShape::Polygon { .. } => 0.,
             PadShape::RoundedRectangle => (corner_radius_nm as f64).min(w.min(h) / 2.),
             PadShape::Circle => size_nm.0.min(size_nm.1) as f64 / 2.,
             PadShape::Oval => w.min(h).round() / 2.,
         };
-        let (x, y) = if shape == PadShape::RoundedRectangle {
+        let (x, y) = if *shape == PadShape::RoundedRectangle {
             ((c[0].x_nm as f64 + c[2].x_nm as f64) / 2., (c[0].y_nm as f64 + c[2].y_nm as f64) / 2.)
         } else {
             (center.x_nm as f64, center.y_nm as f64)
@@ -116,7 +146,7 @@ impl Contour {
             x_nm: (x + a * ux / w.max(1.) + b * vx / h.max(1.)).round() as i64,
             y_nm: (y + a * uy / w.max(1.) + b * vy / h.max(1.)).round() as i64,
         });
-        Self { core, radius, arc: None, taper: None, teardrop: false }
+        Self { core, radius, polygon: None, arc: None, taper: None, teardrop: false }
     }
 
     /// A round-ended segment in board nanometers. A zero-length skeleton is supported for
@@ -133,13 +163,13 @@ impl Contour {
 
     /// Construct a trusted native segment or circle, preserving fractional radii.
     pub(crate) fn capsule(start: Point, end: Point, radius: f64) -> Self {
-        Self { core: [start, end, end, start], radius, arc: None, taper: None, teardrop: false }
+        Self { core: [start, end, end, start], radius, polygon: None, arc: None, taper: None, teardrop: false }
     }
 
     /// Only straight, nondegenerate capsule cores describe track centerlines.
     pub(super) fn track_centerline(&self) -> Option<[Point; 2]> {
         let [a, b, c, d] = self.core;
-        (a == d && b == c && a != b).then_some([a, b])
+        (self.polygon.is_none() && self.taper.is_none() && a == d && b == c && a != b).then_some([a, b])
     }
 
     /// Interval where a track would be too close to this convex copper core.
@@ -180,9 +210,26 @@ impl Contour {
     /// Core edges, collapsing the repeated capsule skeleton to its one closed segment.
     /// Point and oval degeneracies retain at least one edge for distance evaluation.
     pub(crate) fn edges(&self) -> impl Iterator<Item = (Point, Point)> + '_ {
-        let vertices = self.vertices();
-        let count = if self.taper.is_none() && self.core[0] == self.core[3] && self.core[1] == self.core[2] { 1 } else { vertices.len() };
-        vertices.iter().copied().zip(vertices.iter().copied().cycle().skip(1)).take(count)
+        let points = self.vertices();
+        let count = if self.polygon.is_none() && self.taper.is_none() && self.core[0] == self.core[3] && self.core[1] == self.core[2] {
+            1
+        } else {
+            points.len()
+        };
+        points.iter().copied().zip(points.iter().copied().cycle().skip(1)).take(count)
+    }
+
+    /// Orientation of the projected core. A collapsed point or line has no interior.
+    fn orientation(&self) -> i128 {
+        if self.polygon.is_some() {
+            return self
+                .edges()
+                .map(|(a, b)| i128::from(a.x_nm) * i128::from(b.y_nm) - i128::from(b.x_nm) * i128::from(a.y_nm))
+                .sum::<i128>()
+                .signum();
+        }
+        let [a, b, _, d] = self.core;
+        (i128::from(b.x_nm - a.x_nm) * i128::from(d.y_nm - a.y_nm) - i128::from(b.y_nm - a.y_nm) * i128::from(d.x_nm - a.x_nm)).signum()
     }
 
     /// Check containment in a core with area. Line and point cores are handled by edge distance.
@@ -190,15 +237,13 @@ impl Contour {
         if let Some(taper) = &self.taper {
             return taper.cells().iter().any(|cell| inside(p, cell));
         }
-        let [a, b, _, d] = self.core;
-        let area = (b.x_nm - a.x_nm) as i128 * (d.y_nm - a.y_nm) as i128 - (b.y_nm - a.y_nm) as i128 * (d.x_nm - a.x_nm) as i128;
-        area != 0 && inside(p, &self.core)
+        self.orientation() != 0 && inside(p, self.vertices())
     }
 
     /// Signed distance from a point to the boundary, positive inside. Inside an area core,
     /// the expansion adds to the nearest core edge distance; outside the core it subtracts
     /// the distance back to the core. This also supports point and segment cores.
-    pub(super) fn boundary_margin_nm(&self, point: Point) -> f64 {
+    pub(crate) fn boundary_margin_nm(&self, point: Point) -> f64 {
         let distance = self.edges().map(|(a, b)| point_distance(point, a, b)).fold(f64::INFINITY, f64::min);
         if self.contains_core(point) { self.radius + distance } else { self.radius - distance }
     }
@@ -233,12 +278,12 @@ impl Contour {
         let cross = |a: Point, b: Point, p: Point| {
             (b.x_nm - a.x_nm) as i128 * (p.y_nm - a.y_nm) as i128 - (b.y_nm - a.y_nm) as i128 * (p.x_nm - a.x_nm) as i128
         };
-        let orientation = cross(self.core[0], self.core[1], self.core[3]).signum();
+        let orientation = self.orientation();
         if orientation == 0 {
             return false;
         }
         let (mut enter, mut leave) = (0.0_f64, 1.0_f64);
-        for (a, b) in self.edges() {
+        for (a, b) in self.edges().filter(|(a, b)| a != b) {
             let from = orientation * cross(a, b, start);
             let to = orientation * cross(a, b, end);
             if from <= 0 && to <= 0 {
@@ -302,8 +347,11 @@ impl Contour {
     /// The nearest pair of core points, in caller order. A core point inside the other core is
     /// shared; otherwise the closest witnesses of every pair of core edges decide.
     fn nearest_core_pair(&self, other: &Self) -> Witness {
-        let shared =
-            self.core.iter().find(|&&point| other.contains_core(point)).or_else(|| other.core.iter().find(|&&point| self.contains_core(point)));
+        let shared = self
+            .vertices()
+            .iter()
+            .find(|&&point| other.contains_core(point))
+            .or_else(|| other.vertices().iter().find(|&&point| self.contains_core(point)));
         if let Some(&point) = shared {
             let point = point_xy(point);
             return (point, point);
@@ -338,7 +386,7 @@ pub(crate) fn continues_straight(a: Point, b: Point, c: Point) -> bool {
 }
 
 /// Point-in-convex-polygon by consistent cross-product sign; boundary points count as inside.
-pub(super) fn inside(point: Point, corners: &[Point; 4]) -> bool {
+pub(super) fn inside(point: Point, corners: &[Point]) -> bool {
     let mut sign = 0i8;
     for (a, b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
         let cross = (b.x_nm - a.x_nm) as i128 * (point.y_nm - a.y_nm) as i128 - (b.y_nm - a.y_nm) as i128 * (point.x_nm - a.x_nm) as i128;

@@ -132,10 +132,7 @@ impl Overlay<'_> {
             || {
                 let vertices = item.contour.vertices();
                 let count = vertices.len() as i64;
-                Point {
-                    x_nm: vertices.iter().map(|p| p.x_nm).sum::<i64>() / count,
-                    y_nm: vertices.iter().map(|p| p.y_nm).sum::<i64>() / count,
-                }
+                Point { x_nm: vertices.iter().map(|p| p.x_nm).sum::<i64>() / count, y_nm: vertices.iter().map(|p| p.y_nm).sum::<i64>() / count }
             },
             |arc| arc.midpoint(),
         );
