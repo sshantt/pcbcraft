@@ -37,7 +37,7 @@ pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/14";
 /// Every native footprint format this build reads, oldest first.
 pub(crate) const FORMATS: [&str; 8] =
     [LEGACY_FORMAT, NPTH_FORMAT, SLOT_FORMAT, MIXED_HOLES_FORMAT, ORIENTATION_FORMAT, PADSTACK_FORMAT, LAYER_PADSTACK_FORMAT, CURRENT_FORMAT];
-const MAX_MECHANICAL_HOLES: usize = 128;
+pub(crate) const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "resistor-0402",
     "resistor-0603",
@@ -192,7 +192,7 @@ pub struct CircularNpth {
 
 impl CircularNpth {
     /// Bound the centre and finished diameter to the same envelope as existing footprint geometry.
-    fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         rectangle(self.center, self.diameter_nm, self.diameter_nm, 0)
     }
 }
@@ -344,6 +344,30 @@ impl RectPad {
             },
             None => Some(OffsetLand { geometry: self.land(), offset: Point { x_nm: 0, y_nm: 0 } }),
         }
+    }
+
+    /// Bounded native copper contours for the external faces (mounting and, when distinct on a
+    /// through-hole pad, opposite). Deliberately omitted faces produce `None`.
+    pub(crate) fn external_copper_contours(&self) -> [Option<super::geometry::Contour>; 2] {
+        use super::padstack::{CopperSelector, LayerFeature};
+        let mounting = self.mounting_land().and_then(|land| land.geometry.native_contour(land.center(self.center)?));
+        let opposite = if self.copper != CopperBinding::AllCopper {
+            None
+        } else if let Some(opposite) = self.opposite_copper {
+            opposite.native_contour(self.center)
+        } else if let Some(entry) = self.pad_stack.as_ref().and_then(|stack| stack.copper.iter().find(|entry| entry.layer == CopperSelector::Opposite))
+        {
+            match entry.feature {
+                LayerFeature::Omitted => None,
+                LayerFeature::Shape { land } => land.center(self.center).and_then(|center| land.geometry.native_contour(center)),
+            }
+        } else if self.pad_stack.as_ref().is_some_and(|stack| stack.copper.iter().any(|entry| entry.layer == CopperSelector::Mounting)) {
+            // An unlisted opposite face still inherits the shared land when mounting was overridden.
+            self.land().native_contour(self.center)
+        } else {
+            None
+        };
+        [mounting, opposite]
     }
 
     /// Carry a saved opposite-face land into the general per-layer editor model.

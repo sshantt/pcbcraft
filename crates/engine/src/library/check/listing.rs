@@ -13,14 +13,17 @@ pub(super) enum SubjectKey<'a> {
     Pad { footprint: &'a Reference, number: &'a str, source: &'a CaptureSource },
     Terminal { part: &'a Reference, package: &'a str, terminal: &'a str, source: &'a CaptureSource },
     PackagePad { part: &'a Reference, package: &'a str, number: &'a str, source: &'a CaptureSource },
+    Hole { footprint: &'a Reference, hole: u64, source: &'a CaptureSource },
 }
 
 impl<'a> SubjectKey<'a> {
+    /// Borrow the fields used to sort a finding without copying its subject.
     pub(super) fn of(subject: &'a Subject) -> Self {
         match subject {
             Subject::Pad { footprint, number, source } => Self::Pad { footprint, number, source },
             Subject::Terminal { part, package, terminal, source } => Self::Terminal { part, package, terminal, source },
             Subject::PackagePad { part, package, number, source } => Self::PackagePad { part, package, number, source },
+            Subject::Hole { footprint, hole, source } => Self::Hole { footprint, hole: *hole, source },
         }
     }
 }

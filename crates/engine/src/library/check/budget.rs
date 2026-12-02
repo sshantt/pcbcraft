@@ -105,7 +105,7 @@ impl Budget {
     }
 
     /// Account for the report envelope even when there are no findings: the digest, stage,
-    /// counts, `blocks_publish`, `truncated`, `omitted` and one total per rule, about 560 bytes
+    /// counts, `blocks_publish`, `truncated`, `omitted` and one total per rule, about 660 bytes
     /// with every number at 20 digits.
     pub(super) fn envelope(&mut self) -> Result<(), CheckError> {
         self.charge(1024)
@@ -132,6 +132,12 @@ impl Budget {
         ]
         .into_iter()
         .fold(0, usize::saturating_add)
+    }
+
+    /// Estimated compact bytes of one listed non-plated hole finding, reserving fixed overhead
+    /// for its numeric hole index and standard-clause basis.
+    pub(super) fn hole_finding_bytes(reference: &Reference, source: &CaptureSource, occurrences: usize) -> usize {
+        Self::finding_bytes(reference, source, None, "", occurrences).saturating_add(32)
     }
 }
 

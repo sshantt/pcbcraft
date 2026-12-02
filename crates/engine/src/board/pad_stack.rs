@@ -816,7 +816,7 @@ pub struct StackedPad {
 impl StackedPad {
     /// Project the centred, single-land SMD subset onto the board's existing copper model.
     /// Other geometry and process modes remain library-only rather than being silently ignored.
-    pub(super) fn surface_land(&self) -> Option<super::definition::RectPad> {
+    pub(crate) fn surface_land(&self) -> Option<super::definition::RectPad> {
         use super::definition::{CopperBinding, PadShape, RectPad};
         let number = self.number.as_ref()?;
         let stack = &self.stack;

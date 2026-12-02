@@ -66,7 +66,7 @@ pub struct OffsetLand {
 
 impl OffsetLand {
     /// Return the local shape center, checking the offset independently of the pad center.
-    pub(super) fn center(self, pad: Point) -> Option<Point> {
+    pub(crate) fn center(self, pad: Point) -> Option<Point> {
         super::valid_reference_offset(self.offset)
             .then(|| Point { x_nm: pad.x_nm.saturating_add(self.offset.x_nm), y_nm: pad.y_nm.saturating_add(self.offset.y_nm) })
     }
@@ -201,7 +201,7 @@ fn zero(value: &i64) -> bool {
 
 impl LandGeometry {
     /// Check local placement, dimensions, rotation, and the selected shape's corner radius.
-    pub(super) fn valid(self, center: Point) -> bool {
+    pub(crate) fn valid(self, center: Point) -> bool {
         rectangle(center, self.width_nm, self.height_nm, self.rotation)
             && match self.shape {
                 PadShape::Rectangle | PadShape::Oval => self.corner_radius_nm == 0,
@@ -211,12 +211,19 @@ impl LandGeometry {
     }
 
     /// Project a local land without changing the center or diameter of its physical hole.
-    pub(super) fn local_corners(self, center: Point) -> [Point; 4] {
+    pub(crate) fn local_corners(self, center: Point) -> [Point; 4] {
         let (left, top) = (-self.width_nm / 2, -self.height_nm / 2);
         let (right, bottom) = (left + self.width_nm, top + self.height_nm);
         [(left, top), (right, top), (right, bottom), (left, bottom)].map(|(x, y)| {
             let (x_nm, y_nm) = super::rotate(x, y, self.rotation);
             Point { x_nm: x_nm + center.x_nm, y_nm: y_nm + center.y_nm }
+        })
+    }
+
+    /// The bounded native copper contour at `center`, including integer-projected local corners.
+    pub(crate) fn native_contour(self, center: Point) -> Option<super::geometry::Contour> {
+        self.valid(center).then(|| {
+            super::geometry::Contour::pad(center, self.local_corners(center), self.shape, self.corner_radius_nm, (self.width_nm, self.height_nm))
         })
     }
 
