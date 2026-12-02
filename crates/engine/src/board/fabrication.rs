@@ -25,6 +25,8 @@
 //! still being poured or failed, rather than writing stale or missing copper.
 mod drill_chart;
 mod object_attributes;
+mod opening_area;
+mod opening_report;
 mod outline_view;
 pub(crate) mod pad_openings;
 mod pours;
@@ -55,6 +57,8 @@ pub mod review;
 
 /// Generate the board's fabrication files; returns them without editing anything.
 pub const EXPORT_FABRICATION: &str = "pcb.export_fabrication";
+/// Report the resolved mask and paste opening for one placed pad and board side.
+pub const INSPECT_PAD_OPENINGS: &str = "pcb.inspect_pad_openings";
 /// Silkscreen strokes without an authored width use 0.12 mm.
 pub(super) const DEFAULT_SILK_NM: i64 = 120_000;
 /// The outline is drawn with a thin 0.1 mm line, the conventional profile width.
@@ -114,6 +118,20 @@ pub struct Manifest {
     /// The member list was explicitly configured and may describe a partial package.
     #[serde(default, skip_serializing_if = "is_false")]
     pub selected_outputs: bool,
+}
+
+/// Resolve the physical outer copper layer for one board face in stackup order.
+/// A single-layer board has only a front outer copper layer.
+pub(super) fn outer_copper_layer(setup: &super::setup::BoardSetup, side: Side) -> Option<Uuid> {
+    let mut layers = setup.stackup().strata.iter().filter_map(|stratum| match stratum {
+        Stratum::Copper { layer, .. } => Some(*layer),
+        _ => None,
+    });
+    let front = layers.next();
+    match side {
+        Side::Front => front,
+        Side::Back => layers.next_back(),
+    }
 }
 
 /// Omit the selection marker from legacy default manifests.
@@ -888,8 +906,8 @@ impl BoardView<'_> {
         }
 
         let copper_count = files.len();
-        let front = order.first().copied();
-        let back = order.last().copied().filter(|_| order.len() > 1);
+        let front = outer_copper_layer(setup, Side::Front);
+        let back = outer_copper_layer(setup, Side::Back);
         for (side, label, layer) in [("Top", "Mask_Top", front), ("Bot", "Mask_Bottom", back)] {
             let surface = if side == "Top" { Side::Front } else { Side::Back };
             if !selection.purpose(&layers, LayerPurpose::Mask, Some(surface)) {
