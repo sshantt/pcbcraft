@@ -516,8 +516,9 @@ other fields or project state.
   outline, including both ends; the board annular-ring rule checks the minimum
   remaining margin. Loading accepts any positive ring around a circular drill;
   `library.check` warns about plated drill or slot rings below 0.050 mm, rings
-  around non-plated holes below 0.150 mm and surface lands with a resolved paste
-  area ratio of 0.66 or less.
+  around non-plated holes below 0.150 mm and resolved paste apertures with an
+  area ratio of 0.66 or less. Through-hole pads have no default paste aperture;
+  an explicit format-9 paste shape on either side is measured.
 - Pad-stack numbers are distinct from each other and from `pads`. A hole's
   length, corner radius, tolerances, counterholes and plating flags agree with
   its shape and plating. Land shapes carry exactly the values

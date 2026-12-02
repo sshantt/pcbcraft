@@ -211,7 +211,7 @@ pub enum RuleId {
     /// A land around a non-plated hole leaves less copper around it than the minimum ring.
     #[serde(rename = "hole.annular_ring.non_plated")]
     HoleAnnularRingNonPlated,
-    /// A surface land's resolved paste aperture is too small for its stencil walls to release paste.
+    /// A resolved paste aperture has too little opening area relative to its stencil wall area.
     #[serde(rename = "pad.paste.area_ratio")]
     PadPasteAreaRatio,
 }
@@ -728,7 +728,10 @@ fn check_pad_stacks(definition: &FootprintDefinition, file: &str) -> Result<(), 
     for stack in &definition.pad_stacks {
         stack.stack.validate(stack.number.is_some()).map_err(|reason| CheckError::Malformed { file: file.into(), reason })?;
         if stack.surface_land().is_none() {
-            return Err(CheckError::Malformed { file: file.into(), reason: "library.check does not yet capture unsupported explicit pad stacks".into() });
+            return Err(CheckError::Malformed {
+                file: file.into(),
+                reason: "library.check does not yet capture unsupported explicit pad stacks".into(),
+            });
         }
     }
     Ok(())
@@ -812,7 +815,10 @@ fn capture_definition(
     let mut stacked = Vec::with_capacity(definition.pad_stacks.len());
     for (offset, entry) in definition.pad_stacks.iter().enumerate() {
         let Some(pad) = entry.surface_land() else {
-            return Err(CheckError::Malformed { file: file.into(), reason: "library.check does not yet capture unsupported explicit pad stacks".into() });
+            return Err(CheckError::Malformed {
+                file: file.into(),
+                reason: "library.check does not yet capture unsupported explicit pad stacks".into(),
+            });
         };
         let paste = match resolve_surface_opening(&pad, &entry.stack, false).map_err(|reason| CheckError::Malformed { file: file.into(), reason })? {
             ResolvedLandOpening::Default => None,
@@ -1173,7 +1179,8 @@ fn geometry_findings(footprint: &FootprintCapture, work: &Budget, listing: &mut 
         if let Some(ratio) = area_ratio_per_mille(occurrence).filter(|ratio| paste.limit().broken_by(*ratio)) {
             let value = ratio.floor() as i64;
             listing.offer(paste, pad_key, Some(&occ_ref), pad_bytes, || {
-                let subject = Subject::Pad { footprint: footprint.reference.clone(), number: occurrence.number.clone(), source: footprint.source.clone() };
+                let subject =
+                    Subject::Pad { footprint: footprint.reference.clone(), number: occurrence.number.clone(), source: footprint.source.clone() };
                 Finding::measured(paste, subject, value, vec![occ_ref])
             })?;
         }
@@ -1183,11 +1190,10 @@ fn geometry_findings(footprint: &FootprintCapture, work: &Budget, listing: &mut 
             continue;
         }
         let lands = occurrence.pad.external_copper_contours();
-        if has_plated
-            && let Some(ring) = lands.iter().flatten().filter_map(|land| undersized_plated_ring_nm(&occurrence.pad, land)).min()
-        {
+        if has_plated && let Some(ring) = lands.iter().flatten().filter_map(|land| undersized_plated_ring_nm(&occurrence.pad, land)).min() {
             listing.offer(RuleId::PadAnnularRingPlated, pad_key, Some(&occ_ref), pad_bytes, || {
-                let subject = Subject::Pad { footprint: footprint.reference.clone(), number: occurrence.number.clone(), source: footprint.source.clone() };
+                let subject =
+                    Subject::Pad { footprint: footprint.reference.clone(), number: occurrence.number.clone(), source: footprint.source.clone() };
                 Finding::measured(RuleId::PadAnnularRingPlated, subject, ring, vec![occ_ref])
             })?;
         }

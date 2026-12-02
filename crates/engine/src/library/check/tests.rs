@@ -2562,8 +2562,9 @@ fn non_plated_hole_capture_enforces_max_holes() {
         edited(&fixture, |text| {
             let mut value: Value = serde_json::from_str(text).unwrap();
             value["format"] = json!(NPTH_FORMAT);
-            value["non_plated_holes"] =
-                Value::Array((0..count).map(|i| json!({"center":{"x_nm": (i as i64) * 500_000,"y_nm": 5_000_000},"diameter_nm": 1_000_000})).collect());
+            value["non_plated_holes"] = Value::Array(
+                (0..count).map(|i| json!({"center":{"x_nm": (i as i64) * 500_000,"y_nm": 5_000_000},"diameter_nm": 1_000_000})).collect(),
+            );
             value.to_string()
         })
     };

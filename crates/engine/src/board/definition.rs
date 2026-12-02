@@ -355,7 +355,8 @@ impl RectPad {
             None
         } else if let Some(opposite) = self.opposite_copper {
             opposite.native_contour(self.center)
-        } else if let Some(entry) = self.pad_stack.as_ref().and_then(|stack| stack.copper.iter().find(|entry| entry.layer == CopperSelector::Opposite))
+        } else if let Some(entry) =
+            self.pad_stack.as_ref().and_then(|stack| stack.copper.iter().find(|entry| entry.layer == CopperSelector::Opposite))
         {
             match entry.feature {
                 LayerFeature::Omitted => None,

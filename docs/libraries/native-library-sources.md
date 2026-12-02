@@ -539,7 +539,7 @@ the `condition` the limit applies to.
 | `package.pad.repeated` | A package assigns the same pad number more than once. |
 | `pad.annular_ring.plated` | A plated through-hole land leaves less than 0.050 mm of copper around its circular drill or slot on an external face (IPC-2221A 2003, 9.1.2, Table 9-2, external supported hole). |
 | `hole.annular_ring.non_plated` | A land whose copper contains the centre of a non-plated hole leaves less than 0.150 mm around it (IPC-2221A 2003, 9.1.2, Table 9-2, external unsupported hole). |
-| `pad.paste.area_ratio` | A surface land's resolved paste aperture has an area ratio of 0.66 or less (IPC-7525 May 2000, 3.2.1.1). |
+| `pad.paste.area_ratio` | A resolved paste aperture has an area ratio of 0.66 or less, including an explicit format-9 aperture on either side of a through-hole pad (IPC-7525 May 2000, 3.2.1.1). |
 
 The checker compares before rounding down reported rings to whole nanometres
 and ratios to thousandths. An annular ring exactly at its minimum passes;
