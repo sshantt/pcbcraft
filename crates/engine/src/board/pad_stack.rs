@@ -822,7 +822,9 @@ impl StackedPad {
         let stack = &self.stack;
         let supported = |opening: &Opening| match opening.mode {
             OpeningMode::Rule => true,
-            OpeningMode::Expansion => opening.from != Some(Edge::Hole),
+            OpeningMode::Expansion => {
+                opening.from != Some(Edge::Hole) && opening.expansion_nm.is_some_and(|margin| (-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&margin))
+            }
             OpeningMode::None | OpeningMode::Shapes => false,
         };
         if stack.hole.is_some()

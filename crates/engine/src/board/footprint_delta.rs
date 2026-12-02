@@ -106,7 +106,7 @@ impl<'a> Land<'a> {
     /// Project the copper outline with the board transform and resolve pad-derived materials
     /// through the fabrication resolver, without adding separate technical artwork.
     fn new(pad: Cow<'a, RectPad>, stack: Option<&PadStack>, placement: &Footprint, setup: Option<&BoardSetup>) -> Result<Self, CommandError> {
-        let view = PadView::land(&pad, placement, placement.point(pad.center), setup, None);
+        let view = PadView::land(&pad, placement, placement.point(pad.center), setup, None, stack);
         let stack = stack.map(|stack| (pad.as_ref(), stack));
         let mask_openings = MaterialAperture::on_sides(&view, placement, stack, true)?;
         let paste_openings = MaterialAperture::on_sides(&view, placement, stack, false)?;
