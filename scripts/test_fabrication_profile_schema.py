@@ -10,8 +10,15 @@ class FabricationProfileSchema(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         contracts = Path(__file__).resolve().parents[1] / 'docs/schemas/command-contracts.json'
-        schema = json.loads(contracts.read_text())['commands']['pcb.set_fabrication_profile']['params']
+        commands = json.loads(contracts.read_text())['commands']
+        schema = commands['pcb.set_fabrication_profile']['params']
         cls.validator = Draft202012Validator(schema, format_checker=FormatChecker())
+        cls.inline_schema = commands['pcb.check_design']['params']['properties']['fabrication_profile']
+
+    def test_check_profile_matches_pinned_content_but_not_retirement(self):
+        branches = self.validator.schema['properties']['content']['oneOf']
+        self.assertEqual([{'type': 'null'}, self.inline_schema], branches)
+        self.assertFalse(Draft202012Validator(self.inline_schema).is_valid(None))
 
     def test_command_content(self):
         profile = 'ab123456-1234-1234-1234-123456789abc'
