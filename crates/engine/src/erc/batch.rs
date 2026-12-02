@@ -323,6 +323,7 @@ async fn collect<'a>(
                 RuleResult::NoConnectCheck(report)
             }
             RuleKind::Floating(kind) => floating::evaluate(project, revision, kind, meter, &contacts.sheets, objects).await,
+            RuleKind::Drafting(check) => drafting::evaluate(project, revision, check, meter, &contacts.sheets).await,
             RuleKind::ConnectedPin => {
                 let mut findings = Vec::new();
                 let mut total_findings = 0;

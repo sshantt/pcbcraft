@@ -1332,6 +1332,11 @@ fn wide_erc_app(parts: usize) -> PcbApp {
     app.parts.open = false;
     app.properties_open = false;
     app.run("project.new", &json!({}));
+    let sheet = app.session.project().unwrap().sheet_target();
+    app.run(
+        pcbcraft_engine::sheets::page::SET_PAGE,
+        &json!({"sheet": sheet.id(), "paper": "a2", "orientation": "landscape", "expected_revision": app.session.revision()}),
+    );
     app.session
         .execute(
             "library.load_source",
@@ -1556,6 +1561,13 @@ fn late_target_erc_project(total_components: usize, late_findings: usize) -> Arc
     let (open_item, open_lib) = publish_one("erc-fixture-open", ElectricalType::Passive);
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":false})).unwrap();
+    let root = session.project().unwrap().sheet_target();
+    session
+        .apply(
+            pcbcraft_engine::sheets::page::SET_PAGE,
+            &json!({"sheet": root.id(), "paper": "a0", "orientation": "landscape", "expected_revision": session.revision()}),
+        )
+        .unwrap();
     for (source, library, item, x_nm) in [("erc-fixture-clean", clean_lib, &clean_item, 0), ("erc-fixture-open", open_lib, &open_item, 10 * GRID_NM)]
     {
         session.execute("library.load_source", &json!({"source":source,"documents":library})).unwrap();
@@ -1662,4 +1674,197 @@ fn erc_dialog_uses_keyed_component_lookups_once_per_report_for_late_targets() {
     assert_eq!(crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.get(), 0, "stale report drops cached rows without querying components");
     h.get_by_label("The schematic changed since this check. Run again to refresh.");
     assert!(h.query_by_label("Show U745 pin 1").is_none());
+}
+
+/// Off-grid and outside-sheet drafting findings appear in the shared ERC dialog with readable
+/// labels, no Remove marker button, and Show navigation to symbols, junctions and hierarchy objects.
+#[test]
+fn erc_dialog_lists_and_navigates_drafting_findings() {
+    use pcbcraft_engine::{
+        DRAW_WIRE, erc,
+        hierarchy::{ADD_LABEL, CREATE_CHILD},
+        schematic::{GRID_NM, Point},
+    };
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let root = app.session.project().unwrap().sheet_target();
+    let revision = app.session.revision();
+    app.run(
+        DRAW_WIRE,
+        &json!({
+            "from": {"x_nm": 0, "y_nm": 0},
+            "to": {"x_nm": 10 * GRID_NM + GRID_NM / 2, "y_nm": 0},
+            "bends": [],
+            "expected_revision": revision
+        }),
+    );
+    let revision = app.session.revision();
+    app.run(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": 200 * GRID_NM, "y_nm": 0, "expected_revision": revision}));
+    let revision = app.session.revision();
+    app.run(
+        CREATE_CHILD,
+        &json!({"sheet": root.id(), "name": "Child", "x_nm": 20 * GRID_NM + GRID_NM / 2, "y_nm": 20 * GRID_NM, "expected_revision": revision}),
+    );
+    let child = app.session.project().unwrap().sheets().nth(1).unwrap().target;
+    let revision = app.session.revision();
+    app.run(
+        ADD_LABEL,
+        &json!({"sheet": child.id(), "name": "PORT", "direction": "input", "x_nm": 0, "y_nm": GRID_NM / 2, "expected_revision": revision}),
+    );
+    let outside_id = app.session.project().unwrap().symbols()[0].id();
+    let wire = app.session.project().unwrap().wires()[0].id();
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let (report, _) = h.state().session.erc_report().unwrap();
+    assert_eq!(report.drafting(erc::OFF_GRID.id).unwrap().total_findings, 3);
+    assert_eq!(report.drafting(erc::OUTSIDE_SHEET.id).unwrap().total_findings, 1);
+    let junction_id = report.drafting(erc::OFF_GRID.id).unwrap().findings[0].object.clone();
+    h.get_by_label(&format!("{junction_id} · Off connection grid"));
+    h.get_by_label("Child · Off connection grid");
+    h.get_by_label("PORT · Off connection grid");
+    h.get_by_label("R1 · Outside sheet frame");
+    assert!(h.query_by_label("Remove marker").is_none());
+    click(&mut h, "Show R1");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(outside_id.as_str()));
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    assert!(canvas.contains(h.state().views.active.camera.screen(Point { x_nm: 200 * GRID_NM, y_nm: 0 }, canvas)));
+
+    open_erc(&mut h);
+    click(&mut h, &format!("Show {junction_id}"));
+    assert_eq!(h.state().views.active.schematic.selection.single_wire(), Some(wire.as_str()));
+}
+
+/// Drive the real ERC dialog at the project symbol cap (4,096 symbols + 130 off-grid wires)
+/// producing 512 capped drafting rows (symbols and junctions). The sheet projection and wire
+/// index are built once per report, unchanged repaints do zero rebuilds, and Run again at the
+/// same revision rebuilds once.
+#[test]
+fn erc_dialog_reuses_capped_drafting_rows_until_the_report_changes() {
+    use pcbcraft_engine::{
+        DRAW_WIRE, erc,
+        persistence::{ENTRY_POINT, decode_documents},
+        schematic::{GRID_NM, MAX_CENTER_NM},
+    };
+
+    const SIDE: usize = 64;
+    const SYMBOLS: usize = SIDE * SIDE;
+    const OFF_GRID_SYMBOLS: usize = 128;
+    const OFF_GRID_WIRES: usize = 130;
+    const FRAMES: usize = 10;
+
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({"create_board":false}));
+    for w in 0..OFF_GRID_WIRES {
+        let col = i64::try_from(w % 13).unwrap();
+        let row = i64::try_from(w / 13).unwrap();
+        let x0 = (-60 + col * 10) * GRID_NM;
+        let y = (-45 + row * 10) * GRID_NM;
+        app.run(
+            DRAW_WIRE,
+            &json!({
+                "from": {"x_nm": x0, "y_nm": y},
+                "to": {"x_nm": x0 + 4 * GRID_NM + GRID_NM / 2, "y_nm": y},
+                "bends": [],
+                "expected_revision": app.session.revision()
+            }),
+        );
+    }
+    app.run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+
+    // Expand a valid native snapshot in memory so fixture setup does not make 4096 Undo entries.
+    let mut docs = encode_documents(app.session.snapshot().unwrap()).unwrap();
+    let mut entry: serde_json::Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    let path = entry["sheets"][0]["file"].as_str().unwrap().to_owned();
+    let mut sheet: serde_json::Value = serde_json::from_slice(&docs[&path]).unwrap();
+    let part = entry["components"][0].clone();
+    let placement = sheet["symbols"][0].clone();
+    let first_id = entry["numeric_id_high_water"].as_u64().unwrap() + 1;
+    let mut parts = Vec::with_capacity(SYMBOLS);
+    let mut placements = Vec::with_capacity(SYMBOLS);
+    for index in 0..SYMBOLS {
+        let ordinal = u64::try_from(index).unwrap();
+        let component_id = first_id + 2 * ordinal;
+        let symbol_id = component_id + 1;
+        let mut part = part.clone();
+        part["id"] = json!(component_id);
+        part["reference_number"] = json!(index + 1);
+        part["reference"] = json!(format!("R{}", index + 1));
+        parts.push(part);
+        let mut placement = placement.clone();
+        placement["id"] = json!(symbol_id);
+        placement["component"] = json!(component_id);
+        // All 4,096 symbols sit outside the default A4 frame; the first 128 are also off-grid.
+        let x = (200 + i64::try_from(index % SIDE).unwrap() * 9) * GRID_NM + if index < OFF_GRID_SYMBOLS { GRID_NM / 2 } else { 0 };
+        let y = i64::try_from(index / SIDE).unwrap() * 9 * GRID_NM;
+        assert!(x.max(y) <= MAX_CENTER_NM);
+        placement["x_nm"] = json!(x);
+        placement["y_nm"] = json!(y);
+        placements.push(placement);
+    }
+    entry["components"] = serde_json::Value::Array(parts);
+    entry["numeric_id_high_water"] = json!(first_id + 2 * u64::try_from(SYMBOLS).unwrap());
+    sheet["symbols"] = serde_json::Value::Array(placements);
+    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    docs.insert(path, serde_json::to_vec(&sheet).unwrap());
+    app.session.open_snapshot(decode_documents(&docs).unwrap());
+    assert_eq!(app.session.project().unwrap().symbols().len(), SYMBOLS);
+    assert_eq!(app.session.project().unwrap().wires().len(), OFF_GRID_WIRES);
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+
+    let mut h = Harness::builder().with_max_steps(1024).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let row_builds = |app: &PcbApp| match &app.dialog {
+        Dialog::NoConnects(inspection) => inspection.row_builds,
+        _ => panic!("ERC dialog must remain open"),
+    };
+
+    crate::no_connect::ERC_DRAFTING_SHEET_LOADS.set(0);
+    crate::no_connect::ERC_DRAFTING_WIRE_INDEX_BUILDS.set(0);
+    h.state_mut().run_erc();
+    h.run();
+    assert!(!h.state().erc_pending());
+    let (first, _) = h.state().session.erc_report().unwrap();
+    let off = first.drafting(erc::OFF_GRID.id).unwrap();
+    assert_eq!((off.total_findings, off.findings.len(), off.truncated), (OFF_GRID_SYMBOLS + OFF_GRID_WIRES, 256, true));
+    let outside = first.drafting(erc::OUTSIDE_SHEET.id).unwrap();
+    assert_eq!((outside.total_findings, outside.findings.len(), outside.truncated), (SYMBOLS, 256, true));
+    assert_eq!(row_builds(h.state()), 1);
+    assert_eq!(crate::no_connect::ERC_DRAFTING_SHEET_LOADS.get(), 1, "one sheet projection shared by all 512 drafting rows");
+    assert_eq!(crate::no_connect::ERC_DRAFTING_WIRE_INDEX_BUILDS.get(), 1, "one per-sheet wire index shared by all 128 junction rows");
+
+    crate::no_connect::ERC_DRAFTING_SHEET_LOADS.set(0);
+    crate::no_connect::ERC_DRAFTING_WIRE_INDEX_BUILDS.set(0);
+    for _ in 0..FRAMES {
+        h.step();
+    }
+    assert_eq!(row_builds(h.state()), 1, "repaints must not rebuild any of the 512 drafting rows");
+    assert_eq!(crate::no_connect::ERC_DRAFTING_SHEET_LOADS.get(), 0);
+    assert_eq!(crate::no_connect::ERC_DRAFTING_WIRE_INDEX_BUILDS.get(), 0);
+
+    click(&mut h, "Run again");
+    assert!(!h.state().erc_pending());
+    let (second, _) = h.state().session.erc_report().unwrap();
+    assert_eq!(first.revision, second.revision);
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_eq!(row_builds(h.state()), 2);
+    assert_eq!(crate::no_connect::ERC_DRAFTING_SHEET_LOADS.get(), 1);
+    assert_eq!(crate::no_connect::ERC_DRAFTING_WIRE_INDEX_BUILDS.get(), 1);
+
+    crate::no_connect::ERC_DRAFTING_SHEET_LOADS.set(0);
+    crate::no_connect::ERC_DRAFTING_WIRE_INDEX_BUILDS.set(0);
+    h.step();
+    assert_eq!(row_builds(h.state()), 2);
+    assert_eq!(crate::no_connect::ERC_DRAFTING_SHEET_LOADS.get(), 0);
+    assert_eq!(crate::no_connect::ERC_DRAFTING_WIRE_INDEX_BUILDS.get(), 0);
 }

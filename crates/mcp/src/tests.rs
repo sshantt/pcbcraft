@@ -606,6 +606,29 @@ fn erc_reports_floating_wire_label_and_power_object_through_mcp() {
     assert_eq!(call(&mut s, erc::REPORT), ran);
 }
 
+/// MCP exposes `off_grid` and `outside_sheet` drafting rules in `schematic.run_erc` and
+/// `schematic.erc_report` with `inspect:false` while keeping `schematic.check_no_connects` unchanged.
+#[test]
+fn erc_drafting_rules_are_reported_by_mcp() {
+    use pcbcraft_engine::{erc, no_connect, schematic::GRID_NM};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(PLACE_RESISTOR, &json!({"x_nm": 200 * GRID_NM + GRID_NM / 2, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let call = |s: &mut Session, command: &str| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command": command, "params": {}, "inspect": false})).unwrap()
+    };
+    let ran = call(&mut s, erc::RUN);
+    assert_eq!(ran["status"], "current");
+    let rules = ran["erc_report"]["rules"].as_array().unwrap();
+    for id in ["off_grid", "outside_sheet"] {
+        let rule = rules.iter().find(|rule| rule["rule"] == id).unwrap();
+        assert_eq!(rule["total_findings"], 1);
+        assert_eq!(rule["result"]["drafting_check"]["findings"][0]["severity"], "warning");
+    }
+    assert_eq!(call(&mut s, erc::REPORT), ran);
+    assert_eq!(call(&mut s, no_connect::CHECK)["no_connect_check"]["total_findings"], 2);
+}
+
 /// The same public command accepts wire-end identity and returns termination findings even
 /// when callers omit the general inspection payload. No private GUI-only edit is involved.
 #[test]

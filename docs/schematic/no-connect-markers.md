@@ -75,8 +75,10 @@ when one is selected and the primary library type otherwise.
 The report also warns about wires not connected to any pin, power object, label
 or sheet interface (`floating_wire`), net labels with no local electrical
 contact (`floating_net_label`), and power symbols with no local electrical
-contact (`floating_power_object`). `schematic.check_no_connects` evaluates
-only the `no_connect` rule with its original response.
+contact (`floating_power_object`). Intent markers do not hide drafting warnings
+for off-grid electrical objects (`off_grid`) or electrical objects beyond the
+sheet frame (`outside_sheet`). `schematic.check_no_connects` evaluates only the
+`no_connect` rule with its original response.
 
 ## Native format review
 

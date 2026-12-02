@@ -315,9 +315,12 @@ subsequent polls release its partial indexes in batches before evaluating a repl
 This limits records per poll, not elapsed time.
 MCP reads the same report. ERC checks no-connect markers and unconnected pins
 or wire ends, connected library no-connect pins, floating wire networks,
-unattached local or global net labels, and unattached power symbols. Bus labels
-are not electrical contacts. Select an object finding to reveal it on its sheet.
-It does not implement general type-conflict or power-driver checks.
+unattached local or global net labels, unattached power symbols, and electrical
+objects off the connection grid or outside the sheet frame. Bus labels are not
+electrical contacts. Drafting warnings have a **Show** action without **Remove
+marker**; purely graphical objects are not checked. Select an object finding to
+reveal it on its sheet. It does not implement general type-conflict or
+power-driver checks.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires

@@ -181,6 +181,12 @@ registered rules are:
   power terminal touches no wire, non-power pin, net label, hierarchical label or
   sheet pin on its sheet. The key is `floating_power_object/<symbol-id>` and the
   kind is `power_object`. Neither a same-name power net nor an intent marker clears it.
+- `off_grid` and `outside_sheet`: each returns `{"drafting_check": {"project",
+  "revision", "findings", "total_findings", "truncated"}}`. They warn when an
+  electrical object is off the connection grid or outside its sheet frame,
+  respectively. Findings include a `<rule>/<object-id>` key, `object_kind`, and
+  severity `warning`. Neither rule checks purely graphical objects or honors
+  an intentional no-connect as a reason to suppress the warning.
 
 Each object finding includes severity `warning`, the object ID, a sheet target and
 its position. Two runs on one revision return identical bytes.

@@ -84,12 +84,17 @@ fn stub() -> Session {
 #[test]
 fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
-    assert_eq!(ids, ["no_connect", "no_connect_pin_connected", "floating_wire", "floating_net_label", "floating_power_object"]);
+    assert_eq!(
+        ids,
+        ["no_connect", "no_connect_pin_connected", "floating_wire", "floating_net_label", "floating_power_object", "off_grid", "outside_sheet"]
+    );
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
     assert_eq!(rules()[1].title, "Connected no-connect pins");
     assert_eq!(rules()[2].title, "Floating wires");
     assert_eq!(rules()[3].title, "Floating net labels");
     assert_eq!(rules()[4].title, "Floating power objects");
+    assert_eq!(rules()[5].title, "Off-grid electrical objects");
+    assert_eq!(rules()[6].title, "Electrical objects outside sheet frame");
     let s = stub();
     let report = run(s.project().unwrap(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
@@ -875,7 +880,10 @@ fn no_connect_pin_connected_wide_symbol_work_is_linear_and_cancellable() {
         PARTS * PINS * (PINS + 1) / 2
     );
     let batched = job.take_report().unwrap();
-    assert_eq!(batched.total_findings, 0);
+    assert_eq!(batched.no_connect().unwrap().total_findings, 0);
+    assert_eq!(batched.rule_pin_findings(NO_CONNECT_PIN_CONNECTED.id).unwrap().total_findings, 0);
+    assert_eq!(batched.drafting(OFF_GRID.id).unwrap().total_findings, 0);
+    assert!(batched.drafting(OUTSIDE_SHEET.id).unwrap().total_findings > 0);
     let sync = run(s.project().unwrap(), s.revision());
     assert_eq!(serde_json::to_vec(&batched).unwrap(), serde_json::to_vec(&sync).unwrap(), "batched ErcJob must match synchronous run byte-for-byte");
 

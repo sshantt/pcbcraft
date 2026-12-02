@@ -270,6 +270,14 @@ impl Template {
         Ok(())
     }
 
+    /// Top-left and bottom-right corners of the drawing area inside this template's border
+    /// (and zone band, when present) on `page`.
+    pub fn drawing_bounds(&self, page: Page) -> [Point; 2] {
+        let [min, max] = page.corners();
+        let inset = self.border.inset_nm + self.border.zones.as_ref().map_or(0, |zones| zones.band_nm);
+        [Point { x_nm: min.x_nm + inset, y_nm: min.y_nm + inset }, Point { x_nm: max.x_nm - inset, y_nm: max.y_nm - inset }]
+    }
+
     /// The frame on `page`'s paper. `resolve` replaces the references of each item text.
     pub fn frame(&self, page: Page, resolve: &dyn Fn(&str) -> Resolved) -> Frame {
         let mut frame = Frame::default();

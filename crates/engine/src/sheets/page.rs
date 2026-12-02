@@ -269,6 +269,16 @@ impl Page {
         [Point { x_nm: min.x_nm + inset, y_nm: min.y_nm + inset }, Point { x_nm: max.x_nm - inset, y_nm: max.y_nm - inset }]
     }
 
+    /// Top-left and bottom-right corners of the sheet frame's drawing area: inside the
+    /// template's border and zone band when a template is chosen, or [`Self::border_corners`]
+    /// for a plain border.
+    pub fn frame_bounds(self) -> [Point; 2] {
+        match self.template {
+            Some(template) => template.drawing_bounds(self),
+            None => self.border_corners(),
+        }
+    }
+
     /// What is drawn on the paper: the template's frame with its texts resolved by `resolve`,
     /// or the plain border when there is no template.
     pub fn frame(self, resolve: &dyn Fn(&str) -> crate::parameters::Resolved) -> Frame {

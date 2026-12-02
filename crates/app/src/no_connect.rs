@@ -3,12 +3,16 @@ use crate::{Dialog, PcbApp, Selection, Tool, ViewInput, Workspace, editor_view::
 use egui::{Painter, Pos2, Rect, Stroke, StrokeKind, Ui, vec2};
 use pcbcraft_chrome::{Tokens, controls, shell};
 use pcbcraft_engine::{
-    CommandError, Project, Session, erc,
+    CommandError, Project, Session, SheetTarget,
+    erc::{
+        self,
+        drafting::{Finding as DraftingFinding, ObjectKind},
+    },
     no_connect::{Appearance, Attachment, Report, WireAppearance},
-    schematic::{PartInstance, Point, Shape, Terminal},
+    schematic::{PartInstance, Point, Shape, Terminal, WireEndpoint},
 };
 use serde_json::json;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 /// Outcome of one non-blocking editor poll of the in-flight ERC runner.
 pub(super) enum ErcPoll {
@@ -236,11 +240,12 @@ mod erc_runner {
 }
 
 /// Cached row metadata for one immutable ERC report so consecutive frames of the same
-/// report reuse the prepared rows without re-querying components.
+/// report reuse the prepared rows without re-querying components or sheets.
 #[derive(Debug)]
 struct CachedRows {
     report: Arc<erc::Report>,
     rows: Vec<Row>,
+    shown_findings: usize,
 }
 
 /// The ERC dialog remembers the view that asked for it and the row cache for the current
@@ -250,11 +255,18 @@ struct CachedRows {
 pub(super) struct Inspection {
     pub(super) source: ViewInput,
     cached: Option<CachedRows>,
+    #[cfg(test)]
+    pub(super) row_builds: usize,
 }
 
 impl Inspection {
     pub(super) fn new(source: ViewInput) -> Self {
-        Self { source, cached: None }
+        Self {
+            source,
+            cached: None,
+            #[cfg(test)]
+            row_builds: 0,
+        }
     }
 }
 
@@ -477,6 +489,8 @@ fn rule_label(rule: &str) -> &'static str {
         "floating_power_object" => "Floating power object",
         "dangling_wire" => "Unterminated wire end",
         "no_connect_not_dangling" => "Marked wire end is connected",
+        "off_grid" => "Off connection grid",
+        "outside_sheet" => "Outside sheet frame",
         _ => "Unconnected pin",
     }
 }
@@ -485,6 +499,10 @@ fn rule_label(rule: &str) -> &'static str {
 thread_local! {
     /// Count component lookups performed while preparing ERC dialog rows.
     pub(super) static ERC_ROW_COMPONENT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Count sheet projections loaded while preparing ERC drafting rows.
+    pub(super) static ERC_DRAFTING_SHEET_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Count per-sheet junction-to-wire index builds while preparing ERC drafting rows.
+    pub(super) static ERC_DRAFTING_WIRE_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Resolve a pin target's component reference through the snapshot's keyed component map
@@ -493,6 +511,115 @@ fn component_reference<'a>(project: &'a Project, part_id: &str) -> Option<&'a st
     #[cfg(test)]
     ERC_ROW_COMPONENT_LOOKUPS.set(ERC_ROW_COMPONENT_LOOKUPS.get() + 1);
     project.component_by_id(part_id).map(PartInstance::reference)
+}
+
+/// Per-sheet projection and lazy one-pass lookup tables built once per report revision.
+struct DraftingSheet {
+    project: Project,
+    junction_wires: Option<HashMap<u64, String>>,
+    label_names: Option<HashMap<u64, String>>,
+    subsheet_names: Option<HashMap<u64, String>>,
+}
+
+impl DraftingSheet {
+    /// Resolve a junction to its first incident wire, indexing this sheet once on first use.
+    fn wire_at(&mut self, junction: u64) -> Option<&str> {
+        self.junction_wires
+            .get_or_insert_with(|| {
+                #[cfg(test)]
+                ERC_DRAFTING_WIRE_INDEX_BUILDS.set(ERC_DRAFTING_WIRE_INDEX_BUILDS.get() + 1);
+                let mut index = HashMap::new();
+                for wire in self.project.wires() {
+                    for endpoint in wire.endpoints() {
+                        if let WireEndpoint::Junction(id) = endpoint {
+                            // Preserve the first incident wire in sheet order.
+                            index.entry(id).or_insert_with(|| wire.id());
+                        }
+                    }
+                }
+                index
+            })
+            .get(&junction)
+            .map(String::as_str)
+    }
+
+    /// Resolve a hierarchical label ID to its authored name, indexing this sheet once on first use.
+    fn label_name(&mut self, id: u64) -> Option<&str> {
+        self.label_names
+            .get_or_insert_with(|| self.project.hierarchical_labels().iter().map(|label| (label.id, label.name.clone())).collect())
+            .get(&id)
+            .filter(|name| !name.is_empty())
+            .map(String::as_str)
+    }
+
+    /// Resolve a sheet symbol ID to its child sheet's name, indexing this sheet once on first use.
+    fn sheet_symbol_name(&mut self, id: u64) -> Option<&str> {
+        self.subsheet_names
+            .get_or_insert_with(|| self.project.sheet_symbols().iter().map(|block| (block.id, self.project.child_name(block).to_owned())).collect())
+            .get(&id)
+            .filter(|name| !name.is_empty())
+            .map(String::as_str)
+    }
+}
+
+/// Build one navigable row for an `off_grid` or `outside_sheet` drafting finding, reusing one
+/// per-sheet projection and lazy one-pass indexes across all findings in the same report build.
+fn drafting_row(project: Option<&Project>, sheets: &mut HashMap<SheetTarget, Option<DraftingSheet>>, finding: &DraftingFinding) -> Row {
+    let sheet = match finding.object_kind {
+        ObjectKind::Symbol | ObjectKind::Junction | ObjectKind::HierarchicalLabel | ObjectKind::SheetSymbol => sheets
+            .entry(finding.sheet)
+            .or_insert_with(|| {
+                #[cfg(test)]
+                ERC_DRAFTING_SHEET_LOADS.set(ERC_DRAFTING_SHEET_LOADS.get() + 1);
+                project?.for_sheet(finding.sheet).map(|project| DraftingSheet {
+                    project,
+                    junction_wires: None,
+                    label_names: None,
+                    subsheet_names: None,
+                })
+            })
+            .as_mut(),
+        ObjectKind::Wire | ObjectKind::NetLabel => None,
+    };
+    let (label, selection) = match finding.object_kind {
+        ObjectKind::Symbol => {
+            let name = sheet
+                .and_then(|sheet| sheet.project.symbol(&finding.object).map(|symbol| sheet.project.reference(symbol)))
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| finding.object.clone());
+            (name, Selection::one_symbol(finding.object.clone()))
+        }
+        ObjectKind::Junction => {
+            let selection = sheet
+                .and_then(|sheet| {
+                    let id = finding.object.strip_prefix("junction-")?.parse().ok()?;
+                    sheet.wire_at(id).map(|wire| Selection::one_wire(wire.to_owned()))
+                })
+                .unwrap_or_default();
+            (finding.object.clone(), selection)
+        }
+        ObjectKind::Wire => (finding.object.clone(), Selection::one_wire(finding.object.clone())),
+        ObjectKind::NetLabel => (finding.object.clone(), Selection { net_labels: [finding.object.clone()].into(), ..Selection::default() }),
+        ObjectKind::HierarchicalLabel => {
+            let name = sheet
+                .and_then(|sheet| {
+                    let id = finding.object.strip_prefix("label-")?.parse().ok()?;
+                    sheet.label_name(id).map(str::to_owned)
+                })
+                .unwrap_or_else(|| finding.object.clone());
+            (name, Selection::default())
+        }
+        ObjectKind::SheetSymbol => {
+            let name = sheet
+                .and_then(|sheet| {
+                    let id = finding.object.strip_prefix("sheet-symbol-")?.parse().ok()?;
+                    sheet.sheet_symbol_name(id).map(str::to_owned)
+                })
+                .unwrap_or_else(|| finding.object.clone());
+            (name, Selection::default())
+        }
+    };
+    Row { target: None, label, positions: vec![Navigation { sheet: finding.sheet, selection, at: finding.at }], issue: Some(finding.rule) }
 }
 
 impl PcbApp {
@@ -529,6 +656,8 @@ impl PcbApp {
             positions: vec![Navigation::from(&marker.appearance)],
             issue: None,
         }));
+        let mut sheets = HashMap::new();
+        rows.extend(erc_report.drafting_findings().map(|finding| drafting_row(project, &mut sheets, finding)));
         rows
     }
 
@@ -636,18 +765,23 @@ impl PcbApp {
         let report_revision = ran.as_ref().map(|(ran, _)| ran.revision);
         let current_report = ran.as_ref().filter(|_| current).map(|(report, _)| report.as_ref());
         let report = current_report.and_then(|report| report.no_connect());
-        let rows: &[Row] = match (busy, ran.as_ref().filter(|_| current), report) {
+        let (rows, shown_findings): (&[Row], usize) = match (busy, ran.as_ref().filter(|_| current), report) {
             (false, Some((ran, _)), Some(report)) => {
                 let reuse = inspection.cached.as_ref().is_some_and(|cached| Arc::ptr_eq(&cached.report, ran));
                 if !reuse {
                     let rows = self.no_connect_rows(ran, report);
-                    inspection.cached = Some(CachedRows { report: Arc::clone(ran), rows });
+                    let shown_findings = rows.iter().filter(|row| row.issue.is_some()).count();
+                    inspection.cached = Some(CachedRows { report: Arc::clone(ran), rows, shown_findings });
+                    #[cfg(test)]
+                    {
+                        inspection.row_builds += 1;
+                    }
                 }
-                inspection.cached.as_ref().map_or(&[][..], |cached| cached.rows.as_slice())
+                inspection.cached.as_ref().map_or((&[][..], 0), |cached| (cached.rows.as_slice(), cached.shown_findings))
             }
             _ => {
                 inspection.cached = None;
-                &[]
+                (&[], 0)
             }
         };
         let (mut navigate, mut remove, mut close, mut rerun, mut cancel) = (None::<Navigation>, None::<Attachment>, false, false, false);
@@ -685,8 +819,6 @@ impl PcbApp {
                 if let (Some(erc_report), Some(report)) = (current_report, report)
                     && erc_report.truncated()
                 {
-                    let shown_findings =
-                        report.findings.len() + report.wire_findings.len() + erc_report.pin_findings().count() + erc_report.object_findings().count();
                     ui.label(format!("Showing {} marker records and {} findings.", report.markers.len() + report.wire_markers.len(), shown_findings));
                 }
                 let count = rows.len();

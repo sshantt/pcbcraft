@@ -6,7 +6,10 @@
 //! editor and MCP read the same results; once the project changes, that run is reported as
 //! stale and only a new run produces current results. The first rule reuses the existing
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
-//! `schematic.check_no_connects` response stay as they were.
+//! `schematic.check_no_connects` response stay as they were. Drafting rules (`off_grid` and
+//! `outside_sheet`) run in the same registry without checking purely graphical elements.
+
+pub mod drafting;
 
 use crate::{
     CommandError, Project, Session, SheetTarget, no_connect,
@@ -39,6 +42,7 @@ enum RuleKind {
     NoConnect,
     ConnectedPin,
     Floating(ObjectKind),
+    Drafting(drafting::Check),
 }
 
 impl RuleKind {
@@ -47,6 +51,7 @@ impl RuleKind {
             Self::NoConnect => no_connect_rule(project, revision, connectivity),
             Self::ConnectedPin => no_connect_pin_connected_rule(project, revision, connectivity),
             Self::Floating(kind) => floating::synchronous(project, revision, kind),
+            Self::Drafting(check) => drafting::synchronous(project, revision, check),
         }
     }
 }
@@ -71,9 +76,14 @@ pub const FLOATING_NET_LABEL: Rule = Rule { id: "floating_net_label", title: "Fl
 /// Power terminals without a wire, non-power pin, label or sheet interface.
 pub const FLOATING_POWER_OBJECT: Rule =
     Rule { id: "floating_power_object", title: "Floating power objects", kind: RuleKind::Floating(ObjectKind::PowerObject) };
+/// Electrical objects off the 1.27 mm connection grid.
+pub const OFF_GRID: Rule = Rule { id: "off_grid", title: "Off-grid electrical objects", kind: RuleKind::Drafting(drafting::Check::OffGrid) };
+/// Electrical objects placed outside the sheet frame.
+pub const OUTSIDE_SHEET: Rule =
+    Rule { id: "outside_sheet", title: "Electrical objects outside sheet frame", kind: RuleKind::Drafting(drafting::Check::OutsideSheet) };
 
 /// The registry, in evaluation and report order.
-static RULES: &[Rule] = &[NO_CONNECT, NO_CONNECT_PIN_CONNECTED, FLOATING_WIRE, FLOATING_NET_LABEL, FLOATING_POWER_OBJECT];
+static RULES: &[Rule] = &[NO_CONNECT, NO_CONNECT_PIN_CONNECTED, FLOATING_WIRE, FLOATING_NET_LABEL, FLOATING_POWER_OBJECT, OFF_GRID, OUTSIDE_SHEET];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -187,6 +197,8 @@ pub enum RuleResult {
     PinFindings(PinFindingsReport),
     /// Object-addressed findings from a single ERC rule.
     ObjectFindings(ObjectFindingsReport),
+    /// A drafting rule's report (`off_grid` or `outside_sheet`).
+    DraftingCheck(drafting::Report),
 }
 
 impl RuleResult {
@@ -196,6 +208,7 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.total_findings,
             Self::PinFindings(report) => report.total_findings,
             Self::ObjectFindings(report) => report.total_findings,
+            Self::DraftingCheck(report) => report.total_findings,
         }
     }
 
@@ -205,6 +218,7 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.truncated,
             Self::PinFindings(report) => report.truncated,
             Self::ObjectFindings(report) => report.truncated,
+            Self::DraftingCheck(report) => report.truncated,
         }
     }
 
@@ -212,7 +226,7 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::PinFindings(_) | Self::ObjectFindings(_) => None,
+            Self::PinFindings(_) | Self::ObjectFindings(_) | Self::DraftingCheck(_) => None,
         }
     }
 
@@ -220,7 +234,7 @@ impl RuleResult {
     pub fn pin_findings(&self) -> Option<&PinFindingsReport> {
         match self {
             Self::PinFindings(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::ObjectFindings(_) => None,
+            Self::NoConnectCheck(_) | Self::ObjectFindings(_) | Self::DraftingCheck(_) => None,
         }
     }
 
@@ -228,7 +242,15 @@ impl RuleResult {
     pub fn object_findings(&self) -> Option<&ObjectFindingsReport> {
         match self {
             Self::ObjectFindings(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::PinFindings(_) => None,
+            Self::NoConnectCheck(_) | Self::PinFindings(_) | Self::DraftingCheck(_) => None,
+        }
+    }
+
+    /// This result as a drafting report, when it is a drafting rule's result.
+    pub fn drafting(&self) -> Option<&drafting::Report> {
+        match self {
+            Self::DraftingCheck(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::PinFindings(_) | Self::ObjectFindings(_) => None,
         }
     }
 }
@@ -298,6 +320,16 @@ impl Report {
     /// Whether any rule in this report omitted detailed items that its totals count.
     pub fn truncated(&self) -> bool {
         self.rules.iter().any(|run| run.truncated)
+    }
+
+    /// One drafting rule's report by rule ID (`off_grid` or `outside_sheet`).
+    pub fn drafting(&self, rule_id: &str) -> Option<&drafting::Report> {
+        self.rules.iter().find(|run| run.rule == rule_id).and_then(|run| run.result.drafting())
+    }
+
+    /// Every drafting finding across all drafting rules, in registry order.
+    pub fn drafting_findings(&self) -> impl Iterator<Item = &drafting::Finding> {
+        self.rules.iter().filter_map(|run| run.result.drafting()).flat_map(|report| report.findings.iter())
     }
 }
 

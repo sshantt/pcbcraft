@@ -173,8 +173,9 @@ hover/start is suppressed throughout their magnetic target area. The on-demand E
 (**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs a shared rule registry
 covering intentional no-connect and unconnected pins (`no_connect`), connected pins
 whose effective electrical type is `no_connect` (`no_connect_pin_connected`), floating wires
-(`floating_wire`), floating net labels (`floating_net_label`) and floating power objects
-(`floating_power_object`). Type-conflict and power-driver rules and incremental scheduling
+(`floating_wire`), floating net labels (`floating_net_label`), floating power objects
+(`floating_power_object`), and electrical objects off the connection grid (`off_grid`)
+or outside the sheet frame (`outside_sheet`). Type-conflict and power-driver rules and incremental scheduling
 remain with #47/#245/#243.
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)
