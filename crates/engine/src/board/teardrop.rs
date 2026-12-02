@@ -17,7 +17,7 @@ pub mod edit;
 mod junction;
 mod planner;
 mod regeneration;
-pub(in crate::board) mod spatial;
+pub(super) mod spatial;
 pub use command::EDIT_TEARDROPS;
 pub(crate) use command::{Batch, schema, validate_edits_header};
 pub(super) use junction::Taper;
