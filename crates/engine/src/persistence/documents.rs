@@ -2215,7 +2215,14 @@ impl DocumentsEncoder {
 
     /// Advance native size preflight one batch, stopping once the affected documents are complete.
     pub(crate) fn step_profile_preflight(&mut self, budget: usize, board: bool) -> Result<bool, String> {
-        Ok(self.step(budget)?.is_some()
+        let done = self.step(budget).map_err(|error| {
+            if self.size_limit_exceeded && matches!(self.phase, 31 | 34 | 30 | 7 | 8) {
+                "board document exceeds the 16 MiB limit".to_owned()
+            } else {
+                error
+            }
+        })?;
+        Ok(done.is_some()
             || (self.documents.contains_key(ENTRY_POINT)
                 && (!board || self.project.board_document_path().is_some_and(|path| self.documents.contains_key(&path)))))
     }

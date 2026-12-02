@@ -564,6 +564,7 @@ fn integral_command_numbers_are_canonical_but_malformed_values_are_atomic_refusa
     let before = state(&s);
     for (key, bad) in [
         ("version_date", json!("2025-02-29")),
+        ("version_date", json!("2026-12-01\n")),
         ("provenance", json!({"document":"Table","locator":"file:local"})),
         ("constraints", json!({"via_capabilities":{"microvia":{"supported":true}}})),
         ("revision", json!(1.1)),
@@ -579,6 +580,53 @@ fn integral_command_numbers_are_canonical_but_malformed_values_are_atomic_refusa
         assert_unchanged(&s, &before);
     }
     set_profile(&mut s, id, fresh).unwrap();
+    let digest = s.project().unwrap().fabrication_profiles().get(id, 1).unwrap().digest().unwrap();
+    let before = state(&s);
+    let err = pin_profile(&mut s, board, json!({"profile": id, "revision": 1, "digest": format!("{digest}\n")})).unwrap_err();
+    assert!(matches!(err, CommandError::InvalidParams(ref m) if m.contains("digest")), "{err:?}");
+    assert_unchanged(&s, &before);
+}
+
+#[test]
+fn offered_stackup_material_provenance_locators_are_refused_atomically() {
+    let (mut session, board) = project_with_board();
+    session.apply(INITIALIZE_BOARD_SETUP, &json!({"board": board, "copper_layers": 2, "expected_revision": session.revision()})).unwrap();
+    let base_setup = serde_json::to_value(session.project().unwrap().board_setup().unwrap()).unwrap();
+    let id = Uuid::from_u128(0x78b);
+    let stackup_id = Uuid::from_u128(0x78c);
+    let material_id = Uuid::from_u128(0x78d);
+    let make_profile = |material_locator: &str, report_locator: &str| {
+        let mut setup = base_setup.clone();
+        setup["materials"] = json!([{
+            "id": material_id,
+            "revision": 1,
+            "name": "FR-4 Core",
+            "source": {"document": "FR-4 Datasheet", "locator": material_locator},
+            "tg": [{
+                "temperature_milli_c": 170_000,
+                "method": "dsc",
+                "basis": "typical",
+                "source": {"document": "Tg Report", "locator": report_locator}
+            }]
+        }]);
+        let mut profile = sample_profile_json(id, 1, "Material Provenance", 100_000);
+        profile["offered_stackups"] = json!([{"id": stackup_id, "name": "Std 2L", "setup": setup}]);
+        profile
+    };
+    let before = state(&session);
+    for (material_locator, report_locator) in [
+        ("file:///etc/passwd", "https://example.invalid/tg"),
+        ("/etc/passwd", "https://example.invalid/tg"),
+        ("https://user:pass@example.invalid/fr4", "https://example.invalid/tg"),
+        ("https://example.invalid/fr4", "file:///etc/passwd"),
+        ("https://example.invalid/fr4", "/etc/passwd"),
+        ("https://example.invalid/fr4", "https://user:pass@example.invalid/tg"),
+    ] {
+        let err = set_profile(&mut session, id, make_profile(material_locator, report_locator)).unwrap_err();
+        assert!(matches!(err, CommandError::InvalidParams(_)), "{material_locator} / {report_locator}: {err:?}");
+        assert_unchanged(&session, &before);
+    }
+    set_profile(&mut session, id, make_profile("https://example.invalid/fr4", "https://example.invalid/tg")).unwrap();
 }
 
 #[test]

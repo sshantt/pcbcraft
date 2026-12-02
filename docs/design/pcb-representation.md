@@ -442,8 +442,10 @@ routing preferences. An impedance-derived width or pair gap must satisfy the
 selected process limits; pair spacing is not a substitute for general clearance.
 Keep unresolved/conflicting settings visible to users and MCP, with contributing
 profile/rule revisions, and invalidate calculations on input changes. The project
-settings UI, profile attachment and adoption, rule resolution and DRC remain
-planned; the standalone codec does not apply a profile to a board.
+settings UI, offered-stackup adoption, rule-floor resolution, re-pin rule diff
+previews and profile-backed DRC remain planned; pinning a profile revision on a
+board does not mutate design rules, stackup setup, copper geometry or output
+recipes.
 
 ## Units and numeric input — #75
 

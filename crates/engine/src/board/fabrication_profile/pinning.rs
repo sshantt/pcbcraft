@@ -402,6 +402,25 @@ pub(crate) fn profile_schema() -> Value {
         ]})
     };
     let locator = json!({"allOf":[text(1024), {"not":{"pattern":r"^([fF][iI][lL][eE]:|[/\\]|~[/\\]|[A-Za-z]:[/\\])|^(?:(?!://).)*://[^/?#]*@"}}]});
+    let provenance = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["document"],
+        "properties": {
+            "document": text(200),
+            "revision": text(80),
+            "locator": locator
+        }
+    });
+    let mut setup = super::BoardSetup::schema();
+    if let Some(materials) = setup.pointer_mut("/properties/materials/items/properties").and_then(Value::as_object_mut) {
+        materials.insert("source".into(), provenance.clone());
+        for report in ["tg", "dielectric", "thermal_conductivity", "cte", "dielectric_strength", "cti"] {
+            if let Some(props) = materials.get_mut(report).and_then(|v| v.pointer_mut("/items/properties")).and_then(Value::as_object_mut) {
+                props.insert("source".into(), provenance.clone());
+            }
+        }
+    }
     json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -413,17 +432,8 @@ pub(crate) fn profile_schema() -> Value {
                     "name": text(80),
                     "fabricator": text(80),
                     "process": text(80),
-                    "version_date": {"type": "string", "format":"date", "pattern": "^(19[0-9]{2}|[2-9][0-9]{3})-[0-9]{2}-[0-9]{2}$"},
-                    "provenance": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["document"],
-                        "properties": {
-                            "document": text(200),
-                            "revision": text(80),
-                            "locator": locator
-                        }
-                    },
+                    "version_date": {"type": "string", "format": "date", "pattern": r"^(19[0-9]{2}|[2-9][0-9]{3})-[0-9]{2}-[0-9]{2}(?![\s\S])"},
+                    "provenance": provenance,
                     "units": {
                         "type": "object",
                         "additionalProperties": false,
@@ -438,7 +448,7 @@ pub(crate) fn profile_schema() -> Value {
                         "type": "array",
                         "maxItems": MAX_OFFERED_STACKUPS,
                         "items": {"type": "object", "additionalProperties": false, "required": ["id", "name", "setup"], "properties": {
-                            "id": crate::non_nil_uuid_schema(), "name": text(80), "setup": super::BoardSetup::schema(),
+                            "id": crate::non_nil_uuid_schema(), "name": text(80), "setup": setup,
                             "min_finished_thickness_nm": {"type":"integer", "minimum":1, "maximum":super::MAX_DIMENSION_NM},
                             "max_finished_thickness_nm": {"type":"integer", "minimum":1, "maximum":super::MAX_DIMENSION_NM}
                         }}
@@ -459,7 +469,7 @@ pub(crate) fn pin_schema() -> Value {
                 "properties": {
                     "profile": crate::non_nil_uuid_schema(),
                     "revision": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
-                    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+                    "digest": {"type": "string", "pattern": r"^[0-9a-f]{64}(?![\s\S])"}
                 }
             }
         ]

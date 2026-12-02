@@ -352,12 +352,21 @@ impl PreparedRemoteEdit {
     }
 }
 
-/// Preserve the existing copper diagnostics and distinguish footprint preparation.
+/// Preserve the existing copper diagnostics and distinguish footprint and profile preparation.
 fn edit_subject(command: &str) -> &'static str {
     match command {
         APPLY_FOOTPRINT_REVISION => "Footprint revision",
         SET_FABRICATION_PROFILE | PIN_FABRICATION_PROFILE => "Fabrication profile edit",
         _ => "Copper preparation",
+    }
+}
+
+/// Preserve existing copper request diagnostics while naming footprint and profile requests accurately.
+fn request_subject(command: &str) -> &'static str {
+    match command {
+        APPLY_FOOTPRINT_REVISION => "Footprint revision",
+        SET_FABRICATION_PROFILE | PIN_FABRICATION_PROFILE => "Fabrication profile edit",
+        _ => "Copper edit",
     }
 }
 
@@ -525,12 +534,16 @@ impl PcbApp {
     pub(super) fn start_remote_copper(&mut self, ctx: &egui::Context, mut request: Request, chat: bool) {
         let command = request.body()["params"]["command"].as_str().unwrap_or_default().to_owned();
         if request.expired() {
-            let subject = if command == APPLY_FOOTPRINT_REVISION { "Footprint revision" } else { "Copper edit" };
+            let subject = request_subject(&command);
             request.answer(Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired or disconnected"))));
             return;
         }
         if self.remote_copper.queue.busy() {
-            let subject = if command == APPLY_FOOTPRINT_REVISION { "An edit" } else { "A copper edit" };
+            let subject = if matches!(command.as_str(), APPLY_FOOTPRINT_REVISION | SET_FABRICATION_PROFILE | PIN_FABRICATION_PROFILE) {
+                "An edit"
+            } else {
+                "A copper edit"
+            };
             request.answer(Err(Failure::new(ErrorCode::Busy, format!("{subject} is already preparing; retry after it completes"))));
             return;
         }
@@ -604,7 +617,7 @@ impl PcbApp {
                 completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|edit| {
                     let edit = edit.ok_or_else(|| Failure::new(ErrorCode::Cancelled, format!("{subject} canceled")))??;
                     if edit.is_effectful() && !request.authority.grant_commit(request.deadline) {
-                        let subject = if command == APPLY_FOOTPRINT_REVISION { "Footprint revision" } else { "Copper edit" };
+                        let subject = request_subject(command);
                         return Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired or disconnected before publication")));
                     }
                     let (revision, report) = edit.commit(&mut self.session)?;
