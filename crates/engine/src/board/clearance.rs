@@ -26,6 +26,7 @@ pub use overlay::{ObstacleId, Overlay, OverlayDecision, OverlayResults};
 pub(crate) struct Cached {
     snapshot: Weak<Project>,
     target: BoardTarget,
+    base_only: bool,
     geometry: Arc<BoardGeometry>,
 }
 
@@ -223,21 +224,27 @@ impl Session {
     ) -> Result<ClearanceQuery, CommandError> {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
-        if teardrop_projection {
+        if teardrop_projection || !view.teardrops().is_empty() {
             view.require_no_arcs().map_err(CommandError::Unavailable)?;
-        } else {
-            view.require_no_teardrops().map_err(CommandError::Unavailable)?;
         }
         let rules = view.resolve_rules(overrides)?;
+        let base_only = teardrop_projection && !view.teardrops().is_empty();
         let geometry = self.clearance_cache.try_lock().ok().and_then(|cache| {
-            cache.as_ref().filter(|c| c.target == target && Weak::ptr_eq(&c.snapshot, &Arc::downgrade(&snapshot))).map(|c| c.geometry.clone())
+            cache
+                .as_ref()
+                .filter(|c| c.target == target && c.base_only == base_only && Weak::ptr_eq(&c.snapshot, &Arc::downgrade(&snapshot)))
+                .map(|c| c.geometry.clone())
         });
         let geometry = if let Some(geometry) = geometry {
             geometry
         } else {
-            let geometry = Arc::new(BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?);
+            let mut geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?;
+            if !base_only {
+                geometry.append_teardrops(view, view.teardrops()).map_err(CommandError::Unavailable)?;
+            }
+            let geometry = Arc::new(geometry);
             if let Ok(mut cache) = self.clearance_cache.try_lock() {
-                *cache = Some(Cached { snapshot: Arc::downgrade(&snapshot), target, geometry: geometry.clone() });
+                *cache = Some(Cached { snapshot: Arc::downgrade(&snapshot), target, base_only, geometry: geometry.clone() });
             }
             geometry
         };
@@ -725,6 +732,31 @@ impl BoardGeometry {
         }
         Self { items, lands, members, fill_unknown_nodes, index: OnceLock::new() }
     }
+    /// Append a checked slice before building the index. Contact intent is inherited from
+    /// the stem, because publication refuses any taper that would connect separate islands.
+    pub(super) fn append_teardrops(&mut self, view: BoardView<'_>, records: &[super::teardrop::Record]) -> Result<(), String> {
+        for record in records {
+            let index = view
+                .tracks()
+                .binary_search_by_key(&record.track, |track| track.id)
+                .map_err(|_| format!("missing stem for teardrop {}", record.id))?;
+            let copper = record.on(view.target).derive(view).map_err(|error| format!("cannot derive teardrop {}: {error:?}", record.id))?;
+            let source = self.items.get(self.lands.len() + index).ok_or_else(|| format!("missing stem for teardrop {}", record.id))?;
+            self.items.push(Object {
+                name: record.id.to_string(),
+                kind: ObjectKind::Other,
+                at: copper.contour.first_vertex(),
+                contour: copper.contour,
+                layers: vec![copper.layer],
+                island: source.island,
+                intended_nets: source.intended_nets.clone(),
+                net: source.net.clone(),
+                mechanical: false,
+            });
+        }
+        Ok(())
+    }
+
     /// Stream conservative shared-layer bound candidates independently of narrow-phase tests.
     /// Equality stays in the candidate set; neither names nor physical connectivity prune it.
     fn candidate_pairs(&self, clearance_nm: i64) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -776,10 +808,17 @@ impl BoardGeometry {
         context: Option<&super::class_rules::Context>,
     ) -> Option<Decision> {
         let (a, b) = (&self.items[i], &self.items[j]);
-        if a.island == b.island || (a.intended_nets.len() == 1 && a.intended_nets == b.intended_nets) {
+        let taper = a.contour.is_teardrop() || b.contour.is_teardrop();
+        if a.island == b.island || (!taper && a.intended_nets.len() == 1 && a.intended_nets == b.intended_nets) {
             return None;
         }
-        self.evaluate(i, j, context.map_or(clearance_nm, |context| context.clearance(Some(i), j, clearance_nm)))
+        let mut decision = self.evaluate(i, j, context.map_or(clearance_nm, |context| context.clearance(Some(i), j, clearance_nm)))?;
+        // Loading checks attachment geometry, not rules. Report a taper joining an independent
+        // island even at zero required clearance or with identical intended net labels.
+        if taper && decision.touches {
+            decision.clearance_violation = true;
+        }
+        Some(decision)
     }
 
     /// Stream conservative candidates for synchronous DRC without retaining an all-pairs table.

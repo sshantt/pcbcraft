@@ -313,8 +313,8 @@ fn sub_ulp_atan2_arc_participates_in_connectivity_and_shorts() {
     assert_eq!(after.vias[&vias[1]], after.arcs[&arc.id]);
 }
 
-/// Teardrop boards (both teardrop-only and arcs+teardrops) keep returning `teardrop::UNSUPPORTED`
-/// across connectivity, ratsnest, short detection and via inspection.
+/// A checked via taper leaves the accepted airwires unchanged. Other copper queries still
+/// refuse active teardrops, and ratsnest refuses a snapshot mixing arcs and teardrops.
 #[test]
 fn teardrops_still_refused_in_connectivity_and_short_detection() {
     let mut s = routed_fixture();
@@ -333,25 +333,31 @@ fn teardrops_still_refused_in_connectivity_and_short_detection() {
     let track = view(&s).tracks()[0].id;
     let record = Record {
         id: Uuid::from_u128(0x7ea1),
-        via,
+        via: Some(via),
+        host_track: None,
         track,
         parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
     };
-    s.apply(EDIT_TEARDROPS, &json!({"board":board,"expected_revision":s.revision(),"edits":{"add":[record],"remove":[]}})).unwrap();
-    assert_eq!(view(&s).teardrops().len(), 1);
+    let serialized = json!(record);
+    assert_eq!(serialized, json!({"id":record.id,"via":via,"track":track,"parameters":record.parameters}));
+    let before = view(&s).ratsnest();
+    assert!(matches!(&before, Ok(ratsnest) if ratsnest.lines.len() == 3 && ratsnest.missing.is_empty()), "{before:?}");
+    let applied = s.apply(EDIT_TEARDROPS, &json!({"board":board,"expected_revision":s.revision(),"edits":{"add":[serialized],"remove":[]}}));
+    assert!(applied.is_ok(), "{applied:?}");
+    assert_eq!(view(&s).teardrops(), &[record]);
+    assert_eq!(view(&s).ratsnest(), before);
 
     let assert_refused = |v: BoardView<'_>| {
         assert_eq!(v.copper().unwrap_err(), TEARDROP_UNSUPPORTED);
         assert_eq!(v.copper_nets().unwrap_err(), TEARDROP_UNSUPPORTED);
         assert_eq!(v.copper_with_nets().unwrap_err(), TEARDROP_UNSUPPORTED);
-        assert_eq!(v.ratsnest().unwrap_err(), TEARDROP_UNSUPPORTED);
         assert_eq!(v.copper_shorts().unwrap_err(), TEARDROP_UNSUPPORTED);
         assert_eq!(v.inspect_vias()[0]["geometry_error"], TEARDROP_UNSUPPORTED);
     };
 
     assert_refused(view(&s));
 
-    // Also verify a snapshot carrying both arcs and teardrops still refuses with teardrop::UNSUPPORTED.
+    // Build a mixed snapshot directly: the edit path does not allow this combination.
     let mut combined = s.snapshot().unwrap().as_ref().clone();
     Arc::make_mut(&mut combined.board).arcs.push(ArcTrack {
         id: Uuid::from_u128(0x7ea2),
@@ -364,4 +370,5 @@ fn teardrops_still_refused_in_connectivity_and_short_detection() {
     });
     let combined_view = combined.board_view(combined.board_target().unwrap()).unwrap();
     assert_refused(combined_view);
+    assert_eq!(combined_view.ratsnest(), Err(UNSUPPORTED.into()));
 }

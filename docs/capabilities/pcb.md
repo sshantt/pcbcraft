@@ -220,8 +220,8 @@ the Board setup form does not yet present it.
 
 DRC and the engine's [snapshot copper query](../pcb/copper-clearance-query.md)
 share contact and clearance predicates for pads, straight and circular tracks,
-and vias. Queries retain board, snapshot, revision and rule authority, with
-conservative candidates and an exhaustive reference.
+vias and teardrops. Queries retain board, snapshot, revision and rule authority,
+with conservative candidates and an exhaustive reference.
 [Exact circular copper records](../pcb/circular-copper-records.md) support
 revision-checked replacement, dry-run diffs, native save and reopen. Their
 geometry contributes to connectivity, ratsnest, via inspection, clearance and
@@ -229,12 +229,16 @@ DRC. PCB Layout displays arcs for viewing and navigation. Copper preparation,
 route planning, PCB editing, transforms and clipboard still refuse boards
 containing arcs, as do default fabrication exports and recipes that select
 copper layers.
-[Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
-revision-checked add/remove command with dry-run, per-site rule reports, one
-undo step and native save/reopen. Shared native track and via edits regenerate or
-remove these intents in the same undo step; browser copper edits refuse active
-intents. PCB rendering, routing queries,
-connectivity, board DRC and fabrication still refuse boards with active intents.
+[Straight-via and curved T-junction teardrops](../pcb/teardrop-records.md) use a
+shared revision-checked command (`pcb.edit_teardrops`) with dry-run, off-editor-thread
+indexed preparation, per-site rule reports, one undo step and native save/reopen.
+PCB Layout renders saved teardrops on copper layers, inspects and removes them in
+Board Properties (including **Remove All Teardrops** recovery), and adds T-junction
+teardrops on selected perpendicular T-junctions through the same command. Native track
+and via edits regenerate or remove the intents in the same undo step. DRC, snapshot
+clearance and Gerber use the same outline. Route planning and browser copper edits still
+refuse active intents; zone-fill integration and mixed arc-plus-teardrop geometry are not
+implemented.
 [Walkaround route planning](../pcb/route-planning.md) (`pcb.plan_route`) uses the same query
 on arc-free boards to plan single-layer H/V/45° routes round existing copper with
 class-aware widths, clearances and board-edge clearance without editing. The route

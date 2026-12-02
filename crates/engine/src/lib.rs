@@ -2541,8 +2541,8 @@ const CATALOG: &[Command] = &[
     },
     Command {
         id: board::teardrop::EDIT_TEARDROPS,
-        title: "Edit Straight Via Teardrops",
-        summary: "Add and remove board-owned straight-via teardrops in one undo step. Blocked sites report the rule and obstacle; dry_run never changes history.",
+        title: "Edit Via and T-Junction Teardrops",
+        summary: "Add and remove board-owned straight-via or curved T-junction teardrops in one undo step. Blocked sites report the rule and obstacle; dry_run never changes history.",
         params: &[
             Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
             Param { required: true, ..EXPECTED_REVISION },
@@ -4641,7 +4641,7 @@ impl Session {
             return Err(CommandError::Unavailable(board::arc::UNSUPPORTED.into()));
         }
         if check_copper_geometry
-            && id != board::teardrop::EDIT_TEARDROPS
+            && !matches!(id, board::teardrop::EDIT_TEARDROPS | CHECK_DESIGN | EXPORT_FABRICATION)
             // Unroute cannot regenerate teardrops, and merge can absorb a track referenced by
             // an intent without reporting its loss in preview. Refuse both before planning.
             && (matches!(id, MERGE_TRACKS | UNROUTE_CONNECTION) || !board::track::preparation::is_copper_edit(id))

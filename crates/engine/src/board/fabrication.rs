@@ -693,7 +693,6 @@ impl Selection<'_> {
 impl BoardView<'_> {
     /// Build every fabrication file for this board, in a fixed order. See [`Self::fabrication`].
     pub fn fabrication_outputs(self) -> Result<Vec<Output>, String> {
-        self.require_linear_copper()?;
         self.fabrication().map(|fabrication| fabrication.files)
     }
 
@@ -707,7 +706,7 @@ impl BoardView<'_> {
     /// Outputs include an independent non-plated drill file only when the board has such holes.
     /// Returns an error if a plated or non-plated drill diameter rounds to zero at the output resolution.
     /// Sanitized layer names are disambiguated against all outputs, preserving fixed file names.
-    /// X2 attributes describe pad, track and via functions and intended copper membership.
+    /// X2 attributes describe pad, track, via and teardrop functions and intended copper membership.
     /// Ambiguous routed copper does not acquire an arbitrary net name.
     /// A placed slot is refused until the plated machining output can preserve its geometry.
     pub fn fabrication(self) -> Result<Fabrication, String> {
@@ -740,7 +739,7 @@ impl BoardView<'_> {
         }
         let has_copper = layers.iter().any(|layer| layer.purpose == LayerPurpose::Copper && selection.layer(layer.id));
         if selection.0.is_none() || has_copper {
-            self.require_linear_copper()?;
+            self.require_no_arcs()?;
         }
         let board = &self.project().board;
         if selection.drill()
@@ -748,6 +747,17 @@ impl BoardView<'_> {
         {
             return Err("Fabrication output cannot yet machine plated slots; no files were generated.".into());
         }
+        let teardrops = self
+            .teardrops()
+            .iter()
+            .map(|record| {
+                record
+                    .on(self.target)
+                    .derive(self)
+                    .map(|copper| (record.track, copper))
+                    .map_err(|error| format!("cannot export teardrop {}: {error:?}", record.id))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
         let copper: Vec<_> = setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
         // Copper layers in physical stack order, top first.
@@ -840,6 +850,11 @@ impl BoardView<'_> {
             }
             for via in self.vias() {
                 gerber.object(routed_nets.object(via.id), |gerber| gerber.stroke(&[via.at], via.diameter_nm, Some(ApertureFunction::ViaPad)));
+            }
+            for (stem, taper) in teardrops.iter().filter(|(_, copper)| copper.layer == layer.id) {
+                gerber.object(routed_nets.object(*stem), |gerber| {
+                    gerber.region(taper.contour.vertices(), ApertureFunction::Conductor);
+                });
             }
             pours.write(&mut gerber, layer.id, nets);
             let position = match (index, layer.side) {

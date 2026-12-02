@@ -1839,12 +1839,12 @@ fn obround_capsules_match_land_geometry_across_parity_sides_and_output_origins()
                                 let contour = land.contour();
                                 assert_eq!(2. * contour.radius, a.width.min(a.height) as f64);
                                 let expected: BTreeSet<_> = contour
-                                    .core
-                                    .map(|p| {
+                                    .vertices()
+                                    .iter()
+                                    .map(|&p| {
                                         let p = frame.to_output(p);
                                         (2 * p.x_nm, 2 * p.y_nm)
                                     })
-                                    .into_iter()
                                     .collect();
                                 let span = (a.width - a.height).abs();
                                 let actual: BTreeSet<_> = [-1, 1]
@@ -1866,12 +1866,12 @@ fn obround_capsules_match_land_geometry_across_parity_sides_and_output_origins()
                                 assert_eq!(*aperture, ReadAperture { kind: 'C', width: width.min(height), height: width.min(height), function });
                                 let contour = land.contour();
                                 let expected: BTreeSet<_> = contour
-                                    .core
-                                    .map(|p| {
+                                    .vertices()
+                                    .iter()
+                                    .map(|&p| {
                                         let p = frame.to_output(p);
                                         (p.x_nm, p.y_nm)
                                     })
-                                    .into_iter()
                                     .collect();
                                 let actual = BTreeSet::from([(a.x_nm, a.y_nm), (b.x_nm, b.y_nm)]);
                                 let center = frame.to_output(pads.iter().find(|pad| pad.number == land.key.1).unwrap().center);
@@ -3003,6 +3003,413 @@ fn outline_view_dimensions_equal_the_profile_bounding_box() {
     assert_eq!(reported["fabrication"]["outline"]["width_mm"], "38.12");
     assert_eq!(s.revision(), revision, "reporting the outline view edits nothing");
     assert_eq!(view(&s).gerber_part_layers().unwrap().outline, None, "assembly layers draw no board edge");
+}
+
+/// Two perpendicular tracks, no pads or other conductors; optional via for format migration.
+fn junction_fixture(with_via: bool) -> (Session, crate::board::teardrop::Record) {
+    use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record};
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    outline(&mut s);
+    let layer = copper_layers(&s)[0];
+    let stem = p(5_000_000, 4_000_000);
+    for (start, end, width_nm) in [(p(1_000_000, 4_000_000), p(9_000_000, 4_000_000), 600_000), (stem, p(5_000_000, 6_000_000), 250_000)] {
+        s.apply(crate::ADD_TRACKS, &json!({"layer":layer,"width_nm":width_nm,"points":[start,end],"expected_revision":s.revision()})).unwrap();
+    }
+    let board = view(&s);
+    let record = Record {
+        id: uuid::Uuid::from_u128(1),
+        via: None,
+        host_track: Some(board.tracks().iter().find(|track| track.start != stem).unwrap().id),
+        track: board.tracks().iter().find(|track| track.start == stem).unwrap().id,
+        parameters: Parameters { length: Length::Nanometres(500_000), max_length_nm: None, width_pct: 200, max_width_nm: None },
+    };
+    if with_via {
+        let at = p(10_000_000, 9_000_000);
+        s.apply(crate::ADD_VIA, &json!({"at":at,"via_diameter_nm":700_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
+        route(&mut s, layer, &[at, p(12_000_000, 9_000_000)]).unwrap();
+        let board = view(&s);
+        let via = Record {
+            id: uuid::Uuid::from_u128(2),
+            via: Some(board.vias()[0].id),
+            host_track: None,
+            track: board.tracks().iter().find(|track| track.start == at).unwrap().id,
+            parameters: Parameters { width_pct: 100, ..record.parameters },
+        };
+        let report = s
+            .execute(EDIT_TEARDROPS, &json!({"board":board.target.board,"expected_revision":s.revision(),"edits":{"add":[via],"remove":[]}}))
+            .unwrap();
+        assert_eq!(report["teardrops"]["added"], json!([via]));
+    }
+    (s, record)
+}
+
+/// Submit a junction through the same revision-aware command as a headless client.
+fn edit_junction(s: &mut Session, record: crate::board::teardrop::Record, dry_run: bool) -> Value {
+    s.execute(crate::board::teardrop::EDIT_TEARDROPS,
+        &json!({"board":view(s).target.board,"expected_revision":s.revision(),"dry_run":dry_run,"edits":{"add":[],"add_junctions":[record],"remove":[]}})).unwrap()
+}
+
+/// Read the exact represented boundary back from Gerber, including closure and Y inversion.
+/// Ucamco Gerber Layer Format Specification 2026.05 defines the G36/G37 region operation.
+#[test]
+fn curved_t_junction_is_drc_clean_and_exports_the_same_polygon() {
+    let (mut s, record) = junction_fixture(false);
+    let before = s.snapshot().unwrap();
+    let preview = edit_junction(&mut s, record, true);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    let applied = edit_junction(&mut s, record, false);
+    assert_eq!(applied["teardrops"]["added"], json!([record]));
+    assert_eq!(applied["teardrops"]["copper"], preview["teardrops"]["copper"]);
+    let vertices: Vec<Point> = serde_json::from_value(applied["teardrops"]["copper"][0]["vertices"].clone()).unwrap();
+    assert_eq!(vertices.len(), 20);
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    assert_eq!(&vertices[..4], &[p(5_600_000, 4_000_000), p(5_600_000, 4_300_000), p(5_488_671, 4_307_812), p(5_392_187, 4_331_250)]);
+    assert_eq!(vertices[9], p(5_125_000, 4_800_000));
+
+    let checked = s.execute(crate::CHECK_DESIGN, &json!({})).unwrap();
+    let drc = &checked["design_check"];
+    assert_eq!(drc["total"], 0, "{drc}");
+    let mut job = s.design_check_job(&json!({})).unwrap();
+    assert!((0..512).any(|_| job.step(1)));
+    assert_eq!(&json!(job.take_report().unwrap()), drc);
+    let board = view(&s);
+    let query = s.clearance_query_with_rules(board.target, &json!({})).unwrap();
+    let projected = query.objects().iter().find(|item| item.name == record.id.to_string()).unwrap();
+    assert_eq!(projected.contour.vertices(), vertices);
+
+    let fabrication = board.fabrication().unwrap();
+    assert_eq!(s.execute(crate::EXPORT_FABRICATION, &json!({})).unwrap()["fabrication"]["files"], json!(fabrication.files));
+    let origin = fabrication.origin.at;
+    let mut expected: Vec<_> = vertices.iter().map(|&point| p(point.x_nm - origin.x_nm, origin.y_nm - point.y_nm)).collect();
+    expected.push(expected[0]);
+    assert_eq!(read_gerber(&fabrication.files, TOP_COPPER).regions, [expected]);
+    assert!(read_gerber(&fabrication.files, BOTTOM[0]).regions.is_empty());
+}
+
+/// The export command attaches only the stem's X2 net to either kind of region. Reassign and
+/// then retire the via net without changing the polygons; distinguish empty from absent .N.
+#[test]
+fn gerber_teardrop_regions_inherit_stem_intent() {
+    let (mut s, record) = junction_fixture(true);
+    let stem = view(&s).tracks().iter().find(|track| track.id == record.track).unwrap();
+    let at = stem.end;
+    s.apply(crate::ADD_VIA, &json!({"at":at,"via_diameter_nm":700_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(edit_junction(&mut s, record, false)["teardrops"]["added"], json!([record]));
+
+    let read = |s: &Session, nets: [Option<&str>; 2]| {
+        let files = s.export_fabrication(&json!({})).unwrap();
+        let top = read_gerber(&files, TOP_COPPER);
+        assert_eq!(top.strokes.len(), 3);
+        assert_eq!(top.region_functions, ["Conductor"; 2]);
+        // The pad-free fixture emits three conductor strokes, then the junction and via
+        // regions in record-ID order. The reader captures attributes at G36 and checks
+        // their scope, refusing redefinition without a delete or a live field at EOF.
+        let regions: Vec<_> = top.objects.into_iter().filter(|(kind, _)| *kind == Some("Conductor")).skip(3).collect();
+        assert_eq!(regions, nets.map(|net| (Some("Conductor"), ReadObject { net: net.map(str::to_owned), ..ReadObject::default() })));
+        assert!(read_gerber(&files, BOTTOM[0]).regions.is_empty());
+        top.regions
+    };
+
+    let polygons = read(&s, [Some(""); 2]);
+    let name = "TAPER_NET";
+    s.apply(crate::net_labels::ADD, &json!({"name":name,"style":"global","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let project = s.project().unwrap();
+    let label = project.net_labels().iter().find(|label| label.name == name).unwrap().id;
+    let registry = project.inspect_net_registry().unwrap();
+    let net = registry["nets"].as_array().unwrap().iter().find(|net| net["name"] == name).unwrap();
+    let junction_via = view(&s).vias().iter().find(|via| via.at == at).unwrap().id;
+    let via_attachment = view(&s).teardrops().iter().find_map(|taper| taper.via).unwrap();
+    for (via, expected) in [(junction_via, [Some(name), Some("")]), (via_attachment, [Some(name); 2])] {
+        s.apply(crate::SET_VIA_NET, &json!({"vias":[via],"target":{"kind":"derived","anchor":net["anchor"]},"expected_revision":s.revision()}))
+            .unwrap();
+        assert_eq!(read(&s, expected), polygons);
+    }
+
+    s.apply(crate::net_labels::DELETE, &json!({"id":format!("net-label-{label}"),"expected_revision":s.revision()})).unwrap();
+    assert_eq!(read(&s, [None; 2]), polygons);
+}
+
+/// A known-compatible route succeeds before the edit; all planning entry points reject active tapers.
+#[test]
+fn route_planning_refuses_active_junctions_even_with_explicit_width() {
+    use crate::board::route::{DEFAULT_BUDGET, Outcome, PLAN_ROUTE, Request, walkaround};
+    let (mut s, record) = junction_fixture(false);
+    let target = view(&s).target;
+    let request = Request {
+        mode: Default::default(),
+        merge_same_net: false,
+        fixed: Vec::new(),
+        head: Point { x_nm: 3_000_000, y_nm: 12_000_000 },
+        target: Point { x_nm: 7_000_000, y_nm: 12_000_000 },
+        layer: copper_layers(&s)[0],
+        origin: None,
+        width_nm: 250_000,
+        posture: Default::default(),
+        flipped: false,
+        previous: Vec::new(),
+    };
+    let params = json!({"board":target.board,"layer":request.layer,"width_nm":request.width_nm,
+        "from":request.head,"to":request.target});
+    let linear = s.clearance_query_with_rules(target, &json!({})).unwrap();
+    assert!(s.execute(PLAN_ROUTE, &params).is_ok());
+    assert!(s.route_planning(target).is_ok());
+    assert_eq!(walkaround(&linear, &request, DEFAULT_BUDGET, &|| false).unwrap().outcome, Outcome::Reached);
+    assert_eq!(edit_junction(&mut s, record, false)["teardrops"]["added"], json!([record]));
+    let stale = s.plan_route(&linear, &request, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_eq!((stale.outcome, stale.probes), (Outcome::Stale, 0));
+    let tapered = s.clearance_query_with_rules(target, &json!({})).unwrap();
+    assert!(tapered.objects().iter().any(|object| object.name == record.id.to_string()));
+    assert!(matches!(walkaround(&tapered, &request, DEFAULT_BUDGET, &|| false), Err(CommandError::Unavailable(reason))
+        if reason == crate::board::teardrop::UNSUPPORTED));
+    assert!(matches!(s.plan_route(&tapered, &request, DEFAULT_BUDGET, &|| false), Err(CommandError::Unavailable(reason))
+        if reason == crate::board::teardrop::UNSUPPORTED));
+    assert!(matches!(s.execute(PLAN_ROUTE, &params), Err(CommandError::Unavailable(reason))
+        if reason == crate::board::teardrop::UNSUPPORTED));
+    assert!(matches!(s.route_planning(target), Err(CommandError::Unavailable(reason))
+        if reason == crate::board::teardrop::UNSUPPORTED));
+}
+
+/// Inject a source-derived board document without asking the writer under test to create it.
+/// The shape follows main ec1d3381's documents.rs blob 528dee0a5d9637d795df7ec8b2bdc5ffe024817b
+/// and teardrop.rs blob 406ff54a658c61270da30662e64490bce53eb091; it is not output captured from main.
+#[test]
+fn via_teardrop_board_format_37_opens_and_round_trips() {
+    use crate::persistence::{decode_documents, encode_documents};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let path = s.project().unwrap().board_document_path().unwrap();
+    let mut docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let fixture = include_bytes!("fixtures/via-teardrop-board-v37.json");
+    docs.insert(path.clone(), fixture.to_vec());
+    s.open_snapshot(decode_documents(&docs).unwrap());
+    assert_eq!(view(&s).teardrops().len(), 1);
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let original: Value = serde_json::from_slice(fixture).unwrap();
+    let round_tripped: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(round_tripped["format"], "pcbcraft-board/59");
+    assert_eq!(round_tripped["teardrops"], original["teardrops"]);
+    s.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(view(&s).teardrops().len(), 1);
+}
+
+/// Format 70 preserves both attachment types and rejects junctions relabelled as format 59.
+/// Removing the host drops only the junction and restores format 59 in the same undo step.
+#[test]
+fn junction_format_round_trips_both_attachments_and_undo_restores_the_region() {
+    use crate::persistence::{decode_documents, encode_documents};
+    let (mut s, record) = junction_fixture(true);
+    let path = s.project().unwrap().board_document_path().unwrap();
+    let prior = encode_documents(s.snapshot().unwrap()).unwrap();
+    let read = |docs: &crate::persistence::Documents| serde_json::from_slice::<Value>(&docs[&path]).unwrap();
+    let via_only = read(&prior);
+    let board = view(&s);
+    let via = &board.vias()[0];
+    let track = board.tracks().iter().find(|track| track.start == via.at).unwrap();
+    let via_intent = json!({"id":uuid::Uuid::from_u128(2),"via":via.id,"track":track.id,
+        "parameters":{"length":{"nanometres":500_000},"width_pct":100,"max_length_nm":null,"max_width_nm":null}});
+    assert_eq!(via_only["format"], "pcbcraft-board/59");
+    assert_eq!(via_only["teardrops"], json!([via_intent]));
+    s.open_snapshot(decode_documents(&prior).unwrap());
+    assert_eq!(edit_junction(&mut s, record, false)["teardrops"]["added"], json!([record]));
+    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let data = read(&docs);
+    assert_eq!(data["format"], "pcbcraft-board/70");
+    assert_eq!(data["teardrops"][1], via_intent);
+    assert_eq!(data["teardrops"][0], json!(record));
+    s.open_snapshot(decode_documents(&docs).unwrap());
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), docs);
+    let outputs = s.export_fabrication(&json!({})).unwrap();
+    assert_eq!(read_gerber(&outputs, TOP_COPPER).regions.len(), 2);
+
+    let mut corrupt = data;
+    corrupt["format"] = json!("pcbcraft-board/59");
+    let mut invalid = docs.clone();
+    invalid.insert(path.clone(), serde_json::to_vec(&corrupt).unwrap());
+    assert!(matches!(decode_documents(&invalid), Err(error) if error.contains("track-junction teardrops require pcbcraft-board/70")));
+    corrupt["format"] = json!("pcbcraft-board/70");
+    corrupt["teardrops"] = json!([via_intent]);
+    invalid.insert(path.clone(), serde_json::to_vec(&corrupt).unwrap());
+    assert!(matches!(decode_documents(&invalid), Err(error) if error.contains("requires a track junction")));
+    s.apply(crate::DELETE_TRACKS, &json!({"tracks":[record.host_track.unwrap()],"expected_revision":s.revision()})).unwrap();
+    let removed = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(read(&removed)["format"], "pcbcraft-board/59");
+    assert_eq!(read(&removed)["teardrops"], json!([via_intent]));
+    assert_eq!(read_gerber(&s.export_fabrication(&json!({})).unwrap(), TOP_COPPER).regions.len(), 1);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.export_fabrication(&json!({})).unwrap(), outputs);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), docs);
+}
+
+/// Native loading enforces the board-wide junction cap on format 70 boards.
+#[test]
+fn decode_refuses_format_70_board_over_junction_cap() {
+    use crate::{
+        board::teardrop::{Length, Parameters, Record, edit::MAX_JUNCTIONS},
+        persistence::{decode_documents, encode_documents},
+    };
+    let s = routed_fixture();
+    let path = s.project().unwrap().board_document_path().unwrap();
+    let mut docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut board: Value = serde_json::from_slice(&docs[&path]).unwrap();
+    let host = uuid::Uuid::from_u128(10_000);
+    let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None };
+    let records: Vec<_> = (1..=MAX_JUNCTIONS as u128 + 1)
+        .map(|index| Record {
+            id: uuid::Uuid::from_u128(index),
+            via: None,
+            host_track: Some(host),
+            track: uuid::Uuid::from_u128(20_000 + index),
+            parameters,
+        })
+        .collect();
+    board["format"] = json!("pcbcraft-board/70");
+    board["teardrops"] = json!(records);
+    docs.insert(path, serde_json::to_vec(&board).unwrap());
+    assert!(matches!(decode_documents(&docs), Err(error) if error.contains("too many curved T-junction teardrops")));
+}
+
+/// An independent trace is clear of the two source tracks but intersects a taper shoulder.
+#[test]
+fn junction_refuses_new_island_contact_even_at_zero_clearance() {
+    let (mut s, record) = junction_fixture(false);
+    let layer = copper_layers(&s)[0];
+    let x = 5_250_000;
+    let start = Point { x_nm: x, y_nm: 4_430_000 };
+    s.apply(
+        crate::ADD_TRACKS,
+        &json!({"layer":layer,"width_nm":150_000,
+        "points":[start,Point{x_nm:x,y_nm:4_500_000}],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let rules = crate::board::rules::Values { clearance_nm: 0, ..Default::default() };
+    s.apply(crate::SET_RULES, &json!({"board":view(&s).target.board,"rules":rules,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(s.check_design(&json!({})).unwrap()["total"], 0);
+    let before = s.snapshot().unwrap();
+    let report = edit_junction(&mut s, record, false);
+    assert_eq!(report["teardrops"]["added"], json!([]));
+    let block = &report["teardrops"]["rejected"][0]["reason"]["detail"];
+    let obstacle = view(&s).tracks().iter().find(|track| track.start == start).unwrap().id.to_string();
+    assert_eq!(block["rule"], "conflicting_contact");
+    assert_eq!(block["other_object"], obstacle);
+    assert_eq!(block["required_nm"], 0);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    // Native loading validates geometry, not DRC. Combine command-built tracks with
+    // the refused intent to exercise a native file whose valid taper touches an obstacle.
+    use crate::persistence::{decode_documents, encode_documents};
+    let mut docs = encode_documents(before).unwrap();
+    let path = s.project().unwrap().board_document_path().unwrap();
+    let mut merged: Value = serde_json::from_slice(&docs[&path]).unwrap();
+    merged["format"] = json!("pcbcraft-board/70");
+    merged["teardrops"] = json!([record]);
+    docs.insert(path, serde_json::to_vec(&merged).unwrap());
+    s.open_snapshot(decode_documents(&docs).unwrap());
+    let sync = s.execute(crate::CHECK_DESIGN, &json!({})).unwrap();
+    let expected = &sync["design_check"];
+    assert_eq!(expected["total"], 1, "{expected}");
+    assert_eq!(expected["violations"][0]["kind"], "clearance");
+    let mut ids = [record.id.to_string(), obstacle];
+    ids.sort();
+    assert_eq!(expected["violations"][0]["items"], json!(ids));
+    let mut job = s.design_check_job(&json!({})).unwrap();
+    assert!((0..512).any(|_| job.step(1)));
+    assert_eq!(&json!(job.take_report().unwrap()), expected);
+}
+
+/// The connector keys are disjoint, and an intent cannot rebind a missing or aliased track.
+#[test]
+fn junction_connector_keys_and_track_ids_fail_closed() {
+    let (mut s, record) = junction_fixture(false);
+    let before = s.snapshot().unwrap();
+    let target = view(&s).target;
+    let valid = json!(record);
+    let mut both = valid.clone();
+    both["via"] = json!(uuid::Uuid::from_u128(9));
+    let mut neither = valid.clone();
+    neither.as_object_mut().unwrap().remove("host_track");
+    let mut null = valid.clone();
+    null["host_track"] = Value::Null;
+    for edits in [
+        json!({"add":[valid],"remove":[]}),
+        json!({"add":[],"add_junctions":[both],"remove":[]}),
+        json!({"add":[],"add_junctions":[neither],"remove":[]}),
+        json!({"add":[],"add_junctions":[null],"remove":[]}),
+        json!({"add":[],"add_junctions":[{"host_track":record.track,"id":record.id,"track":record.track,
+            "parameters":record.parameters}],"remove":[]}),
+    ] {
+        let params = json!({"board":target.board,"expected_revision":s.revision(),"edits":edits});
+        assert!(matches!(s.execute(crate::board::teardrop::EDIT_TEARDROPS, &params), Err(CommandError::InvalidParams(_))), "{params}");
+    }
+    let missing = crate::board::teardrop::Record { host_track: Some(uuid::Uuid::from_u128(9)), ..record };
+    let rejected = edit_junction(&mut s, missing, false);
+    assert_eq!(rejected["teardrops"]["rejected"][0]["reason"], json!({"kind":"shape","detail":"missing_track"}));
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// The curve stays within the fixed chord budget; invalid geometry has no partial output.
+#[test]
+fn junction_rejects_wrong_layer_collapsed_chords_and_width_caps() {
+    use crate::board::teardrop::{Error, Length, Parameters};
+    let (mut s, record) = junction_fixture(false);
+    let mut track = view(&s).tracks().iter().find(|track| Some(track.id) == record.host_track).unwrap().clone();
+    let back = copper_layers(&s)[1];
+    s.apply(
+        crate::ADD_TRACKS,
+        &json!({"layer":back,"width_nm":track.width_nm,
+        "points":[track.start,track.end],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    track.id = view(&s).tracks().iter().find(|track| track.layer == back).unwrap().id;
+    let board = view(&s);
+    for (input, expected) in [
+        (crate::board::teardrop::Record { host_track: Some(track.id), ..record }, Error::NotJunction),
+        (
+            crate::board::teardrop::Record { parameters: Parameters { length: Length::Nanometres(63), ..record.parameters }, ..record },
+            Error::UnrepresentableContour,
+        ),
+        (crate::board::teardrop::Record { parameters: Parameters { max_width_nm: Some(250_015), ..record.parameters }, ..record }, Error::WidthLimit),
+        (
+            crate::board::teardrop::Record { parameters: Parameters { length: Length::Nanometres(1_700_001), ..record.parameters }, ..record },
+            Error::TrackTooShort,
+        ),
+    ] {
+        assert_eq!(input.on(board.target).derive(board), Err(expected));
+    }
+    let last_fit = crate::board::teardrop::Record { parameters: Parameters { length: Length::Nanometres(1_700_000), ..record.parameters }, ..record };
+    let first_fit = crate::board::teardrop::Record {
+        parameters: Parameters { length: Length::Nanometres(64), max_width_nm: Some(250_016), ..record.parameters },
+        ..record
+    };
+    for fit in [first_fit, last_fit] {
+        assert_eq!(fit.on(board.target).derive(board).unwrap().contour.vertices().len(), 20);
+    }
+}
+
+/// Live-style DRC on 1,202 tracks and one taper finishes within a fixed step count.
+#[test]
+fn large_board_checker_projects_and_bounds_junction_work() {
+    let (mut s, record) = junction_fixture(false);
+    let layer = copper_layers(&s)[0];
+    for row in 0..5 {
+        let points: Vec<_> = (0..=240).map(|x| Point { x_nm: x * 70_000, y_nm: 15_000_000 + row * 1_000_000 }).collect();
+        s.apply(crate::ADD_TRACKS, &json!({"layer":layer,"width_nm":150_000,"points":points,"expected_revision":s.revision()})).unwrap();
+    }
+    assert_eq!(view(&s).tracks().len(), 1202);
+    assert_eq!(edit_junction(&mut s, record, false)["teardrops"]["added"], json!([record]));
+    let target = view(&s).target;
+    let adds = vec![record; crate::board::teardrop::edit::MAX_JUNCTIONS + 1];
+    let request = json!({"board":target.board,"expected_revision":s.revision(),"edits":{"add":[],"add_junctions":adds,"remove":[]}});
+    assert!(matches!(s.execute(crate::board::teardrop::EDIT_TEARDROPS, &request),
+        Err(CommandError::InvalidParams(message)) if message.contains("bounded add and remove lists")));
+    crate::board::clearance::FORBID_SYNCHRONOUS_GEOMETRY.set(true);
+    let mut job = s.design_check_job(&json!({})).unwrap();
+    assert!(!job.step(1));
+    assert!((0..10000).any(|_| job.step(128)));
+    crate::board::clearance::FORBID_SYNCHRONOUS_GEOMETRY.set(false);
+    assert_eq!(job.take_report().unwrap().total, 0);
 }
 
 /// Read the JSON actually stored in a captured ZIP.

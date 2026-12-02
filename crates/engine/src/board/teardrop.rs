@@ -1,34 +1,52 @@
-//! Authored intent and derived copper for a centered straight track entering a round via.
+//! Board-local teardrop intent and exact represented copper for via and track junctions.
 
-use super::view::{BoardTarget, BoardView};
+use super::{
+    geometry::Contour,
+    view::{BoardTarget, BoardView},
+};
 use crate::{
     Project,
     schematic::{MAX_CENTER_NM, Point},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
 
 mod command;
 pub mod edit;
+mod junction;
+mod planner;
 mod regeneration;
-mod spatial;
+pub(in crate::board) mod spatial;
 pub use command::EDIT_TEARDROPS;
-pub(crate) use command::{Batch, schema};
+pub(crate) use command::{Batch, schema, validate_edits_header};
+pub(super) use junction::Taper;
+pub(super) use planner::{EditPlanOutcome, EditPlanner};
+
+/// Resolve `(stem_id, host_id)` if two tracks form a perpendicular same-layer T-junction.
+pub fn junction_pair(a: &super::track::Track, b: &super::track::Track) -> Option<(Uuid, Uuid)> {
+    if junction::is_junction(a, b) {
+        Some((a.id, b.id))
+    } else if junction::is_junction(b, a) {
+        Some((b.id, a.id))
+    } else {
+        None
+    }
+}
 
 /// Error for operations that cannot consume authored teardrop copper yet.
-pub(crate) const UNSUPPORTED: &str = "straight via teardrops are stored but unsupported by this geometry operation";
+pub(crate) const UNSUPPORTED: &str = "teardrops are unsupported by this geometry operation";
 /// Default dimensions from physical contacts are unavailable until the query includes teardrops.
-pub(super) const EXPLICIT_DIMENSIONS: &str = "supply explicit copper dimensions on boards with straight via teardrops";
+pub(super) const EXPLICIT_DIMENSIONS: &str = "supply explicit copper dimensions on boards with teardrops";
 pub(super) use regeneration::Regeneration;
 #[cfg(test)]
 mod tests;
 
-/// Requested axial extension past the via's outer land, before applying any cap.
+/// Requested axial extension past the attachment edge (via outer land or host track edge), before applying any cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Length {
-    /// Whole percent of the via's outer diameter. Values over 100 are allowed.
+    /// Whole percent of the attachment width (via outer diameter or host track width). Values over 100 are allowed.
     Percent(u16),
     /// Absolute extension in integer nanometres.
     Nanometres(i64),
@@ -40,7 +58,7 @@ pub enum Length {
 pub struct Parameters {
     pub length: Length,
     pub max_length_nm: Option<i64>,
-    /// Upper bound on the finished via-side chord as a whole percent of outer diameter.
+    /// Upper bound on the finished attachment-side chord as a whole percent of the attachment width (via outer diameter or host track width).
     pub width_pct: u16,
     pub max_width_nm: Option<i64>,
 }
@@ -60,7 +78,7 @@ impl Parameters {
     }
 
     /// Resolve the extension and chord cap. Round positive percentages to nearest nm, ties up.
-    fn for_via(self, diameter_nm: i64) -> (i64, i64) {
+    fn for_diameter(self, diameter_nm: i64) -> (i64, i64) {
         let percent = |value| (diameter_nm * i64::from(value) + 50) / 100;
         let length = match self.length {
             Length::Percent(pct) => percent(pct),
@@ -85,22 +103,108 @@ pub struct ViaTeardrop {
 #[serde(deny_unknown_fields)]
 pub struct Record {
     pub id: Uuid,
-    pub via: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "attachment_id")]
+    pub via: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "attachment_id")]
+    pub host_track: Option<Uuid>,
     pub track: Uuid,
     pub parameters: Parameters,
 }
 
+/// Distinguish an omitted attachment key from an explicitly null value.
+fn attachment_id<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Uuid>, D::Error> {
+    Uuid::deserialize(input).map(Some)
+}
+
+/// Disjoint attachment keys; a track UUID and a via UUID cannot alias a site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Site {
+    Via(Uuid, Uuid),
+    Junction(Uuid, Uuid),
+}
+
+/// An authored record qualified for one physical board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Intent {
+    pub board: BoardTarget,
+    pub record: Record,
+}
+
+/// Checked, disposable copper. Consumers use this same contour for distance and output.
+#[derive(Clone, Debug)]
+pub struct Derived {
+    pub layer: Uuid,
+    pub(crate) contour: Contour,
+}
+
+impl PartialEq for Derived {
+    /// Both supported teardrop contours have zero radius; their boundary is their copper.
+    fn eq(&self, other: &Self) -> bool {
+        self.layer == other.layer && self.contour.vertices() == other.contour.vertices()
+    }
+}
+
+impl Eq for Derived {}
+
+impl From<ViaTeardrop> for Intent {
+    /// Adapt the straight-via construction to the shared edit path.
+    fn from(intent: ViaTeardrop) -> Self {
+        Record::from(intent).on(intent.board)
+    }
+}
+
 impl Record {
     /// Qualify the board-local record for use against one board view.
-    pub fn on(self, board: BoardTarget) -> ViaTeardrop {
-        ViaTeardrop { id: self.id, board, via: self.via, track: self.track, parameters: self.parameters }
+    pub fn on(self, board: BoardTarget) -> Intent {
+        Intent { board, record: self }
+    }
+
+    /// Require exactly one connector, distinct from both the stem and the record ID.
+    pub(crate) fn site(self) -> Result<Site, Error> {
+        let other = self.via.or(self.host_track).ok_or(Error::InvalidIdentity)?;
+        if (self.via.is_some() && self.host_track.is_some())
+            || [self.id, self.track, other].iter().any(Uuid::is_nil)
+            || self.id == self.track
+            || self.id == other
+            || self.track == other
+        {
+            return Err(Error::InvalidIdentity);
+        }
+        Ok(if self.via.is_some() { Site::Via(other, self.track) } else { Site::Junction(other, self.track) })
     }
 }
 
 impl From<ViaTeardrop> for Record {
     /// Keep only authored data; the containing board supplies ownership.
     fn from(intent: ViaTeardrop) -> Self {
-        Self { id: intent.id, via: intent.via, track: intent.track, parameters: intent.parameters }
+        Self { id: intent.id, via: Some(intent.via), host_track: None, track: intent.track, parameters: intent.parameters }
+    }
+}
+
+impl Intent {
+    /// Resolve either attachment on the addressed snapshot and derive the output boundary.
+    pub fn derive(self, board: BoardView<'_>) -> Result<Derived, Error> {
+        if self.board != board.target {
+            return Err(Error::WrongBoard);
+        }
+        match self.record.site()? {
+            Site::Via(via, track) => {
+                let shape = ViaTeardrop { id: self.record.id, board: self.board, via, track, parameters: self.record.parameters }.derive(board)?;
+                Ok(Derived { layer: shape.layer, contour: Contour::straight_teardrop(shape.vertices) })
+            }
+            Site::Junction(host, stem) => {
+                #[cfg(test)]
+                DERIVE_CALLS.with(|count| count.set(count.get().saturating_add(1)));
+                self.record.parameters.validate()?;
+                let board = board.project().board_view(self.board).ok_or(Error::WrongBoard)?;
+                let tracks = board.tracks();
+                let resolve =
+                    |id| tracks.binary_search_by_key(&id, |track| track.id).ok().and_then(|index| tracks.get(index)).ok_or(Error::MissingTrack);
+                let (host, stem) = (resolve(host)?, resolve(stem)?);
+                let taper = junction::derive(stem, host, self.record.parameters)?;
+                Ok(Derived { layer: stem.layer, contour: Contour::taper(Arc::new(taper)) })
+            }
+        }
     }
 }
 
@@ -129,8 +233,12 @@ pub(crate) fn validate(project: &Project) -> Result<(), String> {
     }
     let occupied: BTreeSet<_> = board.tracks().iter().map(|track| track.id).chain(board.vias().iter().map(|via| via.id)).collect();
     let mut sites = BTreeSet::new();
+    if records.iter().filter(|record| record.host_track.is_some()).take(edit::MAX_JUNCTIONS + 1).count() > edit::MAX_JUNCTIONS {
+        return Err("too many curved T-junction teardrops".into());
+    }
     for record in records {
-        if occupied.contains(&record.id) || !sites.insert((record.via, record.track)) {
+        let site = record.site().map_err(|error| format!("invalid teardrop {}: {error:?}", record.id))?;
+        if occupied.contains(&record.id) || !sites.insert(site) {
             return Err("duplicate teardrop attachment or copper identity".into());
         }
         record.on(board.target).derive(board).map_err(|error| format!("invalid teardrop {}: {error:?}", record.id))?;
@@ -149,7 +257,7 @@ pub struct StraightCopper {
     pub vertices: [Point; 4],
 }
 
-/// Reasons the local record or straight-via contour could not be constructed.
+/// Reasons a local teardrop record or its contour (via or T-junction) could not be constructed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Error {
@@ -159,6 +267,7 @@ pub enum Error {
     MissingTrack,
     MissingVia,
     NotCentered,
+    NotJunction,
     TrackTooShort,
     NoTaper,
     WidthLimit,
@@ -202,7 +311,7 @@ impl ViaTeardrop {
         } else {
             return Err(Error::NotCentered);
         };
-        let (extension, width_cap) = self.parameters.for_via(via.diameter_nm);
+        let (extension, width_cap) = self.parameters.for_diameter(via.diameter_nm);
         let vertices = tangent_quad(via.at, outer, via.diameter_nm, track.width_nm, extension, width_cap)?;
         Ok(StraightCopper { board: self.board, source: self.id, layer: track.layer, vertices })
     }

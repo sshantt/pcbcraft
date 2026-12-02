@@ -1,5 +1,6 @@
 //! Small gesture-local changes over an immutable indexed board; dropping this value cancels it.
 use super::*;
+use crate::board::teardrop::spatial::{Hit, Index as SpatialIndex, Search as SpatialSearch};
 use std::collections::BTreeMap;
 
 /// Stable within a captured query/overlay. Source positions expire with its authority;
@@ -59,6 +60,9 @@ pub struct Overlay<'a> {
     changed: BTreeMap<usize, Option<Object>>,
     added: BTreeMap<Uuid, Object>,
     added_from: BTreeMap<Uuid, Option<usize>>,
+    added_ids: Vec<Uuid>,
+    added_slots: BTreeMap<Uuid, usize>,
+    added_index: SpatialIndex,
     identity: Arc<()>,
     generation: u64,
     limit: usize,
@@ -77,6 +81,9 @@ impl ClearanceQuery {
             changed: BTreeMap::new(),
             added: BTreeMap::new(),
             added_from: BTreeMap::new(),
+            added_ids: Vec::new(),
+            added_slots: BTreeMap::new(),
+            added_index: SpatialIndex::new(),
             identity: Arc::new(()),
             generation: 0,
             limit,
@@ -122,9 +129,13 @@ impl Overlay<'_> {
         item.contour = contour;
         item.layers = layers;
         item.at = item.contour.arc_geometry().map_or_else(
-            || Point {
-                x_nm: item.contour.core.iter().map(|p| p.x_nm).sum::<i64>() / 4,
-                y_nm: item.contour.core.iter().map(|p| p.y_nm).sum::<i64>() / 4,
+            || {
+                let vertices = item.contour.vertices();
+                let count = vertices.len() as i64;
+                Point {
+                    x_nm: vertices.iter().map(|p| p.x_nm).sum::<i64>() / count,
+                    y_nm: vertices.iter().map(|p| p.y_nm).sum::<i64>() / count,
+                }
             },
             |arc| arc.midpoint(),
         );
@@ -148,7 +159,11 @@ impl Overlay<'_> {
         };
         self.room(false)?;
         self.advance()?;
-        let at = contour.arc_geometry().map_or(contour.core[0], |arc| arc.midpoint());
+        let at = contour.arc_geometry().map_or_else(|| contour.first_vertex(), |arc| arc.midpoint());
+        let slot = self.added_ids.len();
+        self.added_ids.push(id);
+        self.added_slots.insert(id, slot);
+        self.added_index.insert(&contour, &layers, slot);
         self.added.insert(
             id,
             Object { name: id.to_string(), kind: ObjectKind::Other, contour, layers, intended_nets: nets, at, island, net: None, mechanical: false },
@@ -165,6 +180,7 @@ impl Overlay<'_> {
         self.advance()?;
         self.added.remove(&id);
         self.added_from.remove(&id);
+        self.added_slots.remove(&id);
         Ok(())
     }
 
@@ -180,16 +196,34 @@ impl Overlay<'_> {
     }
 
     /// Merge indexed base hits with changed/added envelopes in deterministic identity order.
-    /// Small overlays are scanned; no base copy, tree update or serialization is performed.
+    /// Added obstacles are queried through a per-layer spatial tree without modifying the base query.
     pub fn candidates(&self, contour: &Contour, layers: &[Uuid]) -> Result<Vec<ObstacleId>, CommandError> {
         let mut ids: Vec<_> =
             self.query.candidates(contour, layers)?.into_iter().filter(|i| !self.changed.contains_key(i)).map(ObstacleId::Source).collect();
-        let near = |item: &Object| {
-            share_layers(layers, &item.layers) && near_bounds(contour.bounds(), item.contour.bounds(), self.query.authority.clearance_nm as f64)
-        };
+        let margin = self.query.authority.clearance_nm as f64;
+        let near = |item: &Object| share_layers(layers, &item.layers) && near_bounds(contour.bounds(), item.contour.bounds(), margin);
         ids.extend(self.changed.iter().filter_map(|(i, item)| item.as_ref().filter(|item| near(item)).map(|_| ObstacleId::Source(*i))));
-        ids.extend(self.added.iter().filter_map(|(id, item)| near(item).then_some(ObstacleId::Added(*id))));
+        if !self.added.is_empty() {
+            for &layer in layers {
+                let mut search = SpatialSearch::new(&self.added_index, contour, layer, margin);
+                loop {
+                    match search.next(&self.added_index)? {
+                        Hit::Pending => (),
+                        Hit::Done => break,
+                        Hit::Candidate(slot) => {
+                            if let Some(&id) = self.added_ids.get(slot)
+                                && self.added_slots.get(&id) == Some(&slot)
+                                && self.added.get(&id).is_some_and(near)
+                            {
+                                ids.push(ObstacleId::Added(id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         ids.sort_unstable();
+        ids.dedup();
         Ok(ids)
     }
 

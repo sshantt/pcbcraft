@@ -82,21 +82,29 @@ impl BoardView<'_> {
         self.project().board.baseline.as_ref().is_some_and(|baseline| baseline.project == self.target.project && baseline.board == self.target.board)
     }
 
-    /// Resolve accepted connectivity only. Missing baselines and unsupported teardrop copper
-    /// return errors instead of an apparently complete empty overlay;
-    /// pending schematic edits never alter these connections before reviewed acceptance.
+    /// Resolve accepted connectivity only. With active teardrops, use the underlying straight
+    /// track and via islands: checked tapers cannot join separate islands. If the board also
+    /// contains circular tracks or copper zones, return an error instead of an incomplete overlay.
+    /// Missing baselines also return errors; pending schematic edits do not affect accepted connections.
     /// Every resolvable net forms a spatial chain with one display edge per copper island
     /// beyond the first: N-1 edges with no tracks, none once copper joins every terminal.
     /// Unplaced or unmapped terminals are reported separately, without phantom endpoints.
     pub fn ratsnest(self) -> Result<Ratsnest, String> {
-        self.require_no_teardrops()?;
         if !self.has_accepted_connectivity() {
             return Err("board has no accepted connectivity".into());
         }
         let copper = if self.tracks().is_empty() && self.vias().is_empty() && self.arc_tracks().is_empty() && self.zones().is_empty() {
             super::track::Copper::default()
-        } else {
+        } else if self.teardrops().is_empty() {
             self.copper()?
+        } else {
+            // Checked tapers cannot join separate authored islands. Keep the authored
+            // islands, and leave illegal contacts in loaded geometry to DRC.
+            self.require_no_arcs()?;
+            if !self.zones().is_empty() {
+                return Err("Connectivity is unavailable with both copper zones and active teardrops.".into());
+            }
+            super::track::islands(&super::track::lands(self), self.tracks(), self.vias()).0
         };
         self.ratsnest_with_copper(&copper)
     }
@@ -119,7 +127,6 @@ impl BoardView<'_> {
         copper: &super::track::Copper,
         nets: Option<&[usize]>,
     ) -> Result<Ratsnest, String> {
-        self.require_no_teardrops()?;
         let board = &self.project().board;
         let baseline = board
             .baseline

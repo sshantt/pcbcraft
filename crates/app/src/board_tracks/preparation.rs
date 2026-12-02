@@ -339,16 +339,36 @@ impl PcbApp {
                     if Some(input) != source {
                         return Err("route input changed before publication".into());
                     }
-                    self.session.commit_copper_edit(edit).map_err(|e| e.to_string())
+                    let command = edit.command();
+                    self.session.commit_copper_edit_with_report(edit).map(|(_, report)| (command, report)).map_err(|e| e.to_string())
                 });
                 tracks.committed = None;
                 tracks.committed_ends.clear();
                 tracks.committed_move = None;
                 match result {
-                    Ok(_) => {
+                    Ok((command, report)) => {
                         tracks.retry_route = None;
-                        self.message = None;
-                        changed = true;
+                        if command == pcbcraft_engine::board::teardrop::EDIT_TEARDROPS
+                            && let Some(report) = report
+                        {
+                            let td = &report["teardrops"];
+                            let added = td["added"].as_array().map_or(0, Vec::len);
+                            let removed = td["removed"].as_array().map_or(0, Vec::len);
+                            if added == 0 && removed == 0 {
+                                self.message = td["rejected"].as_array().and_then(|list| list.first()).map(describe_teardrop_rejection);
+                            } else {
+                                self.message = None;
+                                self.file_notice = Some(match (added, removed) {
+                                    (a, 0) => format!("Added {a} teardrop{}", if a == 1 { "" } else { "s" }),
+                                    (0, r) => format!("Removed {r} teardrop{}", if r == 1 { "" } else { "s" }),
+                                    (a, r) => format!("Updated teardrops (+{a}, -{r})"),
+                                });
+                                changed = true;
+                            }
+                        } else {
+                            self.message = None;
+                            changed = true;
+                        }
                     }
                     Err(error) => {
                         if let Some(draft) = tracks.retry_route.take().filter(|d| Some(d.source) == source) {
@@ -370,6 +390,45 @@ impl PcbApp {
             self.views.sync(&self.session);
             self.repaint_editors(ctx);
         }
+    }
+}
+
+/// Format an engine teardrop refusal entry into a concise, accurate user diagnostic.
+fn describe_teardrop_rejection(entry: &Value) -> String {
+    let reason = &entry["reason"];
+    match reason["kind"].as_str() {
+        Some("shape") => match reason["detail"].as_str() {
+            Some("missing_track") => "Teardrop not added: attached track is missing.".into(),
+            Some("missing_via") => "Teardrop not added: attached via is missing.".into(),
+            Some("not_junction") => "Teardrop not added: tracks do not form an orthogonal T-junction.".into(),
+            Some("not_centered") => "Teardrop not added: track does not end at the via center.".into(),
+            Some("track_too_short") => "Teardrop not added: stem track is too short for the requested taper.".into(),
+            Some("no_taper") => "Teardrop not added: attachment width does not flare past the stem.".into(),
+            Some("width_limit") => "Teardrop not added: width limit leaves too little flare for a curved taper.".into(),
+            Some("unrepresentable_contour") => "Teardrop not added: taper geometry collapsed below representable precision.".into(),
+            Some(other) => format!("Teardrop not added: invalid teardrop geometry ({other})."),
+            None => "Teardrop not added: invalid teardrop geometry.".into(),
+        },
+        Some("rule") => {
+            let detail = &reason["detail"];
+            let other = detail["other_object"].as_str().unwrap_or("neighbor");
+            let required = detail["required_nm"].as_i64().unwrap_or_default();
+            let actual = detail["actual_nm"].as_f64().unwrap_or_default();
+            match detail["rule"].as_str() {
+                Some("copper_clearance") => {
+                    format!("Teardrop not added: copper clearance violation with {other} ({actual:.0} nm < {required} nm).")
+                }
+                Some("conflicting_contact") => format!("Teardrop not added: conflicting copper contact with {other}."),
+                Some("outside_board_outline") => "Teardrop not added: copper falls outside the closed board outline.".into(),
+                Some("board_edge_crossing") => "Teardrop not added: copper crosses the board outline edge.".into(),
+                Some("board_edge_clearance") => {
+                    format!("Teardrop not added: board edge clearance violation ({actual:.0} nm < {required} nm).")
+                }
+                Some(other_rule) => format!("Teardrop not added: blocked by {other_rule}."),
+                None => "Teardrop not added: blocked by design rules.".into(),
+            }
+        }
+        _ => "Teardrop not added: rejected by design checks.".into(),
     }
 }
 

@@ -56,6 +56,35 @@ impl PcbApp {
         self.prepare_canvas_copper(crate::board_drawing::Command::new(source, pcbcraft_engine::MERGE_TRACKS, params));
     }
 
+    /// Return `(stem, host)` when the focused view selects exactly two tracks forming an eligible
+    /// T-junction with no existing teardrop at that site.
+    fn selected_t_junction(&self) -> Option<(uuid::Uuid, uuid::Uuid)> {
+        if !self.views.active.board.selection.is_empty() || self.views.active.board.tracks.selected.len() != 2 {
+            return None;
+        }
+        let target = self.views.active.board.target?;
+        let board = self.session.project()?.board_view(target)?;
+        let mut iter = self.views.active.board.tracks.selected.iter();
+        let (&first, &second) = (iter.next()?, iter.next()?);
+        let tracks = board.tracks();
+        let a = tracks.get(tracks.binary_search_by_key(&first, |t| t.id).ok()?)?;
+        let b = tracks.get(tracks.binary_search_by_key(&second, |t| t.id).ok()?)?;
+        crate::board_panels::properties::eligible_junction_pair(board, a, b)
+    }
+
+    /// Add a curved T-junction teardrop at the focused view's selected T-junction through the
+    /// shared revision-checked `pcb.edit_teardrops` command and background copper preparation.
+    pub(super) fn add_selected_junction_teardrop(&mut self) {
+        let Some(source) = self.views.active.input(&self.session) else { return };
+        let Some(target) = self.views.active.board.target else { return };
+        let Some((stem, host)) = self.selected_t_junction() else { return };
+        let Some(board) = self.session.project().and_then(|project| project.board_view(target)) else { return };
+        let mut params = crate::board_panels::properties::add_junction_teardrop_params(board, stem, host);
+        params["board"] = serde_json::json!(target.board);
+        params["expected_revision"] = serde_json::json!(source.revision);
+        self.prepare_canvas_copper(crate::board_drawing::Command::new(source, pcbcraft_engine::board::teardrop::EDIT_TEARDROPS, params));
+    }
+
     /// Present the requested document here, beside it, or directly in a native window. Target
     /// changes cancel old input and retain each workspace's camera without creating document edits.
     pub(super) fn open_workspace(&mut self, workspace: Workspace, placement: Placement, ctx: &egui::Context) {
@@ -239,6 +268,15 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
+        let junction_teardrop = RibbonTool {
+            icon: ToolIcon::Track,
+            label: "Add T-junction Teardrop",
+            description: "Add a curved teardrop at the selected T-junction",
+            shortcut: "",
+            enabled: idle && !editing && !self.views.active.board.tracks.committing() && self.selected_t_junction().is_some(),
+            active: false,
+            menu_check: None,
+        };
         let count = self.views.active.board.selection.len();
         let aligns: Vec<RibbonTool> = ALIGNMENTS
             .iter()
@@ -252,14 +290,15 @@ impl PcbApp {
                 menu_check: None,
             })
             .collect();
-        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).collect();
+        let menu: Vec<_> = [delete, merge, junction_teardrop].into_iter().chain(aligns).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
             Some(2) => self.views.active.board.flip_requested = true,
             Some(3) => self.delete_board_items(),
             Some(4) => self.merge_selected_tracks(),
-            Some(index) if (5..5 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 5].1),
+            Some(5) => self.add_selected_junction_teardrop(),
+            Some(index) if (6..6 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 6].1),
             _ => {}
         }
     }

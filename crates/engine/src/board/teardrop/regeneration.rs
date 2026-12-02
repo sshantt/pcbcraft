@@ -57,7 +57,7 @@ pub(in crate::board) struct Regeneration {
     geometry: Arc<BoardGeometry>,
     records: usize,
     derive_next: usize,
-    sites: BTreeSet<(Uuid, Uuid)>,
+    sites: BTreeSet<super::Site>,
     retained: Vec<Addition>,
     kept: Vec<Record>,
     indexed: usize,
@@ -189,7 +189,7 @@ impl Regeneration {
         let mut probe = match self.probe.take() {
             Some(probe) => probe,
             None => {
-                let source = self.track_source(board, addition.intent.track)?;
+                let source = self.track_source(board, addition.intent.record.track)?;
                 let item = self.geometry.items.get(source).ok_or_else(|| CommandError::Unavailable("missing teardrop clearance source".into()))?;
                 let shape = contour(addition);
                 let search = Search::new(&self.index, &shape, addition.copper.layer, self.clearance as f64);
@@ -210,11 +210,11 @@ impl Regeneration {
             false => self.probe = Some(probe),
             true => {
                 if let Some(block) = probe.spacing {
-                    return Err(blocked(addition.intent.id, block));
+                    return Err(blocked(addition.intent.record.id, block));
                 }
                 let policy = self.rules.as_ref().map(|rules| rules.resolve(&self.project, &probe.members)).transpose()?.flatten();
                 if let Some(block) = check_edge(board, outline, &probe.shape, policy.as_ref())? {
-                    return Err(blocked(addition.intent.id, block));
+                    return Err(blocked(addition.intent.record.id, block));
                 }
                 let layer = addition.copper.layer;
                 self.index.insert(&probe.shape, std::slice::from_ref(&layer), self.geometry.items.len() + self.check_next);
@@ -234,10 +234,10 @@ impl Regeneration {
             position.checked_sub(self.geometry.items.len()).ok_or_else(|| CommandError::Unavailable("teardrop obstacle out of range".into()))?;
         let addition = self.retained.get(added_idx).ok_or_else(|| CommandError::Unavailable("teardrop obstacle disappeared".into()))?;
         Ok(Obstacle {
-            source: self.track_source(board, addition.intent.track)?,
+            source: self.track_source(board, addition.intent.record.track)?,
             layer: std::slice::from_ref(&addition.copper.layer),
             shape: contour(addition),
-            added: Some(addition.intent.id),
+            added: Some(addition.intent.record.id),
         })
     }
 
@@ -292,7 +292,7 @@ impl Regeneration {
                     actual_nm: gap,
                 };
                 if gap <= 0. {
-                    return Err(blocked(addition.intent.id, block(Rule::ConflictingContact)));
+                    return Err(blocked(addition.intent.record.id, block(Rule::ConflictingContact)));
                 }
                 let same_net = probe.members.len() == 1 && probe.members == item.intended_nets;
                 if !same_net && gap < required_nm as f64 && probe.spacing.is_none() {
@@ -306,14 +306,15 @@ impl Regeneration {
     }
 
     /// Save a surviving record during derivation, not in a concentrated final rebuild.
-    fn retain(&mut self, record: Record, result: Result<super::StraightCopper, ShapeError>, duplicate_id: bool) -> Result<(), CommandError> {
+    fn retain(&mut self, record: Record, result: Result<super::Derived, ShapeError>, duplicate_id: bool) -> Result<(), CommandError> {
         let intent = record.on(self.source.target);
         match result {
             Ok(copper) => {
                 if self.kept.last().is_some_and(|previous| previous.id >= record.id) {
                     return Err(CommandError::InvalidParams("too many or non-unique teardrop identities".into()));
                 }
-                if duplicate_id || !self.sites.insert((record.via, record.track)) {
+                let site = record.site().map_err(|_| CommandError::InvalidParams("invalid teardrop attachment".into()))?;
+                if duplicate_id || !self.sites.insert(site) {
                     return Err(CommandError::InvalidParams("duplicate teardrop attachment or copper identity".into()));
                 }
                 self.retained.push(Addition { intent, copper });
@@ -324,13 +325,14 @@ impl Regeneration {
             Err(
                 ShapeError::MissingTrack
                 | ShapeError::MissingVia
+                | ShapeError::NotJunction
                 | ShapeError::NotCentered
                 | ShapeError::TrackTooShort
                 | ShapeError::NoTaper
                 | ShapeError::WidthLimit
                 | ShapeError::UnrepresentableContour,
             ) => (),
-            Err(error) => return Err(CommandError::InvalidParams(format!("invalid teardrop {}: {error:?}", intent.id))),
+            Err(error) => return Err(CommandError::InvalidParams(format!("invalid teardrop {}: {error:?}", intent.record.id))),
         }
         Ok(())
     }

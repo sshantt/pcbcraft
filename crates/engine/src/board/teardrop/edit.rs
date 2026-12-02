@@ -1,6 +1,6 @@
 //! Read-only add/remove planning. A rule evaluator is required for every viable addition.
 
-use super::{Error as ShapeError, StraightCopper, ViaTeardrop};
+use super::{Derived, Error as ShapeError, Intent, Site};
 use crate::board::view::{BoardTarget, BoardView};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,13 +9,15 @@ use uuid::Uuid;
 #[cfg(test)]
 mod tests;
 
-/// At most two centered via attachments per straight segment, one at each end.
+/// Combined board-wide cap on authored via and T-junction teardrop intents.
 pub const MAX_INTENTS: usize = 8192;
+/// Keep extra polygon work bounded in checked edits, DRC and fabrication.
+pub const MAX_JUNCTIONS: usize = 128;
 
-/// One proposed edit to a board's straight-via intent list.
+/// One proposed edit to a board's teardrop intent list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edit {
-    Add(ViaTeardrop),
+    Add(Intent),
     Remove(Uuid),
 }
 
@@ -70,15 +72,15 @@ pub enum Refusal {
 /// A refused request, including the proposed intent ID and both attachment IDs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rejected {
-    pub intent: ViaTeardrop,
+    pub intent: Intent,
     pub reason: Refusal,
 }
 
 /// A checked addition with disposable copper from the same board view.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Addition {
-    pub intent: ViaTeardrop,
-    pub copper: StraightCopper,
+    pub intent: Intent,
+    pub copper: Derived,
 }
 
 /// A deterministic diff against the supplied current intents, not permission to publish an edit.
@@ -86,7 +88,7 @@ pub struct Addition {
 pub struct Plan {
     pub board: BoardTarget,
     pub added: Vec<Addition>,
-    pub removed: Vec<ViaTeardrop>,
+    pub removed: Vec<Intent>,
     pub rejected: Vec<Rejected>,
 }
 
@@ -97,7 +99,7 @@ pub enum Error<E> {
     InvalidIdentity,
     WrongBoard(Uuid),
     DuplicateId(Uuid),
-    DuplicateSite { via: Uuid, track: Uuid },
+    DuplicateSite(Site),
     MissingRemoval(Uuid),
     RuleEvaluation { id: Uuid, cause: E },
     InvalidRuleReport(Uuid),
@@ -112,9 +114,9 @@ pub enum Error<E> {
 /// the resulting diff.
 pub fn plan<E>(
     board: BoardView<'_>,
-    current: &[ViaTeardrop],
+    current: &[Intent],
     edits: &[Edit],
-    mut check: impl FnMut(&Addition, &[ViaTeardrop], &[Addition]) -> Result<Option<RuleBlock>, E>,
+    mut check: impl FnMut(&Addition, &[Intent], &[Addition]) -> Result<Option<RuleBlock>, E>,
 ) -> Result<Plan, Error<E>> {
     if current.len() > MAX_INTENTS || edits.len() > 2 * MAX_INTENTS {
         return Err(Error::TooManyIntents);
@@ -123,8 +125,8 @@ pub fn plan<E>(
     let mut sites = BTreeSet::new();
     for &record in current {
         check_address(board.target, record)?;
-        if retained.insert(record.id, record).is_some() {
-            return Err(Error::DuplicateId(record.id));
+        if retained.insert(record.record.id, record).is_some() {
+            return Err(Error::DuplicateId(record.record.id));
         }
         remember_site(&mut sites, record)?;
     }
@@ -133,10 +135,10 @@ pub fn plan<E>(
         let id = match edit {
             Edit::Add(record) => {
                 check_address(board.target, record)?;
-                if retained.contains_key(&record.id) {
-                    return Err(Error::DuplicateId(record.id));
+                if retained.contains_key(&record.record.id) {
+                    return Err(Error::DuplicateId(record.record.id));
                 }
-                record.id
+                record.record.id
             }
             Edit::Remove(id) => id,
         };
@@ -153,7 +155,7 @@ pub fn plan<E>(
         match edit {
             Edit::Remove(_) => {
                 let record = retained.remove(&id).ok_or(Error::MissingRemoval(id))?;
-                sites.remove(&(record.via, record.track));
+                sites.remove(&record.record.site().map_err(|_| Error::InvalidIdentity)?);
                 result.removed.push(record);
             }
             Edit::Add(record) => proposals.push(record),
@@ -165,15 +167,18 @@ pub fn plan<E>(
     for &record in &proposals {
         remember_site(&mut sites, record)?;
     }
+    if sites.iter().filter(|site| matches!(site, Site::Junction(..))).take(MAX_JUNCTIONS + 1).count() > MAX_JUNCTIONS {
+        return Err(Error::TooManyIntents);
+    }
     let retained: Vec<_> = retained.into_values().collect();
     for intent in proposals {
         match intent.derive(board) {
             Err(reason) => result.rejected.push(Rejected { intent, reason: Refusal::Shape(reason) }),
             Ok(copper) => {
                 let candidate = Addition { intent, copper };
-                match check(&candidate, &retained, &result.added).map_err(|cause| Error::RuleEvaluation { id: intent.id, cause })? {
+                match check(&candidate, &retained, &result.added).map_err(|cause| Error::RuleEvaluation { id: intent.record.id, cause })? {
                     Some(reason) if reason.is_valid() => result.rejected.push(Rejected { intent, reason: Refusal::Rule(reason) }),
-                    Some(_) => return Err(Error::InvalidRuleReport(intent.id)),
+                    Some(_) => return Err(Error::InvalidRuleReport(intent.record.id)),
                     None => result.added.push(candidate),
                 }
             }
@@ -183,20 +188,21 @@ pub fn plan<E>(
 }
 
 /// Refuse a foreign board or a nil record ID before indexing the batch.
-fn check_address<E>(board: BoardTarget, record: ViaTeardrop) -> Result<(), Error<E>> {
+fn check_address<E>(board: BoardTarget, record: Intent) -> Result<(), Error<E>> {
     if record.board != board {
-        return Err(Error::WrongBoard(record.id));
+        return Err(Error::WrongBoard(record.record.id));
     }
-    if record.id.is_nil() {
+    if record.record.id.is_nil() {
         return Err(Error::InvalidIdentity);
     }
     Ok(())
 }
 
-/// One record can own a via/track site after all requested removals.
-fn remember_site<E>(sites: &mut BTreeSet<(Uuid, Uuid)>, record: ViaTeardrop) -> Result<(), Error<E>> {
-    if !sites.insert((record.via, record.track)) {
-        return Err(Error::DuplicateSite { via: record.via, track: record.track });
+/// One record can own a via/track or T-junction site after all requested removals.
+fn remember_site<E>(sites: &mut BTreeSet<Site>, record: Intent) -> Result<(), Error<E>> {
+    let site = record.record.site().map_err(|_| Error::InvalidIdentity)?;
+    if !sites.insert(site) {
+        return Err(Error::DuplicateSite(site));
     }
     Ok(())
 }

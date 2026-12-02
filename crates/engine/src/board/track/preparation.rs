@@ -23,6 +23,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | SET_VIA_SIZE
             | DELETE_TRACKS
             | MERGE_TRACKS
+            | teardrop::EDIT_TEARDROPS
             | unroute::UNROUTE_CONNECTION
     )
 }
@@ -143,6 +144,7 @@ struct PendingFinalize {
     highest: u64,
     class_rules: Option<Context>,
     final_check: FinalCheck,
+    dry_run: bool,
 }
 
 /// Candidate construction, reusable pad projection and bounded contact validation for a copper
@@ -163,6 +165,7 @@ pub struct CopperEditJob {
     builder: Option<IslandBuilder>,
     unroute: Option<unroute::Planner>,
     merge: Option<merge::Planner>,
+    teardrop_edit: Option<teardrop::EditPlanner>,
     merge_report_budget: usize,
     report: Option<Value>,
     work: usize,
@@ -194,12 +197,19 @@ impl Session {
     /// Capture a straight board's preparation context without projecting pads. Native jobs
     /// can check teardrops before publication; browser jobs refuse active intents up front.
     pub fn copper_preparation(&self, target: BoardTarget) -> Result<CopperPreparation, CommandError> {
+        self.copper_preparation_for(target, false)
+    }
+
+    /// Captures preparation context, allowing `pcb.edit_teardrops` to bypass the straight-copper browser guard.
+    fn copper_preparation_for(&self, target: BoardTarget, allow_teardrop_command: bool) -> Result<CopperPreparation, CommandError> {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
-        view.require_no_arcs().map_err(CommandError::Unavailable)?;
-        // The browser cooperatively polls on the frame thread. The WASI runner
-        // uses the headless engine and can prepare active intents like native builds.
-        check_teardrop_preparation(!view.teardrops().is_empty(), cfg!(all(target_arch = "wasm32", target_os = "unknown")))?;
+        if !allow_teardrop_command {
+            view.require_no_arcs().map_err(CommandError::Unavailable)?;
+            // The browser cooperatively polls on the frame thread. The WASI runner
+            // uses the headless engine and can prepare active intents like native builds.
+            check_teardrop_preparation(!view.teardrops().is_empty(), cfg!(all(target_arch = "wasm32", target_os = "unknown")))?;
+        }
         let effective = view.effective_rules();
         let source = Source {
             fill_authority: snapshot.fill_authority(),
@@ -239,10 +249,31 @@ impl Session {
         Ok(job)
     }
 
-    /// Validate a copper edit on admission; for `MERGE_TRACKS` check only O(1) `tracks` array
-    /// bounds here and defer per-element UUID/uniqueness/membership validation to the resumable
-    /// planner so large selections do not stall the editor thread.
+    /// Validate a copper edit on admission; for `MERGE_TRACKS` and `EDIT_TEARDROPS` check only
+    /// O(1) container/array bounds here and defer per-element validation to the resumable planner
+    /// so large payloads do not stall the editor thread.
     fn validate_copper_admission(&self, command: &str, params: &Value) -> Result<(), CommandError> {
+        if command == teardrop::EDIT_TEARDROPS {
+            let Some(given) = params.as_object() else {
+                return self.validate_project_command(command, params);
+            };
+            if let Some(extra) = given.keys().find(|k| !matches!(k.as_str(), "board" | "expected_revision" | "edits" | "dry_run")) {
+                return Err(CommandError::InvalidParams(format!("`{}` has no parameter `{extra}`", teardrop::EDIT_TEARDROPS)));
+            }
+            let Some(edits) = given.get("edits") else {
+                return self.validate_project_command(command, params);
+            };
+            teardrop::validate_edits_header(edits)?;
+            let mut probe = serde_json::Map::with_capacity(given.len());
+            for (key, value) in given {
+                if key == "edits" {
+                    probe.insert(key.clone(), json!({"add": [], "remove": []}));
+                } else {
+                    probe.insert(key.clone(), value.clone());
+                }
+            }
+            return self.validate_project_command(command, &Value::Object(probe));
+        }
         if command != MERGE_TRACKS {
             return self.validate_project_command(command, params);
         }
@@ -311,6 +342,7 @@ impl Session {
             builder: None,
             unroute: None,
             merge: None,
+            teardrop_edit: None,
             merge_report_budget: MERGE_REPORT_MAX_BYTES,
             report: None,
             work: 0,
@@ -334,15 +366,15 @@ impl Session {
     /// Scope and a stale `expected_revision` are checked before resolving the board.
     pub fn prepare_copper_edit(&self, command: &str, params: &Value) -> Result<CopperEditJob, CommandError> {
         let (command, target) = self.admit_copper_edit(command, params)?;
-        Ok(self.copper_job(&self.copper_preparation(target)?, command, Arc::new(params.clone())))
+        Ok(self.copper_job(&self.copper_preparation_for(target, command == teardrop::EDIT_TEARDROPS)?, command, Arc::new(params.clone())))
     }
 
     /// Like [`Self::prepare_copper_edit`], taking ownership of `params` so large payloads such
-    /// as `pcb.merge_tracks` selections move into the job without deep-cloning on the caller's
-    /// thread.
+    /// as `pcb.merge_tracks` or `pcb.edit_teardrops` move into the job without deep-cloning on
+    /// the caller's thread.
     pub fn prepare_copper_edit_owned(&self, command: &str, params: Value) -> Result<CopperEditJob, CommandError> {
         let (command, target) = self.admit_copper_edit(command, &params)?;
-        Ok(self.copper_job(&self.copper_preparation(target)?, command, Arc::new(params)))
+        Ok(self.copper_job(&self.copper_preparation_for(target, command == teardrop::EDIT_TEARDROPS)?, command, Arc::new(params)))
     }
 
     /// Prepare a track merge with an explicit report byte budget.
@@ -428,6 +460,45 @@ impl CopperEditJob {
         Ok(false)
     }
 
+    /// Advance indexed teardrop batch planning in bounded units, then hand any changed candidate
+    /// to phase-6 bounded board-size/zone finalization (both for preview and apply).
+    fn advance_teardrop_edit(&mut self, budget: usize) -> Result<bool, CommandError> {
+        let source = &self.context.source;
+        let planner = self.teardrop_edit.get_or_insert_with(|| teardrop::EditPlanner::new(source.clone(), self.params.clone()));
+        let outcome = planner.step(budget);
+        self.work = planner.completed();
+        let Some(outcome) = outcome else { return Ok(false) };
+        self.teardrop_edit = None;
+        let teardrop::EditPlanOutcome { report, next_project, dry_run } = outcome?;
+        self.report = Some(report);
+        let Some(next) = next_project else {
+            self.result = Some(Ok(PreparedCopperEdit {
+                displacements: None,
+                source: source.clone(),
+                candidate: None,
+                prepared_highest: None,
+                command: self.command,
+                params: self.params.clone(),
+                class_rules: None,
+                report: self.report.take(),
+            }));
+            self.phase = PHASE_DONE;
+            self.work = 0;
+            return Ok(true);
+        };
+        let (next, highest) = Session::prepare_change_before_regeneration(Some(&source.snapshot), self.context.defer_net_reconciliation, next, true)?;
+        let final_check = if Session::needs_board_size_check(Some(&source.snapshot), &next) {
+            FinalCheck::Size(Box::new(crate::persistence::BoardSizeCheck::new(false)))
+        } else {
+            let total = crate::board::zones::ZoneValidationSteps::total(&next);
+            FinalCheck::Zones { steps: crate::board::zones::ZoneValidationSteps::new(), completed: 0, total }
+        };
+        self.finalize = Some(PendingFinalize { project: next, highest, class_rules: None, final_check, dry_run });
+        self.phase = 6;
+        self.work = 0;
+        Ok(false)
+    }
+
     /// Captured source authority; the host also owns and validates its input generation.
     pub fn source(&self) -> &Source {
         &self.context.source
@@ -436,6 +507,9 @@ impl CopperEditJob {
     pub fn progress(&self) -> Progress {
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return Progress { stage: "Planning track merge", completed: self.work, total: self.work.saturating_add(1) };
+        }
+        if self.command == teardrop::EDIT_TEARDROPS && self.phase == 0 {
+            return Progress { stage: "Planning teardrop edit", completed: self.work, total: self.work.saturating_add(1) };
         }
         if self.command == unroute::UNROUTE_CONNECTION {
             let done = self.phase == PHASE_DONE;
@@ -501,6 +575,7 @@ impl CopperEditJob {
         match self.advance(budget) {
             Ok(done) => done,
             Err(error) => {
+                self.teardrop_edit = None;
                 self.regeneration = None;
                 self.finalize = None;
                 self.replacement_validation = None;
@@ -641,6 +716,9 @@ impl CopperEditJob {
         }
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return self.advance_merge(budget);
+        }
+        if self.command == teardrop::EDIT_TEARDROPS && self.phase == 0 {
+            return self.advance_teardrop_edit(budget);
         }
         if self.phase == 0 && self.command == RESHAPE_TRACKS && self.params.get("mode").is_some() && self.displacements.is_none() {
             return self.advance_drag(budget);
@@ -909,8 +987,13 @@ impl CopperEditJob {
                     let total = crate::board::zones::ZoneValidationSteps::total(&next);
                     FinalCheck::Zones { steps: crate::board::zones::ZoneValidationSteps::new(), completed: 0, total }
                 };
-                self.finalize =
-                    Some(PendingFinalize { project: next, highest: regeneration.highest, class_rules: regeneration.class_rules, final_check });
+                self.finalize = Some(PendingFinalize {
+                    project: next,
+                    highest: regeneration.highest,
+                    class_rules: regeneration.class_rules,
+                    final_check,
+                    dry_run: false,
+                });
                 self.phase = 6;
                 self.work = 0;
                 return Ok(false);
@@ -935,11 +1018,13 @@ impl CopperEditJob {
                     return Err(CommandError::Unavailable("board finalization state is unavailable".into()));
                 };
                 let source = &self.context.source;
+                let (candidate, prepared_highest) =
+                    if finalize.dry_run { (None, None) } else { (Some(Arc::new(finalize.project)), Some(finalize.highest)) };
                 self.result = Some(Ok(PreparedCopperEdit {
                     displacements: if self.command == RESHAPE_TRACKS { self.displacements.take() } else { None },
                     source: source.clone(),
-                    candidate: Some(Arc::new(finalize.project)),
-                    prepared_highest: Some(finalize.highest),
+                    candidate,
+                    prepared_highest,
                     command: self.command,
                     params: self.params.clone(),
                     class_rules: finalize.class_rules,
@@ -1256,7 +1341,8 @@ mod tests {
             }];
             board_data.teardrops = vec![Record {
                 id: teardrop_id,
-                via,
+                via: Some(via),
+                host_track: None,
                 track,
                 parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
             }];

@@ -32,7 +32,10 @@ O(T log T) over the accepted terminals rather than constructing every endpoint
 pair. This approximation is deterministic and can be refined independently; it
 is neither a minimum spanning tree nor a clearance or DRC result. Move previews
 keep the committed copper islands until the move is applied.
-Airwire counts do not establish fabrication readiness.
+Airwire counts do not establish fabrication readiness. Checked teardrops cannot
+join separate islands, so on a board with active teardrops the overlay uses the
+underlying straight tracks and vias. If the board also has circular copper tracks
+or copper zones, the ratsnest query returns an error instead of an incomplete overlay.
 
 Unplaced terminals, missing mappings and unavailable physical pads are reported
 separately with their logical addresses. They receive no invented coordinates and

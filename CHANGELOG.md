@@ -2,6 +2,10 @@
 
 ## 0.1.0 (unreleased)
 
+`pcb.edit_teardrops` supports curved teardrops at axis-aligned track T-junctions via
+`add_junctions`. Board DRC, snapshot clearance queries and Gerber use the same
+chorded outline. Boards containing a T-junction teardrop require `pcbcraft-board/70`.
+
 Native libraries can ship revision-specific lifecycle assertions under
 `lifecycle-assertions/`, and projects can pin exact assertion revisions and
 scheme policies through `library.lifecycle_assertion`, `project.adopt_lifecycle`

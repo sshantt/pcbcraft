@@ -283,20 +283,21 @@ fn teardrop_copper_explains_how_to_resume_board_editing() {
         .unwrap();
     assert_eq!(report["teardrops"]["added"].as_array().unwrap().len(), 1, "{report}");
 
-    let notice = "Remove the saved teardrop intents with pcb.edit_teardrops to resume board editing.";
     h.run();
-    h.get_by_label(notice);
-    assert!(h.query_all_by_label("PCB canvas").next().is_none());
+    h.get_by_label("PCB canvas");
     assert!(
         h.query_all_by_label("Exact arc records are preserved. Board display, picking and edits are unavailable until circular copper is supported.")
             .next()
             .is_none()
     );
-
-    let session = &mut h.state_mut().session;
-    session.execute(EDIT_TEARDROPS, &json!({"board":target.board,"expected_revision":session.revision(),"edits":{"add":[],"remove":[id]}})).unwrap();
-    h.run();
-    assert!(h.query_all_by_label(notice).next().is_none());
+    h.get_by_label("1 (1 via)");
+    click(&mut h, "Remove All Teardrops");
+    for _ in 0..20 {
+        h.run();
+    }
+    assert_eq!(h.state().message, None);
+    let target = h.state().session.project().unwrap().board_target().unwrap();
+    assert!(h.state().session.project().unwrap().board_view(target).unwrap().teardrops().is_empty());
     h.get_by_label("PCB canvas");
 }
 
@@ -2884,6 +2885,154 @@ fn modify_menu_merges_selected_straight_run_in_one_undo_step() {
     assert_eq!(h.state().message, None);
     assert_eq!(tracks(&h), segments, "one Undo restores the original segments");
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Modify › Add T-junction Teardrop and Board Properties author, inspect, diagnose and recover
+/// curved T-junction teardrops through the shared revision-checked `pcb.edit_teardrops` command,
+/// producing byte-identical board documents to direct command execution and reverting in one Undo.
+#[test]
+fn junction_teardrop_gui_author_inspect_recover_and_command_parity() {
+    use pcbcraft_engine::{
+        ADD_DRAWING, ADD_TRACKS, Session,
+        board::{setup::LayerPurpose, teardrop::EDIT_TEARDROPS},
+    };
+
+    let mut h = routable();
+    let top = layer_named(&h, "Top");
+    let target = h.state().session.project().unwrap().board_target().unwrap();
+    let outline = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .board_view(target)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == LayerPurpose::Outline)
+        .unwrap()
+        .id;
+    let corners = [(-5_000_000, -5_000_000), (35_000_000, -5_000_000), (35_000_000, 35_000_000), (-5_000_000, 35_000_000)]
+        .map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    let rev = h.state().session.revision();
+    h.state_mut().run(ADD_DRAWING, &json!({"board":target.board,"layer":outline,"points":corners,"closed":true,"expected_revision":rev}));
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        ADD_TRACKS,
+        &json!({"layer":top,"width_nm":500_000,"points":[Point { x_nm: 2_000_000, y_nm: 10_000_000 }, Point { x_nm: 8_000_000, y_nm: 10_000_000 }],"expected_revision":rev}),
+    );
+    let host = tracks(&h)[0].id;
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        ADD_TRACKS,
+        &json!({"layer":top,"width_nm":250_000,"points":[Point { x_nm: 5_000_000, y_nm: 10_000_000 }, Point { x_nm: 5_000_000, y_nm: 14_000_000 }],"expected_revision":rev}),
+    );
+    let stem = tracks(&h).into_iter().find(|t| t.id != host).unwrap().id;
+    h.run();
+
+    // Disabled with nothing selected.
+    click(&mut h, "Modify menu");
+    assert!(h.get_by_label("Add T-junction Teardrop").accesskit_node().is_disabled());
+    h.key_press(Key::Escape);
+    h.run();
+
+    // Build an identical headless Session to assert byte-identical GUI/command parity.
+    let before_bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let mut direct = Session::default();
+    direct.open_snapshot(h.state().session.snapshot().unwrap());
+    let mut direct_params = {
+        let board = direct.project().unwrap().board_view(target).unwrap();
+        crate::board_panels::properties::add_junction_teardrop_params(board, stem, host)
+    };
+    direct_params["board"] = json!(target.board);
+    direct_params["expected_revision"] = json!(direct.revision());
+    let direct_report = direct.execute(EDIT_TEARDROPS, &direct_params).unwrap();
+    assert_eq!(direct_report["teardrops"]["added"].as_array().unwrap().len(), 1);
+    let direct_bytes = encode_documents(direct.snapshot().unwrap()).unwrap();
+
+    // Select the perpendicular T-junction and author through Modify › Add T-junction Teardrop.
+    h.state_mut().views.active.board.tracks.selected = BTreeSet::from([host, stem]);
+    h.run();
+    let rev = h.state().session.revision();
+    click(&mut h, "Modify menu");
+    assert!(!h.get_by_label("Add T-junction Teardrop").accesskit_node().is_disabled());
+    click(&mut h, "Add T-junction Teardrop");
+    for _ in 0..20 {
+        h.run();
+    }
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), rev + 1);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), direct_bytes);
+
+    // Selecting the same site again disables Add T-junction Teardrop and exposes per-item Remove.
+    click(&mut h, "Modify menu");
+    assert!(h.get_by_label("Add T-junction Teardrop").accesskit_node().is_disabled());
+    h.key_press(Key::Escape);
+    h.run();
+
+    // Clear selection to inspect Board Properties summary and Remove All Teardrops recovery.
+    h.state_mut().views.active.board.tracks.selected.clear();
+    h.run();
+    h.get_by_label("1 (1 T-junction)");
+
+    // Undo restores the exact pre-edit board in one step.
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_bytes);
+
+    // Author again through Board Properties (selected copper), then test recovery via Remove All Teardrops.
+    h.state_mut().views.active.board.tracks.selected = BTreeSet::from([host, stem]);
+    h.run();
+    click(&mut h, "Add T-junction Teardrop");
+    for _ in 0..20 {
+        h.run();
+    }
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), direct_bytes);
+
+    // Add a blocked T-junction (obstacle track within clearance of the flare) and confirm accurate diagnostic.
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        ADD_TRACKS,
+        &json!({"layer":top,"width_nm":500_000,"points":[Point { x_nm: 15_000_000, y_nm: 10_000_000 }, Point { x_nm: 21_000_000, y_nm: 10_000_000 }],"expected_revision":rev}),
+    );
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        ADD_TRACKS,
+        &json!({"layer":top,"width_nm":250_000,"points":[Point { x_nm: 18_000_000, y_nm: 10_000_000 }, Point { x_nm: 18_000_000, y_nm: 14_000_000 }],"expected_revision":rev}),
+    );
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        ADD_TRACKS,
+        &json!({"layer":top,"width_nm":250_000,"points":[Point { x_nm: 18_350_000, y_nm: 10_450_000 }, Point { x_nm: 18_350_000, y_nm: 12_000_000 }],"expected_revision":rev}),
+    );
+    let all = tracks(&h);
+    let host2 = all.iter().find(|t| t.start.x_nm == 15_000_000).unwrap().id;
+    let stem2 = all.iter().find(|t| t.start.x_nm == 18_000_000).unwrap().id;
+    h.state_mut().views.active.board.tracks.selected = BTreeSet::from([host2, stem2]);
+    h.run();
+    let rev_before_block = h.state().session.revision();
+    click(&mut h, "Add T-junction Teardrop");
+    for _ in 0..20 {
+        h.run();
+    }
+    assert_eq!(h.state().session.revision(), rev_before_block);
+    let diagnostic = h.state().message.as_deref().unwrap_or("");
+    assert!(diagnostic.contains("Teardrop not added:"), "expected teardrop diagnostic, got: {diagnostic:?}");
+    assert_eq!(h.state().session.project().unwrap().board_view(target).unwrap().teardrops().len(), 1);
+
+    // Recover by clearing all saved teardrops from Board Properties; undo restores it in one step.
+    h.state_mut().views.active.board.tracks.selected.clear();
+    h.run();
+    let rev_before_clear = h.state().session.revision();
+    click(&mut h, "Remove All Teardrops");
+    for _ in 0..20 {
+        h.run();
+    }
+    assert_eq!(h.state().session.revision(), rev_before_clear + 1);
+    assert!(h.state().session.project().unwrap().board_view(target).unwrap().teardrops().is_empty());
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().board_view(target).unwrap().teardrops().len(), 1);
 }
 
 /// Merge Tracks is enabled only by two selected track segments: a selected via or a stale id

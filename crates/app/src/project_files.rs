@@ -14,7 +14,8 @@ use pcbcraft_engine::persistence::Encoding;
 use pcbcraft_engine::{
     Project, Session,
     persistence::{
-        CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, ENTRY_POINT, project_board_path,
+        CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, ENTRY_POINT,
+        JUNCTION_TEARDROP_BOARD_FORMAT, project_board_path,
     },
 };
 
@@ -50,10 +51,15 @@ fn has_document_format(documents: &Documents, path: &str, expected: &str) -> boo
     documents.get(path).and_then(|bytes| serde_json::from_slice::<Header>(bytes).ok()).is_some_and(|header| header.format == expected)
 }
 
+/// Either canonical board header is retainable after decoding has validated its contents.
+fn has_current_board_format(documents: &Documents, path: &str) -> bool {
+    has_document_format(documents, path, CURRENT_BOARD_FORMAT) || has_document_format(documents, path, JUNCTION_TEARDROP_BOARD_FORMAT)
+}
+
 /// Reuse the full source only when its managed documents use current write formats.
 fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> bool {
     has_document_format(documents, ENTRY_POINT, CURRENT_PROJECT_FORMAT)
-        && snapshot.board_document_path().is_none_or(|path| has_document_format(documents, &path, CURRENT_BOARD_FORMAT))
+        && snapshot.board_document_path().is_none_or(|path| has_current_board_format(documents, &path))
         && snapshot.instances_document_path().is_none_or(|path| has_document_format(documents, &path, CURRENT_INSTANCES_FORMAT))
         && snapshot.sheets().all(|sheet| has_document_format(documents, &format!("sheets/{}.json", sheet.target.id()), CURRENT_SHEET_FORMAT))
 }
@@ -76,7 +82,7 @@ fn retain_unchanged_documents(
         }
         let (comparison, source) = if Some(path.as_str()) == new_board {
             let source = old_board.unwrap_or(path);
-            if !has_document_format(original, source, CURRENT_BOARD_FORMAT) {
+            if !has_current_board_format(original, source) {
                 continue;
             }
             (canonical_board.as_deref().unwrap_or(path), source)

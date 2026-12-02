@@ -6,19 +6,22 @@ use super::arc::{
     geometry::{ArcGeometry, CONTACT_TOLERANCE_NM},
 };
 use crate::schematic::Point;
+use std::sync::Arc;
 
-/// Exact rounded copper: a convex core or a native circular sweep.
+/// Exact rounded copper, a native circular sweep, or a closed unrounded taper polygon.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Contour {
     pub(crate) core: [Point; 4],
     pub(crate) radius: f64,
     pub(super) arc: Option<Box<ArcGeometry>>,
+    taper: Option<Arc<super::teardrop::Taper>>,
+    teardrop: bool,
 }
 
 impl Contour {
-    /// Return the convex core and expansion radius in nanometres, or no core for an arc.
+    /// Return the convex core and expansion radius in nanometres, or no core for an arc or taper.
     pub fn rounded_core(&self) -> Option<([Point; 4], f64)> {
-        self.arc.is_none().then_some((self.core, self.radius))
+        (self.arc.is_none() && self.taper.is_none()).then_some((self.core, self.radius))
     }
 
     /// Capture the exact sweep of a validated native arc for candidate enumeration and probes.
@@ -33,12 +36,52 @@ impl Contour {
 
     /// Store the sweep and an authored centerline anchor for outline containment.
     pub(super) fn from_arc(arc: ArcGeometry) -> Self {
-        Self { core: [arc.start_point(); 4], radius: arc.half_width(), arc: Some(Box::new(arc)) }
+        Self { core: [arc.start_point(); 4], radius: arc.half_width(), arc: Some(Box::new(arc)), taper: None, teardrop: false }
     }
 
     /// Normalize numerical equality for comparisons involving a circular sweep.
     pub(super) fn clearance_gap(&self, other: &Self, gap: f64, required: f64) -> f64 {
         if (self.arc.is_some() || other.arc.is_some()) && (gap - required).abs() <= CONTACT_TOLERANCE_NM { required } else { gap }
+    }
+
+    /// Construct a trusted, unrounded convex quadrilateral.
+    pub(super) fn quad(core: [Point; 4]) -> Self {
+        Self { core, radius: 0., arc: None, taper: None, teardrop: false }
+    }
+
+    /// The straight-via region retains its derived-copper origin for DRC.
+    pub(super) fn straight_teardrop(core: [Point; 4]) -> Self {
+        Self { teardrop: true, ..Self::quad(core) }
+    }
+
+    /// Identify copper that must never join two independent islands.
+    pub(super) fn is_teardrop(&self) -> bool {
+        self.teardrop
+    }
+
+    /// A checked taper carries a boundary and a non-overlapping convex decomposition.
+    pub(super) fn taper(taper: Arc<super::teardrop::Taper>) -> Self {
+        Self { core: [taper.start(); 4], radius: 0., arc: None, taper: Some(taper), teardrop: true }
+    }
+
+    /// First logical vertex. A taper stores its first boundary vertex in every core slot.
+    pub(crate) fn first_vertex(&self) -> Point {
+        self.core[0]
+    }
+
+    /// Logical core vertices in boundary order, without an extra closing vertex.
+    pub(crate) fn vertices(&self) -> &[Point] {
+        self.taper.as_ref().map_or(self.core.as_slice(), |taper| taper.boundary())
+    }
+
+    /// Boundary vertices in clockwise order, without an extra closing vertex.
+    pub fn boundary(&self) -> &[Point] {
+        self.vertices()
+    }
+
+    /// Non-overlapping convex quads covering this derived teardrop contour for exact rendering.
+    pub fn convex_cells(&self) -> &[[Point; 4]] {
+        self.taper.as_ref().map_or(std::slice::from_ref(&self.core), |taper| taper.cells())
     }
 
     /// Resolve a trusted pad through the same contour used for copper connectivity.
@@ -47,7 +90,7 @@ impl Contour {
     pub(super) fn pad(center: Point, corners: [Point; 4], shape: super::definition::PadShape, corner_radius_nm: i64, size_nm: (i64, i64)) -> Self {
         use super::definition::PadShape;
         if shape == PadShape::Rectangle {
-            return Self { core: corners, radius: 0., arc: None };
+            return Self::quad(corners);
         }
         let c = &corners;
         let (ux, uy) = ((c[1].x_nm - c[0].x_nm) as f64, (c[1].y_nm - c[0].y_nm) as f64);
@@ -73,7 +116,7 @@ impl Contour {
             x_nm: (x + a * ux / w.max(1.) + b * vx / h.max(1.)).round() as i64,
             y_nm: (y + a * uy / w.max(1.) + b * vy / h.max(1.)).round() as i64,
         });
-        Self { core, radius, arc: None }
+        Self { core, radius, arc: None, taper: None, teardrop: false }
     }
 
     /// A round-ended segment in board nanometers. A zero-length skeleton is supported for
@@ -90,7 +133,7 @@ impl Contour {
 
     /// Construct a trusted native segment or circle, preserving fractional radii.
     pub(crate) fn capsule(start: Point, end: Point, radius: f64) -> Self {
-        Self { core: [start, end, end, start], radius, arc: None }
+        Self { core: [start, end, end, start], radius, arc: None, taper: None, teardrop: false }
     }
 
     /// Only straight, nondegenerate capsule cores describe track centerlines.
@@ -121,7 +164,7 @@ impl Contour {
         if let Some(gap) = arc_gap {
             return self.clearance_gap(other, gap, 0.);
         }
-        if self.core.iter().any(|p| other.contains_core(*p)) || other.core.iter().any(|p| self.contains_core(*p)) {
+        if self.vertices().iter().any(|p| other.contains_core(*p)) || other.vertices().iter().any(|p| self.contains_core(*p)) {
             return 0.;
         }
         self.edges()
@@ -137,15 +180,16 @@ impl Contour {
     /// Core edges, collapsing the repeated capsule skeleton to its one closed segment.
     /// Point and oval degeneracies retain at least one edge for distance evaluation.
     pub(crate) fn edges(&self) -> impl Iterator<Item = (Point, Point)> + '_ {
-        self.core
-            .iter()
-            .copied()
-            .zip(self.core.iter().copied().cycle().skip(1))
-            .take(if self.core[0] == self.core[3] && self.core[1] == self.core[2] { 1 } else { 4 })
+        let vertices = self.vertices();
+        let count = if self.taper.is_none() && self.core[0] == self.core[3] && self.core[1] == self.core[2] { 1 } else { vertices.len() };
+        vertices.iter().copied().zip(vertices.iter().copied().cycle().skip(1)).take(count)
     }
 
     /// Check containment in a core with area. Line and point cores are handled by edge distance.
     pub(crate) fn contains_core(&self, p: Point) -> bool {
+        if let Some(taper) = &self.taper {
+            return taper.cells().iter().any(|cell| inside(p, cell));
+        }
         let [a, b, _, d] = self.core;
         let area = (b.x_nm - a.x_nm) as i128 * (d.y_nm - a.y_nm) as i128 - (b.y_nm - a.y_nm) as i128 * (d.x_nm - a.x_nm) as i128;
         area != 0 && inside(p, &self.core)
@@ -174,6 +218,10 @@ impl Contour {
             return self.contains_core(start)
                 || self.contains_core(end)
                 || self.edges().any(|(a, b)| segment_distance(start, end, a, b) < self.radius);
+        }
+        if let Some(taper) = &self.taper {
+            return taper.cells().iter().any(|cell| Self::quad(*cell).segment_enters_core(start, end))
+                || taper.segment_follows_interior_seam(start, end);
         }
         self.segment_enters_core(start, end)
     }
@@ -272,7 +320,7 @@ impl Contour {
             return arc.bounds();
         }
         let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-        for p in self.core {
+        for p in self.vertices() {
             let (x, y) = (p.x_nm as f64, p.y_nm as f64);
             bounds = [bounds[0].min(x - self.radius), bounds[1].min(y - self.radius), bounds[2].max(x + self.radius), bounds[3].max(y + self.radius)];
         }

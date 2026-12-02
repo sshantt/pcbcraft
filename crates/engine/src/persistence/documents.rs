@@ -111,6 +111,10 @@ const ARC_BOARD_FORMAT: &str = "pcbcraft-board/26";
 const LOCKED_FOOTPRINT_BOARD_FORMAT: &str = "pcbcraft-board/34";
 const ARC_LOCKED_FOOTPRINT_BOARD_FORMAT: &str = "pcbcraft-board/35";
 const TEARDROP_BOARD_FORMAT: &str = "pcbcraft-board/37";
+/// Current write format for boards containing at least one T-junction teardrop.
+pub const JUNCTION_TEARDROP_BOARD_FORMAT: &str = "pcbcraft-board/70";
+// The prevalidated size meter can use the ordinary header without scanning the intents again.
+const _: () = assert!(JUNCTION_TEARDROP_BOARD_FORMAT.len() == CURRENT_BOARD_FORMAT.len());
 const GROUP_BOARD_FORMAT: &str = "pcbcraft-board/41";
 /// The format 42 vocabulary without test-point marks; still read, never written.
 const UNMARKED_BOARD_FORMAT: &str = "pcbcraft-board/42";
@@ -1121,7 +1125,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let supports_zone_holes = board.format == ZONE_HOLES_BOARD_FORMAT;
+    let supports_junctions = board.format == JUNCTION_TEARDROP_BOARD_FORMAT;
+    let supports_zone_holes = supports_junctions || board.format == ZONE_HOLES_BOARD_FORMAT;
     let supports_filled = supports_zone_holes || board.format == FILLED_DRAWING_BOARD_FORMAT;
     let has_filled = board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled));
     if (has_filled && !supports_filled) || (board.format == FILLED_DRAWING_BOARD_FORMAT && !has_filled) {
@@ -1145,6 +1150,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let with_teardrops = board.format == TEARDROP_BOARD_FORMAT;
     if (!current && !grouped && with_teardrops != board.teardrops.is_some()) || board.teardrops.as_ref().is_some_and(Vec::is_empty) {
         return Err("board.json: teardrops require board format 37 or 41 and a nonempty array".into());
+    }
+    let has_junctions = board.teardrops.as_ref().is_some_and(|records| records.iter().any(|record| record.host_track.is_some()));
+    if has_junctions != supports_junctions {
+        return Err(format!(
+            "board.json: track-junction teardrops require {JUNCTION_TEARDROP_BOARD_FORMAT}, and that format requires a track junction"
+        ));
     }
     let arc_and_footprint_lock_format = board.format == ARC_LOCKED_FOOTPRINT_BOARD_FORMAT;
     let curved = board.format == ARC_BOARD_FORMAT || arc_and_footprint_lock_format;
@@ -1448,7 +1459,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            ZONE_HOLES_BOARD_FORMAT
+            JUNCTION_TEARDROP_BOARD_FORMAT
+            | ZONE_HOLES_BOARD_FORMAT
             | FILLED_DRAWING_BOARD_FORMAT
             | BOARD_ONLY_FORMAT
             | PAD_OVERRIDE_BOARD_FORMAT
@@ -1459,7 +1471,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            ZONE_HOLES_BOARD_FORMAT
+            JUNCTION_TEARDROP_BOARD_FORMAT
+            | ZONE_HOLES_BOARD_FORMAT
             | FILLED_DRAWING_BOARD_FORMAT
             | BOARD_ONLY_FORMAT
             | PAD_OVERRIDE_BOARD_FORMAT
@@ -1798,7 +1811,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         .iter()
         .map(|zone| decode_zone(zone, has_island_policy, supports_zone_holes))
         .collect::<Result<Vec<_>, _>>()?;
-    if supports_zone_holes && zones.iter().all(|zone| zone.holes.is_empty()) {
+    if board.format == ZONE_HOLES_BOARD_FORMAT && zones.iter().all(|zone| zone.holes.is_empty()) {
         return Err("board.json: board format 63 requires an authored zone hole".into());
     }
     zones.sort_by_key(|zone| zone.id);
@@ -1938,7 +1951,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = ZONE_HOLES_BOARD_FORMAT;
+    const NEWEST: &'static str = JUNCTION_TEARDROP_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3448,7 +3461,8 @@ struct BoardChecks {
     index: usize,
     zones: crate::board::zones::ZoneValidation,
     copper_ids: BTreeSet<uuid::Uuid>,
-    teardrop_sites: BTreeSet<(uuid::Uuid, uuid::Uuid)>,
+    teardrop_sites: BTreeSet<crate::board::teardrop::Site>,
+    junctions: usize,
     /// The board size check validated every zone in bounded edge batches already.
     skip_zone_rows: bool,
     /// The caller already validated and derived every teardrop intent.
@@ -3558,8 +3572,15 @@ impl BoardChecks {
                     if view.setup().is_none() {
                         return Err("teardrops require a copper board setup".into());
                     }
-                    if self.copper_ids.contains(&intent.id) || !self.teardrop_sites.insert((intent.via, intent.track)) {
+                    let site = intent.site().map_err(|error| format!("invalid teardrop {}: {error:?}", intent.id))?;
+                    if self.copper_ids.contains(&intent.id) || !self.teardrop_sites.insert(site) {
                         return Err("duplicate teardrop attachment or copper identity".into());
+                    }
+                    if intent.host_track.is_some() {
+                        self.junctions += 1;
+                        if self.junctions > crate::board::teardrop::edit::MAX_JUNCTIONS {
+                            return Err("too many track-junction teardrops".into());
+                        }
                     }
                     intent.on(view.target).derive(view).map_err(|error| format!("invalid teardrop {}: {error:?}", intent.id))?;
                     self.index += 1;
@@ -3613,7 +3634,9 @@ impl BoardChecks {
 
     /// Select the board write format from the metered footprint pass without rescanning placements.
     fn board_format(&self, board: &crate::board::Board) -> &'static str {
-        if board.zones.iter().any(|zone| !zone.holes.is_empty()) {
+        if self.junctions != 0 {
+            JUNCTION_TEARDROP_BOARD_FORMAT
+        } else if board.zones.iter().any(|zone| !zone.holes.is_empty()) {
             ZONE_HOLES_BOARD_FORMAT
         } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled)) {
             FILLED_DRAWING_BOARD_FORMAT

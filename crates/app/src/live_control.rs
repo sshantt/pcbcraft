@@ -531,7 +531,7 @@ impl PcbApp {
         let job = if command == APPLY_FOOTPRINT_REVISION {
             self.session.prepare_footprint_revision(&request.body()["params"]["params"]).map(|job| RemoteEditJob::Footprint(Box::new(job)))
         } else {
-            let prepared = if command == pcbcraft_engine::MERGE_TRACKS {
+            let prepared = if command == pcbcraft_engine::MERGE_TRACKS || command == pcbcraft_engine::board::teardrop::EDIT_TEARDROPS {
                 let params = request.take_command_params();
                 self.session.prepare_copper_edit_owned(&command, params)
             } else {
@@ -2203,6 +2203,139 @@ mod copper_tests {
         eprintln!(
             "NATIVE-TIMING preview_admission_ms={preview_admission_ms:.2} preview_completion_ms={preview_completion_ms:.2} preview_wall_ms={preview_wall_ms:.1} apply_admission_ms={apply_admission_ms:.2} apply_completion_ms={apply_completion_ms:.2} apply_wall_ms={apply_wall_ms:.1} removed={removed}"
         );
+    }
+
+    /// Deferred live `pcb.edit_teardrops` prepares off the editor thread, matches headless preview
+    /// and apply, leaves snapshot/revision/undo untouched on cancellation, expired commit grant, or
+    /// stale revision, and publishes in one undo step when current.
+    #[test]
+    fn deferred_edit_teardrops_cancels_rejects_stale_and_applies() {
+        use pcbcraft_engine as engine;
+        use engine::board::setup::LayerPurpose;
+        use engine::board::teardrop::EDIT_TEARDROPS;
+
+        let (mut app, ctx, body) = fixture();
+        let board = body["params"]["params"]["board"].clone();
+        let layer = body["params"]["params"]["layer"].clone();
+        let target = app.session.project().unwrap().board_target().unwrap();
+        let outline = app
+            .session
+            .project()
+            .unwrap()
+            .board_view(target)
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|l| l.purpose == LayerPurpose::Outline)
+            .unwrap()
+            .id;
+        let corners = [(-5_000_000, -5_000_000), (25_000_000, -5_000_000), (25_000_000, 25_000_000), (-5_000_000, 25_000_000)]
+            .map(|(x_nm, y_nm)| json!({"x_nm": x_nm, "y_nm": y_nm}));
+        app.session
+            .apply(engine::ADD_DRAWING, &json!({"board": board, "layer": outline, "points": corners, "closed": true, "expected_revision": app.session.revision()}))
+            .unwrap();
+        app.session
+            .apply(
+                engine::ADD_TRACKS,
+                &json!({"board": board, "layer": layer, "width_nm": 500_000,
+                    "points": [{"x_nm": 2_000_000, "y_nm": 5_000_000}, {"x_nm": 8_000_000, "y_nm": 5_000_000}],
+                    "expected_revision": app.session.revision()}),
+            )
+            .unwrap();
+        let host = app.session.project().unwrap().board_view(target).unwrap().tracks()[0].id;
+        app.session
+            .apply(
+                engine::ADD_TRACKS,
+                &json!({"board": board, "layer": layer, "width_nm": 250_000,
+                    "points": [{"x_nm": 5_000_000, "y_nm": 5_000_000}, {"x_nm": 5_000_000, "y_nm": 9_000_000}],
+                    "expected_revision": app.session.revision()}),
+            )
+            .unwrap();
+        let stem = app.session.project().unwrap().board_view(target).unwrap().tracks().iter().find(|t| t.id != host).unwrap().id;
+        let id = uuid::Uuid::from_u128(0x7ea2_1111);
+        let make_params = |rev: u64, dry_run: bool| {
+            json!({
+                "board": board,
+                "expected_revision": rev,
+                "dry_run": dry_run,
+                "edits": {
+                    "add": [],
+                    "add_junctions": [{
+                        "id": id,
+                        "host_track": host,
+                        "track": stem,
+                        "parameters": {"length": {"percent": 100}, "width_pct": 160}
+                    }],
+                    "remove": []
+                }
+            })
+        };
+        let make_body = |rev: u64, dry_run: bool| {
+            json!({"method": "engine.execute", "params": {"command": EDIT_TEARDROPS, "inspect": false, "params": make_params(rev, dry_run)}})
+        };
+
+        let revision = app.session.revision();
+        let snapshot = app.session.snapshot().unwrap();
+        let expected_preview = app.session.execute(EDIT_TEARDROPS, &make_params(revision, true)).unwrap();
+
+        // Preview defers to the copper worker, matches direct execute, and takes no commit grant.
+        let preview_body = make_body(revision, true);
+        assert!(app.defer_copper(&preview_body));
+        let (req, reply, preview_auth) = request(&app, preview_body);
+        app.start_remote_copper(&ctx, req, false);
+        assert!(app.remote_copper.queue.busy());
+        for _ in 0..200 {
+            app.poll_remote_copper(&ctx);
+        }
+        assert_eq!(reply.try_recv().unwrap()["result"], expected_preview);
+        assert_eq!(*preview_auth.0.lock().unwrap(), RequestDecision::Pending);
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+
+        // Live cancellation (disconnect / authority cancel) before commit grant leaves board unchanged.
+        let (req, cancelled, cancel_auth) = request(&app, make_body(revision, false));
+        app.start_remote_copper(&ctx, req, false);
+        cancel_auth.cancel();
+        for _ in 0..200 {
+            app.poll_remote_copper(&ctx);
+        }
+        assert_eq!(cancelled.try_recv().unwrap()["code"], "cancelled");
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+
+        // Stale revision after a concurrent edit refuses publication cleanly.
+        let (req, stale, _) = request(&app, make_body(revision, false));
+        app.start_remote_copper(&ctx, req, false);
+        app.session.apply("project.rename", &json!({"name": "Concurrent edit"})).unwrap();
+        let renamed_rev = app.session.revision();
+        for _ in 0..200 {
+            app.poll_remote_copper(&ctx);
+        }
+        assert_eq!(stale.try_recv().unwrap()["code"], "stale_revision");
+        assert_eq!(app.session.revision(), renamed_rev);
+        assert!(app.session.project().unwrap().board_view(target).unwrap().teardrops().is_empty());
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+
+        // Fresh apply claims the commit grant, publishes matching diff, and reverts in one undo step.
+        let cur_rev = app.session.revision();
+        let cur_snapshot = app.session.snapshot().unwrap();
+        let (req, reply, apply_auth) = request(&app, make_body(cur_rev, false));
+        app.start_remote_copper(&ctx, req, false);
+        for _ in 0..200 {
+            app.poll_remote_copper(&ctx);
+        }
+        let applied = reply.try_recv().unwrap()["result"].clone();
+        assert_eq!(applied["revision"], json!(cur_rev + 1), "{applied}");
+        assert_eq!(applied["teardrops"]["dry_run"], json!(false));
+        assert_eq!(applied["teardrops"]["added"], expected_preview["teardrops"]["added"]);
+        assert_eq!(applied["teardrops"]["copper"], expected_preview["teardrops"]["copper"]);
+        assert_eq!(*apply_auth.0.lock().unwrap(), RequestDecision::Committing);
+        assert_eq!(app.session.revision(), cur_rev + 1);
+        assert_eq!(app.session.project().unwrap().board_view(target).unwrap().teardrops().len(), 1);
+
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&cur_snapshot, &app.session.snapshot().unwrap()));
+        assert!(app.session.project().unwrap().board_view(target).unwrap().teardrops().is_empty());
     }
 }
 

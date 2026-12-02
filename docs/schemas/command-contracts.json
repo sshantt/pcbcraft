@@ -5214,6 +5214,11 @@
           },
           "edits": {
             "additionalProperties": false,
+            "if": {
+              "required": [
+                "add_junctions"
+              ]
+            },
             "properties": {
               "add": {
                 "items": {
@@ -5314,6 +5319,105 @@
                 "maxItems": 8192,
                 "type": "array"
               },
+              "add_junctions": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "host_track": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "id": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "parameters": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "length": {
+                          "oneOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "percent": {
+                                  "maximum": 65535,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "percent"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "nanometres": {
+                                  "maximum": 987300000,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "nanometres"
+                              ],
+                              "type": "object"
+                            }
+                          ]
+                        },
+                        "max_length_nm": {
+                          "anyOf": [
+                            {
+                              "maximum": 987300000,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "max_width_nm": {
+                          "anyOf": [
+                            {
+                              "maximum": 987300000,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "width_pct": {
+                          "maximum": 65535,
+                          "minimum": 1,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "length",
+                        "width_pct"
+                      ],
+                      "type": "object"
+                    },
+                    "track": {
+                      "format": "uuid",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "host_track",
+                    "track",
+                    "parameters"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 128,
+                "type": "array"
+              },
               "remove": {
                 "items": {
                   "format": "uuid",
@@ -5327,6 +5431,2058 @@
               "add",
               "remove"
             ],
+            "then": {
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 1
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8191
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 2
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8190
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 3
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8189
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 4
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8188
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 5
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8187
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 6
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8186
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 7
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8185
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 8
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8184
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 9
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8183
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 10
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8182
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 11
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8181
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 12
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8180
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 13
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8179
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 14
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8178
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 15
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8177
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 16
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8176
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 17
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8175
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 18
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8174
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 19
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8173
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 20
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8172
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 21
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8171
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 22
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8170
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 23
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8169
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 24
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8168
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 25
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8167
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 26
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8166
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 27
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8165
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 28
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8164
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 29
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8163
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 30
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8162
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 31
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8161
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 32
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8160
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 33
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8159
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 34
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8158
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 35
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8157
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 36
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8156
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 37
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8155
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 38
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8154
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 39
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8153
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 40
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8152
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 41
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8151
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 42
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8150
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 43
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8149
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 44
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8148
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 45
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8147
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 46
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8146
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 47
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8145
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 48
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8144
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 49
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8143
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 50
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8142
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 51
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8141
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 52
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8140
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 53
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8139
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 54
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8138
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 55
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8137
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 56
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8136
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 57
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8135
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 58
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8134
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 59
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8133
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 60
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8132
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 61
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8131
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 62
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8130
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 63
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8129
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 64
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8128
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 65
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8127
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 66
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8126
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 67
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8125
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 68
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8124
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 69
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8123
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 70
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8122
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 71
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8121
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 72
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8120
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 73
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8119
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 74
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8118
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 75
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8117
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 76
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8116
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 77
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8115
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 78
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8114
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 79
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8113
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 80
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8112
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 81
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8111
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 82
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8110
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 83
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8109
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 84
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8108
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 85
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8107
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 86
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8106
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 87
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8105
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 88
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8104
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 89
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8103
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 90
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8102
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 91
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8101
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 92
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8100
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 93
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8099
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 94
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8098
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 95
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8097
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 96
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8096
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 97
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8095
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 98
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8094
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 99
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8093
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 100
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8092
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 101
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8091
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 102
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8090
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 103
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8089
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 104
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8088
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 105
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8087
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 106
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8086
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 107
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8085
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 108
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8084
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 109
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8083
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 110
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8082
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 111
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8081
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 112
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8080
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 113
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8079
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 114
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8078
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 115
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8077
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 116
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8076
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 117
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8075
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 118
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8074
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 119
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8073
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 120
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8072
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 121
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8071
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 122
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8070
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 123
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8069
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 124
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8068
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 125
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8067
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 126
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8066
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 127
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8065
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "add_junctions": {
+                        "minItems": 128
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "add": {
+                        "maxItems": 8064
+                      }
+                    }
+                  }
+                }
+              ]
+            },
             "type": "object"
           },
           "expected_revision": {

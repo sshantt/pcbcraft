@@ -316,10 +316,19 @@ impl BoardView<'_> {
     fn check_design_resolved(self, effective: super::rules::Effective) -> Report {
         let rules = effective.values;
         let mut found = Findings::default();
-        let geometry = match self.require_no_teardrops().and_then(|()| BoardGeometry::try_with_arcs(self)) {
+        if !self.teardrops().is_empty()
+            && let Err(message) = self.require_no_arcs()
+        {
+            return self.unsupported_geometry(&effective, message);
+        }
+        let mut geometry = match BoardGeometry::try_with_arcs(self) {
             Ok(geometry) => geometry,
             Err(message) => return self.unsupported_geometry(&effective, message),
         };
+        if let Err(message) = geometry.append_teardrops(self, self.teardrops()) {
+            found.push(teardrop_geometry_error(message));
+            return found.finish(rules, effective.sources);
+        }
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
         let items = &geometry.items;
         let (fill, problems) = super::fill::diagnostics_with_fill(self, &geometry, rules);
@@ -752,10 +761,14 @@ fn edge_marker(edges: &[OutlineEdge], contour: &Contour) -> Option<Point> {
     Some(contour.gap_midpoint(&Contour::capsule(edge.start, edge.end, 0.)))
 }
 
-/// Use the authored endpoints to locate off-board arc copper. Edge distances separately
-/// catch any part of the sweep crossing the outline between those anchors.
-fn outline_anchors(contour: &Contour) -> [Point; 4] {
-    contour.arc_geometry().map_or(contour.core, |arc| [arc.start_point(), arc.end_point(), arc.start_point(), arc.end_point()])
+/// Use the authored endpoints to locate off-board arc copper and boundary vertices for
+/// polygonal contours. Edge distances separately catch any part of the sweep crossing the
+/// outline between those anchors.
+fn outline_anchors(contour: &Contour) -> std::borrow::Cow<'_, [Point]> {
+    contour.arc_geometry().map_or_else(
+        || std::borrow::Cow::Borrowed(contour.vertices()),
+        |arc| std::borrow::Cow::Owned(vec![arc.start_point(), arc.end_point()]),
+    )
 }
 
 impl Outline {
@@ -832,7 +845,7 @@ impl Outline {
     /// it lies inside an odd number of boundary-meeting components, so a disjoint contour
     /// nested inside the board stays a cut-out even when other contours overlap each other.
     pub(super) fn contains(&self, contour: &Contour) -> bool {
-        outline_anchors(contour).into_iter().all(|point| self.on_board(point))
+        outline_anchors(contour).iter().copied().all(|point| self.on_board(point))
     }
 
     /// Even-odd parity of the boundary-meeting components containing `point`.
@@ -855,7 +868,8 @@ impl Outline {
     /// an outline edge, so copper starting on the outline is marked where it is outside; when
     /// every off-board anchor touches an edge, it is the first one.
     pub(super) fn off_board(&self, contour: &Contour) -> Option<(Point, Vec<Uuid>)> {
-        let mut off = outline_anchors(contour).into_iter().filter(|point| !self.on_board(*point));
+        let anchors = outline_anchors(contour);
+        let mut off = anchors.iter().copied().filter(|point| !self.on_board(*point));
         let point = off.next()?;
         let on_edge = |p: Point| self.edges.iter().any(|edge| courtyard::segments_meet(p, p, edge.start, edge.end));
         let marker = std::iter::once(point).chain(off).find(|p| !on_edge(*p)).unwrap_or(point);
@@ -869,7 +883,7 @@ impl Outline {
     /// off-board anchor lies outside every closed contour. Nesting depth counts distinct
     /// enclosing components so meeting outer contours do not outrank a nested cut-out.
     fn innermost_cut_out(&self, contour: &Contour) -> Option<Uuid> {
-        let point = outline_anchors(contour).into_iter().find(|point| !self.on_board(*point))?;
+        let point = outline_anchors(contour).iter().copied().find(|point| !self.on_board(*point))?;
         let enclosing: Vec<(usize, &[Point], Uuid)> = self
             .polygons
             .iter()
@@ -978,6 +992,11 @@ impl BoardView<'_> {
     }
 }
 
+/// An unresolved outline cannot be skipped while returning an otherwise clean report.
+fn teardrop_geometry_error(message: String) -> Violation {
+    Violation { kind: Kind::UnsupportedGeometry, message, at: Point { x_nm: 0, y_nm: 0 }, items: Vec::new(), nets: Vec::new() }
+}
+
 impl Session {
     /// Validate the board address and rules, then report findings without editing anything.
     pub fn check_design(&self, params: &Value) -> Result<Value, CommandError> {
@@ -996,7 +1015,9 @@ impl Session {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        view.require_no_teardrops().map_err(CommandError::Unavailable)?;
+        if !view.teardrops().is_empty() {
+            view.require_no_arcs().map_err(CommandError::Unavailable)?;
+        }
         let mut overrides = params.clone();
         if overrides.is_null() {
             overrides = json!({});

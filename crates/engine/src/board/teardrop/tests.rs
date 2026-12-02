@@ -102,7 +102,7 @@ fn long_percent_extension_requires_an_explicit_cap() {
     let diameter_nm = 10_000_000;
     let parameters = Parameters { length: Length::Percent(u16::MAX), width_pct: 100, ..PARAMS };
     let outline = |parameters: Parameters| {
-        let (extension, width_cap) = parameters.for_via(diameter_nm);
+        let (extension, width_cap) = parameters.for_diameter(diameter_nm);
         tangent_quad(center, outer, diameter_nm, 100_000, extension, width_cap)
     };
     // The old implicit cap made the reach 992,300,000 nm, short enough for this track.
@@ -547,7 +547,7 @@ mod regeneration {
                     start: at,
                     end: point(at.x_nm + 600_000, at.y_nm),
                 });
-                let record = Record { id, via, track, parameters: PARAMS };
+                let record = Record { id, via: Some(via), host_track: None, track, parameters: PARAMS };
                 if first_record.is_none() {
                     first_record = Some(record);
                 }
@@ -571,7 +571,7 @@ mod regeneration {
         assert!(history.0 > 0);
 
         let (dx, dy) = (200_000, 200_000);
-        let params = json!({"tracks":[first.track],"vias":[first.via],"dx_nm":dx,"dy_nm":dy,"expected_revision":revision});
+        let params = json!({"tracks":[first.record.track],"vias":[first.record.via.unwrap()],"dx_nm":dx,"dy_nm":dy,"expected_revision":revision});
 
         // Advance into teardrop regeneration, verify step(1) yields during both derivation
         // and clearance checking, then drop mid-pass to simulate worker cancellation.
@@ -636,7 +636,10 @@ mod regeneration {
         session.commit_copper_edit(prepared).unwrap();
         assert_eq!(session.revision(), revision + 1);
         assert_eq!(view(&session).teardrops().len(), COUNT);
-        assert_eq!(first.derive(view(&session)).unwrap().vertices, original.vertices.map(|p| point(p.x_nm + dx, p.y_nm + dy)));
+        assert_eq!(
+            first.derive(view(&session)).unwrap().contour.vertices(),
+            original.contour.vertices().iter().map(|p| point(p.x_nm + dx, p.y_nm + dy)).collect::<Vec<_>>().as_slice()
+        );
         session.apply("edit.undo", &Value::Null).unwrap();
         assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
         assert_eq!(session.undo.len(), history.0);
@@ -696,7 +699,7 @@ mod regeneration {
                     start: at,
                     end: point(at.x_nm + 600_000, at.y_nm),
                 });
-                let record = Record { id, via, track, parameters: PARAMS };
+                let record = Record { id, via: Some(via), host_track: None, track, parameters: PARAMS };
                 if first_record.is_none() {
                     first_record = Some(record);
                 }
@@ -722,7 +725,7 @@ mod regeneration {
         assert!(history.0 > 0 && history.1 > 0);
 
         let (dx, dy) = (200_000, 200_000);
-        let params = json!({"tracks":[first.track],"vias":[first.via],"dx_nm":dx,"dy_nm":dy,"expected_revision":revision});
+        let params = json!({"tracks":[first.record.track],"vias":[first.record.via.unwrap()],"dx_nm":dx,"dy_nm":dy,"expected_revision":revision});
 
         // Cancel mid-pass during small-step regeneration and confirm nothing changed.
         let mut canceled = session.prepare_copper_edit(MOVE_TRACKS, &params).unwrap();
@@ -874,7 +877,7 @@ mod regeneration {
 
         // Detach only the first via. Cancel after the O(1) private record swap, while the
         // save-size check is still pending and Undo/Redo both contain an entry.
-        let detach = json!({"vias":[first.via],"dx_nm":dx,"dy_nm":dy,"expected_revision":revision});
+        let detach = json!({"vias":[first.record.via],"dx_nm":dx,"dy_nm":dy,"expected_revision":revision});
         let mut canceled = session.prepare_copper_edit(MOVE_TRACKS, &detach).unwrap();
         let mut retained = 0usize;
         let mut swapped = false;
@@ -909,7 +912,10 @@ mod regeneration {
         assert_eq!(session.undo.len(), history.0 + 1);
         assert!(session.redo.is_empty());
         assert_eq!(view(&session).teardrops().len(), COUNT);
-        assert_eq!(first.derive(view(&session)).unwrap().vertices, original.vertices.map(|p| point(p.x_nm + dx, p.y_nm + dy)));
+        assert_eq!(
+            first.derive(view(&session)).unwrap().contour.vertices(),
+            original.contour.vertices().iter().map(|p| point(p.x_nm + dx, p.y_nm + dy)).collect::<Vec<_>>().as_slice()
+        );
         session.apply("edit.undo", &Value::Null).unwrap();
         assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
         assert_eq!(session.undo.len(), history.0);
@@ -988,7 +994,7 @@ mod regeneration {
                     start: at,
                     end: point(at.x_nm + 600_000, at.y_nm),
                 });
-                let record = Record { id, via, track, parameters: PARAMS };
+                let record = Record { id, via: Some(via), host_track: None, track, parameters: PARAMS };
                 if first_record.is_none() {
                     first_record = Some(record);
                 }
@@ -1044,7 +1050,8 @@ mod regeneration {
         let history = (session.undo.len(), session.redo.len());
         assert!(history.0 > 0);
         let first = first_record.unwrap().on(view(&session).target);
-        let params = json!({"tracks":[first.track],"vias":[first.via],"dx_nm":200_000,"dy_nm":200_000,"expected_revision":revision});
+        let params =
+            json!({"tracks":[first.record.track],"vias":[first.record.via.unwrap()],"dx_nm":200_000,"dy_nm":200_000,"expected_revision":revision});
 
         // Stop a job partway through the size check (inside zone validation, the header and the
         // graphics) and drop it.
@@ -1203,7 +1210,7 @@ mod regeneration {
                     start: at,
                     end: point(at.x_nm + 600_000, at.y_nm),
                 });
-                let record = Record { id, via, track, parameters: PARAMS };
+                let record = Record { id, via: Some(via), host_track: None, track, parameters: PARAMS };
                 if first_record.is_none() {
                     first_record = Some(record);
                 }
@@ -1273,7 +1280,8 @@ mod regeneration {
         let history = (session.undo.len(), session.redo.len());
         assert!(history.0 > 0);
         let first = first_record.unwrap().on(view(&session).target);
-        let params = json!({"tracks":[first.track],"vias":[first.via],"dx_nm":200_000,"dy_nm":200_000,"expected_revision":revision});
+        let params =
+            json!({"tracks":[first.record.track],"vias":[first.record.via.unwrap()],"dx_nm":200_000,"dy_nm":200_000,"expected_revision":revision});
 
         // Cancel a third and two thirds of the way through the size check (inside the large
         // baseline) and confirm nothing changed.
@@ -1479,7 +1487,7 @@ mod regeneration {
                 start: at,
                 end: point(at.x_nm + 600_000, at.y_nm),
             });
-            first_record = Record { id: teardrop_id, via, track, parameters: PARAMS };
+            first_record = Record { id: teardrop_id, via: Some(via), host_track: None, track, parameters: PARAMS };
             board_data.teardrops.push(first_record);
             board_data.vias.sort_by_key(|item| item.id);
             board_data.tracks.sort_by_key(|item| item.id);
@@ -1566,7 +1574,8 @@ mod regeneration {
         let revision = session.revision();
         let history = (session.undo.len(), session.redo.len());
         let first = first_record.on(view(&session).target);
-        let params = json!({"tracks":[first.track],"vias":[first.via],"dx_nm":200_000,"dy_nm":200_000,"expected_revision":revision});
+        let params =
+            json!({"tracks":[first.record.track],"vias":[first.record.via.unwrap()],"dx_nm":200_000,"dy_nm":200_000,"expected_revision":revision});
 
         // Cancel in the middle of the 8,192-terminal net: each step(1) writes at most one board
         // record, and dropping leaves snapshot, saved bytes, revision, and Undo/Redo unchanged.

@@ -269,7 +269,7 @@ fn zero_edge_clearance_still_reports_notches_entering_pad_copper() {
             ];
             if shape == PadShape::RoundedRectangle && tip == 0 {
                 let contour = lands(view(&session))[0].contour();
-                assert!(contour.core.iter().all(|point| in_polygon(*point, &points)), "The reported case bypasses the core-anchor check");
+                assert!(contour.vertices().iter().all(|point| in_polygon(*point, &points)), "The reported case bypasses the core-anchor check");
             }
             let layer = view(&session).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
             session
@@ -294,7 +294,7 @@ fn rectangular_core_penetration_distinguishes_interior_from_boundary_contact() {
         let mut session = fixture(PadShape::Rectangle, 1_000_000, 600_000, p(10_000_000, 0), 10_000);
         pose(&mut session, rotation, bottom);
         let contour = lands(view(&session))[0].contour();
-        let c = contour.core;
+        let c = contour.vertices();
         let start = p(2 * c[0].x_nm - c[2].x_nm, 2 * c[0].y_nm - c[2].y_nm);
         let end = p(2 * c[2].x_nm - c[0].x_nm, 2 * c[2].y_nm - c[0].y_nm);
         assert!(contour.penetrates_segment(start, end));

@@ -656,7 +656,8 @@ fn teardrop_preview_and_apply_share_the_native_board_budget() {
     session.observe_edits(Some(log.clone()));
     let intent = Record {
         id: Uuid::from_u128(u128::MAX),
-        via,
+        via: Some(via),
+        host_track: None,
         track,
         parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 90, max_width_nm: None },
     };

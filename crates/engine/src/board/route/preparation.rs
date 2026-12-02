@@ -54,7 +54,11 @@ pub struct PlanningJob {
 }
 impl Session {
     /// Capture a gesture without projecting geometry or serializing its immutable project.
+    /// Routing still requires supported contact-based rules, even though clearance can read tapers.
     pub fn route_planning(&self, target: BoardTarget) -> Result<PlanningContext, CommandError> {
+        let project = self.open_project()?;
+        let view = project.board_view(target).ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
+        view.require_linear_copper().map_err(CommandError::Unavailable)?;
         let source = self.copper_preparation(target)?.source().clone();
         Ok(PlanningContext { preparation: Arc::new(Mutex::new(Preparation::new(source.clone()))), source })
     }

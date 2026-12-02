@@ -23,7 +23,8 @@ impl Bounds {
             return Self::from_arc(arc);
         }
         let xy = contour.bounds();
-        let [first, rest @ ..] = contour.core;
+        let vertices = contour.vertices();
+        let (first, rest) = (contour.first_vertex(), vertices.get(1..).unwrap_or_default());
         let plus = first.x_nm + first.y_nm;
         let minus = first.x_nm - first.y_nm;
         let [mut low_plus, mut high_plus, mut low_minus, mut high_minus] = [plus, plus, minus, minus];

@@ -206,14 +206,15 @@ pub(super) fn show(
     unit: pcbcraft_chrome::units::Unit,
 ) -> Interaction {
     let circular = !project.arc_tracks().is_empty();
-    if let Err(error) = project.require_linear_copper() {
+    if circular {
         state.tracks.take_key_requests();
         // A Delete pressed while the ruler owns input must not act once linear copper returns.
         state.zones.delete_requested = false;
         state.drawing.delete_requested = false;
-        if !project.teardrops().is_empty() {
+        if let Err(error) = project.require_linear_copper()
+            && !project.teardrops().is_empty()
+        {
             ui.label(error);
-            ui.label("Remove the saved teardrop intents with pcb.edit_teardrops to resume board editing.");
             return Interaction::default();
         }
         ui.label(ARC_CANVAS_NOTICE);

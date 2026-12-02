@@ -125,6 +125,7 @@ impl CheckJob {
             0 => self.source.snapshot.board.footprints.len(),
             1 => count.saturating_mul(count.saturating_sub(1)) / 2,
             2 => self.lands.len().saturating_mul(self.lands.len().saturating_sub(1)) / 2,
+            3 => self.source.snapshot.board.teardrops.len().max(1),
             5 => count.saturating_mul(count.saturating_sub(1)) / 2,
             7 => count,
             8 => self.courtyards.len().saturating_mul(self.courtyards.len().saturating_sub(1)) / 2,
@@ -206,7 +207,18 @@ impl CheckJob {
                 }
             }
             3 => {
-                if let Some(g) = &self.geometry {
+                if let Some(g) = &mut self.geometry {
+                    let end = self.work.saturating_add(budget.min(32)).min(view.teardrops().len());
+                    if let Err(message) = g.append_teardrops(view, view.teardrops().get(self.work..end).unwrap_or_default()) {
+                        self.found.push(teardrop_geometry_error(message));
+                        self.phase = 9;
+                        self.work = 0;
+                        return false;
+                    }
+                    self.work = end;
+                    if end < view.teardrops().len() {
+                        return false;
+                    }
                     self.class_rules = capture_class_rules(view, g, &self.source.effective, &mut self.found);
                     self.clearance_walk = Some(g.clearance_walk(rules.clearance_nm, self.class_rules.as_ref()));
                 }

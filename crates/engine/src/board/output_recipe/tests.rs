@@ -730,7 +730,8 @@ fn recipe_edits_succeed_on_board_with_teardrops() {
     let next = board_view.tracks().iter().find(|track| track.start == end).unwrap().id;
     let record = Record {
         id: Uuid::from_u128(0x7ea1),
-        via,
+        via: Some(via),
+        host_track: None,
         track,
         parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
     };

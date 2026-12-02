@@ -315,12 +315,22 @@ impl PcbApp {
                         property(ui, "Footprints", &target.footprint_ids().len().to_string());
                         property(ui, "Tracks", &target.tracks().len().to_string());
                         property(ui, "Vias", &target.vias().len().to_string());
+                        property(ui, "Teardrops", &properties::teardrop_summary(target.teardrops()));
                         if let Some(lines) = unrouted {
                             property(ui, "Unrouted", &lines.to_string());
                         }
                     }
                     items => property(ui, "Selected footprints", &items.len().to_string()),
                 });
+                if selected.is_empty()
+                    && state.tracks.selected.is_empty()
+                    && inspection_labels.is_empty()
+                    && let Some(edit) =
+                        properties::board_teardrops_section(ui, target, unit, view_id, settings_enabled && !state.tracks.committing())
+                    && copper_edit.is_none()
+                {
+                    copper_edit = Some(edit);
+                }
                 if names_pending {
                     property(ui, "Net names", "Schematic update pending");
                 }

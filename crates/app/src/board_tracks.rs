@@ -1583,6 +1583,27 @@ pub(super) fn paint(
             labels.track(ends, width, name, color);
         }
     }
+    for record in view.teardrops() {
+        let Ok(derived) = record.on(view.target).derive(view) else { continue };
+        let layer_id = derived.layer.to_string();
+        if hidden.contains(&layer_id) {
+            continue;
+        }
+        let color = net_colors.and_then(|palette| palette.track(&record.track)).unwrap_or_else(|| layer_color(view, appearance, &layer_id));
+        let emphasized = focus.map(|focus| focus.contains_copper(&record.track));
+        let fill = pcbcraft_chrome::board::copper_emphasis(color, emphasized);
+        for cell in derived.contour.convex_cells() {
+            let pts: Vec<_> = cell.iter().map(|&point| camera.screen(point, rect)).collect();
+            painter.add(egui::Shape::convex_polygon(pts, fill, egui::Stroke::NONE));
+        }
+        let selected = state.selected.contains(&record.track)
+            || record.host_track.is_some_and(|host| state.selected.contains(&host))
+            || record.via.is_some_and(|via| state.selected.contains(&via));
+        if selected && emphasized.is_none() {
+            let outline: Vec<_> = derived.contour.boundary().iter().map(|&point| camera.screen(point, rect)).collect();
+            painter.add(egui::Shape::closed_line(outline, egui::Stroke::new(1.5, pcbcraft_chrome::Tokens::get().accent)));
+        }
+    }
     if let Some(committed) = &state.committed {
         for (layer, a, b) in &committed.segments {
             if !hidden.contains(layer) {

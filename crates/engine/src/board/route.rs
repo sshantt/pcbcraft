@@ -140,6 +140,7 @@ async fn legal_incoming(request: &Request, points: &[Point], clearance_nm: i64) 
 /// width and a copper layer of the query's board; an invalid request charges nothing. Copper
 /// the head touches lends the route its membership and island, so the route may join it; all
 /// other copper, including copper of unknown membership, is an obstacle at its pair clearance.
+/// Boards with active teardrops are unavailable because taper-only contact cannot seed a route.
 /// The result is a pure function of the query, request and budget unless `cancel` returns true.
 pub fn walkaround(query: &ClearanceQuery, request: &Request, budget: usize, cancel: &dyn Fn() -> bool) -> Result<Plan, CommandError> {
     if request.mode != Mode::Walkaround {
@@ -149,7 +150,7 @@ pub fn walkaround(query: &ClearanceQuery, request: &Request, budget: usize, canc
     search::complete(query, request, budget, cancel)
 }
 
-/// Reject malformed requests before any search work or asynchronous capture.
+/// Reject unsupported copper and malformed requests before any search work or asynchronous capture.
 fn validate(query: &ClearanceQuery, request: &Request, budget: usize) -> Result<(), CommandError> {
     if let Some(view) = query.authority().view() {
         view.require_linear_copper().map_err(CommandError::Unavailable)?;

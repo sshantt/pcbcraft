@@ -1,6 +1,6 @@
-# Straight via teardrop records
+# Teardrop records
 
-`pcb.edit_teardrops` adds or removes checked straight-via teardrop intents.
+`pcb.edit_teardrops` adds or removes checked straight-via and curved T-junction teardrop intents.
 It takes a board UUID, the current `expected_revision`, and an `edits`
 object with `add` records and `remove` UUIDs. Each add record has `id`, `via`,
 `track` and `parameters`; use a fresh UUID for `id`. A `length` is
@@ -27,14 +27,41 @@ vertices back as authored data. This is an additive copper outline, not a drill
 outline or a checked routing decision. The isolated construction does not query
 other copper or need a curved track representation.
 
-The native board stores intent in the [current board format](../formats/native-project-storage.md#current-board-records).
-PCB rendering, routing, connectivity, board DRC, and fabrication do not consume
-these polygons yet and refuse boards with active intents rather than omitting them.
-Clearance-based resizing, curved edges and other attachment types are not implemented.
+## Curved T-junctions
+
+To add one, put `{id, host_track, track, parameters}` in `edits.add_junctions`,
+with `track` naming the stem. The stem must end at an interior point of the host's
+centerline. Both tracks must be axis-aligned, perpendicular and on the same copper
+layer. The host width is the basis for percentages. The width cap limits the
+shoulder chord; nearby host endpoints can limit it further. A flare needs at least
+8 nm of half-width beyond the stem, with an extension of at least 64 nm to keep
+the whole-nm chord stations distinct. Up to 128 curved junctions are supported per board,
+within the overall 8,192-intent limit. Remove intents of either kind by UUID.
+
+The quadratic shoulders are represented as eight chords each, at integer
+nanometres. Clearance, board DRC and Gerber use the same represented outline;
+Gerber emits one closed copper region at 1 nm precision on the stem layer.
+Checks refuse a taper that would join distinct copper islands. Snapshot copper
+clearance queries include the outline. The ratsnest continues to use the existing
+islands because approved tapers cannot join them. Route planning still refuses
+boards with active teardrops.
+
+The native board stores only intent. A board with any T-junction teardrop uses
+[format 70](../formats/native-project-storage.md#teardrop-intents); via-only boards
+continue to use the ordinary current format.
+PCB Layout renders saved via and T-junction teardrops on visible copper layers,
+inspects saved intents in **Board Properties** (board summary and selected copper),
+adds curved T-junction teardrops via **Modify → Add T-junction Teardrop** or
+**Board Properties** when two perpendicular same-layer T-junction tracks are selected,
+and removes individual or all intents (**Remove All Teardrops**) through the same
+revision-checked `pcb.edit_teardrops` command and background copper worker.
+Browser copper edits still refuse active teardrops for track/via regeneration. Zone-fill
+integration, circular tracks, other attachment or angle types, automatic insertion
+while routing and rule-based resizing are not implemented.
 
 ## Editing tracks and vias
 
-The shared track and via edit commands regenerate straight-via teardrops
+The shared track and via edit commands regenerate teardrops
 against the proposed board before committing in the native engine. Browser
 copper edits refuse boards with active intents before preparing an edit;
 regeneration is not yet available in the browser. `pcb.unroute_connection` and
@@ -42,7 +69,8 @@ regeneration is not yet available in the browser. `pcb.unroute_connection` and
 Unroute does not regenerate teardrops, and a merge could absorb a track named
 by an intent without reporting the loss in preview. To move a centered via and
 keep its taper, move the attached track and via together with `pcb.move_tracks`.
-Deleting either source or breaking the centered attachment removes the intent;
+To move a T-junction and keep its taper, move the stem and host together.
+Deleting either source or breaking an attachment removes the intent;
 an attachment whose requested taper no longer fits also loses its intent.
 Undo restores the copper edit and any removed intents in one step.
 

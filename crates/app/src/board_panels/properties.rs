@@ -75,6 +75,183 @@ fn committed_degrees(ui: &mut Ui, salt: (&str, impl std::hash::Hash + std::fmt::
     (commit && degrees != model).then_some(degrees)
 }
 
+/// Default sizing for editor-authored T-junction teardrops (100% host-width extension, 160% flare cap).
+pub(crate) const DEFAULT_JUNCTION_TEARDROP_LENGTH_PCT: u16 = 100;
+pub(crate) const DEFAULT_JUNCTION_TEARDROP_WIDTH_PCT: u16 = 160;
+
+/// Derive a deterministic, non-nil, collision-free teardrop UUID for a T-junction `(stem, host)` pair.
+pub(crate) fn next_junction_teardrop_id(board: pcbcraft_engine::board::view::BoardView<'_>, stem: uuid::Uuid, host: uuid::Uuid) -> uuid::Uuid {
+    let mut seed = stem.as_u128() ^ host.as_u128().rotate_left(17) ^ 0x7ea2_d00d_0000_0001_u128;
+    loop {
+        if seed == 0 {
+            seed = 1;
+        }
+        let id = uuid::Uuid::from_u128(seed);
+        let used = board.teardrops().binary_search_by_key(&id, |r| r.id).is_ok()
+            || board.tracks().binary_search_by_key(&id, |t| t.id).is_ok()
+            || board.vias().binary_search_by_key(&id, |v| v.id).is_ok();
+        if !used {
+            return id;
+        }
+        seed = seed.wrapping_add(1);
+    }
+}
+
+/// Build the `pcb.edit_teardrops` payload for adding one T-junction teardrop through the shared command.
+pub(crate) fn add_junction_teardrop_params(board: pcbcraft_engine::board::view::BoardView<'_>, stem: uuid::Uuid, host: uuid::Uuid) -> serde_json::Value {
+    let id = next_junction_teardrop_id(board, stem, host);
+    serde_json::json!({
+        "edits": {
+            "add": [],
+            "add_junctions": [{
+                "id": id,
+                "host_track": host,
+                "track": stem,
+                "parameters": {
+                    "length": {"percent": DEFAULT_JUNCTION_TEARDROP_LENGTH_PCT},
+                    "width_pct": DEFAULT_JUNCTION_TEARDROP_WIDTH_PCT,
+                    "max_length_nm": null,
+                    "max_width_nm": null
+                }
+            }],
+            "remove": []
+        }
+    })
+}
+
+/// Find an eligible T-junction `(stem_id, host_id)` for two selected tracks without an existing teardrop.
+pub(crate) fn eligible_junction_pair(
+    board: pcbcraft_engine::board::view::BoardView<'_>,
+    a: &pcbcraft_engine::board::track::Track,
+    b: &pcbcraft_engine::board::track::Track,
+) -> Option<(uuid::Uuid, uuid::Uuid)> {
+    let (stem, host) = pcbcraft_engine::board::teardrop::junction_pair(a, b)?;
+    let exists = board.teardrops().iter().any(|r| r.host_track == Some(host) && r.track == stem);
+    (!exists).then_some((stem, host))
+}
+
+/// Summarize saved teardrops for Board Properties (total plus via / T-junction counts).
+pub(super) fn teardrop_summary(records: &[pcbcraft_engine::board::teardrop::Record]) -> String {
+    if records.is_empty() {
+        return "0".into();
+    }
+    let junctions = records.iter().filter(|r| r.host_track.is_some()).count();
+    let vias = records.len() - junctions;
+    match (vias, junctions) {
+        (v, 0) => format!("{v} ({v} via)"),
+        (0, j) => format!("{j} ({j} T-junction)"),
+        (v, j) => format!("{} ({v} via, {j} T-junction)", records.len()),
+    }
+}
+
+/// Formats a teardrop's length, width percentage, and optional caps for inspector display.
+fn format_teardrop_params(params: pcbcraft_engine::board::teardrop::Parameters, unit: units::Unit) -> String {
+    let length = match params.length {
+        pcbcraft_engine::board::teardrop::Length::Percent(pct) => format!("{pct}%"),
+        pcbcraft_engine::board::teardrop::Length::Nanometres(nm) => units::label(nm, unit),
+    };
+    let mut text = format!("len {length}, width {}%", params.width_pct);
+    if let Some(cap) = params.max_length_nm {
+        text.push_str(&format!(", max len {}", units::label(cap, unit)));
+    }
+    if let Some(cap) = params.max_width_nm {
+        text.push_str(&format!(", max width {}", units::label(cap, unit)));
+    }
+    text
+}
+
+/// Renders one saved teardrop entry with kind, layer, parameters, short ID, and a Remove button.
+fn teardrop_item_ui(
+    ui: &mut Ui,
+    target: pcbcraft_engine::board::view::BoardView<'_>,
+    record: &pcbcraft_engine::board::teardrop::Record,
+    unit: units::Unit,
+    handle_prefix: &str,
+    enabled: bool,
+) -> Option<(&'static str, serde_json::Value)> {
+    let layers = target.layers();
+    let layer = target
+        .tracks()
+        .binary_search_by_key(&record.track, |t| t.id)
+        .ok()
+        .and_then(|idx| layers.iter().find(|l| l.id == target.tracks()[idx].layer))
+        .map(|l| layer_name(l, &layers))
+        .unwrap_or("Unknown layer");
+    let kind = if record.host_track.is_some() { "T-junction" } else { "Via" };
+    let id_str = record.id.to_string();
+    let short_id = &id_str[..8];
+    let params_text = format_teardrop_params(record.parameters, unit);
+    let summary = format!("{kind} ({layer}, {params_text}) [{short_id}]");
+    let attachment = match (record.via, record.host_track) {
+        (Some(via), _) => format!("Via: {via}"),
+        (_, Some(host)) => format!("Host track: {host}"),
+        _ => String::new(),
+    };
+    let tooltip = format!("{kind} teardrop\nID: {id_str}\nStem track: {}\n{attachment}\nLayer: {layer}\nParameters: {params_text}", record.track);
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.add(egui::Label::new(summary).wrap()).on_hover_text(tooltip);
+        let remove = ui
+            .add_enabled_ui(enabled, |ui| {
+                let button = ui.small_button("Remove");
+                button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, format!("Remove teardrop {short_id}")));
+                button
+            })
+            .inner;
+        automation::publish(ui, &remove, format!("{handle_prefix}:remove_teardrop:{id_str}"));
+        if remove.clicked() {
+            action = Some((
+                pcbcraft_engine::board::teardrop::EDIT_TEARDROPS,
+                serde_json::json!({"edits":{"add":[],"remove":[record.id]}}),
+            ));
+        }
+    });
+    action
+}
+
+/// Board-level teardrop inspection and one-click recovery when nothing is selected.
+pub(super) fn board_teardrops_section(
+    ui: &mut Ui,
+    target: pcbcraft_engine::board::view::BoardView<'_>,
+    unit: units::Unit,
+    view: crate::editor_view::ViewId,
+    enabled: bool,
+) -> Option<(&'static str, serde_json::Value)> {
+    const MAX_SHOWN: usize = 64;
+    let records = target.teardrops();
+    if records.is_empty() {
+        return None;
+    }
+    let mut action = None;
+    let prefix = format!("board_properties:{}", view.0);
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.strong("Saved Teardrops");
+        let remove_all = ui.add_enabled_ui(enabled, |ui| pcbcraft_chrome::controls::button(ui, "Remove All Teardrops")).inner;
+        automation::publish(ui, &remove_all, format!("{prefix}:remove_all_teardrops"));
+        if remove_all.clicked() {
+            let ids: Vec<_> = records.iter().map(|r| r.id).collect();
+            action = Some((
+                pcbcraft_engine::board::teardrop::EDIT_TEARDROPS,
+                serde_json::json!({"edits":{"add":[],"remove":ids}}),
+            ));
+        }
+    });
+    egui::ScrollArea::vertical().id_salt(("board_teardrops_list", view)).max_height(160.0).show(ui, |ui| {
+        for record in records.iter().take(MAX_SHOWN) {
+            if let Some(edit) = teardrop_item_ui(ui, target, record, unit, &prefix, enabled)
+                && action.is_none()
+            {
+                action = Some(edit);
+            }
+        }
+        if records.len() > MAX_SHOWN {
+            ui.label(format!("+{} more teardrops (use Remove All Teardrops to clear all)", records.len() - MAX_SHOWN));
+        }
+    });
+    action
+}
+
 /// Property controls return domain edits or a captured chooser request to their owning view.
 pub(super) enum CopperAction {
     Command(&'static str, serde_json::Value),
@@ -238,6 +415,43 @@ pub(super) fn copper_properties(
             .inner
         {
             edit = Some((pcbcraft_engine::SET_VIA_SIZE, serde_json::json!({"vias":ids,"via_diameter_nm":first.diameter_nm,"via_drill_nm":drill})));
+        }
+        ui.end_row();
+    }
+    let attached: Vec<_> = target
+        .teardrops()
+        .iter()
+        .filter(|r| {
+            selected.contains(&r.track)
+                || r.host_track.is_some_and(|host| selected.contains(&host))
+                || r.via.is_some_and(|via| selected.contains(&via))
+        })
+        .collect();
+    if !attached.is_empty() {
+        ui.label("Teardrops");
+        ui.vertical(|ui| {
+            for record in attached.iter().take(16) {
+                if let Some(cmd) = teardrop_item_ui(ui, target, record, unit, &handle, ui.is_enabled())
+                    && edit.is_none()
+                {
+                    edit = Some(cmd);
+                }
+            }
+            if attached.len() > 16 {
+                ui.label(format!("+{} more attached teardrops", attached.len() - 16));
+            }
+        });
+        ui.end_row();
+    }
+    if tracks.len() == 2
+        && vias.is_empty()
+        && let Some((stem, host)) = eligible_junction_pair(target, tracks[0], tracks[1])
+    {
+        ui.label("T-junction");
+        let add = pcbcraft_chrome::controls::button(ui, "Add T-junction Teardrop");
+        automation::publish(ui, &add, format!("{handle}:add_junction_teardrop"));
+        if add.clicked() && edit.is_none() {
+            edit = Some((pcbcraft_engine::board::teardrop::EDIT_TEARDROPS, add_junction_teardrop_params(target, stem, host)));
         }
         ui.end_row();
     }

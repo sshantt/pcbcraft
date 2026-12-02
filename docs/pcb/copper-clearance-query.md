@@ -1,13 +1,15 @@
 # Snapshot copper queries
 
 The engine's `board::geometry::Contour` represents convex copper as an integer
-core expanded by a floating radius. Rectangular and rounded rectangular pads
+core expanded by a floating radius, a native circular sweep, or a closed
+teardrop polygon. Rectangular and rounded rectangular pads
 retain their resolved cores. Circles, ovals, round-ended straight tracks and
 through vias use point or segment cores. [Native circular tracks](circular-copper-records.md)
 use their validated sweep and round ends. Shared queries and DRC evaluate that
 sweep analytically against the other copper, through holes and straight outline
 edges. A caller can build the same contour for a disposable probe with
 `Contour::circular` and supply its intended copper layers to the query.
+Mixed boards combining circular tracks and teardrops are refused.
 
 `Session::clearance_query(BoardTarget, clearance_nm)` captures an immutable
 project snapshot, explicit board, session identity, opening, revision and effective
@@ -23,8 +25,9 @@ apply at commit. No new worker, persisted membership graph or saved format is in
 engine API. [Assigned net classes](../formats/net-class-consumers.md) supply per-object
 requirements and inspectable provenance to pairs, probes, overlays and DRC.
 
-`objects()` supplies source copper in pad/straight-track/via/arc order with resolved copper
-layers, contours, item references and intended membership. A mapped pad retains
+`objects()` supplies copper in pad/straight-track/via/arc/teardrop order with resolved copper
+layers, contours, item references and intended membership. Each teardrop
+inherits the intended membership and physical island of its attached track. A mapped pad retains
 its own intended membership; routed copper inherits the sorted membership set of
 its connectivity island. Membership comes from the accepted board baseline when
 present, otherwise from snapshot electrical connectivity. Empty membership stays
@@ -49,7 +52,8 @@ That crossover is a tuning choice, not a universal optimum. Results return in
 source order after exact layer filtering. Extra candidates are permitted; the final gap/contact
 predicate decides the result. DRC streams its candidates and skips its existing
 same-island and known same-net clearance exemptions before evaluating distances,
-so it does not allocate an intermediate all-pairs decision table.
+so it does not allocate an intermediate all-pairs decision table. DRC reports
+teardrop contact between separate physical islands even at zero required clearance.
 
 `DirtyRegion::between_geometry_edits` identifies a local geometry neighborhood,
 not a complete DRC recheck set. It includes added and modified objects and

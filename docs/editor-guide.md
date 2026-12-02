@@ -1025,13 +1025,15 @@ not pad flashes. Copper obrounds emitted as strokes are not tagged as pads. Mask
 paste and silkscreen artwork use `Material`. The closed loops in the outline file
 use the `Profile` aperture function.
 
-On copper, X2 `.N` identifies the intended net of pads, tracks and vias. Component pads
-carry `.C` (reference designator) and, on outer copper, `.P` (reference and physical pin
-number). A footprint land explicitly unmapped to a pin has an empty pin number.
-A short between intended nets or an unresolved via assignment leaves the affected
-tracks and vias without `.N`; individually assigned pads keep their intended net.
-Pads, tracks and vias use the same Gerber name for a given intended net. Distinct
-nets with the same display name get distinct Gerber names. Separate unwired
+On copper, X2 `.N` identifies the intended net of pads, tracks, vias and teardrop
+regions. Component pads carry `.C` (reference designator) and, on outer copper, `.P`
+(reference and physical pin number). A footprint land explicitly unmapped to a pin
+has an empty pin number. A short between intended nets or an unresolved via
+assignment leaves the affected tracks and vias without `.N`; individually assigned
+pads keep their intended net. At vias and T-junctions, the teardrop region uses its
+stem track's `.N`, whether named, empty or absent, and has no `.C` or `.P`.
+Objects use the same Gerber name for a given intended net. Distinct nets with the
+same display name get distinct Gerber names. Separate unwired
 terminals that each join several pads get distinct names even before the board
 has an accepted update baseline. Copper with no net has an empty `.N`.
 To avoid the reserved `N/C` marker, net names
