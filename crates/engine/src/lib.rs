@@ -239,6 +239,7 @@ enum ParamKind {
     BoardSide,
     RuleLength,
     BoardRules,
+    FabricationProfile,
     PlacementOrigin,
     TestPointTarget,
     PlacedPadProperties,
@@ -447,6 +448,7 @@ impl ParamKind {
             Self::FootprintPitch => json!({"type":"integer","minimum":1,"maximum":board::transform::MAX_FOOTPRINT_PITCH_NM}),
             Self::BoardSide => json!({"type":"string","enum":["front","back"]}),
             Self::BoardRules => board::rules::schema(),
+            Self::FabricationProfile => board::fabrication_profile::schema(),
             Self::PlacementOrigin => board::origin::schema(),
             Self::TestPointTarget => board::test_points::target_schema(),
             Self::PlacedPadProperties => {
@@ -913,6 +915,8 @@ impl ParamKind {
             Self::AssemblyProfileRevision => Err("must be a positive content revision or null"),
             Self::RuleLength if value.as_i64().is_some_and(|n| (0..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::RuleLength => Err("must be a length from 0 to the board coordinate range"),
+            Self::FabricationProfile if board::fabrication_profile::FabricationProfile::from_value(value).is_ok() => Ok(()),
+            Self::FabricationProfile => Err("must be a valid portable fabrication profile (pcbcraft-fabrication-profile/1)"),
             Self::BoardSide if matches!(value.as_str(), Some("front" | "back")) => Ok(()),
             Self::BoardSide => Err("must be front or back"),
             Self::ViaMoves => {
@@ -3033,6 +3037,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Request-local via limit; cannot weaken saved hard limits",
                 kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "fabrication_profile",
+                required: false,
+                summary: "Optional portable fabrication profile (pcbcraft-fabrication-profile/1) whose stricter minimums apply for this check only",
+                kind: ParamKind::FabricationProfile,
             },
         ],
     },

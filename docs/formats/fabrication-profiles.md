@@ -7,8 +7,14 @@ tier metadata are descriptive only; identity comes from `(id, revision)`, never 
 name or a file path.
 
 This slice defines the portable document schema, validation rules and canonical JSON import/export
-(`pcbcraft_engine::board::fabrication_profile::FabricationProfile`). Project attachment, board
-adoption, rule-floor resolution and DRC checks belong to later slices; see the
+(`pcbcraft_engine::board::fabrication_profile::FabricationProfile`), and request-local DRC checking
+through `pcb.check_design`'s optional `fabrication_profile` parameter. When supplied, stricter
+profile minimums (`constraints.copper.min_copper_spacing_nm`, `min_trace_width_nm`,
+`copper_to_edge_clearance_nm`, and `constraints.holes.min_via_land_diameter_nm`,
+`min_annular_ring_nm`) tighten the resolved check limits without mutating saved board rules or
+weakening stronger board, net-class or request limits; findings triggered by a profile limit cite
+the profile entry and offline provenance. Project attachment, board adoption, rule-looseness
+auditing and conditional factor resolution belong to later slices; see the
 [PCB representation design](../design/pcb-representation.md#project-settings-and-fabrication-profiles).
 
 ## Canonical units and strict decoding

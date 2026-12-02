@@ -4136,6 +4136,188 @@
             "minimum": 0,
             "type": "integer"
           },
+          "fabrication_profile": {
+            "additionalProperties": false,
+            "properties": {
+              "constraints": {
+                "additionalProperties": false,
+                "properties": {
+                  "copper": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "copper_to_edge_clearance_nm": {
+                        "maximum": 100000000,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "min_copper_spacing_nm": {
+                        "maximum": 100000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "min_trace_width_nm": {
+                        "maximum": 100000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "holes": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "min_annular_ring_nm": {
+                        "maximum": 100000000,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "min_finished_plated_hole_nm": {
+                        "maximum": 100000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "min_finished_unplated_hole_nm": {
+                        "maximum": 100000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "min_hole_to_hole_clearance_nm": {
+                        "maximum": 100000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "min_tool_drill_plated_nm": {
+                        "maximum": 100000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "min_tool_drill_unplated_nm": {
+                        "maximum": 100000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "min_via_land_diameter_nm": {
+                        "maximum": 100000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "silkscreen": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "min_pad_or_mask_clearance_nm": {
+                        "maximum": 10000000,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "min_stroke_width_nm": {
+                        "maximum": 10000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "min_text_height_nm": {
+                        "maximum": 10000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "via_capabilities": {
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              },
+              "fabricator": {
+                "maxLength": 80,
+                "minLength": 1,
+                "type": "string"
+              },
+              "format": {
+                "const": "pcbcraft-fabrication-profile/1"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "name": {
+                "maxLength": 80,
+                "minLength": 1,
+                "type": "string"
+              },
+              "offered_stackups": {
+                "items": {
+                  "type": "object"
+                },
+                "maxItems": 32,
+                "type": "array"
+              },
+              "process": {
+                "maxLength": 80,
+                "minLength": 1,
+                "type": "string"
+              },
+              "provenance": {
+                "additionalProperties": false,
+                "properties": {
+                  "document": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "locator": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "revision": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "document"
+                ],
+                "type": "object"
+              },
+              "revision": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "units": {
+                "additionalProperties": false,
+                "properties": {
+                  "length": {
+                    "const": "nm"
+                  },
+                  "ratio": {
+                    "const": "1"
+                  }
+                },
+                "required": [
+                  "length",
+                  "ratio"
+                ],
+                "type": "object"
+              },
+              "version_date": {
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "format",
+              "id",
+              "revision",
+              "name",
+              "version_date",
+              "provenance",
+              "units",
+              "constraints"
+            ],
+            "type": "object"
+          },
           "max_via_diameter_nm": {
             "maximum": 987300000,
             "minimum": 0,

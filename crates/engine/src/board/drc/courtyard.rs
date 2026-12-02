@@ -81,6 +81,7 @@ impl Courtyard {
             at,
             items: vec![self.id.clone(), other.id.clone()],
             nets: Vec::new(),
+            profile: None,
         })
     }
 }

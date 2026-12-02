@@ -525,3 +525,272 @@ fn copper_starting_on_the_outline_is_marked_off_the_board() {
         assert_eq!(found[0].at, Point { x_nm: 28_000_000, y_nm: 30_000_000 });
     }
 }
+
+/// Build a valid portable fabrication profile JSON document with the given copper/hole limits
+/// and optional offline source URL.
+fn fab_profile_json(copper: Value, holes: Value, locator: Option<&str>) -> Value {
+    let mut provenance = json!({"document": "Synthetic Process Capability Table", "revision": "2026.4"});
+    if let Some(url) = locator {
+        provenance["locator"] = json!(url);
+    }
+    let mut constraints = serde_json::Map::new();
+    if !copper.is_null() {
+        constraints.insert("copper".into(), copper);
+    }
+    if !holes.is_null() {
+        constraints.insert("holes".into(), holes);
+    }
+    json!({
+        "format": "pcbcraft-fabrication-profile/1",
+        "id": "aaaabbbb-cccc-dddd-eeee-ffff00000001",
+        "revision": 1,
+        "name": "Synthetic 4-Layer Standard Process",
+        "fabricator": "Synthetic Fab Co",
+        "process": "4-layer standard",
+        "version_date": "2026-11-26",
+        "provenance": provenance,
+        "units": {"length": "nm", "ratio": "1"},
+        "constraints": constraints
+    })
+}
+
+/// Build a synthetic board with saved clearance rule `board_clearance_nm` and two different-net
+/// tracks separated by an exact edge-to-edge gap of `gap_nm` (both 0.2 mm wide, well inside the
+/// outline).
+fn board_with_two_net_gap(board_clearance_nm: i64, gap_nm: i64) -> Session {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let board = view(&s).target.board;
+    let rules = Rules { clearance_nm: board_clearance_nm, ..Rules::default() };
+    s.apply(crate::SET_RULES, &json!({"board": board, "rules": rules, "expected_revision": s.revision()})).unwrap();
+    let front = copper_layers(&s)[0];
+    let (a, b) = two_net_pads(&s);
+    // Bring two 0.2 mm tracks from pad `a` (net A) and pad `b` (net B) into a parallel corridor at
+    // y = 20..24 mm with exact centreline spacing `width + gap_nm` so edge-to-edge gap is `gap_nm`.
+    let width = 200_000_i64;
+    let x1 = 10_000_000_i64;
+    let x2 = x1 + width + gap_nm;
+    let route_track = |s: &mut Session, pts: &[Point]| {
+        s.apply(
+            ADD_TRACKS,
+            &json!({"layer": front, "width_nm": width, "points": pts, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+    };
+    route_track(
+        &mut s,
+        &[a, Point { x_nm: a.x_nm, y_nm: 18_000_000 }, Point { x_nm: x1, y_nm: 18_000_000 }, Point { x_nm: x1, y_nm: 24_000_000 }],
+    );
+    route_track(
+        &mut s,
+        &[b, Point { x_nm: b.x_nm, y_nm: 16_000_000 }, Point { x_nm: x2, y_nm: 16_000_000 }, Point { x_nm: x2, y_nm: 24_000_000 }],
+    );
+    s
+}
+
+/// A synthetic board with a 0.085 mm copper gap passes with a 0.08 mm saved board rule, and
+/// fails with one finding citing the profile entry and source URL when checked against a
+/// fabrication profile requiring 0.09 mm. Sync execution and incremental `CheckJob` agree, and
+/// saved project bytes, revision and undo history stay untouched.
+#[test]
+fn fabrication_profile_tightens_clearance_and_cites_entry_and_source_url() {
+    let s = board_with_two_net_gap(80_000, 85_000);
+    let board = view(&s).target.board;
+    let before = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+
+    // Without profile: saved 0.08 mm rule passes the 0.085 mm gap.
+    let without = s.execute(CHECK_DESIGN, &json!({"board": board})).unwrap();
+    assert_eq!(without["design_check"]["counts"].get("clearance"), None, "{without:#}");
+
+    // With 0.09 mm profile: fails with exactly one clearance finding citing entry + source URL.
+    let url = "https://example.invalid/capabilities/4l-standard";
+    let profile = fab_profile_json(json!({"min_copper_spacing_nm": 90_000}), Value::Null, Some(url));
+    let params = json!({"board": board, "fabrication_profile": profile});
+    let with_profile = s.execute(CHECK_DESIGN, &params).unwrap();
+    let report = &with_profile["design_check"];
+    assert_eq!(report["rules"]["clearance_nm"], 90_000);
+    assert_eq!(report["sources"]["clearance_nm"]["kind"], "fabrication_profile");
+    assert_eq!(report["sources"]["clearance_nm"]["entry"], "constraints.copper.min_copper_spacing_nm");
+    assert_eq!(report["sources"]["clearance_nm"]["provenance"]["locator"], url);
+    assert_eq!(report["counts"]["clearance"], 1, "{report:#}");
+    let clearance: Vec<_> = report["violations"].as_array().unwrap().iter().filter(|v| v["kind"] == "clearance").collect();
+    assert_eq!(clearance.len(), 1);
+    let finding = clearance[0];
+    assert!(finding["message"].as_str().unwrap().contains("0.085 mm"), "{finding:#}");
+    assert!(finding["message"].as_str().unwrap().contains("constraints.copper.min_copper_spacing_nm"), "{finding:#}");
+    assert!(finding["message"].as_str().unwrap().contains(url), "{finding:#}");
+    assert_eq!(finding["profile"]["entry"], "constraints.copper.min_copper_spacing_nm");
+    assert_eq!(finding["profile"]["provenance"]["locator"], url);
+
+    // Resumable CheckJob matches synchronous execute across batch budgets.
+    for budget in [1, 7, 256] {
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(budget) {}
+        assert_eq!(json!(job.take_report().unwrap()), *report, "budget={budget}");
+    }
+
+    // Read-only: revision and serialized project bytes are completely unchanged.
+    assert_eq!(s.revision(), revision);
+    assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Equality with the profile minimum passes; a stronger saved board rule is never weakened by a
+/// looser profile and does not attach a profile citation.
+#[test]
+fn fabrication_profile_respects_equality_and_stronger_board_rules() {
+    let url = "https://example.invalid/capabilities/4l-standard";
+    let profile = fab_profile_json(json!({"min_copper_spacing_nm": 90_000}), Value::Null, Some(url));
+
+    // Gap == 0.090 mm with 0.090 mm profile passes.
+    let equal = board_with_two_net_gap(80_000, 90_000);
+    let board = view(&equal).target.board;
+    let res = equal.execute(CHECK_DESIGN, &json!({"board": board, "fabrication_profile": profile.clone()})).unwrap();
+    assert_eq!(res["design_check"]["counts"].get("clearance"), None, "{res:#}");
+    assert_eq!(res["design_check"]["rules"]["clearance_nm"], 90_000);
+
+    // Saved board rule 0.12 mm is stronger than 0.09 mm profile: 0.10 mm gap fails under board rule
+    // with no profile citation.
+    let stronger = board_with_two_net_gap(120_000, 100_000);
+    let board = view(&stronger).target.board;
+    let res = stronger.execute(CHECK_DESIGN, &json!({"board": board, "fabrication_profile": profile})).unwrap();
+    let report = &res["design_check"];
+    assert_eq!(report["rules"]["clearance_nm"], 120_000);
+    assert_eq!(report["sources"]["clearance_nm"]["kind"], "board");
+    assert_eq!(report["counts"]["clearance"], 1);
+    let finding = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "clearance").unwrap();
+    assert!(finding.get("profile").is_none(), "stronger board rule must not cite profile: {finding:#}");
+    assert!(!finding["message"].as_str().unwrap().contains("constraints.copper.min_copper_spacing_nm"));
+}
+
+/// Profile limits also tighten track width, board-edge clearance, via land diameter (minimum
+/// only) and annular ring, falling back to `provenance.document` in the message when `locator`
+/// is omitted.
+#[test]
+fn fabrication_profile_tightens_other_dimensions_and_falls_back_to_document_source() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let board = view(&s).target.board;
+    let rules = Rules {
+        min_track_width_nm: 100_000,
+        edge_clearance_nm: 100_000,
+        min_via_diameter_nm: 300_000,
+        min_annular_ring_nm: 50_000,
+        ..Rules::default()
+    };
+    s.apply(crate::SET_RULES, &json!({"board": board, "rules": rules, "expected_revision": s.revision()})).unwrap();
+    let front = copper_layers(&s)[0];
+    // Track 0.11 mm wide (passes 0.10 mm board rule, fails 0.12 mm profile) and 0.15 mm from edge
+    // (passes 0.10 mm board rule, fails 0.20 mm profile).
+    s.apply(
+        ADD_TRACKS,
+        &json!({
+            "layer": front,
+            "width_nm": 110_000,
+            "points": [{"x_nm": 5_000_000, "y_nm": -4_795_000}, {"x_nm": 10_000_000, "y_nm": -4_795_000}],
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    // Via: 0.36 mm diameter, 0.20 mm drill -> 0.08 mm ring (passes 0.30/0.05 board rules, fails
+    // 0.40/0.10 profile limits).
+    s.apply(
+        ADD_VIA,
+        &json!({
+            "at": {"x_nm": 10_000_000, "y_nm": 25_000_000},
+            "via_diameter_nm": 360_000,
+            "via_drill_nm": 200_000,
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+
+    // Baseline without profile passes track width, edge clearance, via diameter and annular ring.
+    let base = s.execute(CHECK_DESIGN, &json!({"board": board})).unwrap();
+    for kind in ["track_width", "edge_clearance", "via_diameter", "annular_ring"] {
+        assert_eq!(base["design_check"]["counts"].get(kind), None, "baseline {kind}: {base:#}");
+    }
+
+    let profile = fab_profile_json(
+        json!({"min_trace_width_nm": 120_000, "copper_to_edge_clearance_nm": 200_000}),
+        json!({"min_via_land_diameter_nm": 400_000, "min_annular_ring_nm": 100_000}),
+        None,
+    );
+    let params = json!({"board": board, "fabrication_profile": profile});
+    let res = s.execute(CHECK_DESIGN, &params).unwrap();
+    let report = &res["design_check"];
+    for (kind, entry) in [
+        ("track_width", "constraints.copper.min_trace_width_nm"),
+        ("edge_clearance", "constraints.copper.copper_to_edge_clearance_nm"),
+        ("via_diameter", "constraints.holes.min_via_land_diameter_nm"),
+        ("annular_ring", "constraints.holes.min_annular_ring_nm"),
+    ] {
+        let finding = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == kind).unwrap();
+        assert_eq!(finding["profile"]["entry"], entry, "{finding:#}");
+        assert!(finding["message"].as_str().unwrap().contains("Synthetic Process Capability Table"), "{finding:#}");
+    }
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(7) {}
+    assert_eq!(json!(job.take_report().unwrap()), *report);
+}
+
+/// Invalid fabrication profiles are refused on both `execute` and `design_check_job` without
+/// changing snapshot, revision or undo history.
+#[test]
+fn invalid_fabrication_profile_is_refused_without_mutating_session() {
+    let s = routed_fixture();
+    let board = view(&s).target.board;
+    let before = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+
+    let mut bad_format = fab_profile_json(json!({"min_copper_spacing_nm": 90_000}), Value::Null, Some("https://example.invalid/p"));
+    bad_format["format"] = json!("pcbcraft-fabrication-profile/99");
+
+    let mut nil_id = fab_profile_json(json!({"min_copper_spacing_nm": 90_000}), Value::Null, Some("https://example.invalid/p"));
+    nil_id["id"] = json!("00000000-0000-0000-0000-000000000000");
+
+    let local_locator = fab_profile_json(json!({"min_copper_spacing_nm": 90_000}), Value::Null, Some("file:///etc/passwd"));
+    let cred_locator = fab_profile_json(json!({"min_copper_spacing_nm": 90_000}), Value::Null, Some("https://user:pass@example.invalid/p"));
+
+    let mut unknown_field = fab_profile_json(json!({"min_copper_spacing_nm": 90_000}), Value::Null, Some("https://example.invalid/p"));
+    unknown_field["unexpected"] = json!(true);
+
+    let float_nm = fab_profile_json(json!({"min_copper_spacing_nm": 90000.0}), Value::Null, Some("https://example.invalid/p"));
+
+    for bad in [Value::Null, json!("not-an-object"), bad_format, nil_id, local_locator, cred_locator, unknown_field, float_nm] {
+        let params = json!({"board": board, "fabrication_profile": bad});
+        assert!(s.execute(CHECK_DESIGN, &params).is_err(), "execute must refuse {params}");
+        assert!(s.design_check_job(&params).is_err(), "design_check_job must refuse {params}");
+    }
+    assert_eq!(s.revision(), revision);
+    assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Request-local overrides and fabrication profiles compose strictly: a stronger request override
+/// wins without citing the profile, while a stronger profile tightens a looser request override
+/// and cites the profile entry and source URL.
+#[test]
+fn fabrication_profile_composes_with_request_overrides_without_weakening() {
+    let s = board_with_two_net_gap(80_000, 85_000);
+    let board = view(&s).target.board;
+    let url = "https://example.invalid/capabilities/4l-standard";
+    let profile = fab_profile_json(json!({"min_copper_spacing_nm": 90_000}), Value::Null, Some(url));
+
+    // Request override 0.11 mm is stronger than 0.09 mm profile: fails under request source, no
+    // profile citation.
+    let stronger_req = s.execute(CHECK_DESIGN, &json!({"board": board, "clearance_nm": 110_000, "fabrication_profile": profile.clone()})).unwrap();
+    let report = &stronger_req["design_check"];
+    assert_eq!(report["rules"]["clearance_nm"], 110_000);
+    assert_eq!(report["sources"]["clearance_nm"]["kind"], "request");
+    let finding = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "clearance").unwrap();
+    assert!(finding.get("profile").is_none(), "stronger request override must not cite profile: {finding:#}");
+
+    // Request override 0.082 mm is looser than 0.09 mm profile: profile wins and cites entry/URL.
+    let looser_req = s.execute(CHECK_DESIGN, &json!({"board": board, "clearance_nm": 82_000, "fabrication_profile": profile})).unwrap();
+    let report = &looser_req["design_check"];
+    assert_eq!(report["rules"]["clearance_nm"], 90_000);
+    assert_eq!(report["sources"]["clearance_nm"]["kind"], "fabrication_profile");
+    let finding = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "clearance").unwrap();
+    assert_eq!(finding["profile"]["entry"], "constraints.copper.min_copper_spacing_nm");
+    assert_eq!(finding["profile"]["provenance"]["locator"], url);
+}

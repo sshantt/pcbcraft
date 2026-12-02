@@ -635,6 +635,21 @@ impl FabricationProfile {
         Ok(profile)
     }
 
+    /// Decode and validate a portable fabrication profile from an already-parsed JSON value.
+    ///
+    /// Enforces the same 1 MiB payload and canonical export bounds, keyed-object structure,
+    /// canonical units, date, provenance and constraint validation as [`Self::decode`].
+    pub fn from_value(value: &serde_json::Value) -> Result<Self, String> {
+        if !value.is_object() {
+            return Err("Fabrication profile must be a JSON object.".into());
+        }
+        let mut writer = BoundedWriter::new(Vec::new(), MAX_PROFILE_BYTES);
+        if let Err(err) = serde_json::to_writer(&mut writer, value) {
+            return Err(if writer.exceeded { INPUT_SIZE_ERROR.into() } else { err.to_string() });
+        }
+        Self::decode(&writer.inner)
+    }
+
     /// Export this fabrication profile in canonical pretty JSON with a trailing newline.
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         self.validate_fields()?;
@@ -722,6 +737,82 @@ impl<W: Write> Write for BoundedWriter<W> {
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
     }
+}
+
+/// The shared catalog schema for an inline portable fabrication profile document.
+pub(crate) fn schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "format": {"const": CURRENT_FORMAT},
+            "id": {"type": "string", "format": "uuid"},
+            "revision": {"type": "integer", "minimum": 1},
+            "name": {"type": "string", "minLength": 1, "maxLength": 80},
+            "fabricator": {"type": "string", "minLength": 1, "maxLength": 80},
+            "process": {"type": "string", "minLength": 1, "maxLength": 80},
+            "version_date": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+            "provenance": {
+                "type": "object",
+                "properties": {
+                    "document": {"type": "string", "minLength": 1},
+                    "revision": {"type": "string", "minLength": 1},
+                    "locator": {"type": "string", "minLength": 1}
+                },
+                "required": ["document"],
+                "additionalProperties": false
+            },
+            "units": {
+                "type": "object",
+                "properties": {
+                    "length": {"const": CANONICAL_LENGTH_UNIT},
+                    "ratio": {"const": CANONICAL_RATIO_UNIT}
+                },
+                "required": ["length", "ratio"],
+                "additionalProperties": false
+            },
+            "constraints": {
+                "type": "object",
+                "properties": {
+                    "copper": {
+                        "type": "object",
+                        "properties": {
+                            "min_trace_width_nm": {"type": "integer", "minimum": 1, "maximum": MAX_DIMENSION_NM},
+                            "min_copper_spacing_nm": {"type": "integer", "minimum": 1, "maximum": MAX_DIMENSION_NM},
+                            "copper_to_edge_clearance_nm": {"type": "integer", "minimum": 0, "maximum": MAX_DIMENSION_NM}
+                        },
+                        "additionalProperties": false
+                    },
+                    "holes": {
+                        "type": "object",
+                        "properties": {
+                            "min_finished_plated_hole_nm": {"type": "integer", "minimum": 1, "maximum": MAX_DIMENSION_NM},
+                            "min_tool_drill_plated_nm": {"type": "integer", "minimum": 1, "maximum": MAX_DIMENSION_NM},
+                            "min_finished_unplated_hole_nm": {"type": "integer", "minimum": 1, "maximum": MAX_DIMENSION_NM},
+                            "min_tool_drill_unplated_nm": {"type": "integer", "minimum": 1, "maximum": MAX_DIMENSION_NM},
+                            "min_via_land_diameter_nm": {"type": "integer", "minimum": 1, "maximum": MAX_DIMENSION_NM},
+                            "min_annular_ring_nm": {"type": "integer", "minimum": 0, "maximum": MAX_DIMENSION_NM},
+                            "min_hole_to_hole_clearance_nm": {"type": "integer", "minimum": 1, "maximum": MAX_DIMENSION_NM}
+                        },
+                        "additionalProperties": false
+                    },
+                    "via_capabilities": {"type": "object"},
+                    "silkscreen": {
+                        "type": "object",
+                        "properties": {
+                            "min_text_height_nm": {"type": "integer", "minimum": 1, "maximum": MAX_SILKSCREEN_NM},
+                            "min_stroke_width_nm": {"type": "integer", "minimum": 1, "maximum": MAX_SILKSCREEN_NM},
+                            "min_pad_or_mask_clearance_nm": {"type": "integer", "minimum": 0, "maximum": MAX_SILKSCREEN_NM}
+                        },
+                        "additionalProperties": false
+                    }
+                },
+                "additionalProperties": false
+            },
+            "offered_stackups": {"type": "array", "maxItems": MAX_OFFERED_STACKUPS, "items": {"type": "object"}}
+        },
+        "required": ["format", "id", "revision", "name", "version_date", "provenance", "units", "constraints"],
+        "additionalProperties": false
+    })
 }
 
 /// Convert a human-authored decimal length with an explicit unit (`nm`, `um`, `µm`, `mm`,

@@ -212,15 +212,15 @@ impl CheckJob {
                 }
             }
             4 => {
-                view.check_dimensions(rules, self.class_rules.as_ref(), &mut self.found);
+                view.check_dimensions(rules, &self.source.effective.sources, self.class_rules.as_ref(), &mut self.found);
                 if let Some(g) = &self.geometry {
-                    view.check_plated_rings(&g.lands, rules, self.class_rules.as_ref(), &mut self.found);
+                    view.check_plated_rings(&g.lands, rules, &self.source.effective.sources, self.class_rules.as_ref(), &mut self.found);
                     if let Some(problems) = self.zone_problems.take() {
-                        BoardView::add_zone_problems(problems, &mut self.found);
+                        BoardView::add_zone_problems(problems, &self.source.effective.sources, &mut self.found);
                     } else {
                         let (fill, problems) = super::super::fill::diagnostics_with_fill(view, g, rules);
                         self.zone_fill = fill;
-                        BoardView::add_zone_problems(problems, &mut self.found);
+                        BoardView::add_zone_problems(problems, &self.source.effective.sources, &mut self.found);
                     }
                     let members = self.zone_fill.as_ref().map_or(&g.members, |fill| &fill.members);
                     view.check_shorts(&g.lands, members, &g.items, &mut self.found);
@@ -228,6 +228,7 @@ impl CheckJob {
             }
             5 => {
                 if let (Some(g), Some(walk)) = (&self.geometry, &mut self.clearance_walk) {
+                    let clearance_profile = super::profile_citation(&self.source.effective.sources, "clearance_nm");
                     let mut done = false;
                     for _ in 0..budget {
                         let (i, j) = match walk.step() {
@@ -243,7 +244,10 @@ impl CheckJob {
                             && d.clearance_violation
                         {
                             let (a, b) = (&g.items[i], &g.items[j]);
-                            let message = super::clearance_message(a, b, d.gap_nm, d.clearance_nm);
+                            let profile = (d.gap_nm > 0. && d.clearance_nm == rules.clearance_nm)
+                                .then(|| clearance_profile.clone())
+                                .flatten();
+                            let message = super::with_profile_citation(super::clearance_message(a, b, d.gap_nm, d.clearance_nm), profile.as_ref());
                             let mut names = vec![a.name.clone(), b.name.clone()];
                             names.sort();
                             self.found.push(Violation {
@@ -252,6 +256,7 @@ impl CheckJob {
                                 at: super::clearance_marker(a, b),
                                 items: names,
                                 nets: Vec::new(),
+                                profile,
                             });
                         }
                     }
@@ -274,6 +279,7 @@ impl CheckJob {
                                 format!("{}:{}", l.to.footprint, l.to.pad.number.as_str()),
                             ],
                             nets: Vec::new(),
+                            profile: None,
                         });
                     }
                 }
@@ -281,14 +287,14 @@ impl CheckJob {
             7 => {
                 if let Some(g) = &self.geometry {
                     let end = self.work.saturating_add(budget).min(g.items.len());
-                    view.check_outline(&g.items[self.work..end], rules, self.class_rules.as_ref(), &mut self.found);
+                    view.check_outline(&g.items[self.work..end], rules, &self.source.effective.sources, self.class_rules.as_ref(), &mut self.found);
                     self.work = end;
                     if end < g.items.len() {
                         return false;
                     }
                     // Empty boards still check authored outlines.
                     if g.items.is_empty() {
-                        view.check_outline(&[], rules, self.class_rules.as_ref(), &mut self.found);
+                        view.check_outline(&[], rules, &self.source.effective.sources, self.class_rules.as_ref(), &mut self.found);
                     }
                 }
                 self.cursor = (0, 1);
@@ -417,6 +423,7 @@ mod tests {
                 at: Point { x_nm: x, y_nm: 0 },
                 items: Vec::new(),
                 nets: Vec::new(),
+                profile: None,
             });
             assert!(findings.listed.len() <= MAX_LISTED);
         }

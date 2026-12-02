@@ -164,6 +164,8 @@ pub enum Source {
     Board { rule: Uuid },
     /// Diagnostic override used for this request only.
     Request,
+    /// Hard minimum tightened by a validated fabrication profile for this check only.
+    FabricationProfile { profile: Uuid, revision: u32, name: String, entry: String, provenance: super::materials::Source },
 }
 
 /// A resolved value set and per-property sources, derived without dirtying the project.
@@ -173,6 +175,49 @@ pub struct Effective {
     pub values: Values,
     /// One explicit source for each typed property, keyed by its stable schema field name.
     pub sources: BTreeMap<String, Source>,
+}
+
+impl Effective {
+    /// Tighten hard minimums with limits declared in a validated fabrication profile without
+    /// weakening stronger built-in, board or request rules or mutating saved board settings.
+    pub fn apply_fabrication_profile(&mut self, profile: &super::fabrication_profile::FabricationProfile) {
+        let mut tighten = |field: &str, entry: &str, target: &mut i64, limit: Option<i64>| {
+            if let Some(limit) = limit
+                && limit > *target
+            {
+                *target = limit;
+                self.sources.insert(
+                    field.into(),
+                    Source::FabricationProfile {
+                        profile: profile.id,
+                        revision: profile.revision,
+                        name: profile.name.clone(),
+                        entry: entry.into(),
+                        provenance: profile.provenance.clone(),
+                    },
+                );
+            }
+        };
+        if let Some(copper) = &profile.constraints.copper {
+            tighten("clearance_nm", "constraints.copper.min_copper_spacing_nm", &mut self.values.clearance_nm, copper.min_copper_spacing_nm);
+            tighten("min_track_width_nm", "constraints.copper.min_trace_width_nm", &mut self.values.min_track_width_nm, copper.min_trace_width_nm);
+            tighten(
+                "edge_clearance_nm",
+                "constraints.copper.copper_to_edge_clearance_nm",
+                &mut self.values.edge_clearance_nm,
+                copper.copper_to_edge_clearance_nm,
+            );
+        }
+        if let Some(holes) = &profile.constraints.holes {
+            tighten(
+                "min_via_diameter_nm",
+                "constraints.holes.min_via_land_diameter_nm",
+                &mut self.values.min_via_diameter_nm,
+                holes.min_via_land_diameter_nm,
+            );
+            tighten("min_annular_ring_nm", "constraints.holes.min_annular_ring_nm", &mut self.values.min_annular_ring_nm, holes.min_annular_ring_nm);
+        }
+    }
 }
 
 impl<'a> BoardView<'a> {

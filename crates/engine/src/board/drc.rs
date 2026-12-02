@@ -90,6 +90,21 @@ pub struct ShortNet {
     pub terminals: Vec<TerminalKey>,
 }
 
+/// Citation linking a DRC finding to the fabrication-profile constraint entry that required it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProfileCitation {
+    /// Stable fabrication profile identity.
+    pub profile: Uuid,
+    /// Content revision of the fabrication profile.
+    pub revision: u32,
+    /// Human-readable fabrication profile name.
+    pub name: String,
+    /// Canonical dotted constraint entry path (for example `constraints.copper.min_copper_spacing_nm`).
+    pub entry: String,
+    /// Offline provenance document, optional revision and descriptive source URL/locator.
+    pub provenance: super::materials::Source,
+}
+
 /// One finding: what, where (a representative point in board nanometers) and which items.
 /// Items are footprint IDs (`footprint-N`), pads (`footprint-N:pad`), mechanical
 /// openings (`footprint-N:npth:index`, 1-based in the pinned definition), or track/via UUIDs.
@@ -105,6 +120,10 @@ pub struct Violation {
     /// references above and logical terminals here belong to the checked board snapshot.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nets: Vec<ShortNet>,
+    /// Fabrication-profile entry and offline provenance when a profile limit tightened the rule
+    /// that produced this finding; absent for built-in, board, net-class or request rules.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ProfileCitation>,
 }
 
 /// The result of one check. `violations` is capped; `counts` covers every finding.
@@ -207,6 +226,29 @@ fn mm(nm: f64) -> String {
     format!("{:.3} mm", nm / 1_000_000.)
 }
 
+/// Extract a finding citation when `field` was tightened by a validated fabrication profile.
+fn profile_citation(sources: &BTreeMap<String, super::rules::Source>, field: &str) -> Option<ProfileCitation> {
+    match sources.get(field) {
+        Some(super::rules::Source::FabricationProfile { profile, revision, name, entry, provenance }) => Some(ProfileCitation {
+            profile: *profile,
+            revision: *revision,
+            name: name.clone(),
+            entry: entry.clone(),
+            provenance: provenance.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// Append a concise profile entry and source citation when a profile limit required the finding.
+fn with_profile_citation(mut message: String, citation: Option<&ProfileCitation>) -> String {
+    if let Some(citation) = citation {
+        let source = citation.provenance.locator.as_deref().unwrap_or(citation.provenance.document.as_str());
+        message.push_str(&format!(" (profile \"{}\" {}, source {})", citation.name, citation.entry, source));
+    }
+    message
+}
+
 /// Capture exact per-object authority once for either checker. Unavailable policy becomes an
 /// explicit incomplete finding; only contradictions in dimensions the checker uses block it.
 fn capture_class_rules(
@@ -227,6 +269,7 @@ fn capture_class_rules(
                 at: Point { x_nm: 0, y_nm: 0 },
                 items: Vec::new(),
                 nets: Vec::new(),
+                profile: None,
             });
             return None;
         }
@@ -257,26 +300,33 @@ fn capture_class_rules(
     }
     for ((_, message), items) in conflicts {
         let at = geometry.items.iter().find(|item| items.contains(&item.name)).map_or(Point { x_nm: 0, y_nm: 0 }, |item| item.at);
-        found.push(Violation { kind: Kind::NetClassConflict, message, at, items, nets: Vec::new() });
+        found.push(Violation { kind: Kind::NetClassConflict, message, at, items, nets: Vec::new(), profile: None });
     }
     Some(context)
 }
 
 impl BoardView<'_> {
     /// Native and isolated browser zone diagnostics share the same stable finding mapping.
-    fn add_zone_problems(problems: Vec<super::fill::Problem>, found: &mut Findings) {
+    fn add_zone_problems(
+        problems: Vec<super::fill::Problem>,
+        sources: &BTreeMap<String, super::rules::Source>,
+        found: &mut Findings,
+    ) {
         use super::fill::ProblemKind;
+        let clearance_profile = profile_citation(sources, "clearance_nm");
+        let edge_profile = profile_citation(sources, "edge_clearance_nm");
         for problem in problems {
-            let kind = match problem.kind {
-                ProblemKind::NetUnavailable => Kind::ZoneNetUnavailable,
-                ProblemKind::RemovedIslandPads => Kind::ZoneDisconnected,
-                ProblemKind::Unavailable => Kind::ZoneFillUnavailable,
-                ProblemKind::Clearance => Kind::Clearance,
-                ProblemKind::BoardEdge => Kind::EdgeClearance,
+            let (kind, profile) = match problem.kind {
+                ProblemKind::NetUnavailable => (Kind::ZoneNetUnavailable, None),
+                ProblemKind::RemovedIslandPads => (Kind::ZoneDisconnected, None),
+                ProblemKind::Unavailable => (Kind::ZoneFillUnavailable, None),
+                ProblemKind::Clearance => (Kind::Clearance, clearance_profile.clone()),
+                ProblemKind::BoardEdge => (Kind::EdgeClearance, edge_profile.clone()),
             };
             let mut items = vec![problem.zone.to_string()];
             items.extend(problem.items);
-            found.push(Violation { kind, message: problem.message, at: problem.at, items, nets: Vec::new() });
+            let message = with_profile_citation(problem.message, profile.as_ref());
+            found.push(Violation { kind, message, at: problem.at, items, nets: Vec::new(), profile });
         }
     }
 
@@ -308,6 +358,7 @@ impl BoardView<'_> {
                 .chain(self.teardrops().iter().map(|record| record.id.to_string()))
                 .collect(),
             nets: Vec::new(),
+            profile: None,
         });
         found.finish(effective.values, effective.sources.clone())
     }
@@ -323,24 +374,28 @@ impl BoardView<'_> {
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
         let items = &geometry.items;
         let (fill, problems) = super::fill::diagnostics_with_fill(self, &geometry, rules);
-        Self::add_zone_problems(problems, &mut found);
-        self.check_dimensions(rules, class_rules.as_ref(), &mut found);
-        self.check_plated_rings(&geometry.lands, rules, class_rules.as_ref(), &mut found);
+        Self::add_zone_problems(problems, &effective.sources, &mut found);
+        self.check_dimensions(rules, &effective.sources, class_rules.as_ref(), &mut found);
+        self.check_plated_rings(&geometry.lands, rules, &effective.sources, class_rules.as_ref(), &mut found);
 
         let members = fill.as_ref().map_or(&geometry.members, |fill| &fill.members);
         self.check_shorts(&geometry.lands, members, items, &mut found);
 
         // Physical island short diagnostics remain independent of the strict clearance rule.
+        let clearance_profile = profile_citation(&effective.sources, "clearance_nm");
         for decision in geometry.clearance_pairs(rules.clearance_nm, class_rules.as_ref()) {
             if !decision.clearance_violation {
                 continue;
             }
             if let Some(i) = decision.first {
                 let (a, b) = (&items[i], &items[decision.second]);
-                let message = clearance_message(a, b, decision.gap_nm, decision.clearance_nm);
+                let profile = (decision.gap_nm > 0. && decision.clearance_nm == rules.clearance_nm)
+                    .then(|| clearance_profile.clone())
+                    .flatten();
+                let message = with_profile_citation(clearance_message(a, b, decision.gap_nm, decision.clearance_nm), profile.as_ref());
                 let mut names = vec![a.name.clone(), b.name.clone()];
                 names.sort();
-                found.push(Violation { kind: Kind::Clearance, message, at: clearance_marker(a, b), items: names, nets: Vec::new() });
+                found.push(Violation { kind: Kind::Clearance, message, at: clearance_marker(a, b), items: names, nets: Vec::new(), profile });
             }
         }
 
@@ -355,11 +410,12 @@ impl BoardView<'_> {
                         format!("{}:{}", line.to.footprint, line.to.pad.number.as_str()),
                     ],
                     nets: Vec::new(),
+                    profile: None,
                 });
             }
         }
 
-        self.check_outline(items, rules, class_rules.as_ref(), &mut found);
+        self.check_outline(items, rules, &effective.sources, class_rules.as_ref(), &mut found);
         self.check_courtyards(&mut found);
 
         let mut report = found.finish(rules, effective.sources);
@@ -368,52 +424,86 @@ impl BoardView<'_> {
     }
 
     /// Check authored track/via dimensions without preparing connectivity or changing state.
-    fn check_dimensions(self, rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
+    fn check_dimensions(
+        self,
+        rules: Rules,
+        sources: &BTreeMap<String, super::rules::Source>,
+        context: Option<&super::class_rules::Context>,
+        found: &mut Findings,
+    ) {
+        let track_profile = profile_citation(sources, "min_track_width_nm");
+        let via_diameter_profile = profile_citation(sources, "min_via_diameter_nm");
+        let ring_profile = profile_citation(sources, "min_annular_ring_nm");
         let tracks = self.tracks().iter().map(|track| (track.id, track.width_nm, midpoint(track.start, track.end)));
         let arcs = self.arc_tracks().iter().map(|arc| (arc.id, arc.width_nm, arc.start));
         for (id, width, at) in tracks.chain(arcs) {
-            let rules = context.map_or(rules, |context| context.limits_for(&id.to_string(), rules));
-            if width < rules.min_track_width_nm {
-                found.push(Violation {
-                    kind: Kind::TrackWidth,
-                    message: format!("Track is {} wide, below the {} minimum", mm(width as f64), mm(rules.min_track_width_nm as f64)),
-                    at,
-                    items: vec![id.to_string()],
-                    nets: Vec::new(),
-                });
+            let object_rules = context.map_or(rules, |context| context.limits_for(&id.to_string(), rules));
+            if width < object_rules.min_track_width_nm {
+                let profile = (object_rules.min_track_width_nm == rules.min_track_width_nm).then(|| track_profile.clone()).flatten();
+                let message = with_profile_citation(
+                    format!("Track is {} wide, below the {} minimum", mm(width as f64), mm(object_rules.min_track_width_nm as f64)),
+                    profile.as_ref(),
+                );
+                found.push(Violation { kind: Kind::TrackWidth, message, at, items: vec![id.to_string()], nets: Vec::new(), profile });
             }
         }
         for via in self.vias() {
-            let rules = context.map_or(rules, |context| context.limits_for(&via.id.to_string(), rules));
-            for (kind, value, min, max, name) in [
-                (Kind::ViaDiameter, via.diameter_nm, rules.min_via_diameter_nm, rules.max_via_diameter_nm, "Via diameter"),
-                (Kind::ViaDrill, via.drill_nm, rules.min_via_drill_nm, rules.max_via_drill_nm, "Via drill"),
+            let object_rules = context.map_or(rules, |context| context.limits_for(&via.id.to_string(), rules));
+            for (kind, value, min, max, name, min_profile, base_min) in [
+                (
+                    Kind::ViaDiameter,
+                    via.diameter_nm,
+                    object_rules.min_via_diameter_nm,
+                    object_rules.max_via_diameter_nm,
+                    "Via diameter",
+                    &via_diameter_profile,
+                    rules.min_via_diameter_nm,
+                ),
+                (
+                    Kind::ViaDrill,
+                    via.drill_nm,
+                    object_rules.min_via_drill_nm,
+                    object_rules.max_via_drill_nm,
+                    "Via drill",
+                    &None,
+                    rules.min_via_drill_nm,
+                ),
             ] {
-                if !(min..=max).contains(&value) {
-                    found.push(Violation {
-                        kind,
-                        message: format!("{name} is {}, outside {} to {}", mm(value as f64), mm(min as f64), mm(max as f64)),
-                        at: via.at,
-                        items: vec![via.id.to_string()],
-                        nets: Vec::new(),
-                    });
+                if value < min || value > max {
+                    let profile = (value < min && min == base_min).then(|| min_profile.clone()).flatten();
+                    let raw = if min <= max {
+                        format!("{name} is {}, outside {} to {}", mm(value as f64), mm(min as f64), mm(max as f64))
+                    } else if value < min {
+                        format!("{name} is {}, below the {} minimum", mm(value as f64), mm(min as f64))
+                    } else {
+                        format!("{name} is {}, above the {} maximum", mm(value as f64), mm(max as f64))
+                    };
+                    let message = with_profile_citation(raw, profile.as_ref());
+                    found.push(Violation { kind, message, at: via.at, items: vec![via.id.to_string()], nets: Vec::new(), profile });
                 }
             }
             let ring = (via.diameter_nm - via.drill_nm) / 2;
-            if ring < rules.min_annular_ring_nm {
-                found.push(Violation {
-                    kind: Kind::AnnularRing,
-                    message: format!("Via annular ring is {}, below the {} minimum", mm(ring as f64), mm(rules.min_annular_ring_nm as f64)),
-                    at: via.at,
-                    items: vec![via.id.to_string()],
-                    nets: Vec::new(),
-                });
+            if ring < object_rules.min_annular_ring_nm {
+                let profile = (object_rules.min_annular_ring_nm == rules.min_annular_ring_nm).then(|| ring_profile.clone()).flatten();
+                let message = with_profile_citation(
+                    format!("Via annular ring is {}, below the {} minimum", mm(ring as f64), mm(object_rules.min_annular_ring_nm as f64)),
+                    profile.as_ref(),
+                );
+                found.push(Violation { kind: Kind::AnnularRing, message, at: via.at, items: vec![via.id.to_string()], nets: Vec::new(), profile });
             }
         }
     }
 
     /// Report slot and layer-specific pad ring minima on the resolved copper geometry.
-    fn check_plated_rings(self, lands: &[Land], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
+    fn check_plated_rings(
+        self,
+        lands: &[Land],
+        rules: Rules,
+        sources: &BTreeMap<String, super::rules::Source>,
+        context: Option<&super::class_rules::Context>,
+        found: &mut Findings,
+    ) {
+        let ring_profile = profile_citation(sources, "min_annular_ring_nm");
         for land in lands {
             let (kind, ring) = if let Some(slot) = land.plated_slot {
                 ("Plated slot", slot.annular_ring_nm(&land.contour()))
@@ -425,13 +515,12 @@ impl BoardView<'_> {
             let key = format!("{}:{}", land.key.0, land.key.1);
             let minimum = context.map_or(rules, |context| context.limits_for(&key, rules)).min_annular_ring_nm;
             if ring < minimum as f64 {
-                found.push(Violation {
-                    kind: Kind::AnnularRing,
-                    message: format!("{kind} annular ring is {}, below the {} minimum", mm(ring), mm(minimum as f64)),
-                    at: land.center,
-                    items: vec![key],
-                    nets: Vec::new(),
-                });
+                let profile = (minimum == rules.min_annular_ring_nm).then(|| ring_profile.clone()).flatten();
+                let message = with_profile_citation(
+                    format!("{kind} annular ring is {}, below the {} minimum", mm(ring), mm(minimum as f64)),
+                    profile.as_ref(),
+                );
+                found.push(Violation { kind: Kind::AnnularRing, message, at: land.center, items: vec![key], nets: Vec::new(), profile });
             }
         }
     }
@@ -489,6 +578,7 @@ impl BoardView<'_> {
                     at: via.at,
                     items: vec![via.id.to_string()],
                     nets: Vec::new(),
+                    profile: None,
                 });
             }
         }
@@ -507,6 +597,7 @@ impl BoardView<'_> {
                     at: via.at,
                     items: island.iter().map(|n| items[*n].name.clone()).collect(),
                     nets: Vec::new(),
+                    profile: None,
                 });
             }
         }
@@ -574,6 +665,7 @@ impl BoardView<'_> {
                     at,
                     items: names_of_items,
                     nets,
+                    profile: None,
                 });
             }
         }
@@ -585,7 +677,14 @@ impl BoardView<'_> {
     /// contours continue to nest by even-odd parity so a cut-out away from an overlap stays a
     /// cut-out and names its drawing. Penetration remains a finding at zero required clearance.
     /// Open outline paths still count as edges.
-    fn check_outline(self, items: &[Item], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
+    fn check_outline(
+        self,
+        items: &[Item],
+        rules: Rules,
+        sources: &BTreeMap<String, super::rules::Source>,
+        context: Option<&super::class_rules::Context>,
+        found: &mut Findings,
+    ) {
         let outline = self.outline_edges();
         let Outline { drawn, polygons, ambiguous, edges, .. } = &outline;
         if polygons.is_empty() {
@@ -596,6 +695,7 @@ impl BoardView<'_> {
                     at: Point { x_nm: 0, y_nm: 0 },
                     items: Vec::new(),
                     nets: Vec::new(),
+                    profile: None,
                 });
             }
             return;
@@ -607,11 +707,13 @@ impl BoardView<'_> {
                 at: *at,
                 items: drawings.iter().map(Uuid::to_string).collect(),
                 nets: Vec::new(),
+                profile: None,
             });
         }
+        let edge_profile = profile_citation(sources, "edge_clearance_nm");
         for item in items {
             let subject = if item.mechanical { "Non-plated hole" } else { "Copper" };
-            let rules = context.map_or(rules, |context| context.limits_for(&item.name, rules));
+            let object_rules = context.map_or(rules, |context| context.limits_for(&item.name, rules));
             if let Some((at, around)) = outline.off_board(&item.contour) {
                 let mut names = vec![item.name.clone()];
                 let message = if around.is_empty() {
@@ -620,27 +722,33 @@ impl BoardView<'_> {
                     names.extend(outline.blocking_edge(&item.contour, true).map(|(drawing, _, _)| drawing.to_string()));
                     format!("{subject} lies inside a board cut-out")
                 };
-                found.push(Violation { kind: Kind::OutsideBoard, message, at, items: names, nets: Vec::new() });
+                found.push(Violation { kind: Kind::OutsideBoard, message, at, items: names, nets: Vec::new(), profile: None });
                 continue;
             }
             let (distance, crosses) = edge_gap(edges, &item.contour);
-            let required = rules.edge_clearance_nm as f64;
+            let required = object_rules.edge_clearance_nm as f64;
             let below = if item.contour.arc_geometry().is_some() {
                 distance < required - super::arc::geometry::CONTACT_TOLERANCE_NM
             } else {
                 distance < required
             };
             if crosses || below {
+                let profile = (!crosses && object_rules.edge_clearance_nm == rules.edge_clearance_nm)
+                    .then(|| edge_profile.clone())
+                    .flatten();
+                let raw = if crosses {
+                    format!("{subject} crosses the Board Outline")
+                } else {
+                    format!("{subject} is {} from the board edge, below the {} rule", mm(distance.max(0.)), mm(object_rules.edge_clearance_nm as f64))
+                };
+                let message = with_profile_citation(raw, profile.as_ref());
                 found.push(Violation {
                     kind: Kind::EdgeClearance,
-                    message: if crosses {
-                        format!("{subject} crosses the Board Outline")
-                    } else {
-                        format!("{subject} is {} from the board edge, below the {} rule", mm(distance.max(0.)), mm(rules.edge_clearance_nm as f64))
-                    },
+                    message,
                     at: edge_marker(edges, &item.contour).unwrap_or(item.at),
                     items: vec![item.name.clone()],
                     nets: Vec::new(),
+                    profile,
                 });
             }
         }
@@ -1001,10 +1109,18 @@ impl Session {
         if overrides.is_null() {
             overrides = json!({});
         }
+        let profile = match overrides.as_object_mut().and_then(|fields| fields.remove("fabrication_profile")) {
+            Some(value) => Some(super::fabrication_profile::FabricationProfile::from_value(&value).map_err(CommandError::InvalidParams)?),
+            None => None,
+        };
         if let Some(fields) = overrides.as_object_mut() {
             fields.remove("board");
         }
-        Ok((view, view.resolve_rules(&overrides)?))
+        let mut effective = view.resolve_rules(&overrides)?;
+        if let Some(profile) = &profile {
+            effective.apply_fabrication_profile(profile);
+        }
+        Ok((view, effective))
     }
 }
 
