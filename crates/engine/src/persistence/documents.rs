@@ -125,6 +125,10 @@ pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
 /// Closed silkscreen paths can carry an authored fill.
 pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
 pub(crate) const ZONE_HOLES_BOARD_FORMAT: &str = "pcbcraft-board/63";
+pub(crate) const LOCAL_NETS_BOARD_FORMAT: &str = "pcbcraft-board/66";
+/// Format 66 vocabulary plus separate paste openings in a board-local pad override. Written
+/// only when such an override exists, so boards without one keep their earlier format.
+pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 /// Current board vocabulary plus per-kind zone connection styles; written only when used.
@@ -153,6 +157,47 @@ const STROKED_BOARD_FORMAT: &str = "pcbcraft-board/16";
 
 /// Relative portable paths and exact document bytes; folders carry no hash manifest.
 pub type Documents = BTreeMap<String, Vec<u8>>;
+
+/// Read a native JSON document's format tag without deserializing its authored data.
+pub fn document_format(bytes: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Header {
+        format: String,
+    }
+    serde_json::from_slice::<Header>(bytes).ok().map(|header| header.format)
+}
+
+/// Whether a decoded baseline already has the same managed headers the native writer would emit.
+/// Use during Open or on a file worker, not during rendering: this inspects the stored documents
+/// and the subset of authored records that choose the write format. Layout and package upgrades
+/// are the caller's responsibility.
+pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> bool {
+    let has_format = |path: &str, expected: &str| documents.get(path).and_then(|bytes| document_format(bytes)).as_deref() == Some(expected);
+    has_format(ENTRY_POINT, CURRENT_PROJECT_FORMAT)
+        && snapshot.board_document_path().is_none_or(|path| {
+            let format = board_write_format(&snapshot.board, || {
+                let mut placements = BoardPlacementFormat::default();
+                for zone in &snapshot.board.zones {
+                    placements.observe_zone(zone);
+                }
+                for footprint in snapshot.board.footprints() {
+                    placements.observe(footprint);
+                }
+                placements
+            });
+            has_format(&path, format)
+        })
+        && snapshot.instances_document_path().is_none_or(|path| has_format(&path, CURRENT_INSTANCES_FORMAT))
+        && snapshot.sheets.iter().all(|sheet| {
+            let format = sheet_write_format(sheet.labels.iter().any(|label| label.parent_pin.is_some()));
+            has_format(&format!("sheets/{}.json", sheet.sheet_id), format)
+        })
+}
+
+/// Select the sheet writer generation from the presence of an authored parent-pin position.
+fn sheet_write_format(has_parent_pin: bool) -> &'static str {
+    if has_parent_pin { SHEET_PIN_FORMAT } else { CURRENT_SHEET_FORMAT }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -401,6 +446,8 @@ impl From<&crate::wire::GeneratedLeg> for GeneratedLegRecord<'static> {
 struct BoardDocument {
     format: String,
     #[serde(default, deserialize_with = "present")]
+    local_nets: Option<Vec<crate::board::local_nets::Row>>,
+    #[serde(default, deserialize_with = "present")]
     arcs: Option<Vec<crate::board::arc::ArcTrack>>,
     #[serde(default, deserialize_with = "present")]
     teardrops: Option<Vec<crate::board::teardrop::Record>>,
@@ -437,7 +484,11 @@ struct BoardDocument {
 
 /// Accept only paths owned by this format. Pinned item identities must match their files on decode.
 pub fn is_document_path(path: &str) -> bool {
-    if matches!(path, ENTRY_POINT | "board.json" | LIFECYCLE_PATH) || layout::is_board_path(path) || layout::is_instances_path(path) {
+    if matches!(path, ENTRY_POINT | "board.json" | LIFECYCLE_PATH)
+        || layout::is_board_path(path)
+        || layout::is_instances_path(path)
+        || super::assets::is_asset_path(path)
+    {
         return true;
     }
     let pieces: Vec<_> = path.split('/').collect();
@@ -1018,6 +1069,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         schematic_packages: Arc::default(),
         board: Arc::default(),
         named_graph: Arc::default(),
+        asset_payloads: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
         upgraded_from: None,
@@ -1106,6 +1158,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     } else {
         BoardDocument {
             format: BOARD_FORMAT.into(),
+            local_nets: None,
             zones: None,
             pour_keepouts: None,
             rules: None,
@@ -1129,11 +1182,27 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
     let styled = board.format == STYLE_BOARD_FORMAT;
-    let supports_text = styled || board.format == BOARD_TEXT_FORMAT;
+    let windowed_paste = board.format == WINDOWED_PASTE_BOARD_FORMAT;
+    let has_windowed_paste =
+        board.footprints.iter().any(|footprint| footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings));
+    if (windowed_paste && !has_windowed_paste) || (!windowed_paste && !styled && has_windowed_paste) {
+        return Err(format!(
+            "board.json: separate paste openings in a pad override require board format 67 or {STYLE_BOARD_FORMAT}, and format 67 requires one"
+        ));
+    }
+    let supports_local_nets = styled || windowed_paste || board.format == LOCAL_NETS_BOARD_FORMAT;
+    let has_local_nets = board.local_nets.as_ref().is_some_and(|rows| !rows.is_empty());
+    if (board.format == LOCAL_NETS_BOARD_FORMAT && !has_local_nets)
+        || (!supports_local_nets && has_local_nets)
+        || board.local_nets.as_ref().is_some_and(Vec::is_empty)
+    {
+        return Err("board.json: a local net table requires board format 66 or later, and format 66 requires a nonempty local net table".into());
+    }
+    let supports_text = supports_local_nets || board.format == BOARD_TEXT_FORMAT;
     let has_text = board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some()));
     if (!supports_text && has_text) || (board.format == BOARD_TEXT_FORMAT && !has_text) {
         return Err(format!(
-            "board.json: text requires board format {BOARD_TEXT_FORMAT} or {STYLE_BOARD_FORMAT}, and format 65 requires a text drawing"
+            "board.json: text requires board format {BOARD_TEXT_FORMAT} through {WINDOWED_PASTE_BOARD_FORMAT}, or {STYLE_BOARD_FORMAT}, and format 65 requires a text drawing"
         ));
     }
     let supports_pour_keepouts = supports_text || board.format == POUR_KEEPOUT_BOARD_FORMAT;
@@ -1142,7 +1211,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || board.pour_keepouts.as_ref().is_some_and(Vec::is_empty)
     {
         return Err(format!(
-            "board.json: a nonempty pour_keepouts array requires board format {POUR_KEEPOUT_BOARD_FORMAT}, {BOARD_TEXT_FORMAT}, or {STYLE_BOARD_FORMAT}, and format 64 requires a pour keepout"
+            "board.json: a nonempty pour_keepouts array requires board format {POUR_KEEPOUT_BOARD_FORMAT} through {WINDOWED_PASTE_BOARD_FORMAT}, or {STYLE_BOARD_FORMAT}, and format 64 requires a pour keepout"
         ));
     }
     let supports_zone_holes = supports_pour_keepouts || board.format == ZONE_HOLES_BOARD_FORMAT;
@@ -1150,16 +1219,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let has_filled = board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled));
     if (!supports_filled && has_filled) || (board.format == FILLED_DRAWING_BOARD_FORMAT && !has_filled) {
         return Err(format!(
-            "board.json: filled drawings require format 62 through 65 or {STYLE_BOARD_FORMAT}, and format 62 requires a filled drawing"
+            "board.json: filled drawings require format 62 through 67 or {STYLE_BOARD_FORMAT}, and format 62 requires a filled drawing"
         ));
     }
     let supports_board_only = supports_filled || board.format == BOARD_ONLY_FORMAT;
     if !supports_board_only && board.footprints.iter().any(|footprint| footprint.board_reference.is_some()) {
-        return Err(format!("board.json: board-only footprints require board format 61 through 65 or {STYLE_BOARD_FORMAT}"));
+        return Err(format!("board.json: board-only footprints require board format 61 through 67 or {STYLE_BOARD_FORMAT}"));
     }
     let supports_pad_overrides = supports_board_only || board.format == PAD_OVERRIDE_BOARD_FORMAT;
     if !supports_pad_overrides && board.footprints.iter().any(|footprint| !footprint.pad_overrides.is_empty()) {
-        return Err(format!("board.json: pad overrides require board format 60 through 65 or {STYLE_BOARD_FORMAT}"));
+        return Err(format!("board.json: pad overrides require board format 60 through 67 or {STYLE_BOARD_FORMAT}"));
     }
     let has_island_policy = board.format == CURRENT_BOARD_FORMAT || supports_pad_overrides;
     let supports_test_points = has_island_policy || board.format == MARKED_BOARD_FORMAT;
@@ -1167,7 +1236,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let grouped = board.format == GROUP_BOARD_FORMAT;
     if (!supports_test_points && board.test_points.is_some()) || board.test_points.as_ref().is_some_and(Vec::is_empty) {
         return Err(format!(
-            "board.json: test-point marks require format 43, {CURRENT_BOARD_FORMAT} through {BOARD_TEXT_FORMAT}, or {STYLE_BOARD_FORMAT}, and a nonempty array."
+            "board.json: test-point marks require format 43, {CURRENT_BOARD_FORMAT} through {WINDOWED_PASTE_BOARD_FORMAT}, or {STYLE_BOARD_FORMAT}, and a nonempty array."
         ));
     }
     let with_teardrops = board.format == TEARDROP_BOARD_FORMAT;
@@ -1189,7 +1258,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let has_assigned_vias = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.net_assignment.is_some()));
     if (assigned_vias && !has_assigned_vias) || (!extended_board_format && !reported && !assigned_vias && has_assigned_vias) {
         return Err(format!(
-            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {BOARD_TEXT_FORMAT}, or {STYLE_BOARD_FORMAT}; format 24 requires an assignment."
+            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {WINDOWED_PASTE_BOARD_FORMAT}, or {STYLE_BOARD_FORMAT}; format 24 requires an assignment."
         ));
     }
     let profiled = board.format == PROFILE_BOARD_FORMAT;
@@ -1198,7 +1267,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (!extended_board_format && !reported && !assigned_vias && !profiled && !stacked && board.assembly_profiles.is_some())
     {
         return Err(format!(
-            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {BOARD_TEXT_FORMAT}, or {STYLE_BOARD_FORMAT}. Format 22 requires at least one profile."
+            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {WINDOWED_PASTE_BOARD_FORMAT}, or {STYLE_BOARD_FORMAT}. Format 22 requires at least one profile."
         ));
     }
     if board.assembly_profiles.as_ref().is_some_and(|adoptions| adoptions.is_empty()) {
@@ -1210,7 +1279,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (!extended_board_format && !reported && !assigned_vias && !originated && !profiled && !stacked && board.placement_origin.is_some())
     {
         return Err(format!(
-            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {BOARD_TEXT_FORMAT}, or {STYLE_BOARD_FORMAT}; format 21 requires a placement origin."
+            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {WINDOWED_PASTE_BOARD_FORMAT}, or {STYLE_BOARD_FORMAT}; format 21 requires a placement origin."
         ));
     }
     if let Some(origin) = &board.placement_origin {
@@ -1222,7 +1291,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || board.zones.as_ref().is_some_and(|zones| zones.is_empty())
     {
         return Err(format!(
-            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {BOARD_TEXT_FORMAT}, or {STYLE_BOARD_FORMAT} and a nonempty array; format 20 requires zones."
+            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {WINDOWED_PASTE_BOARD_FORMAT}, or {STYLE_BOARD_FORMAT} and a nonempty array; format 20 requires zones."
         ));
     }
     let ruled = board.format == RULES_BOARD_FORMAT;
@@ -1477,6 +1546,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let setup = match (board.format.as_str(), board.setup) {
         (
             STYLE_BOARD_FORMAT
+            | WINDOWED_PASTE_BOARD_FORMAT
+            | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
@@ -1491,6 +1562,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         ) => Some(decode_setup(&value, false)?),
         (
             STYLE_BOARD_FORMAT
+            | WINDOWED_PASTE_BOARD_FORMAT
+            | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
@@ -1569,13 +1642,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let material_reports = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_report_format);
     if (reported && !material_reports) || (!extended_board_format && !reported && material_reports) {
         return Err(format!(
-            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {BOARD_TEXT_FORMAT}, or {STYLE_BOARD_FORMAT}; format 25 requires at least one of them."
+            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {WINDOWED_PASTE_BOARD_FORMAT}, or {STYLE_BOARD_FORMAT}; format 25 requires at least one of them."
         ));
     }
     let stack_fields = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_stack_format);
     if (stacked && !stack_fields) || (!extended_board_format && !reported && !assigned_vias && !stacked && stack_fields) {
         return Err(format!(
-            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {BOARD_TEXT_FORMAT}, or {STYLE_BOARD_FORMAT}; format 23 requires at least one of them."
+            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} through {WINDOWED_PASTE_BOARD_FORMAT}, or {STYLE_BOARD_FORMAT}; format 23 requires at least one of them."
         ));
     }
     let mut definitions = Vec::new();
@@ -1620,7 +1693,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::LAYER_PADSTACK_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::WINDOWED_PASTE_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
                 if definition.key() != key {
@@ -1666,7 +1739,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     {
         return Err("Project format 19 requires nonempty bounded no-connect intent.".into());
     }
-    if let Some(path) = documents.keys().find(|path| !used.contains(*path)) {
+    if let Some(path) = documents.keys().find(|path| !super::assets::is_asset_path(path) && !used.contains(*path)) {
         return Err(format!("{path}: unexpected or unused project document"));
     }
     let previous_format = project.format == PREVIOUS_PROJECT_FORMAT;
@@ -1690,6 +1763,26 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         Arc::make_mut(&mut project_data.schematic_packages).definitions = std::mem::take(&mut Arc::make_mut(&mut project_data.board).definitions);
     }
     project_data.numeric_id_high_water = numeric_id_high_water;
+    let payloads: super::assets::Payloads = documents
+        .iter()
+        .filter(|(path, _)| super::assets::is_asset_path(path))
+        .map(|(path, bytes)| (path.clone(), Arc::from(bytes.as_slice())))
+        .collect();
+    if !payloads.is_empty() && !current_format {
+        return Err(format!("project assets require {CURRENT_PROJECT_FORMAT}."));
+    }
+    for definition in project_data.board.definitions.values().chain(project_data.schematic_packages.definitions.values()) {
+        super::assets::check_references(definition, &payloads)?;
+    }
+    let mut checked_parts = BTreeSet::new();
+    for selection in selections.values() {
+        if checked_parts.insert(selection.resolved.definition.reference()) {
+            for definition in selection.resolved.footprints.values() {
+                super::assets::check_references(definition, &payloads)?;
+            }
+        }
+    }
+    project_data.asset_payloads = Arc::new(payloads);
     project_data.lifecycle = Arc::new(lifecycle);
     project_data.layout = storage_layout;
     project_data.prefer_compact_part_groups = compact_part_groups;
@@ -1771,13 +1864,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     Arc::make_mut(&mut project_data.board).pad_override_format = board.format == PAD_OVERRIDE_BOARD_FORMAT
         || (supports_board_only && project_data.board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()));
     for assignment in board.assignments.into_iter().flatten() {
-        if !assignment.valid(project_data) || project_data.board.assignments.contains_key(&assignment.component) {
+        if assignment.check(project_data).is_err() || project_data.board.assignments.contains_key(&assignment.component) {
             return Err("board.json: duplicate, unresolved or incompatible footprint assignment".into());
         }
         Arc::make_mut(&mut project_data.board).assignments.insert(assignment.component, assignment);
     }
     for assignment in footprint_choices.into_iter().flatten() {
-        if !assignment.valid(project_data) || project_data.schematic_packages.assignments.contains_key(&assignment.component) {
+        if assignment.check(project_data).is_err() || project_data.schematic_packages.assignments.contains_key(&assignment.component) {
             return Err("project.json: duplicate, unresolved or incompatible footprint choice".into());
         }
         Arc::make_mut(&mut project_data.schematic_packages).assignments.insert(assignment.component, assignment);
@@ -1798,6 +1891,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     crate::board::arc::validate(project_data, &arcs).map_err(|error| format!("board.json: {error}"))?;
     arcs.sort_by_key(|arc| arc.id);
     Arc::make_mut(&mut project_data.board).arcs = arcs;
+    if let Some(rows) = board.local_nets {
+        let nets = crate::board::local_nets::LocalNets::from_rows(rows, &project_data.board).map_err(|error| format!("board.json: {error}"))?;
+        Arc::make_mut(&mut project_data.board).local_nets = Arc::new(nets);
+    }
     let mut teardrops = board.teardrops.unwrap_or_default();
     teardrops.sort_by_key(|record| record.id);
     Arc::make_mut(&mut project_data.board).teardrops = teardrops;
@@ -1846,6 +1943,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     board_data.pour_keepouts = board.pour_keepouts.unwrap_or_default();
     crate::board::zones::validate_pour_keepouts(project_data).map_err(|e| format!("board.json: {e}"))?;
     crate::board::padstack::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
+    crate::board::footprint_rule_area::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
     validate_watermark(&project)?;
     Ok(project)
@@ -1868,12 +1966,12 @@ fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool, suppo
     let policy: ZonePolicy = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
     if policy.holes.as_ref().is_some_and(|holes| !supports_zone_holes || holes.is_empty()) {
         return Err(format!(
-            "board.json: zone holes require board format {ZONE_HOLES_BOARD_FORMAT} through {BOARD_TEXT_FORMAT}, or {STYLE_BOARD_FORMAT} and must be omitted when empty"
+            "board.json: zone holes require board format {ZONE_HOLES_BOARD_FORMAT} through {WINDOWED_PASTE_BOARD_FORMAT}, or {STYLE_BOARD_FORMAT} and must be omitted when empty"
         ));
     }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
-            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT} through {BOARD_TEXT_FORMAT} and {STYLE_BOARD_FORMAT} zone options and forbidden in earlier formats"
+            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT} through {WINDOWED_PASTE_BOARD_FORMAT} and {STYLE_BOARD_FORMAT} zone options and forbidden in earlier formats"
         ));
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
@@ -1928,6 +2026,9 @@ pub(super) fn check_documents(documents: &Documents) -> Result<(), String> {
 
 /// Apply the same native path and per-file limit when reading or finishing a document.
 fn check_document_entry(path: &str, bytes: &[u8]) -> Result<(), String> {
+    if super::assets::is_asset_path(path) {
+        return super::assets::check_payload(path, bytes);
+    }
     if !is_document_path(path) {
         return Err(format!("{path}: unexpected project path"));
     }
@@ -2759,7 +2860,7 @@ impl DocumentsEncoder {
                 }
                 31 => {
                     if self.board_checks.step(&self.project)? {
-                        let format = self.board_checks.board_format(&self.project.board);
+                        let format = board_write_format(&self.project.board, || self.board_checks.placement_format);
                         board_metadata_header(&mut self.bytes, &self.project, format)?;
                         if self.project.board.baseline.is_some() {
                             self.bytes.write_all(b"  \"baseline\": ").map_err(|error| error.to_string())?;
@@ -2845,12 +2946,28 @@ impl DocumentsEncoder {
                 }
                 11 => {
                     if let Some(((library, id, revision), definition)) = self.footprint_definitions.pop_first() {
+                        super::assets::check_references(&definition, &self.project.asset_payloads)?;
                         crate::part_instances::storage::insert(
                             &mut self.documents,
                             format!("library/footprints/{library}/{id}.r{revision}.json"),
                             crate::board::definition::write_saved(&definition)?,
                         )?;
                     } else {
+                        self.document_cursor = None;
+                        self.phase = ASSET_PAYLOADS;
+                    }
+                }
+                ASSET_PAYLOADS => {
+                    let assets = &self.project.asset_payloads;
+                    let next = self.document_cursor.as_ref().map_or_else(
+                        || assets.first_key_value(),
+                        |path| assets.range((std::ops::Bound::Excluded(path.clone()), std::ops::Bound::Unbounded)).next(),
+                    );
+                    if let Some((path, bytes)) = next {
+                        self.documents.insert(path.clone(), bytes.to_vec());
+                        self.document_cursor = Some(path.clone());
+                    } else {
+                        self.document_cursor = None;
                         self.phase = 32;
                     }
                 }
@@ -3014,7 +3131,7 @@ impl DocumentsEncoder {
     /// Write the current sheet header and continue with its net labels.
     fn write_sheet_header(&mut self) -> Result<(), String> {
         self.cursor = 0;
-        let format = if self.sheet_has_parent_pin { SHEET_PIN_FORMAT } else { CURRENT_SHEET_FORMAT };
+        let format = sheet_write_format(self.sheet_has_parent_pin);
         sheet_header(&mut self.bytes, &self.project.sheets[self.sheet_cursor], format)?;
         self.phase = 12;
         Ok(())
@@ -3065,6 +3182,7 @@ impl DocumentsEncoder {
 }
 
 const SHEET_TEXTS: u8 = 41;
+const ASSET_PAYLOADS: u8 = 42;
 const BOARD_FOOTPRINTS_AFTER_ASSIGNMENTS: &[u8] = b"  ],\n  \"footprints\": [\n";
 const DOCUMENT_END: &[u8] = b"  ]\n}\n";
 
@@ -3094,7 +3212,7 @@ pub(crate) fn check_board_document_size(project: &Project) -> Result<(), String>
     let mut bytes = BoardByteCounter::default();
     let mut checks = BoardChecks::default();
     while !checks.step(project)? {}
-    board_metadata_header(&mut bytes, project, checks.board_format(&project.board))?;
+    board_metadata_header(&mut bytes, project, board_write_format(&project.board, || checks.placement_format))?;
     if let Some(baseline) = &project.board.baseline {
         bytes.write_all(b"  \"baseline\": ").map_err(|error| error.to_string())?;
         let mut encoding = crate::board::update::BaselineEncoding::default();
@@ -3205,10 +3323,64 @@ struct BoardChecks {
     copper_order: Option<Vec<uuid::Uuid>>,
     definition_cursor: Option<crate::board::definition::Key>,
     padstack_definitions: BTreeSet<crate::board::definition::Key>,
+    placement_format: BoardPlacementFormat,
+}
+
+/// Board write features gathered one zone or footprint at a time by the incremental validator.
+#[derive(Clone, Copy, Default)]
+struct BoardPlacementFormat {
+    /// Whether a zone sets a per-kind connection style (board format 78).
     has_styled_zone: bool,
+    /// Whether a zone carries an authored hole (board format 63).
     has_zone_holes: bool,
     has_board_only: bool,
     has_pad_overrides: bool,
+    /// Whether a board-local pad override carries separate paste openings (board format 67).
+    has_windowed_overrides: bool,
+}
+
+impl BoardPlacementFormat {
+    /// Record the zone fields that require a newer board header.
+    fn observe_zone(&mut self, zone: &crate::board::zones::Zone) {
+        self.has_styled_zone |= zone.options.has_kind_styles();
+        self.has_zone_holes |= !zone.holes.is_empty();
+    }
+
+    /// Record the placement fields that require a newer board header.
+    fn observe(&mut self, footprint: &Footprint) {
+        self.has_board_only |= footprint.board_reference.is_some();
+        self.has_pad_overrides |= !footprint.pad_overrides.is_empty();
+        self.has_windowed_overrides |= footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings);
+    }
+}
+
+/// Select the native writer's generation, newest first, so a board without the records a
+/// header needs keeps its earlier format and bytes. A windowed pad override needs the newest
+/// header, so zone and placement facts are always read; metered writers supply them from their
+/// existing zone and footprint passes.
+fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
+    let placements = placement_format();
+    if placements.has_styled_zone {
+        STYLE_BOARD_FORMAT
+    } else if placements.has_windowed_overrides {
+        WINDOWED_PASTE_BOARD_FORMAT
+    } else if !board.local_nets.is_empty() {
+        LOCAL_NETS_BOARD_FORMAT
+    } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some())) {
+        BOARD_TEXT_FORMAT
+    } else if !board.pour_keepouts.is_empty() {
+        POUR_KEEPOUT_BOARD_FORMAT
+    } else if placements.has_zone_holes {
+        ZONE_HOLES_BOARD_FORMAT
+    } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled)) {
+        FILLED_DRAWING_BOARD_FORMAT
+    } else if placements.has_board_only {
+        BOARD_ONLY_FORMAT
+    } else if board.pad_override_format || placements.has_pad_overrides {
+        PAD_OVERRIDE_BOARD_FORMAT
+    } else {
+        CURRENT_BOARD_FORMAT
+    }
 }
 
 impl BoardChecks {
@@ -3225,8 +3397,7 @@ impl BoardChecks {
             1 => {
                 if let Some(zone) = board.zones.get(self.index) {
                     self.zones.row(project, zone)?;
-                    self.has_styled_zone |= zone.options.has_kind_styles();
-                    self.has_zone_holes |= !zone.holes.is_empty();
+                    self.placement_format.observe_zone(zone);
                     self.index += 1;
                 } else {
                     if board.arcs.len() > crate::board::arc::MAX_ARCS {
@@ -3318,8 +3489,8 @@ impl BoardChecks {
                     let has_padstacks =
                         !self.padstack_definitions.is_empty() && footprint.key().is_some_and(|key| self.padstack_definitions.contains(&key));
                     crate::board::padstack::validate_footprint(board, footprint, self.copper_order.as_deref(), has_padstacks)?;
-                    self.has_board_only |= footprint.board_reference.is_some();
-                    self.has_pad_overrides |= !footprint.pad_overrides.is_empty();
+                    crate::board::footprint_rule_area::validate_placement(board, footprint, self.copper_order.as_deref().unwrap_or_default())?;
+                    self.placement_format.observe(footprint);
                     self.index += 1;
                 } else if self.padstack_definitions.is_empty() {
                     return Ok(true);
@@ -3335,27 +3506,6 @@ impl BoardChecks {
             _ => return Err("Unexpected board check phase.".into()),
         }
         Ok(false)
-    }
-
-    /// Select the board write format from the metered footprint pass without rescanning placements.
-    fn board_format(&self, board: &crate::board::Board) -> &'static str {
-        if self.has_styled_zone {
-            STYLE_BOARD_FORMAT
-        } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some())) {
-            BOARD_TEXT_FORMAT
-        } else if !board.pour_keepouts.is_empty() {
-            POUR_KEEPOUT_BOARD_FORMAT
-        } else if self.has_zone_holes {
-            ZONE_HOLES_BOARD_FORMAT
-        } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled)) {
-            FILLED_DRAWING_BOARD_FORMAT
-        } else if self.has_board_only {
-            BOARD_ONLY_FORMAT
-        } else if board.pad_override_format || self.has_pad_overrides {
-            PAD_OVERRIDE_BOARD_FORMAT
-        } else {
-            CURRENT_BOARD_FORMAT
-        }
     }
 
     fn advance(&mut self) {
@@ -3433,7 +3583,8 @@ impl BoardRows {
                 }
             }
             10 => self.optional_rows(bytes, b"  \"pour_keepouts\": [\n", &board.pour_keepouts)?,
-            11 => {
+            11 => self.optional_rows(bytes, b"  \"local_nets\": [\n", board.local_nets.rows())?,
+            12 => {
                 let open: &[u8] = if board.assignments.is_empty() { b"  \"footprints\": [\n" } else { b"  \"assignments\": [\n" };
                 bytes.write_all(open).map_err(|error| error.to_string())?;
                 return Ok(true);
