@@ -3,7 +3,10 @@ use crate::{
     ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, Session,
     authoring::Item,
     board::{
-        definition::{CURRENT_FORMAT, LAYER_PADSTACK_FORMAT, NET_TIE_FORMAT, PADSTACK_FORMAT, read_saved},
+        definition::{
+            CURRENT_FORMAT, LAYER_PADSTACK_FORMAT, NET_TIE_FORMAT, PADSTACK_FORMAT, POLYGON_PAD_FORMAT, USER_ARTWORK_FORMAT, WINDOWED_PASTE_FORMAT,
+            read_saved,
+        },
         update::INITIALIZE_BASELINE,
     },
     persistence::{decode_documents, encode_documents},
@@ -150,7 +153,16 @@ fn read(document: &Value) -> Result<std::sync::Arc<crate::board::definition::Foo
 #[test]
 fn declarations_are_checked_against_format_and_pads() {
     assert!(read(&tie_definition()).unwrap().is_net_tie());
-    for format in ["pcbcraft-footprint/1", "pcbcraft-footprint/6", CURRENT_FORMAT, PADSTACK_FORMAT, LAYER_PADSTACK_FORMAT] {
+    for format in [
+        "pcbcraft-footprint/1",
+        "pcbcraft-footprint/6",
+        CURRENT_FORMAT,
+        PADSTACK_FORMAT,
+        LAYER_PADSTACK_FORMAT,
+        POLYGON_PAD_FORMAT,
+        USER_ARTWORK_FORMAT,
+        WINDOWED_PASTE_FORMAT,
+    ] {
         let mut earlier = tie_definition();
         earlier["format"] = json!(format);
         assert_eq!(read(&earlier).unwrap_err(), format!("a net-tie declaration requires footprint format {NET_TIE_FORMAT}"));

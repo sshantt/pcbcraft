@@ -184,6 +184,7 @@ fn footprint_definition_properties_author_and_inspect_net_ties() {
 
     // Opening an existing net-tie footprint populates the visible property field with its ordered pads.
     let existing = Item::edit_footprint(&tie.footprint().unwrap()).unwrap();
+    h.state_mut().library_editors.close(id, true).unwrap();
     let reopened = h.state_mut().library_editors.open(existing, true).unwrap();
     h.state_mut().place_library_document(&egui::Context::default(), reopened, pcbcraft_chrome::workspace::Placement::Here).unwrap();
     h.run();
