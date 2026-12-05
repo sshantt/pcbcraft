@@ -1088,12 +1088,7 @@ impl Item {
             || (self.kind == Kind::Symbol
                 && (matches!(
                     self.format.as_str(),
-                    NPTH_FORMAT
-                        | SLOT_FORMAT
-                        | PADSTACK_ITEM_FORMAT
-                        | USER_ARTWORK_ITEM_FORMAT
-                        | WINDOWED_PASTE_ITEM_FORMAT
-                        | NET_TIE_DRAFT_FORMAT
+                    NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT | USER_ARTWORK_ITEM_FORMAT | WINDOWED_PASTE_ITEM_FORMAT | NET_TIE_DRAFT_FORMAT
                 ) || self.net_tie.is_some()))
             || (self.kind != Kind::Footprint
                 && (!self.user_layers.is_empty()
