@@ -493,9 +493,10 @@ fn a_format_board_43_marks_and_relations_round_trip_and_refuse_cut() {
 }
 
 /// Adding and deleting a reference-only horizontal dimension on a project opened from legacy
-/// `pcbcraft-project/6` must not adopt explicit board registration or `numeric_id_high_water`
-/// in the session. Saves write the current project format, `project.json` is unchanged
-/// by the relation, and the delete restores the saved documents.
+/// `pcbcraft-project/6` must not adopt explicit board registration or change the session's
+/// `numeric_id_high_water`. Opening adopts permanent schematic UUIDs, saves write the current
+/// project format, `project.json` is unchanged by the relation, and the delete restores the
+/// saved documents.
 #[test]
 fn a_legacy_project_six_keeps_project_json_across_relation_add_and_delete() {
     let s = fixture(false);
@@ -509,9 +510,13 @@ fn a_legacy_project_six_keeps_project_json_across_relation_add_and_delete() {
     for field in ["boards", "layout_root", "numeric_id_high_water", "schematic_instances"] {
         assert!(entry.get(field).is_none(), "{field}");
     }
+    let decoded = decode_documents(&legacy).unwrap();
+    assert_eq!(crate::persistence::historical_documents(decoded.clone(), "pcbcraft-project/6"), legacy);
+    assert!(decoded.numeric_id_high_water.is_none());
     let mut s = Session::default();
-    s.open_snapshot(decode_documents(&legacy).unwrap());
-    assert_eq!(crate::persistence::historical_documents(s.snapshot().unwrap(), "pcbcraft-project/6"), legacy);
+    s.open_snapshot(crate::persistence::adopt_object_ids(decoded).unwrap());
+    let high_water = s.project().unwrap().numeric_id_high_water;
+    assert!(high_water.is_some());
     let before = bytes(&s);
     assert_eq!(
         serde_json::from_slice::<Value>(&before[crate::persistence::ENTRY_POINT]).unwrap()["format"],
@@ -521,7 +526,7 @@ fn a_legacy_project_six_keeps_project_json_across_relation_add_and_delete() {
     let a = pick(&mut s, 0, "fp.origin", None);
     let id = add(&mut s, "horizontal", origin(), a);
     assert!(matches!(s.project().unwrap().board.ownership, board::identity::Ownership::Legacy));
-    assert!(s.project().unwrap().numeric_id_high_water.is_none());
+    assert_eq!(s.project().unwrap().numeric_id_high_water, high_water);
     let with_relation = bytes(&s);
     assert_eq!(with_relation[crate::persistence::ENTRY_POINT], before[crate::persistence::ENTRY_POINT]);
     let path = test_board_path(&with_relation);
@@ -533,7 +538,7 @@ fn a_legacy_project_six_keeps_project_json_across_relation_add_and_delete() {
 
     run(&mut s, DELETE, json!({"ids":[id]})).unwrap();
     assert!(matches!(s.project().unwrap().board.ownership, board::identity::Ownership::Legacy));
-    assert!(s.project().unwrap().numeric_id_high_water.is_none());
+    assert_eq!(s.project().unwrap().numeric_id_high_water, high_water);
     let after = bytes(&s);
     assert_eq!(after[crate::persistence::ENTRY_POINT], before[crate::persistence::ENTRY_POINT]);
     assert_eq!(after, before);
