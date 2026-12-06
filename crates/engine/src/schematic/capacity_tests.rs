@@ -282,7 +282,7 @@ fn net_label_paste_enforces_per_sheet_limit_across_sheets() {
     let symbol_clip = session
         .execute(
             clipboard::COPY,
-            &json!({"sheet":second.sheet.to_string(),"items":Selection { symbols: vec![symbol_id], ..Selection::default() },"expected_revision":session.revision()}),
+            &json!({"sheet":second.sheet.to_string(),"items":Selection::one_symbol(symbol_id),"expected_revision":session.revision()}),
         )
         .unwrap()["clipboard"]
         .as_str()
