@@ -6190,7 +6190,7 @@ impl Session {
             }
         }
         if !defer_net_reconciliation {
-            project.assign_object_ids(previous.map(Arc::as_ref))?;
+            project.assign_object_ids(source)?;
         }
         let highest = project.highest_id();
         let previous_highest = source.filter(|old| old.same_document(&project)).map_or(0, Project::highest_id);
