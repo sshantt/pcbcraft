@@ -116,7 +116,7 @@ fn slots_and_mechanical_holes_read_as_stacks() {
     definition.pads[0].drill_nm = None;
     definition.pads[0].plated_slot = Some(PlatedSlot::new(600_000, 1_200_000, 90_000).unwrap());
     definition.pads[0].rotation = 45;
-    definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 4_000_000 }, diameter_nm: 2_000_000 });
+    definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 4_000_000 }, diameter_nm: 2_000_000, machining: Vec::new() });
     let stacks = definition.pad_stacks();
     let slot = stacks[0].stack.hole.as_ref().unwrap();
     assert_eq!((slot.shape, slot.width_nm, slot.length_nm, slot.rotation_mdeg), (HoleShape::Obround, 600_000, Some(1_200_000), 90_000));

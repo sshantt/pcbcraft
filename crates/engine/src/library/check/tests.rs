@@ -692,6 +692,39 @@ fn padstack_footprint_formats_eight_and_nine_are_checked() -> Result<(), Box<dyn
     Ok(())
 }
 
+/// Footprint format 21 accepts optional assembly label settings and per-layer pad stacks;
+/// earlier footprint formats refuse `assembly_label`.
+#[test]
+fn transported_footprint_assembly_label_follows_native_format() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::definition::{LAYER_PADSTACK_FORMAT, ORIENTATION_FORMAT};
+
+    let mut fixture = fixture();
+    let catalog = Catalog::default();
+
+    let mut current: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    current["format"] = json!(CURRENT_FORMAT);
+    current["assembly_label"] = json!({"rotation": 90});
+    current["pads"][0]["pad_stack"] = json!({"mounting_mask":{"kind":"omitted"}});
+    let current_docs = edited(&fixture, |_| current.to_string());
+    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":current_docs}))?["findings"], json!([]));
+
+    let mut v9 = current.clone();
+    v9["format"] = json!(LAYER_PADSTACK_FORMAT);
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v9.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: LAYER_PADSTACK_FORMAT.into() })
+    );
+
+    let mut v7 = current;
+    v7["format"] = json!(ORIENTATION_FORMAT);
+    v7["pads"][0].as_object_mut().ok_or("expected pad 0 object")?.remove("pad_stack");
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v7.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: ORIENTATION_FORMAT.into() })
+    );
+    Ok(())
+}
+
 /// The checker rejects invalid exact identities even when every pad is valid and distinct.
 #[test]
 fn rejects_invalid_transported_footprint_identity() -> Result<(), serde_json::Error> {
@@ -1305,7 +1338,7 @@ fn package_distinct_pad_limit_is_enforced_without_blocking_repeated_pads() {
 fn non_plated_holes_are_not_pad_occurrences() {
     let mut fixture = fixture();
     let editor = &mut fixture.footprint_editor;
-    let hole = CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000 };
+    let hole = CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() };
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
     let item = editor.snapshot();
     let manifest = fixture.documents["library.json"].clone();
@@ -2298,8 +2331,10 @@ fn land(number: &str, x_nm: i64, (width_nm, height_nm): (i64, i64), shape: PadSh
         corner_radius_nm: 0,
         drill_nm,
         plated_slot: None,
+        machining: Vec::new(),
         opposite_copper: None,
         pad_stack: None,
+        process: None,
     }
 }
 
@@ -2311,7 +2346,7 @@ fn drawn(pads: &[RectPad], holes: &[CircularNpth]) -> crate::authoring::Session 
         editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad: pad.clone() } }).unwrap();
     }
     for hole in holes {
-        editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole: *hole } }).unwrap();
+        editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole: hole.clone() } }).unwrap();
     }
     editor
 }
@@ -2419,7 +2454,7 @@ fn geometry_limits_are_exact_at_the_boundary() {
 /// offset and the ring falls to 0.10 mm. A hole outside every land has no ring.
 #[test]
 fn ring_around_a_non_plated_hole_follows_land_rotation() {
-    let hole = |x_nm| CircularNpth { center: Point { x_nm, y_nm: 0 }, diameter_nm: 1_000_000 };
+    let hole = |x_nm| CircularNpth { center: Point { x_nm, y_nm: 0 }, diameter_nm: 1_000_000, machining: Vec::new() };
     let centred = land("4", 4_000_000, (1_200_000, 1_200_000), PadShape::Circle, None);
     let offset = land("5", 8_000_000, (2_000_000, 1_400_000), PadShape::Rectangle, None);
     let turned = RectPad { rotation: 90, ..land("6", 12_000_000, (2_000_000, 1_400_000), PadShape::Rectangle, None) };
@@ -2444,7 +2479,7 @@ fn circular_openings_use_native_odd_rectangle_edges() {
     let plated = |diameter| land("4", 4_000_000, (1_100_001, 2_000_000), PadShape::Rectangle, Some(diameter));
     let surface = land("5", 8_000_000, (1_300_001, 2_000_000), PadShape::Rectangle, None);
     for (diameter, expected) in [(1_000_000, None), (1_000_001, Some((49_999, 149_999)))] {
-        let hole = CircularNpth { center: surface.center, diameter_nm: diameter };
+        let hole = CircularNpth { center: surface.center, diameter_nm: diameter, machining: Vec::new() };
         let item = drawn(&[plated(diameter), surface.clone()], &[hole]).snapshot();
         let report = check(&Capture::from_item(&item).unwrap());
         let results: Vec<_> = report.findings().iter().map(|finding| (finding.rule, finding.measured.value)).collect();
@@ -2462,7 +2497,7 @@ fn circular_openings_use_native_odd_rectangle_edges() {
 fn circular_non_plated_ring_detects_a_tangential_one_nanometre_move() {
     let pad = RectPad { rotation: 137, ..land("4", 4_000_000, (2_600_000, 2_600_000), PadShape::Circle, None) };
     for (y_nm, expected) in [(0, vec![]), (1, vec![149_999])] {
-        let hole = CircularNpth { center: Point { x_nm: 4_650_000, y_nm }, diameter_nm: 1_000_000 };
+        let hole = CircularNpth { center: Point { x_nm: 4_650_000, y_nm }, diameter_nm: 1_000_000, machining: Vec::new() };
         let item = drawn(std::slice::from_ref(&pad), &[hole]).snapshot();
         let report = check(&Capture::from_item(&item).unwrap());
         let rings: Vec<_> = measured(&report, RuleId::HoleAnnularRingNonPlated).into_iter().map(|(_, value)| value).collect();
@@ -2481,7 +2516,7 @@ fn rotated_non_plated_ring_passes_at_the_minimum_but_not_below() {
         (circle, Point { x_nm: 12_300_000, y_nm: 400_000 }, Point { x_nm: 12_300_001, y_nm: 400_000 }),
     ] {
         for (center, expected) in [(exact, vec![]), (below, vec![149_999])] {
-            let hole = CircularNpth { center, diameter_nm: 1_000_000 };
+            let hole = CircularNpth { center, diameter_nm: 1_000_000, machining: Vec::new() };
             let item = drawn(std::slice::from_ref(&pad), &[hole]).snapshot();
             let report = check(&Capture::from_item(&item).unwrap());
             let rings: Vec<_> = measured(&report, RuleId::HoleAnnularRingNonPlated).into_iter().map(|(_, value)| value).collect();
