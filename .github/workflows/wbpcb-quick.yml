@@ -1,0 +1,178 @@
+# WB PCB quick tests on GitHub's free hosted runners (v4, Dec 5).
+# Added by the engine's ci/ package as ONE child commit of the exact head, together with .wbpcb/quick.json, and pushed
+# to a fixed slot branch check/slot-01..20 (or legacy check/quick-...) on a public fork pool (DEC-1397, m-f564afaeae).
+# The tested tree is the head's tree plus these two files only.
+# .wbpcb/quick.json: {"kinds": ["fmt", "lint", "test-crate:<package>", "test-crate:<package>/<test filter>", ...]}
+# v2 (owner rulings 8a/8b, Root m-f98bf90cc5 4): test selections of one package share ONE job, so the package
+# compiles once; cargo-nextest with a JUnit report (artifact wbpcb-junit-<package>, per-test times); mold linker;
+# v3 (1:50 AM Dec 5): the app-crate test jobs died out of memory on the 16 GB runner ("runner has received a
+# shutdown signal", exit 143, runs 47499392268 and 47502080917, compiling pcbcraft-geometry after solidcore). So TESTS
+# run on stable now too, with NO parallel front end (-Zthreads raised the peak and was never measured to help),
+# 8 GB of swap first, and upstream's own linux-native cache (the dependencies come prebuilt from upstream main).
+# v4 (5:08 PM Dec 5, Root m-f564afaeae): ONE workflow run per piece with fmt folded into the lint job and touched
+# test crates as a matrix in the same run, triggered on fixed check/slot-01..20 branches (and legacy check/quick-**).
+name: wbpcb-quick
+run-name: "wbpcb-quick: ${{ github.sha }}"
+
+on:
+  push:
+    branches: ['check/quick-**', 'check/slot-**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wbpcb-quick-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  # Must match upstream .github/workflows/ci.yml's top-level CARGO_* env verbatim:
+  # Swatinem/rust-cache hashes every CARGO_* env var into its 8-hex env hash, so
+  # omitting CARGO_DENY_VERSION produces 2885aa85 != 853ff12a and misses the 2.4 GB
+  # main linux-native cache on every hosted quick run (Root m-4340cba515 / m-49a8e68f22).
+  CARGO_DENY_VERSION: 0.20.2
+  # Test targets with `harness = false` (nextest cannot list them: exit 104), as nextest binary ids
+  # "<package>::<target>", space separated. A package's run leaves its own ones out. ci/ writes this line
+  # from [ci] plain_tests.
+  WBPCB_PLAIN_TESTS: 'pcbcraft-geometry::step_board'
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      fmt: ${{ steps.p.outputs.fmt }}
+      lint: ${{ steps.p.outputs.lint }}
+      lint_scope: ${{ steps.p.outputs.lint_scope }}
+      packages: ${{ steps.p.outputs.packages }}
+      has_tests: ${{ steps.p.outputs.has_tests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .wbpcb
+      - id: p
+        shell: python
+        run: |
+          import json, os, re
+          kinds = json.load(open(".wbpcb/quick.json"))["kinds"]
+          groups = {}
+          for k in kinds:
+              if k.startswith("test-crate:"):
+                  pkg, _, filt = k[len("test-crate:"):].partition("/")
+                  if not re.fullmatch(r"[A-Za-z0-9_-]+", pkg):
+                      raise SystemExit(f"bad package {pkg!r}")
+                  g = groups.setdefault(pkg, {"package": pkg, "filters": [], "kinds": [], "whole": False})
+                  g["kinds"].append(k)
+                  if filt:
+                      g["filters"].append(filt)
+                  else:
+                      g["whole"] = True
+              elif k not in ("fmt", "lint"):
+                  raise SystemExit(f"unknown kind {k!r}")
+          packages = []
+          for g in groups.values():
+              packages.append({"package": g["package"], "kinds": " ".join(g["kinds"]),
+                               "filters": "" if g["whole"] else json.dumps(g["filters"])})
+          scope = " ".join(f"-p {p}" for p in groups) or "--workspace"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+              o.write(f"fmt={'true' if 'fmt' in kinds else 'false'}\n")
+              o.write(f"lint={'true' if 'lint' in kinds else 'false'}\n")
+              o.write(f"lint_scope={scope}\n")
+              o.write(f"packages={json.dumps(packages)}\n")
+              o.write(f"has_tests={'true' if packages else 'false'}\n")
+
+  lint:
+    needs: plan
+    if: needs.plan.outputs.fmt == 'true' || needs.plan.outputs.lint == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - if: needs.plan.outputs.fmt == 'true'
+        name: fmt
+        run: cargo fmt --all --check
+      - if: needs.plan.outputs.lint == 'true'
+        uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # main, 2026-12-04
+      - if: needs.plan.outputs.lint == 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          prefix-key: ci-profile-v2
+          shared-key: linux-native
+          cache-workspace-crates: false
+          save-if: false
+      - if: needs.plan.outputs.lint == 'true'
+        name: lint
+        run: cargo clippy --locked --profile ci ${{ needs.plan.outputs.lint_scope }} --all-targets -- -D warnings
+
+  test:
+    needs: plan
+    if: needs.plan.outputs.has_tests == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        t: ${{ fromJSON(needs.plan.outputs.packages) }}
+    name: "test ${{ matrix.t.package }}"
+    env:
+      CARGO_BUILD_JOBS: '4'
+    steps:
+      - name: swap (8 GB; the runner has 16 GB)
+        shell: bash
+        run: |
+          sudo swapoff -a || true
+          sudo rm -f /swapfile /mnt/swapfile
+          sudo fallocate -l 8G /mnt/wbpcb-swap
+          sudo chmod 600 /mnt/wbpcb-swap
+          sudo mkswap /mnt/wbpcb-swap
+          sudo swapon /mnt/wbpcb-swap
+          free -h
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # main, 2026-12-04
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-nextest
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          prefix-key: ci-profile-v2
+          shared-key: linux-native
+          cache-workspace-crates: false
+          save-if: false
+      - name: "nextest: ${{ matrix.t.kinds }}"
+        env:
+          PKG: ${{ matrix.t.package }}
+          FILTERS: ${{ matrix.t.filters }}
+        shell: bash
+        run: |
+          cfg="$RUNNER_TEMP/nextest.toml"
+          printf '[profile.wbpcb]\nfail-fast = false\n[profile.wbpcb.junit]\npath = "junit.xml"\n' > "$cfg"
+          args=()
+          if [ -n "$FILTERS" ]; then
+            mapfile -t args < <(python3 -c 'import json,os; print("\n".join(json.loads(os.environ["FILTERS"])))')
+          fi
+          plain=""
+          for b in $WBPCB_PLAIN_TESTS; do
+            if [ "${b%%::*}" = "$PKG" ]; then plain="${plain:+$plain | }binary_id($b)"; fi
+          done
+          if [ -n "$plain" ]; then args+=(-E "not ($plain)"); fi
+          cargo nextest run --config-file "$cfg" --profile wbpcb --cargo-profile ci --locked -p "$PKG" "${args[@]}"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wbpcb-junit-${{ matrix.t.package }}
+          path: target/nextest/wbpcb/junit.xml
+          if-no-files-found: ignore
+          retention-days: 7
