@@ -23,12 +23,16 @@ impl Diagnostics {
         let inset = (rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
             .then(|| board_region(view)?.offset(-rules.edge_clearance_nm).map_err(|e| e.to_string()))
             .transpose()?;
+        // Fabrication writes pours in the placement origin's frame unless an output setup names
+        // another origin; rounding to the file's 1 nm grid differs between frames only at
+        // half-nanometre ties.
+        let frame = view.placement_origin().map_or(super::super::origin::Frame::BOARD_ZERO, |origin| origin.frame());
         let authored_index = view.zones().iter().enumerate().map(|(i, zone)| (zone.id, i)).collect();
         Ok(Self {
             problems: fill.problems.clone(),
             fill,
             authored_index,
-            clearance: Clearance { rules, objects, inset },
+            clearance: Clearance { rules, objects, inset, frame },
             zone: 0,
             island: 0,
             shape: None,
@@ -69,6 +73,7 @@ struct Clearance {
     rules: Values,
     objects: Vec<Obstacle>,
     inset: Option<Regions>,
+    frame: super::super::origin::Frame,
 }
 
 impl Clearance {
@@ -113,6 +118,21 @@ impl Clearance {
                     });
                 }
             }
+        }
+        // Check the same island conversion export uses in this frame.
+        check_cancel(canceled)?;
+        if let Err(refusal) = super::super::fabrication::check_pour_island(&island.region, self.frame) {
+            problems.push(Problem {
+                kind: ProblemKind::Fabrication,
+                zone: zone.id,
+                message: format!(
+                    "Filled copper cannot be written to Gerber at {}: {} Fabrication export refuses this zone until the copper nearby changes.",
+                    refusal.location(),
+                    refusal.reason
+                ),
+                at: refusal.at,
+                items: Vec::new(),
+            });
         }
         let bounds = island.region.bounds_nm().ok_or("Retained island has no bounds.")?;
         for other in objects.iter().filter(|o| o.net != Some(zone.net) && o.object.layers.contains(&zone.layer)) {

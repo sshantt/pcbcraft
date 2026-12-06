@@ -66,6 +66,9 @@ pub enum ProblemKind {
     Sliver,
     /// Current geometry could not be checked for one or both fill shape rules.
     ShapeCheckUnavailable,
+    /// Retained fill that fabrication export cannot write as Gerber regions, such as edges
+    /// closer than the §4.14.2 processing tolerance allows; located at the offending feature.
+    Fabrication,
 }
 
 /// An explicit zone problem; unavailable copper is never an empty successful fill.
@@ -653,6 +656,10 @@ pub(super) fn diagnostics(view: BoardView<'_>, geometry: &BoardGeometry, rules: 
 
 /// Keep analytic findings and the corresponding physical connectivity in one captured result.
 /// Headless and isolated browser checks drain the same cursor as the native worker.
+/// A failed fill yields an unavailable-zone finding and no conductive fallback material. Each
+/// retained island also goes through fabrication's Gerber contour conversion in the placement
+/// origin's frame; an island export would refuse becomes a [`ProblemKind::Fabrication`]
+/// finding at the offending feature or the centre of the island's bounds.
 pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values) -> (Option<Arc<Fill>>, Vec<Problem>) {
     if view.zones().is_empty() {
         return (view.filled_zones().and_then(Result::ok), Vec::new());
