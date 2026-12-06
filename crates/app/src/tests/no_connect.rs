@@ -969,7 +969,9 @@ fn erc_dialog_current_state_lists_the_session_report() {
     assert_eq!(report.revision, revision);
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins"));
+    h.get_by_label(&format!(
+        "Revision {revision} · No-connect and unconnected pins · Hierarchy sheet pin and child label pairing · Hierarchy boundary direction"
+    ));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
     for pin in ["2", "3", "4", "1"] {
@@ -1070,7 +1072,9 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "reading never reruns");
     let check = &read["erc_report"]["rules"][0]["result"]["no_connect_check"];
-    h.get_by_label(&format!("Revision {} · {}", read["revision"], erc::NO_CONNECT.title));
+    let rule_titles =
+        read["erc_report"]["rules"].as_array().unwrap().iter().map(|rule| rule["title"].as_str().unwrap()).collect::<Vec<_>>().join(" · ");
+    h.get_by_label(&format!("Revision {} · {rule_titles}", read["revision"]));
     h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], check["total_findings"]));
     let findings = check["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 3);
@@ -1306,4 +1310,112 @@ fn erc_dialog_truncated_finding_label_shows_full_text_on_hover() {
     h.hover_at(row_label.center());
     h.run_steps(3);
     assert_eq!(painted_full(&h), 1, "hovering the truncated finding label shows the full summary tooltip");
+}
+
+/// Hierarchy pairing findings appear in the ERC dialog with Show navigation and no Remove marker
+/// action, opening the sheet that owns the unmatched hierarchical label.
+#[test]
+fn erc_dialog_lists_hierarchy_pairing_findings_and_navigates() {
+    use pcbcraft_engine::{hierarchy::ADD_LABEL, sheets::CREATE_SHEET};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    app.run(CREATE_SHEET, &json!({"name": "Sub", "expected_revision": app.session.revision()}));
+    let sub = app.session.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
+    app.run(ADD_LABEL, &json!({"sheet": sub.id(), "name": "CLK", "direction": "input", "x_nm": 5_080_000, "y_nm": 2_540_000, "expected_revision": app.session.revision()}));
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label("CLK (Sub) · Hierarchical label has no matching sheet pin");
+    assert!(h.query_by_label("Remove marker").is_none());
+    click(&mut h, "Show CLK (Sub)");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(crate::editor_view::DocumentTarget::Sheet(sub)));
+}
+
+/// Boundary direction findings appear in the ERC dialog with their pin, interface, path and side,
+/// without a Remove marker button, and Show navigates to the conflicting pin's sheet and position.
+#[test]
+fn erc_dialog_lists_boundary_direction_findings_and_navigates_to_pin() {
+    use pcbcraft_engine::{
+        DRAW_WIRE, PLACE_SYMBOL,
+        hierarchy::{ADD_LABEL, CREATE_CHILD},
+        library::sources::{LOAD, symbol_digest},
+    };
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    app.run(
+        LOAD,
+        &json!({"source":"erc-boundary","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    );
+    let main = app.session.project().unwrap().sheet_target();
+    app.run(CREATE_CHILD, &json!({"sheet": main.id(), "name": "Power", "x_nm": 50_800_000, "y_nm": 0, "expected_revision": app.session.revision()}));
+    let power = app.session.project().unwrap().sheets().find(|sheet| sheet.name == "Power").unwrap().target;
+    app.run(
+        ADD_LABEL,
+        &json!({"sheet": power.id(), "name": "SIG", "direction": "input", "x_nm": 2_540_000, "y_nm": 0, "expected_revision": app.session.revision()}),
+    );
+    let label_id = app.session.project().unwrap().for_sheet(power).unwrap().hierarchical_labels()[0].id;
+    let definition = app.session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    let digest = symbol_digest(&definition).unwrap();
+    app.run(
+        PLACE_SYMBOL,
+        &json!({
+            "sheet": power.id(),
+            "library": "parts-demo",
+            "definition": "dual-amplifier",
+            "definition_revision": 1,
+            "definition_digest": digest,
+            "unit": "a",
+            "x_nm": 25_400_000,
+            "y_nm": -25_400_000,
+            "expected_revision": app.session.revision()
+        }),
+    );
+    let (terminal, from_at, to_at) = {
+        let sheet = app.session.project().unwrap().for_sheet(power).unwrap();
+        let terminal = sheet.symbols()[0].terminals().into_iter().find(|t| t.number() == "1").unwrap();
+        let from_at = sheet.terminal_position(terminal).unwrap();
+        let to_at = sheet.hierarchical_labels()[0].at;
+        (terminal, from_at, to_at)
+    };
+    app.run(
+        DRAW_WIRE,
+        &json!({
+            "sheet": power.id(),
+            "from": terminal.inspect(),
+            "to": {"label": format!("label-{label_id}")},
+            "bends": [{"x_nm": from_at.x_nm, "y_nm": to_at.y_nm}],
+            "expected_revision": app.session.revision()
+        }),
+    );
+    assert!(app.message.is_none(), "{:?}", app.message);
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 4");
+    h.get_by_label("U1 pin 1 · SIG (Main/Power, child side) · Pin conflicts with sheet boundary direction");
+    assert!(h.query_by_label("Remove marker").is_none());
+    click(&mut h, "Show U1 pin 1 · SIG (Main/Power, child side)");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(crate::editor_view::DocumentTarget::Sheet(power)));
+    let rect = h.state().views.active.camera.schematic_rect().unwrap();
+    assert!(rect.contains(h.state().views.active.camera.screen(from_at, rect)), "Show reveals the conflicting pin");
+
+    // Re-running Show once Power's viewport geometry has settled centers directly on the pin (not the label).
+    open_erc(&mut h);
+    click(&mut h, "Show U1 pin 1 · SIG (Main/Power, child side)");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let mut expected_camera = h.state().views.active.camera.clone();
+    expected_camera.center_on(from_at);
+    assert_eq!(h.state().views.active.camera.center(), expected_camera.center(), "Show centers on the conflicting pin");
+    assert_ne!(h.state().views.active.camera.center(), to_at);
 }

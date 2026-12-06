@@ -182,6 +182,19 @@ impl Project {
     /// Build the full graph once per immutable snapshot. Cache pin positions and routes once
     /// per sheet rather than resolving each wire's geometry again for every label.
     fn build_named_graph(&self) -> Connectivity {
+        self.build_graph(true)
+    }
+
+    /// Build the whole-project graph with every sheet pin cut from its child hierarchical label.
+    /// Each side of a sheet boundary is then its own group: the parent net at the sheet pin and
+    /// the child net at the label, still joined by names, globals and other wiring. Read-only
+    /// and uncached; ERC builds it once per run.
+    pub(crate) fn boundary_cut_connectivity(&self) -> Connectivity {
+        self.build_graph(false)
+    }
+
+    /// Shared graph construction; `link_boundaries` joins each sheet pin to its child label.
+    fn build_graph(&self, link_boundaries: bool) -> Connectivity {
         let symbols: Vec<_> = self.all_symbols().cloned().collect();
         let wires: Vec<_> = self.sheets.iter().flat_map(|s| s.wires.iter().cloned()).collect();
         if !self.requires_project_graph() {
@@ -209,7 +222,10 @@ impl Project {
                 local.insert(label.name.clone(), end);
             }
             for block in project.sheet_symbols() {
-                links.extend(project.sheet_pins(block).map(|pin| [WireEndpoint::SheetPin(pin.label.id), WireEndpoint::Label(pin.label.id)]));
+                links.extend(project.sheet_pins(block).map(|pin| {
+                    let (pin, label) = (WireEndpoint::SheetPin(pin.label.id), WireEndpoint::Label(pin.label.id));
+                    if link_boundaries { [pin, label] } else { [pin, pin] }
+                }));
             }
             // Bus labels make no contact of their own: their members take the nets of the
             // ordinary same-sheet anchors named here.

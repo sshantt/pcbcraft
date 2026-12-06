@@ -350,8 +350,11 @@ including with **W**; remove the mark first. Hovering or quickly clicking near
 an X does not start a wire. Older saved conflicts remain visible in the check.
 The check is a snapshot of one revision: after a project edit, or an Undo or Redo of one, the
 dialog hides its rows and says the schematic changed until you choose **Run again**.
-MCP reads the same report. The no-connect rule is the only ERC rule so far; it
-does not implement type-conflict or power-driver checks.
+MCP reads the same report. Registered ERC rules currently cover no-connect
+markers/open endpoints, hierarchy sheet pin / child label pairing, and pins
+whose type conflicts with a sheet boundary's direction on either side of it;
+**Show** on a boundary row goes to the pin. General pin-type conflict and
+power-driver checks remain follow-up work.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires

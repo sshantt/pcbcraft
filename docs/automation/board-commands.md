@@ -202,9 +202,28 @@ project data, revision or undo history. A successful run returns `revision`,
 The `erc_report` object contains `project`, the `revision` it ran on,
 `total_findings` and a `rules` array. Each entry has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
-The only rule so far is `no_connect`; its `result.no_connect_check` matches
-what `schematic.check_no_connects` returns under that key. Two runs on one
-revision return identical bytes.
+The registered rules are:
+
+- `no_connect`: result `{"no_connect_check": ...}`, matching what
+  `schematic.check_no_connects` returns under that key, with the same finding
+  keys.
+- `hierarchy_pairing`: result `{"hierarchy_pairing": ...}`, reporting
+  `unmatched_sheet_pin` and `unmatched_hierarchical_label` errors naming both
+  sides of the sheet boundary and the hierarchical sheet path, capped at 256
+  detailed findings with exact `total_findings` and `truncated`.
+- `boundary_direction`: result `{"boundary_direction": ...}`, reporting one
+  `boundary_direction_conflict` finding per component pin whose pin type meets
+  the sheet boundary's direction in a `warning` or `error` cell of the default
+  [pin-type conflict table](../erc-pin-conflict-table.md). Both sides of every
+  boundary are checked: pins on the parent net at the sheet pin against the
+  sheet pin's `interface_*` kind, and pins on the child net at the hierarchical
+  label against the label's net-facing kind. Each finding names the interface,
+  the child sheet path, the `side` (`parent` or `child`), the deciding `cell`,
+  the part reference and terminal, and the positions of the pin and of the
+  sheet pin or label; capped at 256 detailed findings with exact
+  `total_findings` and `truncated`.
+
+Two runs on one revision return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
 Before the first run it returns `status: "not_run"`. After an edit, Undo or

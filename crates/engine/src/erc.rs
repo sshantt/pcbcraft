@@ -13,6 +13,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+pub mod boundary_direction;
+pub mod conflict_table;
+pub mod hierarchy_pairing;
+pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
+
 /// Run every registered rule on the current revision and keep the result as the session's report.
 pub const RUN: &str = "schematic.run_erc";
 /// Read the session's latest report and whether it still matches the current revision.
@@ -37,8 +42,16 @@ impl Rule {
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
 pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", evaluate: no_connect_rule };
 
+/// The hierarchy pairing rule: unmatched sheet pins and unmatched child hierarchical labels.
+pub const HIERARCHY_PAIRING: Rule =
+    Rule { id: "hierarchy_pairing", title: "Hierarchy sheet pin and child label pairing", evaluate: hierarchy_pairing_rule };
+
+/// The hierarchy boundary direction rule: pins on either side of a sheet boundary against the
+/// boundary's direction, judged through the pin-type conflict table.
+pub const BOUNDARY_DIRECTION: Rule = Rule { id: "boundary_direction", title: "Hierarchy boundary direction", evaluate: boundary_direction_rule };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT];
+static RULES: &[Rule] = &[NO_CONNECT, HIERARCHY_PAIRING, BOUNDARY_DIRECTION];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -50,12 +63,26 @@ fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::NoConnectCheck(project.check_no_connects(revision))
 }
 
+/// Evaluate parent sheet pin and child hierarchical label pairing across the project.
+fn hierarchy_pairing_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision))
+}
+
+/// Evaluate component pins on both sides of every sheet boundary with the default table.
+fn boundary_direction_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::BoundaryDirection(boundary_direction::check(project, revision))
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
     NoConnectCheck(no_connect::Report),
+    /// Hierarchy sheet pin and child label pairing findings.
+    HierarchyPairing(hierarchy_pairing::Report),
+    /// Hierarchy boundary direction findings.
+    BoundaryDirection(boundary_direction::Report),
 }
 
 impl RuleResult {
@@ -63,6 +90,8 @@ impl RuleResult {
     pub fn total_findings(&self) -> usize {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
+            Self::HierarchyPairing(report) => report.total_findings,
+            Self::BoundaryDirection(report) => report.total_findings,
         }
     }
 
@@ -70,6 +99,8 @@ impl RuleResult {
     pub fn truncated(&self) -> bool {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
+            Self::HierarchyPairing(report) => report.truncated,
+            Self::BoundaryDirection(report) => report.truncated,
         }
     }
 
@@ -77,6 +108,23 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
+            Self::HierarchyPairing(_) | Self::BoundaryDirection(_) => None,
+        }
+    }
+
+    /// This result as the hierarchy pairing report, when it is that rule's result.
+    pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
+        match self {
+            Self::HierarchyPairing(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::BoundaryDirection(_) => None,
+        }
+    }
+
+    /// This result as the boundary direction report, when it is that rule's result.
+    pub fn boundary_direction(&self) -> Option<&boundary_direction::Report> {
+        match self {
+            Self::BoundaryDirection(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::HierarchyPairing(_) => None,
         }
     }
 }
@@ -121,6 +169,16 @@ impl Report {
     /// The no-connect rule's report, which the schematic findings list navigates.
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         self.rules.iter().find_map(|run| run.result.no_connect())
+    }
+
+    /// The hierarchy pairing rule's report, which the schematic findings list navigates.
+    pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
+        self.rules.iter().find_map(|run| run.result.hierarchy_pairing())
+    }
+
+    /// The boundary direction rule's report, which the schematic findings list navigates.
+    pub fn boundary_direction(&self) -> Option<&boundary_direction::Report> {
+        self.rules.iter().find_map(|run| run.result.boundary_direction())
     }
 }
 
