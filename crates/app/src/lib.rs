@@ -3605,7 +3605,7 @@ impl PcbApp {
                 && background_layer;
         }
         if let Some(mfg) = &active.manufacturing {
-            return mfg.opened.is_some()
+            return mfg.is_opened()
                 && mfg.camera.painted_rect().is_some_and(|canvas| canvas.contains(pos))
                 && !over_workspace_card
                 && background_layer;

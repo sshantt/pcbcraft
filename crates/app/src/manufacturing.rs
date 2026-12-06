@@ -17,7 +17,7 @@ struct Opened {
 #[derive(Debug, Default)]
 pub(super) struct State {
     binding: Arc<()>,
-    pub(super) opened: Option<Arc<Opened>>,
+    opened: Option<Arc<Opened>>,
     failure: Option<String>,
     visible: Vec<bool>,
     pub(super) camera: Camera,
@@ -26,6 +26,10 @@ pub(super) struct State {
 }
 
 impl State {
+    /// Whether a fabrication package is currently loaded in this pane.
+    pub(super) fn is_opened(&self) -> bool {
+        self.opened.is_some()
+    }
     /// Duplicate only the completed package and its presentation, with a fresh file owner.
     pub(super) fn fork(&mut self) -> Self {
         Self { opened: self.opened.clone(), visible: self.visible.clone(), camera: self.camera.fork_navigation(), tab: self.tab, ..Self::default() }

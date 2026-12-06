@@ -645,6 +645,7 @@ impl Camera {
     /// Apply navigation only when the canvas owns input, following the person's settings.
     /// The zoom anchor (the pointer, or the view center) stays fixed while zooming. When
     /// scrolling pans, Ctrl or ⌘ with the wheel still zooms, and a pinch always zooms.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn navigate(
         &mut self,
         response: &Response,
@@ -668,6 +669,7 @@ impl Camera {
     /// Wheel and pinch can magnify beyond the whole-board Fit range to inspect fine copper.
     /// Fit includes the authored board boundary independently of layer visibility.
     /// An empty board returns to its initial drawing scale, centered in the uncovered canvas.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn navigate_board(
         &mut self,
         response: &Response,
@@ -725,6 +727,7 @@ impl Camera {
     /// Caller-provided extents use integer nanometres in the definition's local coordinates.
     /// Fit reserves its margin in screen space, so tiny artwork can fill the usable canvas;
     /// wheel and pinch use the same manual range as the project editors.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn navigate_definition(
         &mut self,
         response: &Response,
