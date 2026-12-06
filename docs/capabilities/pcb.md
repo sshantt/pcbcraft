@@ -59,6 +59,10 @@
 - [Explicit via net assignments](../pcb/via-net-assignments.md) use searchable placement and
   Properties choosers with bounded result pages, automatic contact inheritance, unresolved-target
   diagnostics and same-board clipboard preservation.
+- [Via protection](../pcb/via-protection.md) marks vias open, tented on one or both faces,
+  plugged, filled, or filled and capped (IPC-4761 types), per via in Properties or as a board
+  default through `pcb.set_via_protection`. Mask openings and a fabrication schedule follow it.
+  A via-in-pad design check and a board-default control are not included yet.
 - Box, U and click select tracks and vias in lighter copper colors matching pads. Picking favors
   active-layer tracks, and Shift+Space cycles through overlapping visible objects.
 - [Arrow nudges](../pcb/board-keyboard-shortcuts.md#selection-and-editing-keys) use the
@@ -299,15 +303,17 @@ either workspace in a scrollable change report, with category filters, unfiltere
 warning/error totals and clipboard export. Use **Reveal affected parts** on a
 selectable row, or activate the message on other rows, to highlight the affected
 symbols and existing footprints without approving the update or selecting
-objects for editing. Current DRC rows highlight the owners of reported pads and
-footprints; findings without linked parts still center the PCB on the marker.
-Uncheck individual changes to leave them for a later review. Rows needed together
-share a choice, missing footprint choices do not block independent updates, and
-checked removals of locked footprints are refused by name. By default,
-the dialog hands accepted unplaced parts to a spaced cursor group for one-click
-placement, with quarter-turn rotation and cancellation. Package assignment returns
-to the review; previously unchecked choices require a fresh review. Compatible
-pad numbers are preselected for named and unnamed terminals, with
+objects for editing. Current DRC rows select and frame their reported
+footprints, tracks, vias, zones and board graphics in the owning view and highlight
+linked schematic parts; findings without bounded objects center the PCB on the
+marker, and out-of-date rows do not navigate. Uncheck individual changes to leave
+them for a later review. Rows needed together share a choice, missing footprint
+choices and pad-override conflicts do not block independent updates, and checked
+removals of locked footprints are refused by name. By default, the dialog hands
+accepted unplaced parts to a spaced cursor group for one-click placement, with
+quarter-turn rotation and cancellation. Package assignment returns to the review;
+previously unchecked choices require a fresh review. Compatible pad numbers are
+preselected for named and unnamed terminals, with
 saved choices taking precedence over revision-qualified library defaults. Full change
 records remain available in the report, and a placement option can leave the
 updated report open. Atomic group placement shares the engine and
