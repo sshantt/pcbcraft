@@ -36,7 +36,7 @@ impl ViaPours {
             None => self.memberships.insert(crate::board::fill::persistent_memberships(view).map_err(CommandError::Unavailable)?),
         };
         let Some(Some(net)) = memberships.get(index) else { return Ok(false) };
-        for zone in view.zones().iter().filter(|zone| zone.net == *net) {
+        for zone in view.zones().iter().filter(|zone| zone.net == *net && via.layers.contains(&zone.layer)) {
             super::super::search::yield_unit().await;
             let region = match self.material.entry(zone.id) {
                 Entry::Occupied(cached) => cached.into_mut(),
@@ -90,6 +90,17 @@ impl Motion {
             return Ok(result);
         }
 
+        // Per-layer vias span multiple disjoint-layer Object entries sharing one UUID.
+        // Group them upfront so pinning, translation, legality and projection stay atomic.
+        let mut via_groups: BTreeMap<Uuid, Vec<usize>> = BTreeMap::new();
+        for (index, object) in query.objects().iter().enumerate() {
+            if object.kind == ObjectKind::Via
+                && let Ok(id) = Uuid::parse_str(&object.name)
+            {
+                via_groups.entry(id).or_default().push(index);
+            }
+        }
+
         let mut pours = ViaPours::default();
         for (shape, layers) in route {
             super::super::search::yield_unit().await;
@@ -120,54 +131,73 @@ impl Motion {
             for hit in query.probe_candidates(shape, &pickup.nets, candidates.into_iter())?.decisions {
                 let i = hit.second;
                 let Some(&id) = eligible.get(&i) else { continue };
-                if !hit.touches && hit.gap_nm >= hit.clearance_nm as f64 {
+                if result.contours.contains_key(&i) || (!hit.touches && hit.gap_nm >= hit.clearance_nm as f64) {
                     continue;
                 }
-                let item = &query.objects()[i];
-                if pours.contacts(view, item).await? {
-                    continue;
-                }
-                let mut attached = Vec::new();
-                let mut pinned = false;
-                for j in query.candidates(&item.contour, &item.layers)? {
-                    super::super::search::yield_unit().await;
-                    if j == i || !item.contour.touches(&query.objects()[j].contour) {
-                        continue;
+                let groups = via_groups.get(&id).map(Vec::as_slice).unwrap_or(std::slice::from_ref(&i));
+                let mut pour_pinned = false;
+                for &g in groups {
+                    if pours.contacts(view, &query.objects()[g]).await? {
+                        pour_pinned = true;
+                        break;
                     }
-                    if let Some(track) = chains.tracks.get(&j)
-                        && !track.locked
-                        && [track.start, track.end].contains(&item.at)
-                        && !result.contours.contains_key(&j)
-                    {
-                        attached.push(j);
-                    } else {
-                        pinned = true;
+                }
+                if pour_pinned {
+                    continue;
+                }
+                let mut attached = BTreeSet::new();
+                let mut pinned = false;
+                for &g in groups {
+                    let group_item = &query.objects()[g];
+                    for j in query.candidates(&group_item.contour, &group_item.layers)? {
+                        super::super::search::yield_unit().await;
+                        if groups.contains(&j) || !group_item.contour.touches(&query.objects()[j].contour) {
+                            continue;
+                        }
+                        if let Some(track) = chains.tracks.get(&j)
+                            && !track.locked
+                            && [track.start, track.end].contains(&group_item.at)
+                            && !result.contours.contains_key(&j)
+                        {
+                            attached.insert(j);
+                        } else {
+                            pinned = true;
+                            break;
+                        }
+                    }
+                    if pinned {
                         break;
                     }
                 }
                 if pinned {
                     continue;
                 }
-                let Some(hull) = super::super::hull::Hull::grown(
-                    shape.vertices(),
-                    shape.radius + item.contour.radius + hit.clearance_nm as f64 + 2.,
-                    Posture::Diagonal,
-                ) else {
+                let item = &query.objects()[i];
+                let hit_radius = groups
+                    .iter()
+                    .map(|&g| &query.objects()[g])
+                    .filter(|object| object.layers.iter().any(|l| layers.contains(l)))
+                    .map(|object| object.contour.radius)
+                    .fold(item.contour.radius, f64::max);
+                let Some(hull) =
+                    super::super::hull::Hull::grown(shape.vertices(), shape.radius + hit_radius + hit.clearance_nm as f64 + 2., Posture::Diagonal)
+                else {
                     continue;
                 };
                 for at in hull.exits(item.at) {
                     if progress.load(Ordering::Relaxed) >= budget {
                         return Ok(result);
                     }
-                    let mut moved = BTreeMap::from([(i, Contour::capsule(at, at, item.contour.radius))]);
+                    let mut moved: BTreeMap<usize, Contour> =
+                        groups.iter().map(|&g| (g, Contour::capsule(at, at, query.objects()[g].contour.radius))).collect();
                     let mut paths = Vec::new();
-                    for j in &attached {
-                        let t = &chains.tracks[j];
+                    for &j in &attached {
+                        let t = &chains.tracks[&j];
                         let ends = [t.start, t.end].map(|p| if p == item.at { at } else { p });
                         if ends[0] == ends[1] {
                             break;
                         }
-                        moved.insert(*j, Contour::capsule(ends[0], ends[1], t.width_nm as f64 / 2.));
+                        moved.insert(j, Contour::capsule(ends[0], ends[1], t.width_nm as f64 / 2.));
                         paths.push(Replacement { track: t.id, points: ends.to_vec() });
                     }
                     if paths.len() != attached.len() || !result.legal(query, &moved, route, &pickup.nets, budget, progress).await? {
@@ -791,5 +821,72 @@ mod tests {
             }
         }
         panic!("blocked shortcut did not finish");
+    }
+
+    /// A multi-layer route hitting multiple conductive groups of one per-layer via emits at most
+    /// one ViaMove, and a same-net pour on another conductive group pins the via.
+    #[test]
+    fn multi_layer_route_emits_single_via_move_and_checks_pour_contacts_per_layer() {
+        use crate::board::track::tests::{copper_layers, routed_fixture, view};
+        let mut session = routed_fixture();
+        let layers = copper_layers(&session);
+        let (front, back) = (layers[0], layers[1]);
+        let anchor = session.snapshot().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+        let target = json!({"kind": "derived", "anchor": anchor});
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let at = p(35_000_000, 35_000_000);
+        session
+            .apply(
+                crate::ADD_VIA,
+                &json!({
+                    "at": at,
+                    "target": target,
+                    "via_diameter_nm": 600_000,
+                    "via_drill_nm": 300_000,
+                    "pad_stack": {
+                        "copper": [
+                            {"layer": {"side": "front"}, "feature": {"kind": "circle", "diameter_nm": 800_000}},
+                            {"layer": {"side": "back"}, "feature": {"kind": "circle", "diameter_nm": 1_200_000}}
+                        ]
+                    },
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        let via_id = view(&session).vias()[0].id;
+
+        // A multi-layer route hitting both the Front and Back conductive groups emits one ViaMove.
+        let board = view(&session);
+        let query = session.clearance_query_with_rules(board.target, &json!({})).unwrap();
+        let multi_request = Request {
+            head: p(25_000_000, 35_000_000),
+            target: p(45_000_000, 35_000_000),
+            origin: None,
+            layer: front,
+            width_nm: 250_000,
+            posture: Posture::Diagonal,
+            flipped: false,
+            previous: Vec::new(),
+            fixed: vec![FixedCopper::Segment { start: p(25_000_000, 35_000_000), end: p(45_000_000, 35_000_000), layer: back, width_nm: 250_000 }],
+            mode: Mode::ShoveVias,
+            merge_same_net: false,
+        };
+        let moves = Motion::preview_for_test(&query, &multi_request);
+        assert_eq!(moves.len(), 1, "hitting both layer groups must emit exactly one ViaMove: {moves:?}");
+        assert_eq!(moves[0].via, via_id);
+
+        // Adding a same-net pour on Back overlapping the Back land pins the via even when a
+        // route approaches only on Front.
+        let exterior = [p(30_000_000, 30_000_000), p(40_000_000, 30_000_000), p(40_000_000, 40_000_000), p(30_000_000, 40_000_000)];
+        session
+            .apply(
+                crate::board::zones::ADD_ZONE,
+                &json!({"layer": back, "target": target, "points": exterior, "expected_revision": session.revision()}),
+            )
+            .unwrap();
+        let board = view(&session);
+        let query = session.clearance_query_with_rules(board.target, &json!({})).unwrap();
+        let front_only = Request { fixed: Vec::new(), ..multi_request };
+        assert!(Motion::preview_for_test(&query, &front_only).is_empty(), "same-net back pour must pin the per-layer via");
     }
 }

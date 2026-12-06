@@ -705,3 +705,161 @@ fn via_pad_stack_interacts_cleanly_with_via_protection() {
     let (_, _, board_after) = save_board(&session);
     assert_eq!(board_after["format"], VIA_PROTECTION_BOARD_FORMAT);
 }
+
+/// Without an explicit mask override on an outer face, open via protection resolves the opening
+/// from that face's copper land diameter and stays covered when the outer land is omitted.
+#[test]
+fn via_protection_open_uses_resolved_outer_copper_land_and_respects_omitted_land() {
+    let mut session = four_layer_fixture();
+    let at = pt(20_000_000, 20_000_000);
+    let board_id = view(&session).target.board;
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": at,
+                "via_diameter_nm": 600_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {
+                    "copper": [
+                        {"layer": {"side": "front"}, "feature": {"kind": "circle", "diameter_nm": 800_000}},
+                        {"layer": {"side": "back"}, "feature": {"kind": "omitted"}}
+                    ]
+                },
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let via_id = view(&session).vias()[0].id;
+    session
+        .apply(
+            crate::SET_VIA_PROTECTION,
+            &json!({"board": board_id, "vias": [via_id], "protection": "open", "expected_revision": session.revision()}),
+        )
+        .unwrap();
+
+    // Front opens at the overridden 0.8 mm copper land; Back stays covered because its land is omitted.
+    assert_eq!(view(&session).inspect_vias()[0]["resolved_mask"], json!({"front": {"shape": "circle", "diameter_nm": 800_000}, "back": null}));
+    let outputs = view(&session).fabrication_outputs().unwrap();
+    let mask_top = outputs.iter().find(|o| o.name.ends_with("-Mask_Top.gbr")).unwrap();
+    let mask_bottom = outputs.iter().find(|o| o.name.ends_with("-Mask_Bottom.gbr")).unwrap();
+    assert!(mask_top.contents.contains("C,0.800000*"), "Mask_Top should open at resolved 0.8 mm front land: {}", mask_top.contents);
+    assert!(mask_top.contents.contains("X20000000Y-20000000D03*"));
+    assert!(!mask_bottom.contents.contains("X20000000Y-20000000D03*"), "Mask_Bottom should stay covered when back copper land is omitted");
+
+    // An explicit back_mask opening still overrides the omitted back copper land.
+    session
+        .apply(
+            SET_VIA_PAD_STACK,
+            &json!({
+                "vias": [via_id],
+                "pad_stack": {
+                    "copper": [
+                        {"layer": {"side": "front"}, "feature": {"kind": "circle", "diameter_nm": 800_000}},
+                        {"layer": {"side": "back"}, "feature": {"kind": "omitted"}}
+                    ],
+                    "back_mask": {"kind": "circle", "diameter_nm": 500_000}
+                },
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        view(&session).inspect_vias()[0]["resolved_mask"],
+        json!({"front": {"shape": "circle", "diameter_nm": 800_000}, "back": {"shape": "circle", "diameter_nm": 500_000}})
+    );
+
+    // One-sided tenting opens the uncovered face at its own overridden outer copper land diameter.
+    session
+        .apply(
+            SET_VIA_PAD_STACK,
+            &json!({
+                "vias": [via_id],
+                "pad_stack": {
+                    "copper": [
+                        {"layer": {"side": "front"}, "feature": {"kind": "circle", "diameter_nm": 800_000}},
+                        {"layer": {"side": "back"}, "feature": {"kind": "circle", "diameter_nm": 900_000}}
+                    ]
+                },
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    session
+        .apply(
+            crate::SET_VIA_PROTECTION,
+            &json!({"board": board_id, "vias": [via_id], "protection": "tented_top", "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    assert_eq!(view(&session).inspect_vias()[0]["resolved_mask"], json!({"front": null, "back": {"shape": "circle", "diameter_nm": 900_000}}));
+    session
+        .apply(
+            crate::SET_VIA_PROTECTION,
+            &json!({"board": board_id, "vias": [via_id], "protection": "tented_bottom", "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    assert_eq!(view(&session).inspect_vias()[0]["resolved_mask"], json!({"front": {"shape": "circle", "diameter_nm": 800_000}, "back": null}));
+}
+
+/// Compound route validation indexes every conductive layer group of a per-layer via by its
+/// first layer so an outer-land contact is checked against the outer land, not an omitted barrel.
+#[test]
+fn per_layer_via_compound_reshape_matches_each_layer_group_contour() {
+    let mut session = four_layer_fixture();
+    let front = view(&session).copper_order()[0];
+    let at = pt(20_000_000, 20_000_000);
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": at,
+                "via_diameter_nm": 600_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {
+                    "copper": [
+                        {"layer": {"side": "front"}, "feature": {"kind": "circle", "diameter_nm": 1_000_000}},
+                        {"layer": {"side": "back"}, "feature": {"kind": "omitted"}}
+                    ]
+                },
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    // Place the near end 0.4 mm off-center: inside the 1.0 mm Front land (r = 0.5 mm + 0.1 mm),
+    // but outside the 0.3 mm omitted Back barrel (r = 0.15 mm + 0.1 mm).
+    let near = pt(20_400_000, 20_000_000);
+    let far = pt(25_000_000, 20_000_000);
+    session
+        .apply(ADD_TRACKS, &json!({"layer": front, "width_nm": 200_000, "points": [near, far], "expected_revision": session.revision()}))
+        .unwrap();
+    let track_id = view(&session).tracks().iter().find(|t| t.start == near && t.end == far).unwrap().id;
+
+    let pivoted = pt(25_000_000, 22_000_000);
+    session
+        .apply(
+            crate::RESHAPE_TRACKS,
+            &json!({
+                "tracks": [{"track": track_id, "start": near, "end": pivoted}],
+                "mode": "shove",
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let updated = view(&session).tracks().iter().find(|t| t.id == track_id).unwrap();
+    assert_eq!((updated.start, updated.end), (near, pivoted));
+
+    // Pulling the near end outside the 1.0 mm Front land is still rejected as contact loss.
+    let detached = pt(21_000_000, 20_000_000);
+    let err = session
+        .apply(
+            crate::RESHAPE_TRACKS,
+            &json!({
+                "tracks": [{"track": track_id, "start": detached, "end": pivoted}],
+                "mode": "shove",
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("lose a protected copper contact"), "{err}");
+}

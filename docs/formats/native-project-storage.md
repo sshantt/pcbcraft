@@ -380,8 +380,9 @@ per-layer `copper` overrides (`front`, `back`, or 1-based `inner` index, each
 either `circle` with `diameter_nm > drill_nm` or `omitted`, keeping at least one
 copper land on the board's copper stackup) and optional `front_mask` /
 `back_mask` solder-mask features (`circle` for an explicit mask opening or
-`omitted` for tented; omitted or absent follows effective via protection or
-leaves vias tented by default). Format 69 also accepts every format 68 record,
+`omitted` to keep the face tented, overriding via protection; when absent,
+effective via protection applies and opens at the face's resolved outer copper
+land diameter if present, or leaves the via tented by default). Format 69 also accepts every format 68 record,
 including via protection. A board whose vias carry no `pad_stack` keeps its
 earlier format, an older board header that carries a via `pad_stack` is
 refused, and format 69 without one is refused. Clipboard snippets carrying a

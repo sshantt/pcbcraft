@@ -143,7 +143,9 @@ impl BoardView<'_> {
     /// An explicit per-layer `pad_stack` mask override (`front_mask` / `back_mask`) takes
     /// precedence over via protection: `Circle { diameter_nm }` opens at that diameter and
     /// `Omitted` keeps the face covered. When no mask override is authored on that face,
-    /// effective [`ViaProtection`] applies (opening at `via.diameter_nm` when uncovered).
+    /// effective [`ViaProtection`] applies: an uncovered face opens at the resolved outer
+    /// copper land diameter on `surface`, or stays covered (`None`) when that outer land is
+    /// omitted.
     pub fn via_solder_mask_diameter_nm(self, via: &Via, surface: super::setup::Side) -> Option<i64> {
         if let Some(feature) = via.pad_stack.as_deref().and_then(|stack| stack.mask_for(surface)) {
             return match feature {
@@ -151,7 +153,18 @@ impl BoardView<'_> {
                 super::padstack::ViaLayerFeature::Omitted => None,
             };
         }
-        self.via_protection(via).is_some_and(|protection| protection.opens_mask(surface == super::setup::Side::Back)).then_some(via.diameter_nm)
+        if !self.via_protection(via).is_some_and(|protection| protection.opens_mask(surface == super::setup::Side::Back)) {
+            return None;
+        }
+        let order = self.copper_order();
+        let layer = match surface {
+            super::setup::Side::Front => order.first().copied(),
+            super::setup::Side::Back => order.last().copied(),
+        };
+        match layer {
+            Some(layer) => via.copper_diameter_on(&order, layer),
+            None => Some(via.diameter_nm),
+        }
     }
 }
 

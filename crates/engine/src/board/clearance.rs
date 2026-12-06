@@ -862,6 +862,162 @@ mod tie_clearance_tests {
             assert_eq!(probe.clearance_violation, expected.is_none() || !unchanged_bridge);
         }
     }
+
+    /// Extra conductive layer groups appended for per-layer vias stay aligned with both
+    /// `tie_clearance.logical_islands` and `fill_unknown_nodes`.
+    #[test]
+    fn extra_via_groups_keep_fill_unknown_and_logical_island_alignment() {
+        use crate::board::{
+            arc::{ArcTrack, Direction, SET_ARCS},
+            definition::USER_ARTWORK_FORMAT,
+            pad_groups::Group,
+            padstack::{ViaCopperOverride, ViaCopperSelector, ViaLayerFeature, ViaPadStack},
+            rules::SET_RULES,
+            track::tests::{copper_layers, routed_fixture, view},
+            user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+        };
+        use crate::library_graphics::{Fill, Geometry, Graphic};
+        use crate::nets::NetAddress;
+        use serde_json::json;
+
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+
+        // Part A: net-tie bridge logical_islands stay aligned on every layer group of a per-layer via.
+        let mut s = routed_fixture();
+        let mut project = s.snapshot().unwrap();
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+        let key = board.footprints()[0].key().unwrap();
+        let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        definition.format = USER_ARTWORK_FORMAT.to_owned();
+        definition.pads[0].center = point(-1_000_000, 0);
+        definition.pads[1].center = point(1_000_000, 0);
+        definition.net_ties = vec![Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
+        definition.layer_artwork.push(Artwork::Shape {
+            layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::NetTie { id: "bridge".into() } },
+            shape: Graphic {
+                geometry: Geometry::Rectangle { min: point(-900_000, -100_000), max: point(900_000, 100_000) },
+                stroke_nm: 0,
+                fill: Fill::Solid,
+            },
+        });
+        s.open_snapshot(project);
+        let mut rules = view(&s).effective_rules().values;
+        rules.clearance_nm = 0;
+        s.apply(SET_RULES, &json!({"board": view(&s).target.board, "rules": rules, "expected_revision": s.revision()})).unwrap();
+        let layers = copper_layers(&s);
+        let (front, back) = (layers[0], layers[1]);
+        let footprint = view(&s).footprints().next().unwrap();
+        let bridge_center = footprint.position;
+        let pad_center = footprint.pads[0].center;
+        let via_at = point(bridge_center.x_nm, bridge_center.y_nm + 2_000_000);
+        s.apply(
+            crate::ADD_VIA,
+            &json!({
+                "at": via_at,
+                "via_diameter_nm": 600_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {
+                    "copper": [
+                        {"layer": {"side": "front"}, "feature": {"kind": "circle", "diameter_nm": 800_000}},
+                        {"layer": {"side": "back"}, "feature": {"kind": "omitted"}}
+                    ]
+                },
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+        s.apply(
+            crate::ADD_TRACKS,
+            &json!({
+                "layer": front,
+                "width_nm": 250_000,
+                "points": [pad_center, point(pad_center.x_nm, via_at.y_nm), via_at],
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+        let via_name = view(&s).vias()[0].id.to_string();
+        let query = s.clearance_query(view(&s).target, 0).unwrap();
+        let via_indices: Vec<usize> = query
+            .objects()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, object)| (object.kind == ObjectKind::Via && object.name == via_name).then_some(idx))
+            .collect();
+        assert_eq!(via_indices.len(), 2, "per-layer via must emit primary and extra conductive groups");
+        let first_island = query.geometry.tie_clearance.logical_island(via_indices[0]);
+        let extra_island = query.geometry.tie_clearance.logical_island(via_indices[1]);
+        assert!(first_island.is_some());
+        assert_eq!(extra_island, first_island, "extra via group must share the via's logical island");
+
+        let bridge_idx = query.objects().iter().position(|object| query.geometry.tie_clearance.bridges.contains_key(&object.name)).unwrap();
+        let probe_to_bridge = Contour::segment(via_at, bridge_center, 200_000).unwrap();
+        let mut overlay = query.overlay();
+        let clean = overlay.probe(&probe_to_bridge, &[front], None).unwrap();
+        let clean_bridge = clean.decisions.iter().find(|d| d.obstacle == ObstacleId::Source(bridge_idx)).unwrap();
+        assert!(clean_bridge.touches && !clean_bridge.clearance_violation);
+        // Touching ONLY the extra via group on Back must mark its logical island as affected.
+        overlay.add(Uuid::from_u128(0xabc0), Contour::capsule(via_at, via_at, 100_000.), vec![back], None).unwrap();
+        let affected = overlay.probe(&probe_to_bridge, &[front], None).unwrap();
+        let affected_bridge = affected.decisions.iter().find(|d| d.obstacle == ObstacleId::Source(bridge_idx)).unwrap();
+        assert!(affected_bridge.touches && affected_bridge.clearance_violation);
+
+        // Part B: arc board with a stale/unresolved per-layer via hides single-net inheritance in
+        // `fill_intended_nets` on BOTH the primary and extra via groups.
+        let mut s = routed_fixture();
+        let front = copper_layers(&s)[0];
+        let pad_center = view(&s).footprints().next().unwrap().pads[0].center;
+        let via_at = point(pad_center.x_nm - 3_000_000, pad_center.y_nm);
+        s.apply(
+            crate::ADD_TRACKS,
+            &json!({"layer": front, "width_nm": 250_000, "points": [pad_center, via_at], "expected_revision": s.revision()}),
+        )
+        .unwrap();
+        let arc = ArcTrack {
+            id: Uuid::from_u128(0xabc1),
+            layer: front,
+            center: point(40_000_000, 12_000_000),
+            start: point(40_000_000, 10_000_000),
+            end: point(42_000_000, 12_000_000),
+            width_nm: 250_000,
+            direction: Direction::Clockwise,
+        };
+        s.apply(SET_ARCS, &json!({"board": view(&s).target.board, "arcs": [arc], "expected_revision": s.revision()})).unwrap();
+        let mut project = s.snapshot().unwrap();
+        let stale_addr = NetAddress { project: project.id, scope: project.net_scope(), net: Uuid::from_u128(0xdead_beef) };
+        let via_id = Uuid::from_u128(0xabc2);
+        Arc::make_mut(&mut Arc::make_mut(&mut project).board).vias.push(Via {
+            id: via_id,
+            at: via_at,
+            diameter_nm: 600_000,
+            drill_nm: 300_000,
+            pad_stack: Some(Box::new(ViaPadStack {
+                copper: vec![
+                    ViaCopperOverride { layer: ViaCopperSelector::Front, feature: ViaLayerFeature::Circle { diameter_nm: 800_000 } },
+                    ViaCopperOverride { layer: ViaCopperSelector::Back, feature: ViaLayerFeature::Omitted },
+                ],
+                front_mask: None,
+                back_mask: None,
+            })),
+            net_assignment: Some(stale_addr),
+            protection: None,
+            test_points: Default::default(),
+            locked: false,
+        });
+        s.open_snapshot(project);
+        let geometry = BoardGeometry::try_with_arcs(view(&s)).unwrap();
+        let via_name = via_id.to_string();
+        let via_indices: Vec<usize> = geometry
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, object)| (object.kind == ObjectKind::Via && object.name == via_name).then_some(idx))
+            .collect();
+        assert_eq!(via_indices.len(), 2);
+        assert!(!geometry.items[via_indices[1]].intended_nets.is_empty(), "via island inherits pad net");
+        assert!(geometry.fill_intended_nets(via_indices[0]).is_empty(), "primary via group masked by fill_unknown_nodes");
+        assert!(geometry.fill_intended_nets(via_indices[1]).is_empty(), "extra via group must also be masked by fill_unknown_nodes");
+    }
 }
 
 // Used by the capacity regression to fail immediately if a doomed command starts
@@ -1133,9 +1289,12 @@ impl BoardGeometry {
         }
         let layers: Vec<_> = view.layers().into_iter().filter(|l| l.purpose == super::setup::LayerPurpose::Copper).map(|l| l.id).collect();
         let mut extra_via_groups = Vec::new();
+        let mut extra_fill_unknown = Vec::new();
+        let mut extra_logical_islands = Vec::new();
         for (index, via) in view.vias().iter().enumerate() {
+            let node = via_start + index;
             let island = copper.vias[&via.id];
-            let intended_nets = node_nets[lands.len() + view.tracks().len() + index].clone();
+            let intended_nets = node_nets[node].clone();
             let net = names[island].clone();
             let name = via.id.to_string();
             let groups =
@@ -1167,6 +1326,12 @@ impl BoardGeometry {
                     mechanical: false,
                     local_clearance_nm: 0,
                 });
+                if !fill_unknown_nodes.is_empty() {
+                    extra_fill_unknown.push(fill_unknown_nodes[node]);
+                }
+                if !tie_clearance.logical_islands.is_empty() {
+                    extra_logical_islands.push(tie_clearance.logical_islands[node]);
+                }
             }
         }
         for (index, (arc, geometry)) in arc_tracks.iter().zip(arcs).enumerate() {
@@ -1185,8 +1350,11 @@ impl BoardGeometry {
             });
         }
         // Additional conductive layer groups for per-layer vias follow copper-node indices
-        // so `items[node]` stays aligned with `members` for shorts and net rules.
+        // so `items[node]` stays aligned with `members` for shorts and net rules, while
+        // keeping `fill_unknown_nodes` and `tie_clearance.logical_islands` in lockstep.
         items.extend(extra_via_groups);
+        fill_unknown_nodes.extend(extra_fill_unknown);
+        tie_clearance.logical_islands.extend(extra_logical_islands);
         // Preserve copper-node indexing for the shorts and rules consumers. Only boards with
         // relevant definitions need a second walk over placements; this does not build views.
         if project.board.definitions.values().any(|definition| !definition.non_plated_holes.is_empty() || !definition.mechanical_slots.is_empty()) {

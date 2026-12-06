@@ -95,8 +95,9 @@ pub struct ViaCopperOverride {
 }
 
 /// Per-layer copper overrides and independent front/back solder-mask openings for a via.
-/// Unlisted copper layers inherit the via's default pad diameter. Absent mask faces remain
-/// tented (closed); an explicit `Circle` opens the solder mask on that face.
+/// Unlisted copper layers inherit the via's default pad diameter. An explicit `Circle` opens
+/// the solder mask on that face and `Omitted` keeps it tented (overriding via protection);
+/// absent mask faces follow effective via protection (defaulting to tented).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViaPadStack {

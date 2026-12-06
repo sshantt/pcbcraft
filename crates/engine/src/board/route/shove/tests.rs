@@ -2374,3 +2374,112 @@ fn a_directly_locked_via_stays_fixed() {
     assert_eq!(view(&s).vias().iter().find(|v| v.id == via).unwrap().at, at);
     assert!(followers.iter().all(|f| view(&s).tracks().contains(f)));
 }
+
+/// Shoving a per-layer via must collect and move followers on other conductive layer groups,
+/// and a locked follower on another layer group must pin the via.
+#[test]
+fn shove_per_layer_via_moves_and_pins_followers_across_all_layer_groups() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 4, "expected_revision": s.revision()})).unwrap();
+    let order = view(&s).copper_order();
+    let (front, back) = (order[0], order[3]);
+    let at = p(50, 0);
+    s.apply(
+        crate::ADD_VIA,
+        &json!({
+            "at": at,
+            "via_diameter_nm": 600_000,
+            "via_drill_nm": 300_000,
+            "pad_stack": {
+                "copper": [
+                    {"layer": {"side": "front"}, "feature": {"kind": "circle", "diameter_nm": 800_000}},
+                    {"layer": {"inner": 1}, "feature": {"kind": "omitted"}},
+                    {"layer": {"side": "back"}, "feature": {"kind": "circle", "diameter_nm": 1_200_000}}
+                ]
+            },
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    let via = view(&s).vias()[0].id;
+    s.apply(ADD_TRACKS, &json!({"layer": back, "points": [p(50, -30), at], "expected_revision": s.revision()})).unwrap();
+    let follower = view(&s).tracks()[0].id;
+
+    let mut request = request(&s);
+    request.layer = front;
+    request.head = p(20, 3);
+    request.target = p(80, 3);
+    request.mode = Mode::ShoveVias;
+    let plan = s.plan_route(&query(&s), &request, MAX_BUDGET, &|| false).unwrap();
+    assert_eq!(plan.outcome, Outcome::Reached, "{plan:?}");
+    assert_eq!(plan.via_moves.len(), 1, "{plan:?}");
+    assert_eq!(plan.via_moves[0].via, via);
+    let moved_at = plan.via_moves[0].at;
+    assert_ne!(moved_at, at);
+    assert!(
+        plan.replacements.iter().any(|r| r.track == follower && r.points == vec![p(50, -30), moved_at]),
+        "back-layer follower on a different conductive group must move with the via: {plan:?}"
+    );
+    commit(&mut s, &request, &plan);
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == via).unwrap().at, moved_at);
+
+    // Undo and lock the back-layer follower: shoving on front must now see the via as pinned.
+    s.apply("edit.undo", &Value::Null).unwrap();
+    s.apply(SET_COPPER_LOCKED, &json!({"board": view(&s).target.board, "tracks": [follower], "locked": true, "expected_revision": s.revision()}))
+        .unwrap();
+    let pinned_plan = s.plan_route(&query(&s), &request, MAX_BUDGET, &|| false).unwrap();
+    assert!(pinned_plan.via_moves.is_empty(), "locked back-layer follower must pin the per-layer via: {pinned_plan:?}");
+}
+
+/// Shoving a per-layer via must validate clearance for every layer group at the new position,
+/// not only the hit layer group.
+#[test]
+fn shove_per_layer_via_checks_clearance_on_other_layer_groups() {
+    let mut s = board();
+    let layers = copper_layers(&s);
+    let (front, back) = (layers[0], layers[1]);
+    let at = p(50, 0);
+    s.apply(
+        crate::ADD_VIA,
+        &json!({
+            "at": at,
+            "via_diameter_nm": 600_000,
+            "via_drill_nm": 300_000,
+            "pad_stack": {
+                "copper": [
+                    {"layer": {"side": "front"}, "feature": {"kind": "circle", "diameter_nm": 500_000}},
+                    {"layer": {"side": "back"}, "feature": {"kind": "circle", "diameter_nm": 1_600_000}}
+                ]
+            },
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    // Bracket the 1.6 mm Back land tightly on both sides with locked tracks (radius 0.8 + 0.125 = 0.925 mm;
+    // at y = ±1.25 mm the initial gap is 0.325 mm, so shifting y to clear a Front route violates Back clearance).
+    let mut locked_ids = Vec::new();
+    for y_nm in [1_250_000, -1_250_000] {
+        s.apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": back,
+                "width_nm": 250_000,
+                "points": [Point { x_nm: 2_000_000, y_nm }, Point { x_nm: 8_000_000, y_nm }],
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+        locked_ids.push(view(&s).tracks().iter().find(|t| t.start.y_nm == y_nm).unwrap().id);
+    }
+    s.apply(SET_COPPER_LOCKED, &json!({"board": view(&s).target.board, "tracks": locked_ids, "locked": true, "expected_revision": s.revision()}))
+        .unwrap();
+
+    let mut request = request(&s);
+    request.layer = front;
+    request.head = p(20, 0);
+    request.target = p(80, 0);
+    request.mode = Mode::ShoveVias;
+    let plan = s.plan_route(&query(&s), &request, MAX_BUDGET, &|| false).unwrap();
+    assert!(plan.via_moves.is_empty(), "via cannot move when every exit violates clearance on its 1.6 mm back land: {plan:?}");
+}

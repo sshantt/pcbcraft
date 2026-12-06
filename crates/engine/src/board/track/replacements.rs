@@ -96,27 +96,28 @@ pub(super) fn apply(
     Ok(origins)
 }
 
-/// Route edits leave pads and the stackup fixed. A logical pad's projections
-/// share a name but occupy disjoint layer sets, so the first layer identifies
-/// the exact contour, including a barrel on a layer without a land.
+/// Route edits leave pads, via pad stacks and the stackup fixed. A logical pad's
+/// or per-layer via's projections share a name but occupy disjoint layer sets, so
+/// the first layer identifies the exact contour, including a barrel on a layer
+/// without a land.
 struct ObjectPositions<Name>(BTreeMap<Option<Uuid>, BTreeMap<Name, usize>>);
 
 impl<Name: Borrow<str> + Ord> ObjectPositions<Name> {
-    /// Index projected pads by layer and all other objects by their unique names.
+    /// Index projected pads and vias by layer and all other objects by their unique names.
     fn new<'a>(objects: &'a [Object]) -> Self
     where
         Name: From<&'a str>,
     {
         let mut positions = BTreeMap::<_, BTreeMap<_, _>>::new();
         for (index, object) in objects.iter().enumerate() {
-            positions.entry(Self::pad_layer(object)).or_default().insert(Name::from(object.name.as_str()), index);
+            positions.entry(Self::projection_layer(object)).or_default().insert(Name::from(object.name.as_str()), index);
         }
         Self(positions)
     }
 
     /// Match an object to the same projection in the other route snapshot.
     fn get(&self, object: &Object) -> Option<usize> {
-        self.0.get(&Self::pad_layer(object))?.get(object.name.as_str()).copied()
+        self.0.get(&Self::projection_layer(object))?.get(object.name.as_str()).copied()
     }
 
     /// Look up an original track or one of its replacement fragments.
@@ -124,9 +125,9 @@ impl<Name: Borrow<str> + Ord> ObjectPositions<Name> {
         self.0.get(&None)?.get(name).copied()
     }
 
-    /// Only pads share their display address across several copper projections.
-    fn pad_layer(object: &Object) -> Option<Uuid> {
-        if object.kind == ObjectKind::Pad { object.layers.first().copied() } else { None }
+    /// Pads and per-layer vias can share their display address across several copper projections.
+    fn projection_layer(object: &Object) -> Option<Uuid> {
+        matches!(object.kind, ObjectKind::Pad | ObjectKind::Via).then(|| object.layers.first().copied()).flatten()
     }
 }
 

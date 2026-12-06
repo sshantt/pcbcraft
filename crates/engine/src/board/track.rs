@@ -296,14 +296,6 @@ impl Via {
         groups
     }
 
-    /// Resolve the solder-mask opening diameter on `side`, or `None` when the via is tented.
-    pub fn solder_mask_diameter_nm(&self, side: super::setup::Side) -> Option<i64> {
-        match self.pad_stack.as_deref().and_then(|stack| stack.mask_for(side)) {
-            Some(super::padstack::ViaLayerFeature::Circle { diameter_nm }) => Some(diameter_nm),
-            Some(super::padstack::ViaLayerFeature::Omitted) | None => None,
-        }
-    }
-
     /// Largest resolved copper land diameter across `order`, falling back to `diameter_nm`
     /// when `order` is empty.
     pub fn max_copper_diameter_nm(&self, order: &[Uuid]) -> i64 {
