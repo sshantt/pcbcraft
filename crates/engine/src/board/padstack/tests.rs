@@ -934,12 +934,12 @@ fn shared_command_pad_process_gerber_mask_plus_50um_and_paste_minus_50um() {
     let paste_after = fab_file(&mut session, "-Paste_Top.gbr");
     let placed_pad = &view(&session).footprints().next().unwrap().pads[0];
     assert_eq!(
-        placed_pad.aperture_override(crate::board::Side::Front, false).flatten().unwrap().size_nm,
+        placed_pad.aperture_override(crate::board::setup::Side::Front, false).flatten().unwrap().size_nm,
         (1_100_000, 1_100_000),
         "+50 um/edge mask expansion on 1.0 mm pad must resolve to 1.1 mm"
     );
     assert_eq!(
-        placed_pad.aperture_override(crate::board::Side::Front, true).flatten().unwrap().size_nm,
+        placed_pad.aperture_override(crate::board::setup::Side::Front, true).flatten().unwrap().size_nm,
         (900_000, 900_000),
         "-50 um/edge paste contraction on 1.0 mm pad must resolve to 0.9 mm"
     );
@@ -1044,10 +1044,10 @@ fn per_side_pad_process_and_board_aperture_rules_distinguish_from_rule_from_zero
     // Pad 2 (from rule): +60 um/edge -> 1.120000 mm RoundRect mask (0.120000 stroke on ±0.5 mm), -30 um/edge -> 0.940000 mm paste.
     // Pad 1 (explicit 0 nm): exact 1.000000 mm mask and paste.
     let placed_pads = &view(&session).footprints().next().unwrap().pads;
-    assert_eq!(placed_pads[1].aperture_override(crate::board::Side::Front, false).flatten().unwrap().size_nm, (1_120_000, 1_120_000));
-    assert_eq!(placed_pads[1].aperture_override(crate::board::Side::Front, true).flatten().unwrap().size_nm, (940_000, 940_000));
-    assert!(placed_pads[0].aperture_override(crate::board::Side::Front, false).is_none());
-    assert!(placed_pads[0].aperture_override(crate::board::Side::Front, true).is_none());
+    assert_eq!(placed_pads[1].aperture_override(crate::board::setup::Side::Front, false).flatten().unwrap().size_nm, (1_120_000, 1_120_000));
+    assert_eq!(placed_pads[1].aperture_override(crate::board::setup::Side::Front, true).flatten().unwrap().size_nm, (940_000, 940_000));
+    assert!(placed_pads[0].aperture_override(crate::board::setup::Side::Front, false).is_none());
+    assert!(placed_pads[0].aperture_override(crate::board::setup::Side::Front, true).is_none());
     assert!(mask.contains("0.120000,-0.500000,0.500000,0.500000,0.500000"), "from-rule pad should use +60 um board mask rule:\n{mask}");
     assert!(mask.contains("1.000000X1.000000"), "explicit 0 nm pad should override board mask rule:\n{mask}");
     assert!(paste.contains("0.940000X0.940000"), "from-rule pad should use -30 um board paste rule:\n{paste}");
