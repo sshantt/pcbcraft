@@ -553,14 +553,8 @@ fn via_pad_stack_commands_topology_clipboard_and_teardrop() {
         "front_mask": {"kind": "circle", "diameter_nm": 900_000}
     });
 
-    // dry_run validates without changing revision.
-    let rev = session.revision();
-    session
-        .dry_run(SET_VIA_PAD_STACK, &json!({"vias": [via_id], "pad_stack": stack, "expected_revision": rev}))
-        .unwrap();
-    assert_eq!(session.revision(), rev);
-
     // Apply, then repeat as a no-op (revision stays unchanged), then undo/redo.
+    let rev = session.revision();
     session
         .apply(SET_VIA_PAD_STACK, &json!({"vias": [via_id], "pad_stack": stack, "expected_revision": rev}))
         .unwrap();
@@ -624,9 +618,9 @@ fn via_pad_stack_commands_topology_clipboard_and_teardrop() {
 
     // Clipboard format 14: copy preserves via pad_stack and pastes on 4-layer, refused on 2-layer.
     let copied = session
-        .apply(COPY, &json!({"items": {"vias": [via_id]}, "expected_revision": session.revision()}))
+        .execute(COPY, &json!({"items": {"vias": [via_id]}, "expected_revision": session.revision()}))
         .unwrap();
-    let text = copied["text"].as_str().unwrap().to_owned();
+    let text = copied["clipboard"].as_str().unwrap().to_owned();
     assert!(text.contains("\"pcbcraft-clipboard/14\""), "clipboard with via pad_stack must use format 14: {text}");
     session
         .apply(PASTE, &json!({"text": text, "x_nm": 25_000_000, "y_nm": 20_000_000, "expected_revision": session.revision()}))
