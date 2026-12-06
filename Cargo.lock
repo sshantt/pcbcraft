@@ -3153,6 +3153,7 @@ dependencies = [
  "pcbcraft-engine",
  "pcbcraft-mcp",
  "pcbcraft-storage",
+ "same-file",
  "serde_json",
  "tempfile",
 ]

@@ -110,25 +110,40 @@ pub struct Report {
     pub total_markers: usize,
     pub findings: Vec<Finding>,
     pub total_findings: usize,
+    // Keep the focused command's serialized report shape unchanged.
+    #[serde(skip)]
+    error_count: usize,
     pub truncated: bool,
     pub wire_markers: Vec<WireMarker>,
     pub wire_findings: Vec<WireFinding>,
 }
 
 impl Report {
+    /// Number of error findings, including terminal and wire details beyond the report cap.
+    pub fn error_count(&self) -> usize {
+        self.error_count
+    }
+
+    /// Count a terminal or wire finding before applying any detail cap.
+    fn count_finding(&mut self, severity: &str) {
+        self.total_findings += 1;
+        self.error_count += usize::from(severity == "error");
+    }
+
     /// Count every finding while retaining a bounded detailed prefix for UI/MCP consumers.
     fn finding(&mut self, rule: &'static str, target: &Target, appearances: Vec<Appearance>) {
-        self.total_findings += 1;
+        let severity = if rule == "unconnected_pin" { "warning" } else { "error" };
+        self.count_finding(severity);
         if self.findings.len() < MAX_FINDINGS {
             self.findings.push(Finding {
                 key: format!("{rule}/{}/{}", target.part, target.terminal),
                 rule,
-                severity: if rule == "unconnected_pin" { "warning" } else { "error" },
+                severity,
                 target: target.clone(),
                 appearances,
             });
         }
-        self.truncated = self.total_findings > self.findings.len();
+        self.truncated = self.total_findings > self.findings.len() + self.wire_findings.len();
     }
 }
 
@@ -221,6 +236,7 @@ impl Project {
             total_markers: 0,
             findings: Vec::new(),
             total_findings: 0,
+            error_count: 0,
             truncated: false,
             wire_markers: Vec::new(),
             wire_findings: Vec::new(),

@@ -172,8 +172,11 @@ netlist and physical DRC findings. Marked targets block new wires and endpoint
 attachments through both GUI and MCP until the mark is removed; automatic wire
 hover/start is suppressed throughout their magnetic target area. The on-demand ERC report
 (**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs a shared rule registry whose
-only rule so far is this no-connect check; type-conflict/power-driver rules and incremental scheduling remain
-with #47/#245/#243.
+only rule so far is this no-connect check. [`pcbcraft-cli erc`](../schematic/erc-report.md)
+exports the same registry's findings from a saved project as JSON or text without taking a writer
+lock or recovering it. It briefly probes an existing split-project lock in shared mode, refuses
+busy projects, and exits with status 1 when the check finds errors. Type-conflict/power-driver
+rules and incremental scheduling remain with #47/#245/#243.
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)
 cover schematic browsing, Rules, PCB inspection and fitted pad/via/track overlays.

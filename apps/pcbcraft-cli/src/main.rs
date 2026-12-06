@@ -1,4 +1,6 @@
-//! PCBCraft without a window. `pcbcraft-cli mcp` serves MCP on stdin and stdout.
+//! PCBCraft without a window: MCP, electrical rules checking, project conversion and KiCad import.
+
+mod erc;
 
 use std::{
     ffi::{OsStr, OsString},
@@ -27,6 +29,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         --connect reads the editor's credential from
                         --token-file, or else from PCBCRAFT_CONTROL_TOKEN.
                         --connection-file reads the port and credential from a desktop startup file.
+       pcbcraft-cli erc --project FILE_OR_FOLDER [--format json|text] [--output NEW_FILE]
+                        Export the electrical rules check to stdout (default) or a new file.
        pcbcraft-cli convert SOURCE DESTINATION
                         Convert a previous split project to a new destination. A .pc destination
                         creates a ZIP package; other names create a new project folder.
@@ -70,6 +74,19 @@ fn main() -> ExitCode {
                 }
                 None => Err(format!("unrecognized {} options\n{}", flag.to_string_lossy(), usage())),
             }
+        }
+        [command, options @ ..] if command == "erc" => {
+            let Some(options) = erc::options(options) else {
+                eprintln!("{}", usage());
+                return ExitCode::from(2);
+            };
+            return match erc::run(options) {
+                Ok(code) => code,
+                Err(error) => {
+                    eprintln!("pcbcraft-cli: {error}");
+                    ExitCode::FAILURE
+                }
+            };
         }
         [command, options @ ..] if command == "mcp" => {
             let Some((scope, path)) = headless_options(options) else {

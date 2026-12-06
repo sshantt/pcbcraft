@@ -232,15 +232,10 @@ impl Project {
                     }
                 }
                 if let Some(rule) = rule {
-                    report.total_findings += 1;
+                    let severity = if marked { "error" } else { "warning" };
+                    report.count_finding(severity);
                     if report.findings.len() + report.wire_findings.len() < MAX_FINDINGS {
-                        report.wire_findings.push(WireFinding {
-                            key: format!("{rule}/{}", target.junction),
-                            rule,
-                            severity: if marked { "error" } else { "warning" },
-                            target,
-                            appearance,
-                        });
+                        report.wire_findings.push(WireFinding { key: format!("{rule}/{}", target.junction), rule, severity, target, appearance });
                     }
                 }
             }

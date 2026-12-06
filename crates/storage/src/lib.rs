@@ -144,13 +144,36 @@ pub fn preview(path: &Path) -> Result<Arc<Project>, String> {
     open_with(path, folder::preview)
 }
 
+/// Preview a snapshot and return the split root actually read, or `None` for packed input.
+/// Exporters can keep new files outside the source without guessing its format from the name.
+pub fn preview_with_root(path: &Path) -> Result<(Arc<Project>, Option<PathBuf>), String> {
+    // `.` and `..` have no leaf name for format detection. Resolve directory operands only;
+    // named entries must retain the reader's normal missing-entry and symlink checks.
+    let resolved;
+    let path = if matches!(path.components().next_back(), Some(std::path::Component::CurDir | std::path::Component::ParentDir)) {
+        resolved = fs::canonicalize(path).map_err(|e| e.to_string())?;
+        &resolved
+    } else {
+        path
+    };
+    let mut root = None;
+    let project = open_with(path, |path| {
+        root = Some(path.to_owned());
+        folder::preview(path)
+    })?;
+    Ok((project, root))
+}
+
 /// Share bounded format detection and decoding while the caller selects recovery or read-only I/O.
-fn open_with(path: &Path, folder: fn(&Path) -> Result<pcbcraft_engine::persistence::Documents, String>) -> Result<Arc<Project>, String> {
+fn open_with(path: &Path, folder: impl FnOnce(&Path) -> Result<pcbcraft_engine::persistence::Documents, String>) -> Result<Arc<Project>, String> {
     pcbcraft_engine::persistence::prepare_opened(read_project_with(path, folder)?)
 }
 
 /// Keep raw document validation separate from opening upgrades and disk publication.
-fn read_project_with(path: &Path, folder: fn(&Path) -> Result<pcbcraft_engine::persistence::Documents, String>) -> Result<Arc<Project>, String> {
+fn read_project_with(
+    path: &Path,
+    folder: impl FnOnce(&Path) -> Result<pcbcraft_engine::persistence::Documents, String>,
+) -> Result<Arc<Project>, String> {
     let name = path.file_name().ok_or("Project path has no filename")?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     // Canonical so the desktop and CLI agree on one path. Errors name the spelling people chose
@@ -163,7 +186,7 @@ fn read_project_with(path: &Path, folder: fn(&Path) -> Result<pcbcraft_engine::p
 fn read_resolved(
     path: &Path,
     name: &std::ffi::OsStr,
-    folder: fn(&Path) -> Result<pcbcraft_engine::persistence::Documents, String>,
+    folder: impl FnOnce(&Path) -> Result<pcbcraft_engine::persistence::Documents, String>,
 ) -> Result<Arc<Project>, String> {
     let parent = path.parent().ok_or("Project path has no parent folder")?.to_path_buf();
     // Recent history may still point at the entry removed by a completed migration.

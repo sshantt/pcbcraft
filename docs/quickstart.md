@@ -776,6 +776,8 @@ example before saving in place. To keep the result as a new project instead, cal
 refuses existing destinations; the opened project stays unchanged. For a review
 that must not edit even that snapshot, add `--read-only` to the headless arguments. See
 [headless MCP](automation/headless-mcp.md#save-a-headless-session) for saving, and for scope discovery and refusal details.
+To check a saved schematic without starting MCP, run `pcbcraft-cli erc --project PATH_TO_PROJECT`.
+See [headless ERC export](schematic/erc-report.md) for report formats and exit status.
 
 To read back a connectivity export, call `execute` with
 `{"command":"project.export_netlist","params":{}}`. Take the text from

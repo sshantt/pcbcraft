@@ -66,6 +66,13 @@ impl RuleResult {
         }
     }
 
+    /// Exact error count, including errors whose details were omitted.
+    pub fn error_count(&self) -> usize {
+        match self {
+            Self::NoConnectCheck(report) => report.error_count(),
+        }
+    }
+
     /// Whether the detailed lists omit findings or markers that the totals count.
     pub fn truncated(&self) -> bool {
         match self {
@@ -112,6 +119,11 @@ pub enum Status {
 }
 
 impl Report {
+    /// Exact number of errors across all registered rules, independent of detail caps.
+    pub fn error_count(&self) -> usize {
+        self.rules.iter().map(|run| run.result.error_count()).sum()
+    }
+
     /// Current only for the same project at the same revision. Session revisions never repeat,
     /// so a project edit, or an Undo or Redo of one, after the run always makes it stale.
     pub fn status(&self, project: uuid::Uuid, revision: u64) -> Status {

@@ -71,6 +71,28 @@ fn edits_and_checks_preserve_actual_connectivity_and_history() {
     assert!(!s.snapshot().unwrap().has_no_connect(terminal));
 }
 
+/// Capping details must not drop errors from the count or change the focused JSON contract.
+#[test]
+fn exact_error_count_includes_omitted_details() -> Result<(), &'static str> {
+    let (session, target, _) = placed(false);
+    let project = session.snapshot().ok_or("missing test project")?;
+    let mut report = project.check_no_connects(session.revision());
+    for _ in report.findings.len()..MAX_FINDINGS {
+        report.finding("unconnected_pin", &target, Vec::new());
+    }
+    report.finding("no_connect_connected", &target, Vec::new());
+    report.count_finding("error");
+    report.truncated = report.total_findings > report.findings.len() + report.wire_findings.len();
+    assert_eq!(report.findings.len(), MAX_FINDINGS);
+    assert!(report.findings.iter().all(|finding| finding.severity == "warning"));
+    assert_eq!(report.error_count(), 2);
+    assert_eq!(report.total_findings, MAX_FINDINGS + 2);
+    assert!(report.truncated);
+    assert!(json!(report).get("error_count").is_none());
+    assert_eq!(crate::erc::RuleResult::NoConnectCheck(report).error_count(), 2);
+    Ok(())
+}
+
 /// Split and packed codecs retain exact intent bytes and reject unsupported or malformed
 /// extensions. Existing documents without markers remain byte-identical through the codec.
 #[test]
