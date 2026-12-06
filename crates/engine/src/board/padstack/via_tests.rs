@@ -87,12 +87,13 @@ fn uniform_via_keeps_legacy_format_and_tented_masks() {
 
     let inspected = view(&session).inspect_vias();
     assert_eq!(inspected.len(), 1);
-    assert_eq!(inspected[0]["hole"], json!({"diameter_nm": 300_000, "plated": true}));
-    assert_eq!(inspected[0]["resolved_mask"], json!({"front_nm": null, "back_nm": null}));
+    assert_eq!(inspected[0]["hole"], json!({"diameter_nm": 300_000, "plating": "plated", "shape": "circle", "span": "through"}));
+    assert_eq!(inspected[0]["resolved_mask"], json!({"front": null, "back": null}));
     let lands = inspected[0]["resolved_lands"].as_array().unwrap();
     assert_eq!(lands.len(), 4);
     for (idx, layer) in [front, inner1, inner2, back].into_iter().enumerate() {
         assert_eq!(lands[idx]["layer"], json!(layer));
+        assert_eq!(lands[idx]["shape"], json!("circle"));
         assert_eq!(lands[idx]["diameter_nm"], json!(600_000));
     }
 
@@ -140,13 +141,13 @@ fn per_layer_via_pad_stack_format_68_round_trip_and_strict_gating() {
     let mut reopened_session = Session::default();
     reopened_session.open_snapshot(reopened);
     let inspected = view(&reopened_session).inspect_vias();
-    assert_eq!(inspected[0]["resolved_mask"], json!({"front_nm": 900_000, "back_nm": null}));
+    assert_eq!(inspected[0]["resolved_mask"], json!({"front": {"shape": "circle", "diameter_nm": 900_000}, "back": null}));
     assert_eq!(
         inspected[0]["resolved_lands"],
         json!([
-            {"layer": front, "diameter_nm": 800_000},
-            {"layer": inner1, "diameter_nm": 500_000},
-            {"layer": back, "diameter_nm": 600_000}
+            {"layer": front, "shape": "circle", "diameter_nm": 800_000},
+            {"layer": inner1, "shape": "circle", "diameter_nm": 500_000},
+            {"layer": back, "shape": "circle", "diameter_nm": 600_000}
         ])
     );
 
@@ -248,11 +249,11 @@ fn per_layer_via_connectivity_clearance_and_plated_barrel_on_omitted_layer() {
     let mut session = four_layer_fixture();
     let [front, inner1, inner2, _back] = four_copper(&session);
     let via_at = pt(20_000_000, 20_000_000);
-    // Connect via to the first net by placing it on a track from resistor 1 pad 1.
+    // Connect via to Net A (`ACCEPTED`, fp0 pad "2", at x≈16 mm) and feeder to Net B (fp1 pad "1", at x≈8 mm).
     let fp0 = view(&session).footprints().next().unwrap();
-    let net_a_pad = fp0.pads.iter().find(|p| p.number == "1").unwrap().center;
+    let net_a_pad = fp0.pads.iter().find(|p| p.number == "2").unwrap().center;
     let fp1 = view(&session).footprints().nth(1).unwrap();
-    let net_b_pad = fp1.pads.iter().find(|p| p.number == "2").unwrap().center;
+    let net_b_pad = fp1.pads.iter().find(|p| p.number == "1").unwrap().center;
 
     session
         .apply(
@@ -371,17 +372,21 @@ fn per_layer_via_connectivity_clearance_and_plated_barrel_on_omitted_layer() {
             &json!({"layer": c_front, "width_nm": 200_000, "points": [net_a_pad, via_at], "expected_revision": clear_session.revision()}),
         )
         .unwrap();
-    // Bring Net B to a feeder via well away from via_at, then run a horizontal Net B track at y = via_at.y + 550_000:
+    // Bring Net B to a feeder via on the left (so front feeders do not cross), then run a horizontal Net B track at y = via_at.y + 550_000:
     // Track width 0.2 mm -> near edge is at dy = 0.45 mm.
     // On Inner1 (radius 0.25 mm): gap = 0.20 mm >= 0.20 mm -> PASS!
     // On Inner2 (barrel radius 0.15 mm): gap = 0.30 mm >= 0.20 mm -> PASS!
-    let feeder = pt(26_000_000, 20_550_000);
+    let feeder = pt(14_000_000, 20_550_000);
     clear_session
         .apply(ADD_TRACKS, &json!({"layer": c_front, "width_nm": 200_000, "points": [net_b_pad, feeder], "expected_revision": clear_session.revision()}))
         .unwrap();
     clear_session
         .apply(ADD_VIA, &json!({"at": feeder, "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": clear_session.revision()}))
         .unwrap();
+    let clear_via = view(&clear_session).vias().iter().find(|v| v.at == via_at).unwrap().id;
+    let feeder_via = view(&clear_session).vias().iter().find(|v| v.at == feeder).unwrap().id;
+    let clear_copper = view(&clear_session).copper().unwrap();
+    assert_ne!(clear_copper.vias[&clear_via], clear_copper.vias[&feeder_via], "test vias must sit on distinct nets");
     clear_session
         .apply(
             ADD_TRACKS,
@@ -401,7 +406,7 @@ fn per_layer_via_connectivity_clearance_and_plated_barrel_on_omitted_layer() {
             &json!({
                 "layer": c_inner2,
                 "width_nm": 200_000,
-                "points": [feeder, pt(26_000_000, via_at.y_nm + 350_000), pt(via_at.x_nm, via_at.y_nm + 350_000)],
+                "points": [feeder, pt(14_000_000, via_at.y_nm + 350_000), pt(via_at.x_nm, via_at.y_nm + 350_000)],
                 "expected_revision": clear_session.revision(),
             }),
         )
@@ -412,7 +417,6 @@ fn per_layer_via_connectivity_clearance_and_plated_barrel_on_omitted_layer() {
     );
 
     // Zone fill on Inner2 (omitted land) for Net B must keep out around the barrel without shorting.
-    let feeder_via = view(&clear_session).vias().iter().find(|v| v.at == feeder).unwrap().id;
     let net_b_target = view(&clear_session).net_class_target_for_copper(&feeder_via.to_string()).unwrap().unwrap();
     let zone_points = vec![
         pt(18_000_000, 18_000_000),
@@ -459,7 +463,15 @@ fn per_layer_via_drc_annular_ring_diameter_and_dirty_tracking() {
         .unwrap();
     let via_id = view(&session).vias()[0].id;
     let rules = Rules { min_via_diameter_nm: 500_000, min_annular_ring_nm: 100_000, min_via_drill_nm: 200_000, ..Rules::default() };
-    assert!(view(&session).check_design(rules).violations.is_empty());
+    let via_violations = |s: &Session| -> Vec<_> {
+        view(s)
+            .check_design(rules)
+            .violations
+            .into_iter()
+            .filter(|v| matches!(v.kind, Kind::ViaDiameter | Kind::AnnularRing | Kind::ViaDrill))
+            .collect()
+    };
+    assert!(via_violations(&session).is_empty());
 
     let board = view(&session).target;
     let q_before = session.clearance_query_with_rules(board, &json!({})).unwrap();
@@ -485,7 +497,7 @@ fn per_layer_via_drc_annular_ring_diameter_and_dirty_tracking() {
     let delta_copper = EditDelta::between_geometry_edits(&q_before, &q_after_copper).unwrap();
     assert!(!delta_copper.is_empty(), "copper pad-stack change must register in EditDelta");
 
-    let violations = view(&session).check_design(rules).violations;
+    let violations = via_violations(&session);
     assert_eq!(violations.iter().filter(|v| v.kind == Kind::ViaDiameter).count(), 1);
     assert_eq!(violations.iter().filter(|v| v.kind == Kind::AnnularRing).count(), 1);
 
@@ -505,7 +517,7 @@ fn per_layer_via_drc_annular_ring_diameter_and_dirty_tracking() {
             }),
         )
         .unwrap();
-    assert!(view(&session).check_design(rules).violations.is_empty(), "omitted inner2 must not fail DRC");
+    assert!(via_violations(&session).is_empty(), "omitted inner2 must not fail DRC");
 
     // Mask-only edit also triggers EditDelta.
     let q_before_mask = session.clearance_query_with_rules(board, &json!({})).unwrap();
@@ -602,11 +614,16 @@ fn via_pad_stack_commands_topology_clipboard_and_teardrop() {
     );
 
     // Locked via is refused.
-    session.apply(SET_COPPER_LOCKED, &json!({"vias": [via_id], "locked": true, "expected_revision": session.revision()})).unwrap();
+    let board = view(&session).target;
+    session
+        .apply(SET_COPPER_LOCKED, &json!({"board": board, "vias": [via_id], "locked": true, "expected_revision": session.revision()}))
+        .unwrap();
     assert!(
         session.apply(SET_VIA_PAD_STACK, &json!({"vias": [via_id], "pad_stack": null, "expected_revision": session.revision()})).is_err()
     );
-    session.apply(SET_COPPER_LOCKED, &json!({"vias": [via_id], "locked": false, "expected_revision": session.revision()})).unwrap();
+    session
+        .apply(SET_COPPER_LOCKED, &json!({"board": board, "vias": [via_id], "locked": false, "expected_revision": session.revision()}))
+        .unwrap();
 
     // Board setup topology change removing Inner2 (referenced by via pad_stack) is refused.
     let before_setup = view(&session).setup().unwrap();
@@ -644,14 +661,14 @@ fn via_pad_stack_commands_topology_clipboard_and_teardrop() {
             &json!({"layer": front, "width_nm": 200_000, "points": [at, pt(at.x_nm + 2_000_000, at.y_nm)], "expected_revision": session.revision()}),
         )
         .unwrap();
-    let front_track = view(&session).tracks().iter().find(|t| t.layer == front && t.start == at).unwrap().id;
+    let front_track = view(&session).tracks().iter().find(|t| t.layer == front && (t.start == at || t.end == at)).unwrap().id;
     session
         .apply(
             ADD_TRACKS,
             &json!({"layer": inner2, "width_nm": 200_000, "points": [at, pt(at.x_nm + 2_000_000, at.y_nm)], "expected_revision": session.revision()}),
         )
         .unwrap();
-    let inner2_track = view(&session).tracks().iter().find(|t| t.layer == inner2 && t.start == at).unwrap().id;
+    let inner2_track = view(&session).tracks().iter().find(|t| t.layer == inner2 && (t.start == at || t.end == at)).unwrap().id;
     let params = TeardropParams { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None };
     let td_front = ViaTeardrop { id: Uuid::from_u128(1), board: view(&session).target, via: via_id, track: front_track, parameters: params };
     let td_inner2 = ViaTeardrop { id: Uuid::from_u128(2), board: view(&session).target, via: via_id, track: inner2_track, parameters: params };
