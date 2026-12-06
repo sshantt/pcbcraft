@@ -52,6 +52,9 @@ pub const VIEW_SWITCH_UNITS: &str = "view.switch_units";
 pub const VIEW_GRID_FINER: &str = "view.grid_finer";
 pub const VIEW_GRID_COARSER: &str = "view.grid_coarser";
 pub const VIEW_HIGHLIGHT_NET: &str = "view.highlight_net";
+pub const VIEW_PAN_MODE: &str = "view.pan_mode";
+pub const VIEW_ORBIT_MODE: &str = "view.orbit_mode";
+pub const VIEW_ZOOM_MODE: &str = "view.zoom_mode";
 
 // Schematic
 pub const SCHEMATIC_ADD_SYMBOL: &str = "schematic.add_symbol";
@@ -198,6 +201,9 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(VIEW_GRID_FINER, "View", "Finer grid", &["N"], Scope::Everywhere),
     spec(VIEW_GRID_COARSER, "View", "Coarser grid", &["Shift+N"], Scope::Everywhere),
     spec(VIEW_HIGHLIGHT_NET, "View", "Highlight net", &["Backtick"], Scope::Everywhere),
+    spec(VIEW_PAN_MODE, "View", "Pan Mode", &[], Scope::Everywhere),
+    spec(VIEW_ORBIT_MODE, "View", "Orbit Mode", &[], Scope::Everywhere),
+    spec(VIEW_ZOOM_MODE, "View", "Zoom Mode", &[], Scope::Everywhere),
     // Schematic
     spec(SCHEMATIC_ADD_SYMBOL, "Schematic", "Add symbol", &["A"], Scope::Schematic),
     spec(SCHEMATIC_ADD_POWER, "Schematic", "Place power/ground", &["P"], Scope::Schematic),
@@ -620,6 +626,36 @@ impl Keymap {
     /// Consume the first pressed key event matching `id` in `ctx`.
     pub fn consume(&self, ctx: &egui::Context, id: &str) -> bool {
         ctx.input_mut(|input| self.consume_in_input(input, id))
+    }
+
+    /// Consume the first pressed key event matching any action in `ids`, returning
+    /// `(index_in_ids, repeat)` so toggle commands can suppress OS key repeats.
+    pub(crate) fn consume_any_with_repeat(&self, input: &mut egui::InputState, ids: &[&str]) -> Option<(usize, bool)> {
+        self.consume_any_with_repeat_on(input, ids, cfg!(target_os = "windows"))
+    }
+
+    fn consume_any_with_repeat_on(&self, input: &mut egui::InputState, ids: &[&str], windows: bool) -> Option<(usize, bool)> {
+        let mut altgr = altgr_at_start(input);
+        let mut matched = None;
+        for (index, event) in input.events.iter().enumerate() {
+            let egui::Event::Key { key, pressed, repeat, modifiers, .. } = event else {
+                continue;
+            };
+            if *key == egui::Key::AltRight {
+                altgr = *pressed;
+            }
+            if !*pressed {
+                continue;
+            }
+            let normalized = if Modifier::of(*key).is_some() { *modifiers } else { with_altgr(*modifiers, altgr, windows) };
+            if let Some(id_index) = ids.iter().position(|id| self.matches_key_event(id, *key, normalized)) {
+                matched = Some((index, id_index, *repeat));
+                break;
+            }
+        }
+        let (event_index, id_index, repeat) = matched?;
+        input.events.remove(event_index);
+        Some((id_index, repeat))
     }
 
     /// Consume the first pressed key event matching `id` in `input`.

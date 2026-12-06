@@ -1853,6 +1853,8 @@ impl PcbApp {
                                     view.filters,
                                     false,
                                     navigation_enabled,
+                                    &mut view.nav_toggle,
+                                    false,
                                     self.preferences.navigation,
                                     self.preferences.schematic_display(),
                                     self.preferences.auto_heal_wires,
@@ -1875,6 +1877,7 @@ impl PcbApp {
                     if let Some(command) = pane_navigation(ui, self.navigation_blocked(), id, bar, &name, view.any_selected(), sheet) {
                         self.navigate_view(ui.ctx(), id, command);
                     }
+                    self.note_navigation_bar(bar.rect);
                 }
                 // The boardless introduction supplies its own context and occupies the canvas;
                 // an overlaid breadcrumb would collide with its scrollable content in short panes.

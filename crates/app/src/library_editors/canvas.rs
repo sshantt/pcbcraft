@@ -782,6 +782,7 @@ impl Document {
     /// boxes, modifier selection, clipboard placement and repeated drawing share stable IDs.
     /// The grid is painted with `grid`'s opacity and style in the colour of [`grid_ink`].
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn canvas(
         &mut self,
         ui: &mut Ui,
@@ -790,6 +791,7 @@ impl Document {
         navigation: Navigation,
         grid: (u8, grid::Style),
         active: bool,
+        nav_toggle: &mut crate::nav_mode::NavToggleState,
         keymap: &crate::keymap::Keymap,
     ) {
         let item = self.session.snapshot();
@@ -805,6 +807,7 @@ impl Document {
         // The bar counts as a card: pointer input and Fit stay clear of it. A drawing has no Zoom
         // to selection, so the bar steps the zoom and fits.
         let cards = [&covered[..], &self.host_cards].concat();
+        self.covered_cards = cards.iter().copied().filter(Rect::is_positive).collect();
         let bar = pcbcraft_chrome::canvas_navigation::layout(workspace::catalog::uncovered(area, &cards), false);
         let covered = [covered[0], covered[1], bar.rect];
         self.navigation_bar = Some(bar);
@@ -842,7 +845,7 @@ impl Document {
                 .flat_map(move |p| [Point { x_nm: p.x_nm - r, y_nm: p.y_nm - r }, Point { x_nm: p.x_nm + r, y_nm: p.y_nm + r }])
         }));
         let extents = extents.chain(self.reference_images.extents(&item));
-        self.camera.navigate_definition(&response, area, extents, over, navigation);
+        self.camera.navigate_definition(&response, area, extents, over, navigation, nav_toggle, active && ui.is_enabled());
         let painter = ui.ctx().layer_painter(egui::LayerId::background()).with_clip_rect(area);
         painter.rect_filled(area, 0, if item.kind == Kind::Symbol { t.canvas } else { t.board_canvas });
         self.reference_images.paint(&item, &painter, &self.camera, area);

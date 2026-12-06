@@ -93,6 +93,8 @@ struct Document {
     navigation_bar: Option<pcbcraft_chrome::canvas_navigation::BarLayout>,
     /// What the pane's window floats over it this frame (the Assistant), which the bar avoids.
     host_cards: Vec<egui::Rect>,
+    /// Floating cards painted over this canvas at its last paint (excluding the navigation bar).
+    covered_cards: Vec<egui::Rect>,
 }
 impl Editors {
     /// Published drawing identity is enough for used-by inspection and creating a part association.
@@ -394,6 +396,7 @@ impl Editors {
                 last_change: None,
                 navigation_bar: None,
                 host_cards: Vec::new(),
+                covered_cards: Vec::new(),
             },
         );
         self.next_id = id;
@@ -772,6 +775,7 @@ impl Document {
         active: bool,
         properties_modal: bool,
         panel: &mut pcbcraft_chrome::workspace::panels::Panel,
+        nav_toggle: &mut crate::nav_mode::NavToggleState,
         keymap: &crate::keymap::Keymap,
     ) -> bool {
         let mut expanded = false;
@@ -785,7 +789,7 @@ impl Document {
                 };
                 expanded = if properties_modal { pcbcraft_chrome::automation::without_targets(&ui.ctx().clone(), || draw(ui)) } else { draw(ui) };
             }
-            authoring::Region::Canvas { area, covered } => self.canvas(ui, area, covered, navigation, grid, active, keymap),
+            authoring::Region::Canvas { area, covered } => self.canvas(ui, area, covered, navigation, grid, active, nav_toggle, keymap),
         });
         expanded || std::mem::take(&mut self.details_requested)
     }

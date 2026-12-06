@@ -197,6 +197,8 @@ pub(super) fn show(
     appearance: &crate::board_appearance::Appearance,
     owner_enabled: bool,
     navigation_enabled: bool,
+    nav_toggle: &mut crate::nav_mode::NavToggleState,
+    nav_mode_enabled: bool,
     navigation: Navigation,
     opacity: u8,
     grid_style: pcbcraft_chrome::grid::Style,
@@ -229,7 +231,7 @@ pub(super) fn show(
         state.context_menu_allowed = idle;
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Pane, true, label));
-    camera.navigate_board(&response, rect, project, navigation_enabled && !egui::Popup::is_any_open(ui.ctx()), navigation);
+    camera.navigate_board(&response, rect, project, navigation_enabled && !egui::Popup::is_any_open(ui.ctx()), navigation, nav_toggle, nav_mode_enabled);
     let placement_enabled = enabled;
     let enabled = enabled && state.placement.is_none();
     // The view-only ruler owns its clicks, so nothing else selects or edits while it is armed.

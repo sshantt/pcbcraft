@@ -411,6 +411,8 @@ pub(super) struct EditorView {
     pub(super) render: Option<crate::render_workspace::State>,
     pub(super) camera: Camera,
     parked_camera: Camera,
+    /// Transient pointer-motion navigation toggle state (Pan, Orbit, Zoom) for this view.
+    pub(crate) nav_toggle: crate::nav_mode::NavToggleState,
     pub(super) schematic: SchematicState,
     pub(super) board: BoardState,
     unavailable: Option<ViewState>,
@@ -698,6 +700,7 @@ impl EditorView {
             render: None,
             camera,
             parked_camera,
+            nav_toggle: crate::nav_mode::NavToggleState::default(),
             schematic: SchematicState::default(),
             board: BoardState::default(),
             unavailable: None,
@@ -880,6 +883,7 @@ impl EditorView {
 
     /// Drop unfinished gestures without altering selection or the document.
     pub(super) fn cancel_gesture(&mut self) {
+        self.nav_toggle.clear();
         self.board.drc.cancel();
         self.schematic.clipboard = crate::clipboard::State::default();
         self.board.clipboard = crate::board_clipboard::State::default();

@@ -125,8 +125,7 @@ pub(crate) struct Camera {
     wheel_zoom: Option<WheelZoom>,
     navigation_frame: Option<(egui::ViewportId, u64)>,
     schematic_rect: Option<Rect>,
-    /// Last painted canvas of any kind: schematic, board or definition.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Last painted canvas of any kind: schematic, board, definition, or fabrication.
     painted_rect: Option<Rect>,
     #[cfg(feature = "performance-harness")]
     pub(super) performance_rect: Option<Rect>,
@@ -155,7 +154,6 @@ impl Default for Camera {
             wheel_zoom: None,
             navigation_frame: None,
             schematic_rect: None,
-            #[cfg(not(target_arch = "wasm32"))]
             painted_rect: None,
             #[cfg(feature = "performance-harness")]
             performance_rect: None,
@@ -185,9 +183,13 @@ impl Camera {
 
     /// Last painted canvas bounds for any workspace, which `screen` maps model points into.
     /// Like `schematic_rect`, this disposable rectangle is never saved.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn painted_rect(&self) -> Option<Rect> {
         self.painted_rect
+    }
+
+    /// Current display zoom and screen-space pan offset (transient presentation only).
+    pub(crate) fn view_transform(&self) -> (f32, Vec2) {
+        (self.zoom, self.offset)
     }
 
     /// Whether the next paint still needs to apply a Fit or a deferred center request.
@@ -643,17 +645,23 @@ impl Camera {
     /// Apply navigation only when the canvas owns input, following the person's settings.
     /// The zoom anchor (the pointer, or the view center) stays fixed while zooming. When
     /// scrolling pans, Ctrl or ⌘ with the wheel still zooms, and a pinch always zooms.
-    pub(crate) fn navigate(&mut self, response: &Response, rect: Rect, project: &Project, enabled: bool, navigation: Navigation) {
+    pub(crate) fn navigate(
+        &mut self,
+        response: &Response,
+        rect: Rect,
+        project: &Project,
+        enabled: bool,
+        navigation: Navigation,
+        nav_toggle: &mut crate::nav_mode::NavToggleState,
+        nav_enabled: bool,
+    ) {
         self.schematic_rect = Some(rect);
         if self.fit_requested.take().is_some() {
             self.fit(project, rect);
         }
         // After Fit, which resets the camera.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.painted_rect = Some(rect);
-        }
-        self.interact(response, rect, enabled, navigation);
+        self.painted_rect = Some(rect);
+        self.interact(response, rect, enabled, navigation, nav_toggle, nav_enabled);
     }
 
     /// Navigate and fit resolved board copper/graphics, independently of schematic geometry.
@@ -667,6 +675,8 @@ impl Camera {
         project: pcbcraft_engine::board::view::BoardView<'_>,
         enabled: bool,
         navigation: Navigation,
+        nav_toggle: &mut crate::nav_mode::NavToggleState,
+        nav_enabled: bool,
     ) {
         #[cfg(feature = "performance-harness")]
         {
@@ -707,11 +717,8 @@ impl Camera {
             }
         }
         // After Fit, which resets the camera.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.painted_rect = Some(rect);
-        }
-        self.interact(response, rect, enabled, navigation);
+        self.painted_rect = Some(rect);
+        self.interact(response, rect, enabled, navigation, nav_toggle, nav_enabled);
     }
 
     /// Fit native library primitives and navigate without a project, sheet or placed board.
@@ -725,6 +732,8 @@ impl Camera {
         points: impl Iterator<Item = Point>,
         enabled: bool,
         navigation: Navigation,
+        nav_toggle: &mut crate::nav_mode::NavToggleState,
+        nav_enabled: bool,
     ) {
         self.schematic_rect = Some(rect);
         if self.fit_requested.take().is_some() {
@@ -740,11 +749,8 @@ impl Camera {
             self.fit_bounds(bounds, rect, MAX_ZOOM);
         }
         // After Fit, which resets the camera.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.painted_rect = Some(rect);
-        }
-        self.interact(response, rect, enabled, navigation);
+        self.painted_rect = Some(rect);
+        self.interact(response, rect, enabled, navigation, nav_toggle, nav_enabled);
     }
 
     /// Reveal selected board placements in their own coordinate space without changing zoom.
@@ -807,67 +813,102 @@ impl Camera {
     /// and right-button drag pans when enabled. A click, focus loss, blocked input or leaving
     /// the canvas stops the transition, so motion cannot leak into another pane or an editing
     /// click.
-    fn interact(&mut self, response: &Response, rect: Rect, enabled: bool, navigation: Navigation) {
+    fn interact(
+        &mut self,
+        response: &Response,
+        rect: Rect,
+        enabled: bool,
+        navigation: Navigation,
+        nav_toggle: &mut crate::nav_mode::NavToggleState,
+        nav_enabled: bool,
+    ) {
         let frame = (response.ctx.viewport_id(), response.ctx.cumulative_frame_nr());
         if self.navigation_frame == Some(frame) {
             return;
         }
         self.navigation_frame = Some(frame);
-        if !enabled || !response.ctx.input(|input| input.focused) {
-            self.cancel_zoom();
-            return;
-        }
-        if response.ctx.input(|input| input.pointer.any_pressed()) {
-            self.cancel_zoom();
-        }
+        let focused = response.ctx.input(|input| input.focused);
         let start = self.offset;
-        let middle_drag = response.dragged_by(PointerButton::Middle);
-        let right_drag = !middle_drag && navigation.right_drag_pan && response.dragged_by(PointerButton::Secondary);
-        if middle_drag || right_drag {
-            self.cancel_zoom();
-            self.center_requested = None;
-        }
-        if middle_drag {
-            if navigation.middle_drag_zoom {
-                // Zoom about the point where the drag began, so the target stays under the
-                // pointer while it moves up or down. Up zooms in, following the wheel direction.
-                if let Some(start) = response.ctx.input(|input| input.pointer.press_origin()) {
-                    let direction = if navigation.reverse_zoom { -1.0 } else { 1.0 };
-                    let amount = -response.drag_delta().y * MIDDLE_DRAG_ZOOM_PER_POINT * navigation.zoom_speed() * direction;
-                    self.zoom_at(self.zoom * amount.exp(), start - rect.center());
-                }
-            } else {
-                self.offset += response.drag_delta();
+        if enabled && focused {
+            if response.ctx.input(|input| input.pointer.any_pressed()) {
+                self.cancel_zoom();
             }
-        } else if right_drag {
-            self.offset += response.drag_delta();
-        }
-        if response.contains_pointer()
-            && let Some(pointer) = response.ctx.input(|i| i.pointer.hover_pos())
-        {
-            let Wheel { zoom, pinch, pan } = response.ctx.input(|input| wheel(&input.events, rect.height(), navigation));
-            if pan != Vec2::ZERO || zoom != 0.0 || pinch != 0.0 {
+            let middle_drag = response.dragged_by(PointerButton::Middle);
+            let right_drag = !middle_drag && navigation.right_drag_pan && response.dragged_by(PointerButton::Secondary);
+            if middle_drag || right_drag {
+                self.cancel_zoom();
                 self.center_requested = None;
             }
-            self.offset += pan;
-            if pan != Vec2::ZERO || self.wheel_zoom.as_ref().is_some_and(|motion| motion.navigation != navigation) {
-                self.cancel_zoom();
+            if middle_drag {
+                if navigation.middle_drag_zoom {
+                    // Zoom about the point where the drag began, so the target stays under the
+                    // pointer while it moves up or down. Up zooms in, following the wheel direction.
+                    if let Some(start) = response.ctx.input(|input| input.pointer.press_origin()) {
+                        let direction = if navigation.reverse_zoom { -1.0 } else { 1.0 };
+                        let amount = -response.drag_delta().y * MIDDLE_DRAG_ZOOM_PER_POINT * navigation.zoom_speed() * direction;
+                        self.zoom_at(self.zoom * amount.exp(), start - rect.center());
+                    }
+                } else {
+                    self.offset += response.drag_delta();
+                }
+            } else if right_drag {
+                self.offset += response.drag_delta();
             }
-            let anchor = match navigation.zoom_around {
-                ZoomAround::Pointer => pointer - rect.center(),
-                ZoomAround::Center => Vec2::ZERO,
-            };
-            if pinch != 0.0 {
+            if response.contains_pointer()
+                && let Some(pointer) = response.ctx.input(|i| i.pointer.hover_pos())
+            {
+                let Wheel { zoom, pinch, pan } = response.ctx.input(|input| wheel(&input.events, rect.height(), navigation));
+                if pan != Vec2::ZERO || zoom != 0.0 || pinch != 0.0 {
+                    self.center_requested = None;
+                }
+                self.offset += pan;
+                if pan != Vec2::ZERO || self.wheel_zoom.as_ref().is_some_and(|motion| motion.navigation != navigation) {
+                    self.cancel_zoom();
+                }
+                let anchor = match navigation.zoom_around {
+                    ZoomAround::Pointer => pointer - rect.center(),
+                    ZoomAround::Center => Vec2::ZERO,
+                };
+                if pinch != 0.0 {
+                    self.cancel_zoom();
+                    self.zoom_at(self.zoom * (zoom + pinch).clamp(-2.0, 2.0).exp(), anchor);
+                } else if zoom != 0.0 {
+                    self.wheel_target(zoom, anchor, navigation);
+                }
+                if self.advance_zoom(response.ctx.input(|input| input.stable_dt)) {
+                    response.ctx.request_repaint();
+                }
+            } else {
                 self.cancel_zoom();
-                self.zoom_at(self.zoom * (zoom + pinch).clamp(-2.0, 2.0).exp(), anchor);
-            } else if zoom != 0.0 {
-                self.wheel_target(zoom, anchor, navigation);
-            }
-            if self.advance_zoom(response.ctx.input(|input| input.stable_dt)) {
-                response.ctx.request_repaint();
             }
         } else {
             self.cancel_zoom();
+        }
+        let hover = response.ctx.input(|input| input.pointer.hover_pos());
+        if let Some((mode, delta)) = nav_toggle.step_motion(&response.ctx, nav_enabled && focused, hover, false) {
+            match mode {
+                crate::nav_mode::NavMode::Pan if delta != Vec2::ZERO => {
+                    self.cancel_zoom();
+                    self.center_requested = None;
+                    self.fit_requested = None;
+                    self.offset += delta;
+                    response.ctx.request_repaint();
+                }
+                crate::nav_mode::NavMode::Zoom if delta.y != 0.0 => {
+                    self.cancel_zoom();
+                    self.center_requested = None;
+                    self.fit_requested = None;
+                    let direction = if navigation.reverse_zoom { -1.0 } else { 1.0 };
+                    let amount = -delta.y * MIDDLE_DRAG_ZOOM_PER_POINT * navigation.zoom_speed() * direction;
+                    let anchor = match navigation.zoom_around {
+                        ZoomAround::Pointer => nav_toggle.anchor.or(hover).unwrap_or(rect.center()) - rect.center(),
+                        ZoomAround::Center => Vec2::ZERO,
+                    };
+                    self.zoom_at(self.zoom * amount.exp(), anchor);
+                    response.ctx.request_repaint();
+                }
+                _ => {}
+            }
         }
         // Keep navigation within reach of the full schematic coordinate range. A frame without
         // pan or zoom leaves the camera alone, so hovering never moves a programmatic center.
@@ -1414,7 +1455,8 @@ mod tests {
         camera.request_fit();
         let mut output = egui::Context::default().run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
             let response = ui.allocate_rect(rect, egui::Sense::hover());
-            camera.navigate_board(&response, rect, board, false, Navigation::default());
+            let mut nav_toggle = crate::nav_mode::NavToggleState::default();
+            camera.navigate_board(&response, rect, board, false, Navigation::default(), &mut nav_toggle, false);
         });
         output.textures_delta.clear();
         let margin = theme::SCHEMATIC_FIT_MARGIN * 2.;

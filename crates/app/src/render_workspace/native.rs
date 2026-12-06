@@ -109,6 +109,8 @@ pub(crate) struct State {
     pipeline: Option<gpu::Pipeline>,
     key: u64,
     camera: Camera,
+    pub(crate) canvas_rect: Option<Rect>,
+    pub(crate) cards: [Rect; 4],
     fit: bool,
     compass_drag: Drag,
     trace: LiveTrace,
@@ -163,6 +165,16 @@ impl State {
     /// Address the board rendered in this pane, including when no PCB Layout pane is open.
     pub(crate) fn target(&self) -> Option<BoardTarget> {
         self.target
+    }
+
+    /// Snapshot of the orbit camera once preview geometry is available: `(target, yaw, pitch, distance)`.
+    pub(crate) fn camera_snapshot(&self) -> Option<([f64; 3], f64, f64, f64)> {
+        self.mesh.as_ref().map(|_| ([self.camera.target.x, self.camera.target.y, self.camera.target.z], self.camera.yaw, self.camera.pitch, self.camera.distance))
+    }
+
+    /// Painted 3D canvas rectangle once preview geometry is available.
+    pub(crate) fn mesh_ready_rect(&self) -> Option<Rect> {
+        self.mesh.is_some().then_some(self.canvas_rect).flatten()
     }
 
     /// Show the copper color applied through this pane's layer picker.
@@ -733,9 +745,11 @@ impl PcbApp {
     pub(crate) fn render_pane(&mut self, ui: &mut Ui, id: ViewId, window_area: Option<Rect>, covered: &[Rect]) {
         let host = self.views.host;
         let focused = self.views.active.id() == id;
+        let navigation = self.preferences.navigation;
         let (name, blocked) = (self.canvas_name(id, "3D canvas"), self.navigation_blocked());
         let mut bar_rect = Rect::NOTHING;
-        let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) else { return };
+        let Some(view) = self.views.view_mut(id) else { return };
+        let (Some(state), nav_toggle) = (view.render.as_mut(), &mut view.nav_toggle) else { return };
         let snapshot = self.session.snapshot();
         if let Some(project) = snapshot.as_deref()
             && state.target.is_none()
@@ -745,8 +759,11 @@ impl PcbApp {
         }
         let (canvas, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
         if !canvas.is_positive() {
+            state.canvas_rect = None;
+            nav_toggle.reset_last_pos();
             return;
         }
+        state.canvas_rect = Some(canvas);
         let card_area = window_area.unwrap_or(canvas);
         let panel_id = ui.make_persistent_id(("3d_panels", host, id));
         let mut browser = Rect::NOTHING;
@@ -868,15 +885,21 @@ impl PcbApp {
         solidcraft_viewport_egui::paint_background(&painter, canvas, tokens.canvas, tokens.board_canvas.lerp_to_gamma(tokens.canvas, 0.6));
         // The bar sits clear of the cards, the compass and what the window floats over the pane;
         // the view has no selection to frame. Fit and the notices keep above it.
+        state.cards = [browser, layers_panel, filters_panel, navigator];
         let cards = [browser, layers_panel, filters_panel, navigator].into_iter().chain(covered.iter().copied()).collect::<Vec<_>>();
         let bar = canvas_navigation::layout(workspace::catalog::uncovered(canvas, &cards), false);
         let clear = workspace::catalog::uncovered(canvas, &[bar.rect]);
+        let dragging = if state.mesh.is_some() {
+            navigate(ui, canvas, state.cards, &mut state.camera, navigation, nav_toggle, focused && !blocked)
+        } else {
+            nav_toggle.reset_last_pos();
+            false
+        };
         if let Some((bounds, thickness, scene)) = state.mesh.as_ref()
             && let Some(pipeline) = state.pipeline.as_ref()
         {
             let nominal_thickness = *thickness == Thickness::NominalFallback;
             let notices = if bar.rect.is_positive() { Rect::from_min_max(canvas.min, egui::pos2(canvas.right(), bar.rect.top())) } else { canvas };
-            let dragging = navigate(ui, canvas, [browser, layers_panel, filters_panel, navigator], &mut state.camera);
             let compass_held = ui.is_enabled()
                 && ui.input(|input| input.pointer.primary_down() && input.pointer.press_origin().is_some_and(|origin| navigator.contains(origin)));
             let navigating = dragging || compass_held;
@@ -1062,9 +1085,19 @@ fn navigate_bar(camera: &mut Camera, command: canvas_navigation::Command) -> boo
     false
 }
 
-/// Read pointer motion from this canvas only. Left drag orbits, middle drag pans.
-fn navigate(ui: &Ui, canvas: Rect, controls: [Rect; 4], camera: &mut Camera) -> bool {
+/// Read pointer motion from this canvas only. Left drag orbits, middle drag pans, and active
+/// pointer-motion navigation modes pan, orbit, or zoom directly without holding a button.
+fn navigate(
+    ui: &Ui,
+    canvas: Rect,
+    controls: [Rect; 4],
+    camera: &mut Camera,
+    navigation: crate::preferences::Navigation,
+    nav_toggle: &mut crate::nav_mode::NavToggleState,
+    nav_enabled: bool,
+) -> bool {
     if !ui.is_enabled() {
+        nav_toggle.reset_last_pos();
         return false;
     }
     let response = ui.interact(canvas, ui.scope_id().with("orbit_board"), egui::Sense::drag());
@@ -1089,7 +1122,30 @@ fn navigate(ui: &Ui, canvas: Rect, controls: [Rect; 4], camera: &mut Camera) -> 
     if response.contains_pointer() && hovered.is_some_and(|point| !over_controls(point)) && scroll != 0.0 {
         camera.zoom_at((-f64::from(scroll) * 0.003).exp(), None);
     }
-    button_held && response.is_pointer_button_down_on() && canvas_gesture
+    let mut mode_moving = false;
+    if let Some((mode, delta)) = nav_toggle.step_motion(ui.ctx(), nav_enabled, hovered, true) {
+        match mode {
+            crate::nav_mode::NavMode::Pan if delta != egui::Vec2::ZERO => {
+                camera.pan(f64::from(delta.x), f64::from(delta.y), f64::from(canvas.height()));
+                mode_moving = true;
+            }
+            crate::nav_mode::NavMode::Orbit if delta != egui::Vec2::ZERO => {
+                camera.orbit(f64::from(delta.x), f64::from(delta.y));
+                mode_moving = true;
+            }
+            crate::nav_mode::NavMode::Zoom if delta.y != 0.0 => {
+                let dir = if navigation.reverse_zoom { -1.0 } else { 1.0 };
+                let factor = (f64::from(delta.y) * f64::from(crate::nav_mode::ZOOM_SENSITIVITY) * f64::from(navigation.zoom_speed()) * dir).exp();
+                camera.zoom_at(factor, None);
+                mode_moving = true;
+            }
+            _ => {}
+        }
+        if mode_moving {
+            ui.ctx().request_repaint();
+        }
+    }
+    (button_held && response.is_pointer_button_down_on() && canvas_gesture) || mode_moving
 }
 
 /// Match the shared compass gesture by reversing when the selected axis already faces the camera.

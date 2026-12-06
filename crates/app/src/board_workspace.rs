@@ -810,6 +810,8 @@ impl PcbApp {
                         &self.board_appearance,
                         owner_enabled,
                         navigation_enabled,
+                        &mut view.nav_toggle,
+                        owner_enabled,
                         self.preferences.navigation,
                         self.preferences.grid_opacity(true),
                         self.preferences.board_grid_style,
