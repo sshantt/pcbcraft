@@ -348,7 +348,7 @@ fn nav_mode_continues_across_chrome_yields_to_clicks_and_stops_after_exit() -> T
     Ok(())
 }
 
-fn verify_2d_canvas_nav_modes(h: &mut Harness<'_, PcbApp>, canvas_label: &str) {
+fn verify_2d_canvas_nav_modes(h: &mut Harness<'_, PcbApp>, canvas_label: &str) -> TestResult {
     let rev_before = h.state().session().revision();
     let snapshot_before = h.state().session().snapshot();
     let undo_before = h.state().session().next_undo_is_authored();
@@ -359,9 +359,9 @@ fn verify_2d_canvas_nav_modes(h: &mut Harness<'_, PcbApp>, canvas_label: &str) {
     move_pointer(h, start);
     press_key(h, Key::F6);
     assert_eq!(h.state().active_nav_mode(), Some(NavMode::Pan));
-    let (zoom0, off0) = h.state().active_camera_2d().expect("2D camera");
+    let (zoom0, off0) = h.state().active_camera_2d().ok_or("2D camera unavailable")?;
     move_pointer(h, start + Vec2::new(18.0, -14.0));
-    let (zoom1, off1) = h.state().active_camera_2d().expect("2D camera");
+    let (zoom1, off1) = h.state().active_camera_2d().ok_or("2D camera unavailable")?;
     assert!((zoom1 - zoom0).abs() < 1e-6, "{canvas_label}: Pan Mode should not zoom");
     assert!((off1[0] - off0[0] - 18.0).abs() < 1e-2, "{canvas_label}: Pan dx mismatch");
     assert!((off1[1] - off0[1] + 14.0).abs() < 1e-2, "{canvas_label}: Pan dy mismatch");
@@ -377,18 +377,18 @@ fn verify_2d_canvas_nav_modes(h: &mut Harness<'_, PcbApp>, canvas_label: &str) {
     move_pointer(h, start);
     press_key(h, Key::F8);
     assert_eq!(h.state().active_nav_mode(), Some(NavMode::Zoom));
-    let (z_before, off_before) = h.state().active_camera_2d().expect("2D camera");
+    let (z_before, off_before) = h.state().active_camera_2d().ok_or("2D camera unavailable")?;
 
     // Sideways motion only: camera unchanged.
     move_pointer(h, start + Vec2::new(25.0, 0.0));
-    let (z_sideways, off_sideways) = h.state().active_camera_2d().expect("2D camera");
+    let (z_sideways, off_sideways) = h.state().active_camera_2d().ok_or("2D camera unavailable")?;
     assert!((z_sideways - z_before).abs() < 1e-6, "{canvas_label}: sideways motion must not zoom");
     assert_eq!(off_sideways, off_before, "{canvas_label}: sideways motion must not shift offset");
     assert_eq!(cursor_icon(h), CursorIcon::ResizeVertical, "{canvas_label}: Zoom cursor");
 
     // Upward motion (dy = -20): zooms IN by exp(0.20) around starting pointer.
     move_pointer(h, start + Vec2::new(25.0, -20.0));
-    let (z_up, off_pointer_zoom) = h.state().active_camera_2d().expect("2D camera");
+    let (z_up, off_pointer_zoom) = h.state().active_camera_2d().ok_or("2D camera unavailable")?;
     let expected_factor = 0.20_f32.exp();
     assert!(
         (z_up / z_before - expected_factor).abs() < 1e-3,
@@ -398,7 +398,7 @@ fn verify_2d_canvas_nav_modes(h: &mut Harness<'_, PcbApp>, canvas_label: &str) {
     );
     // Downward motion back to start y: returns zoom to z_before.
     move_pointer(h, start + Vec2::new(25.0, 0.0));
-    let (z_back, _) = h.state().active_camera_2d().expect("2D camera");
+    let (z_back, _) = h.state().active_camera_2d().ok_or("2D camera unavailable")?;
     assert!((z_back - z_before).abs() < 1e-3, "{canvas_label}: Zoom down should reverse Zoom up");
     press_key(h, Key::F8);
 
@@ -407,7 +407,7 @@ fn verify_2d_canvas_nav_modes(h: &mut Harness<'_, PcbApp>, canvas_label: &str) {
     move_pointer(h, start);
     press_key(h, Key::F8);
     move_pointer(h, start + Vec2::new(0.0, -20.0));
-    let (z_center, off_center_zoom) = h.state().active_camera_2d().expect("2D camera");
+    let (z_center, off_center_zoom) = h.state().active_camera_2d().ok_or("2D camera unavailable")?;
     assert!((z_center / z_before - expected_factor).abs() < 1e-3);
     assert!(
         (off_center_zoom[0] - off_pointer_zoom[0]).abs() > 1.0 || (off_center_zoom[1] - off_pointer_zoom[1]).abs() > 1.0,
@@ -420,9 +420,9 @@ fn verify_2d_canvas_nav_modes(h: &mut Harness<'_, PcbApp>, canvas_label: &str) {
     h.state_mut().preferences_mut().navigation.zoom_speed_percent = 200;
     move_pointer(h, start);
     press_key(h, Key::F8);
-    let (z_rev_before, _) = h.state().active_camera_2d().expect("2D camera");
+    let (z_rev_before, _) = h.state().active_camera_2d().ok_or("2D camera unavailable")?;
     move_pointer(h, start + Vec2::new(0.0, -10.0));
-    let (z_rev_after, _) = h.state().active_camera_2d().expect("2D camera");
+    let (z_rev_after, _) = h.state().active_camera_2d().ok_or("2D camera unavailable")?;
     let expected_rev = (-0.20_f32).exp();
     assert!(
         (z_rev_after / z_rev_before - expected_rev).abs() < 1e-3,
@@ -436,9 +436,9 @@ fn verify_2d_canvas_nav_modes(h: &mut Harness<'_, PcbApp>, canvas_label: &str) {
     move_pointer(h, start);
     press_key(h, Key::F7);
     assert_eq!(h.state().active_nav_mode(), Some(NavMode::Orbit));
-    let before_orbit = h.state().active_camera_2d().expect("2D camera");
+    let before_orbit = h.state().active_camera_2d().ok_or("2D camera unavailable")?;
     move_pointer(h, start + Vec2::new(30.0, 20.0));
-    let after_orbit = h.state().active_camera_2d().expect("2D camera");
+    let after_orbit = h.state().active_camera_2d().ok_or("2D camera unavailable")?;
     assert_eq!(before_orbit, after_orbit, "{canvas_label}: Orbit Mode must be a no-op on 2D");
     assert_ne!(cursor_icon(h), CursorIcon::Grab, "{canvas_label}: Orbit Mode must not set Grab cursor on 2D");
     press_key(h, Key::F7);
@@ -449,6 +449,7 @@ fn verify_2d_canvas_nav_modes(h: &mut Harness<'_, PcbApp>, canvas_label: &str) {
     if let (Some(before), Some(after)) = (snapshot_before, h.state().session().snapshot()) {
         assert!(std::sync::Arc::ptr_eq(&before, &after), "{canvas_label}: navigation must not clone or mutate project");
     }
+    Ok(())
 }
 
 #[test]
@@ -456,19 +457,19 @@ fn nav_mode_two_d_canvases_schematic_board_and_library_editor() -> TestResult {
     // Schematic
     let mut h = new_harness(app_with_nav_keys()?);
     enter_new_schematic(&mut h);
-    verify_2d_canvas_nav_modes(&mut h, "Schematic canvas");
+    verify_2d_canvas_nav_modes(&mut h, "Schematic canvas")?;
 
     // PCB Layout
     let mut h = new_harness(app_with_nav_keys()?);
     enter_new_board(&mut h);
-    verify_2d_canvas_nav_modes(&mut h, "PCB canvas");
+    verify_2d_canvas_nav_modes(&mut h, "PCB canvas")?;
 
     // Symbol Library Editor
     let mut h = new_harness(app_with_nav_keys()?);
     enter_new_schematic(&mut h);
     switch_workspace(&mut h, "Symbol Editor");
     h.get_by_label("Library canvas");
-    verify_2d_canvas_nav_modes(&mut h, "Library canvas");
+    verify_2d_canvas_nav_modes(&mut h, "Library canvas")?;
     Ok(())
 }
 
