@@ -154,10 +154,11 @@ mod tests {
 
     fn run_step(ctx: &egui::Context, input: RawInput, state: &mut NavToggleState, enabled: bool, allow_orbit: bool) -> (Option<(NavMode, Vec2)>, CursorIcon) {
         let mut result = None;
-        let output = ctx.run_ui(input, |ui| {
+        let mut output = ctx.run_ui(input, |ui| {
             let hover = ui.ctx().input(|i| i.pointer.hover_pos());
             result = state.step_motion(ui.ctx(), enabled, hover, allow_orbit);
         });
+        output.textures_delta.clear();
         (result, output.platform_output.cursor_icon)
     }
 

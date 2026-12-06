@@ -129,7 +129,12 @@ fn move_pointer(h: &mut Harness<'_, PcbApp>, pos: Pos2) {
 }
 
 fn cursor_icon(h: &Harness<'_, PcbApp>) -> CursorIcon {
-    h.ctx.output(|o| o.cursor_icon)
+    h.output().platform_output.cursor_icon
+}
+
+fn nav_bar_zoom_in_pos(h: &Harness<'_, PcbApp>) -> Result<Pos2, String> {
+    let view = h.state().active_view_id();
+    Ok(require_target(h, &format!("canvas_navigation:{view}:zoom_in"))?.rect.center())
 }
 
 #[test]
@@ -184,10 +189,14 @@ fn nav_mode_toggle_repeat_suppression_switch_and_escape_priority() -> TestResult
     let start = rect.center();
     move_pointer(&mut h, start);
 
-    // Toggle Pan Mode on, verify OS key repeat does not turn it back off.
-    press_key(&mut h, Key::F6);
+    // Toggle Pan Mode on, verify OS key repeat while key stays held does not turn it back off.
+    h.event(Event::Key { key: Key::F6, physical_key: Some(Key::F6), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.step();
     assert_eq!(h.state().active_nav_mode(), Some(NavMode::Pan));
     h.event(Event::Key { key: Key::F6, physical_key: Some(Key::F6), pressed: true, repeat: true, modifiers: Modifiers::NONE });
+    h.step();
+    assert_eq!(h.state().active_nav_mode(), Some(NavMode::Pan));
+    h.event(Event::Key { key: Key::F6, physical_key: Some(Key::F6), pressed: false, repeat: false, modifiers: Modifiers::NONE });
     h.step();
     assert_eq!(h.state().active_nav_mode(), Some(NavMode::Pan));
 
@@ -229,7 +238,7 @@ fn nav_mode_starts_only_over_canvas_or_nav_bar_not_over_chrome_popups_dialogs_or
 
     let canvas_center = h.get_by_label("Schematic canvas").rect().center();
     let ribbon_pos = h.get_by_label("Choose workspace").rect().center();
-    let nav_bar_pos = h.get_by_label("Zoom in").rect().center();
+    let nav_bar_pos = nav_bar_zoom_in_pos(&h)?;
 
     // Over ribbon: starts nothing.
     move_pointer(&mut h, ribbon_pos);
@@ -278,7 +287,7 @@ fn nav_mode_continues_across_chrome_yields_to_clicks_and_stops_after_exit() -> T
 
     let canvas_center = h.get_by_label("Schematic canvas").rect().center();
     let ribbon_pos = h.get_by_label("Choose workspace").rect().center();
-    let nav_bar_pos = h.get_by_label("Zoom in").rect().center();
+    let nav_bar_pos = nav_bar_zoom_in_pos(&h)?;
 
     // Start Pan Mode over canvas.
     move_pointer(&mut h, canvas_center);
@@ -477,7 +486,7 @@ fn nav_mode_two_d_canvases_schematic_board_and_library_editor() -> TestResult {
 fn nav_mode_three_d_render_pan_orbit_and_zoom() -> TestResult {
     let mut h = new_harness(app_with_nav_keys()?);
     enter_new_board(&mut h);
-    switch_workspace(&mut h, "3D Render");
+    switch_workspace(&mut h, "3D render");
 
     for _ in 0..400 {
         h.step();
