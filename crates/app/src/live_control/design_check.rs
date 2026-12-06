@@ -60,8 +60,8 @@ impl PcbApp {
                 if self.remote_check.queue.busy() || self.remote_check.ticketed.is_some() {
                     return Err(jobs::busy());
                 }
-                if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(command) {
-                    return Err(Failure::new(pcbcraft_engine::error_codes::ErrorCode::Unavailable, reason));
+                if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(command) {
+                    return Err(failure);
                 }
                 let job = self.session.design_check_job(params)?;
                 let ticket = jobs::Ticket::new()?;
@@ -99,7 +99,7 @@ impl PcbApp {
 
     /// Revocation wins over publication and immediately releases the ticket. A canceled worker
     /// retains its capacity only until it acknowledges cancellation at its next batch boundary.
-    fn retire_check_ticket(&mut self) {
+    pub(super) fn retire_check_ticket(&mut self) {
         if self.remote_check.ticketed.as_ref().is_some_and(|check| {
             check.ticket.remaining().is_zero()
                 || check.owner.stopped.load(Ordering::Acquire)
