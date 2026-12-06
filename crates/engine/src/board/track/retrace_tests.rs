@@ -506,7 +506,7 @@ fn retrace_refuses_board_with_teardrops() {
         id: Uuid::from_u128(0x7ea1),
         via,
         track: chosen[0],
-        parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+        parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 90, max_width_nm: None },
     };
     s.apply(EDIT_TEARDROPS, &json!({"board":b,"expected_revision":s.revision(),"edits":{"add":[record],"remove":[]}})).unwrap();
     assert_eq!(view(&s).teardrops().len(), 1);

@@ -747,7 +747,7 @@ impl IslandContext<'_> {
             let mut prev_ei = start_ei;
             while is_internal_orig(end_u) {
                 walk_steps += 1;
-                if walk_steps % WORK_CHUNK == 0 {
+                if walk_steps.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
                 let Some(neighbors) = adj.get(end_u) else { break };
@@ -767,7 +767,7 @@ impl IslandContext<'_> {
             prev_ei = start_ei;
             while is_internal_orig(end_v) {
                 walk_steps += 1;
-                if walk_steps % WORK_CHUNK == 0 {
+                if walk_steps.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
                 let Some(neighbors) = adj.get(end_v) else { break };
@@ -853,7 +853,7 @@ impl IslandContext<'_> {
 
             for cblock in cblocks {
                 cblock_steps += 1;
-                if cblock_steps % WORK_CHUNK == 0 {
+                if cblock_steps.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
                 if !cblock.iter().any(|&ci| comp_edges.get(ci).is_some_and(|e| e.is_added)) {
@@ -861,7 +861,7 @@ impl IslandContext<'_> {
                 }
                 for &ci in &cblock {
                     cblock_steps += 1;
-                    if cblock_steps % WORK_CHUNK == 0 {
+                    if cblock_steps.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;
                     }
                     if let Some(slot) = in_added_block.get_mut(ci) {
@@ -1105,7 +1105,7 @@ impl IslandContext<'_> {
 
                 while let Some(key) = elig_heap.pop() {
                     peel_steps += 1;
-                    if peel_steps % WORK_CHUNK == 0 {
+                    if peel_steps.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;
                     }
                     let remove_ci = key.ci.0;
@@ -1146,7 +1146,7 @@ impl IslandContext<'_> {
 
                     while let Some(w_cv) = pending_deg2.pop() {
                         peel_steps += 1;
-                        if peel_steps % WORK_CHUNK == 0 {
+                        if peel_steps.is_multiple_of(WORK_CHUNK) {
                             yield_unit().await;
                         }
                         let Some(lw) = local_idx(&cv_to_local, w_cv) else { continue };
@@ -1293,7 +1293,7 @@ impl IslandContext<'_> {
             let mut prev_ci = start_ci;
             while internal_cv.get(end_u).copied().unwrap_or(false) {
                 walk_steps += 1;
-                if walk_steps % WORK_CHUNK == 0 {
+                if walk_steps.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
                 let Some(neighbors) = cadj.get(end_u) else { break };
@@ -1315,7 +1315,7 @@ impl IslandContext<'_> {
             prev_ci = start_ci;
             while internal_cv.get(end_v).copied().unwrap_or(false) {
                 walk_steps += 1;
-                if walk_steps % WORK_CHUNK == 0 {
+                if walk_steps.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
                 let Some(neighbors) = cadj.get(end_v) else { break };
@@ -1383,7 +1383,7 @@ impl IslandContext<'_> {
         let mut steps = 0usize;
         for (lt, cnt) in src.track_counts {
             steps += 1;
-            if steps % WORK_CHUNK == 0 {
+            if steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             let total_sub = sub_edge_count.get(lt).copied().unwrap_or(0);
@@ -1418,7 +1418,7 @@ impl IslandContext<'_> {
 
         for lv in src.via_locals {
             steps += 1;
-            if steps % WORK_CHUNK == 0 {
+            if steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             if dst.via_locals.insert(lv)
@@ -2095,7 +2095,7 @@ impl HdtConnectivity {
                 let next_tree = self.levels.get(lvl).and_then(|ett| ett.find_flagged(small_root, ETT_SUB_TREE, ETT_HAS_TREE));
                 let Some(tnode) = next_tree else { break };
                 steps += 1;
-                if steps % WORK_CHUNK == 0 {
+                if steps.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
                 let te = self.levels.get(lvl).map_or(0, |ett| ett.payload(tnode) as usize);
@@ -2119,7 +2119,7 @@ impl HdtConnectivity {
                 let w = wnode as usize;
                 loop {
                     steps += 1;
-                    if steps % WORK_CHUNK == 0 {
+                    if steps.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;
                     }
                     let popped = self.levels.get_mut(lvl).and_then(|ett| ett.nt_adj.get_mut(w)).and_then(Vec::pop);
@@ -2191,7 +2191,7 @@ async fn collect_contact_pairs_async(contours: &[PadContour], bounds: &[[f64; 4]
                         if test_contact_pair(i, j, bi, ci, li, contours, bounds, layers) {
                             pairs.push((j, i));
                         }
-                        if tested % WORK_CHUNK == 0 {
+                        if tested.is_multiple_of(WORK_CHUNK) {
                             yield_unit().await;
                         }
                     }
@@ -2350,7 +2350,7 @@ async fn biconnected_blocks_async(n_verts: usize, adj: &[Vec<(usize, usize)>]) -
 
         while let Some(frame) = stack.last_mut() {
             steps = steps.saturating_add(1);
-            if steps % WORK_CHUNK == 0 {
+            if steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             let u = frame.u;

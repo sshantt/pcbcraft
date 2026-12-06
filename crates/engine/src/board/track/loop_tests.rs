@@ -1180,7 +1180,7 @@ fn large_multi_chord_fan_block_scales_linearly_and_respects_protection() {
     let rung0_y = -9 * MM;
     let leaf_y = -10 * MM;
     let rungs = 20i64;
-    let pitch = 1 * MM;
+    let pitch = MM;
     let mut spine_pts = vec![ac, at(ac.x_nm, spine_y)];
     for i in 1..=rungs {
         spine_pts.push(at(ac.x_nm - i * pitch, spine_y));
@@ -1458,7 +1458,7 @@ fn build_periodic_bay_comb(m_bays: usize, widen_boundary: bool) -> (Session, Uui
     let w = 20_000i64;
     let pitch = 100_000i64;
     let spine_y = -6 * MM;
-    let rail_y = spine_y - 1 * MM;
+    let rail_y = spine_y - MM;
     let total_rungs = 4 * m_bays;
 
     let mut project = s.project().unwrap().clone();
@@ -1481,7 +1481,7 @@ fn build_periodic_bay_comb(m_bays: usize, widen_boundary: bool) -> (Session, Uui
     let mut boundary_ids = Vec::with_capacity(m_bays + 1);
     for j in 0..=total_rungs {
         let x = ac.x_nm - (j as i64) * pitch;
-        if j % 4 == 0 {
+        if j.is_multiple_of(4) {
             let width_nm = if widen_boundary { w * 2 } else { w };
             let locked = !widen_boundary;
             boundary_ids.push(push_track(at(x, spine_y), at(x, rail_y), width_nm, locked));
@@ -1631,9 +1631,9 @@ fn protected_via_comb_peels_without_restarts_and_reports_kept_locked() {
     let pads = accepted_pads(&s);
     let (ac, bc) = (pads[0], pads[1]);
     let w = 100_000i64;
-    let pitch = 1 * MM;
+    let pitch = MM;
     let spine_y = -6 * MM;
-    let rail_y = spine_y - 1 * MM;
+    let rail_y = spine_y - MM;
     let m_bays = 60usize;
     let total_rungs = 4 * m_bays;
 
@@ -1665,6 +1665,7 @@ fn protected_via_comb_peels_without_restarts_and_reports_kept_locked() {
             at: at(x, spine_y),
             diameter_nm: 600_000,
             drill_nm: 300_000,
+            protection: None,
             test_points: crate::board::test_points::Flags::default(),
         });
         locked_via_ids.push(vid);
@@ -1784,8 +1785,9 @@ fn reference_greedy_remove(tracks: &[Track], vias: &[Via], added: &BTreeSet<Uuid
             adj[vi].iter().all(|&(ei, _)| !added.contains(&cur[ei].id))
         };
 
+        type CandidateChain = (u128, Reverse<Uuid>, Vec<Uuid>, Vec<Uuid>);
         let mut visited_e = vec![false; cur.len()];
-        let mut best: Option<(u128, Reverse<Uuid>, Vec<Uuid>, Vec<Uuid>)> = None;
+        let mut best: Option<CandidateChain> = None;
         kept_locked.clear();
         kept_narrower.clear();
 
@@ -1962,7 +1964,7 @@ fn find_bridges_in_tracks(tracks: &[&Track]) -> BTreeSet<Uuid> {
 #[test]
 fn general_peeling_matches_reference_greedy_removal_order() {
     let w = 100_000i64;
-    let pitch = 1 * MM;
+    let pitch = MM;
 
     // 10 deterministic pseudo-random tree-plus-rail graphs with varying lengths, equal-length ties,
     // occasional locked tracks, wider tracks, and locked/unlocked vias on internal spine vertices.
@@ -1972,7 +1974,7 @@ fn general_peeling_matches_reference_greedy_removal_order() {
         let pads = accepted_pads(&s);
         let (ac, bc) = (pads[0], pads[1]);
         let spine_y = -6 * MM;
-        let rail_y = spine_y - 1 * MM;
+        let rail_y = spine_y - MM;
         let rungs = 12usize;
 
         let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -1998,13 +2000,13 @@ fn general_peeling_matches_reference_greedy_removal_order() {
         for j in 1..=rungs {
             let x0 = ac.x_nm - ((j - 1) as i64) * pitch;
             let x1 = ac.x_nm - (j as i64) * pitch;
-            let locked = (next_u64() % 11) == 0;
-            let width_nm = if !locked && (next_u64() % 13) == 0 { w * 2 } else { w };
+            let locked = next_u64().is_multiple_of(11);
+            let width_nm = if !locked && next_u64().is_multiple_of(13) { w * 2 } else { w };
             push_track(at(x0, spine_y), at(x1, spine_y), width_nm, locked);
 
-            if j < rungs && (next_u64() % 5) == 0 {
+            if j < rungs && next_u64().is_multiple_of(5) {
                 let vid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0002_0000_0000 | ((seed as u128) << 8) | (j as u128));
-                let v_locked = (next_u64() % 2) == 0;
+                let v_locked = next_u64().is_multiple_of(2);
                 board_data.vias.push(Via {
                     id: vid,
                     net_assignment: None,
@@ -2012,6 +2014,7 @@ fn general_peeling_matches_reference_greedy_removal_order() {
                     at: at(x1, spine_y),
                     diameter_nm: 600_000,
                     drill_nm: 300_000,
+                    protection: None,
                     test_points: crate::board::test_points::Flags::default(),
                 });
             }
@@ -2021,8 +2024,8 @@ fn general_peeling_matches_reference_greedy_removal_order() {
         for j in 0..=rungs {
             let x = ac.x_nm - (j as i64) * pitch;
             let mode = next_u64() % 4;
-            let locked = j > 0 && (next_u64() % 9) == 0;
-            let width_nm = if !locked && j > 0 && (next_u64() % 11) == 0 { w * 2 } else { w };
+            let locked = j > 0 && next_u64().is_multiple_of(9);
+            let width_nm = if !locked && j > 0 && next_u64().is_multiple_of(11) { w * 2 } else { w };
             if mode == 0 || j == 0 {
                 push_track(at(x, spine_y), at(x, rail_y), width_nm, locked);
             } else {
