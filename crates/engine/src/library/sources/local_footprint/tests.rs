@@ -99,7 +99,7 @@ fn native_connector_library() -> Documents {
         part: part.reference(),
         package: "std".into(),
         datasheet: None,
-        specifications: BTreeMap::new(),
+        specifications: BTreeMap::from([("connector-demo:pitch".into(), PartValue::Text { value: "2.54 mm".into() })]),
     };
     Documents::from([
         ("library.json".into(), new_library(LIB, "Connector Demo", LICENSE).unwrap()),
@@ -423,7 +423,8 @@ fn read_only_session_allows_preview_and_refuses_apply() {
     let mut read_only = Session::with_scope(crate::SessionScope::ReadOnly);
     read_only.open_snapshot(session.snapshot().unwrap());
     assert!(read_only.available(PREVIEW_LOCAL_FOOTPRINT));
-    assert!(!read_only.available(APPLY_LOCAL_FOOTPRINT));
+    assert!(read_only.scope().admits(PREVIEW_LOCAL_FOOTPRINT));
+    assert!(!read_only.scope().admits(APPLY_LOCAL_FOOTPRINT));
     let before = read_only.snapshot().unwrap();
     let rev = read_only.revision();
 
