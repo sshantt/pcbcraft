@@ -1070,22 +1070,21 @@ fn styled_zone_keeps_board_bytes_on_native_saves() {
     use pcbcraft_engine::{
         INITIALIZE_BOARD_SETUP,
         board::zones::{ADD_ZONE, Connection, Options},
+        nets,
         persistence::STYLE_BOARD_FORMAT,
         schematic::Point,
     };
     let dir = tempfile::tempdir().unwrap();
     let mut s = session();
     apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
-    let project = s.project().unwrap();
-    let view = project.board_view(project.board_target().unwrap()).unwrap();
-    let layer = view.setup().unwrap().copper_stack().next().unwrap().layer;
-    let ratsnest = view.ratsnest().unwrap();
-    let line = &ratsnest.lines[0];
-    let pad = format!("{}:{}", line.from.footprint, line.from.pad.inspect()["pad"].as_str().unwrap());
-    let target = view.net_class_target_for_copper(&pad).unwrap().unwrap();
+    let anchor = s.project().unwrap().electrical_connectivity().nets[0][0].inspect();
+    apply(&mut s, nets::PROMOTE, json!({"anchor":anchor}));
+    let snapshot = s.snapshot().unwrap();
+    let layer = snapshot.board_setup().unwrap().copper_stack().next().unwrap().layer;
+    let net = snapshot.inspect_net_registry().unwrap()["nets"][0]["id"].clone();
     let points = [[0, 0], [10_000_000, 0], [10_000_000, 10_000_000], [0, 10_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
     let options = Options { via_connection: Some(Connection::None), ..Options::default() };
-    apply(&mut s, ADD_ZONE, json!({"target":target,"layer":layer,"points":points,"options":options}));
+    apply(&mut s, ADD_ZONE, json!({"net":net,"layer":layer,"points":points,"options":options}));
     let snapshot = s.snapshot().unwrap();
     let path = snapshot.board_document_path().unwrap();
     let mut custom = encode_documents(snapshot).unwrap();

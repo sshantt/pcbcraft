@@ -1412,6 +1412,7 @@ fn object_kinds(options: Options) -> Session {
     .unwrap();
     s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":10_000_000,"y_nm":10_000_000,"expected_revision":s.revision()}))
         .unwrap();
+    s.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
     super::super::drc::tests::outline(&mut s);
     let pad = format!("{}:1", view(&s).footprints().next().unwrap().id);
     let target = view(&s).net_class_target_for_copper(&pad).unwrap().unwrap();
@@ -1687,8 +1688,8 @@ fn styled_zone_and_filled_silkscreen_round_trip_together() {
 fn object_style_storage_round_trips_and_is_validated() {
     use crate::persistence::{CURRENT_BOARD_FORMAT, STYLE_BOARD_FORMAT, decode_documents, encode_documents, test_board_path};
     let plain = encode_documents(object_kinds(Options::default()).snapshot().unwrap()).unwrap();
-    let path = test_board_path(&plain);
-    let plain_board: serde_json::Value = serde_json::from_slice(&plain[&path]).unwrap();
+    let plain_path = test_board_path(&plain);
+    let plain_board: serde_json::Value = serde_json::from_slice(&plain[&plain_path]).unwrap();
     assert_eq!(plain_board["format"], CURRENT_BOARD_FORMAT);
     assert!(plain_board["zones"][0]["options"].get("smd_connection").is_none());
 
@@ -1701,7 +1702,8 @@ fn object_style_storage_round_trips_and_is_validated() {
     )
     .unwrap();
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
-    let board: serde_json::Value = serde_json::from_slice(&saved[&path]).unwrap();
+    let saved_path = test_board_path(&saved);
+    let board: serde_json::Value = serde_json::from_slice(&saved[&saved_path]).unwrap();
     assert_eq!(board["format"], STYLE_BOARD_FORMAT);
     assert_eq!(STYLE_BOARD_FORMAT, "pcbcraft-board/78");
     assert_eq!(board["zones"][0]["options"]["smd_connection"], "solid");
@@ -1714,7 +1716,8 @@ fn object_style_storage_round_trips_and_is_validated() {
     assert_eq!(encode_documents(reopened).unwrap(), saved);
 
     let decode_board = |mut documents: crate::persistence::Documents, value: serde_json::Value| {
-        documents.insert(path.clone(), serde_json::to_vec(&value).unwrap());
+        let path = test_board_path(&documents);
+        documents.insert(path, serde_json::to_vec(&value).unwrap());
         decode_documents(&documents).unwrap_err()
     };
     let mut older = board.clone();
