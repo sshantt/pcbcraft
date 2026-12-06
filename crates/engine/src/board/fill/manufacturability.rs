@@ -182,7 +182,9 @@ mod tests {
         let edge = rect([50_000, 960_000, 425_000, 1_040_000])?;
         let two = clip(&clip(&stock, &left, Operation::Difference)?, &right, Operation::Difference)?;
         let one = clip(&stock, &edge, Operation::Difference)?;
-        for (region, holes, expected_x) in [(two, 2, 1_000_000), (one, 1, 25_000)] {
+        // At the straight edge, rounded regrowth of the 75 µm-inset corner spans [0, 74_999.75],
+        // placing the removed scrap's bounding midpoint at 37_500 nm inside the 50 µm web.
+        for (region, holes, expected_x) in [(two, 2, 1_000_000), (one, 1, 37_500)] {
             assert_eq!((region.region_count(), region.hole_count()), (1, holes));
             let (opened, _) = open_island(&region, neck_erosion_nm(150_000), None)?;
             assert_eq!((opened.region_count(), opened.hole_count()), (1, holes - 1));

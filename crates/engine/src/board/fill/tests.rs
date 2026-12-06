@@ -1562,13 +1562,20 @@ fn zone_check_does_not_call_a_chamfered_corner_a_sliver() -> Result<(), String> 
 /// Fill a rectangle with real foreign via cuts on the otherwise empty fixture board.
 fn zone_with_via_clearances(vias: &[[i64; 2]]) -> Result<Session, String> {
     let mut s = necked(None);
-    let zone = view(&s).zones()[0].id;
+    let zone = view(&s).zones()[0].clone();
+    let rows = s.project().ok_or("missing project")?.inspect_net_registry().map_err(|e| e.to_string())?;
+    let foreign = rows["nets"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] != json!(zone.net)))
+        .map(|row| json!({"kind": "derived", "anchor": row["anchor"]}))
+        .ok_or("missing foreign net")?;
     let points = [[44_000_000, 6_000_000], [50_000_000, 6_000_000], [50_000_000, 12_000_000], [44_000_000, 12_000_000]]
         .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
-    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"points":points,"expected_revision":s.revision()})).map_err(|e| e.to_string())?;
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"points":points,"expected_revision":s.revision()})).map_err(|e| e.to_string())?;
     for &[x_nm, y_nm] in vias {
-        s.apply(crate::ADD_VIA, &json!({"at":Point {x_nm,y_nm},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()}))
-            .map_err(|e| e.to_string())?;
+        let at = Point { x_nm, y_nm };
+        let params = json!({"at":at,"target":foreign,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()});
+        s.apply(crate::ADD_VIA, &params).map_err(|e| e.to_string())?;
     }
     Ok(s)
 }

@@ -27,9 +27,13 @@ fn dense_board() -> Session {
     let target = session.project().unwrap().board_target().unwrap();
     let mut fill = session.prepare_zone_fill(target, false).unwrap();
     let mut response: Value = serde_json::from_str(&worker::execute(&fill.worker_request().unwrap())).unwrap();
-    let stock = Regions::polygon(&[[-3_000_000, -3_000_000], [13_000_000, -3_000_000], [13_000_000, 5_000_000], [-3_000_000, 5_000_000]]).unwrap();
+    let stock = Regions::polygon(&[[-3_000_000, -3_000_000], [13_000_000, -3_000_000], [13_000_000, 13_000_000], [-3_000_000, 13_000_000]]).unwrap();
     let pad = Regions::rounded_core(&[[0, 0], [150_000, 0], [150_000, 150_000], [0, 150_000]], 25_000.).unwrap();
-    let cutters: Vec<_> = (0..1050).map(|i| pad.place_profile([-2_000_000 + (i % 50) * 290_000, -2_000_000 + (i / 50) * 290_000]).unwrap()).collect();
+    // Place one clearance in the first depth-1 quadrant so the first window finishes quickly
+    // before the cancellation gate while the island still exceeds the whole-island budget.
+    let mut cutters = Vec::with_capacity(1050);
+    cutters.push(pad.place_profile([0, 0]).unwrap());
+    cutters.extend((0..1049).map(|i| pad.place_profile([-2_000_000 + (i % 50) * 290_000, 6_000_000 + (i / 50) * 290_000]).unwrap()));
     let region = stock.subtract_independent_enclosed(&cutters).unwrap().unwrap();
     assert_eq!((region.region_count(), region.hole_count()), (1, 1050));
     let mesh = region.display_mesh(5_000).unwrap();

@@ -677,7 +677,7 @@ impl Regions {
         if self.is_empty() || distance_nm == 0. {
             return Ok(self.clone());
         }
-        guard("planar offset", || {
+        let primary = guard("planar offset", || {
             let mut kernel = kernel::context();
             let frame = solidcore_convert::plane(&Plane::XY);
             let mut regions = Vec::new();
@@ -699,6 +699,13 @@ impl Regions {
             }
             let expanded = checked(regions)?;
             kernel::union(&mut kernel, &expanded.regions)
+        });
+        primary.or_else(|error| {
+            let segments = self.regions.iter().flat_map(Region2::loops).map(|lp| lp.segs.len()).sum::<usize>();
+            if error.code() != ErrorCode::OperationFailed || self.assembled || segments > 1_024 {
+                return Err(error);
+            }
+            guard("planar line-arc offset", || material_offset::offset(self, distance_nm)).map_err(|_| error)
         })
     }
 

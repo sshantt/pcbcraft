@@ -360,7 +360,7 @@ fn inset_region(kernel: &mut Kernel, curves: &[Curve], distance_mm: f64) -> Resu
     let mut output = new_brep(kernel, USE_DEFAULT, USE_DEFAULT)?;
     let editing = output.editing_enabled();
     output.set_editing_enabled(true);
-    build_planar_faces(kernel, &mut output, &offset_curves, 0.0)?;
+    build_planar_faces(kernel, &mut output, &offset_curves, TOLERANCE_MM)?;
     output.set_editing_enabled(editing);
     Ok(Some(output))
 }

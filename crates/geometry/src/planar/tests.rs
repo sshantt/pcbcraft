@@ -703,3 +703,15 @@ fn worker_transport_preserves_assembled_window_pruning() {
     let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
     assert_eq!(Regions::from_worker_bytes(&legacy_bytes).unwrap_err().code(), ErrorCode::InvalidParams);
 }
+
+/// Eroding a strip to a sub-nanometre core and regrowing it keeps the strip material
+/// instead of failing planar face reconstruction on the thin intermediate loop.
+#[test]
+fn sub_nanometre_core_survives_erosion_and_regrowth() {
+    let strip = rectangle(0, 0, MM, 150_000);
+    let eroded = strip.offset_distance(-74_999.75).unwrap();
+    assert_eq!(eroded.region_count(), 1);
+    let regrown = eroded.offset_distance(74_999.75).unwrap();
+    assert_eq!(regrown.region_count(), 1);
+    assert_eq!(regrown.contains([500_000, 75_000]).unwrap(), Some(true));
+}
