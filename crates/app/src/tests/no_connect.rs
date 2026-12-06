@@ -969,7 +969,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     assert_eq!(report.revision, revision);
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins"));
+    h.get_by_label(&format!("Revision {revision} · {} · {}", pcbcraft_engine::erc::NO_CONNECT.title, pcbcraft_engine::erc::POWER_NETS.title));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
     for pin in ["2", "3", "4", "1"] {
@@ -1070,7 +1070,7 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "reading never reruns");
     let check = &read["erc_report"]["rules"][0]["result"]["no_connect_check"];
-    h.get_by_label(&format!("Revision {} · {}", read["revision"], erc::NO_CONNECT.title));
+    h.get_by_label(&format!("Revision {} · {} · {}", read["revision"], erc::NO_CONNECT.title, erc::POWER_NETS.title));
     h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], check["total_findings"]));
     let findings = check["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 3);
@@ -1306,4 +1306,129 @@ fn erc_dialog_truncated_finding_label_shows_full_text_on_hover() {
     h.hover_at(row_label.center());
     h.run_steps(3);
     assert_eq!(painted_full(&h), 1, "hovering the truncated finding label shows the full summary tooltip");
+}
+
+/// Undriven power rails appear in the ERC dialog even when no-connect has zero findings or
+/// markers, match live MCP's `schematic.erc_report`, explain the external-supply marker remedy,
+/// and navigate to the rail when clicked.
+#[test]
+fn erc_dialog_displays_and_navigates_power_net_warnings() {
+    use pcbcraft_engine::{
+        CONNECT_PINS,
+        authoring::{Item, Kind as ItemKind, Primitive, Session as AuthoringSession, publishing::new_library},
+        erc,
+        library::sources,
+        schematic::ElectricalType,
+    };
+
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let place = |app: &mut PcbApp, def: &str, x_nm: i64| {
+        let rev = app.session.revision();
+        app.run(PLACE_SYMBOL, &json!({"definition":def,"x_nm":x_nm,"y_nm":0,"expected_revision":rev}));
+        assert!(app.message.is_none(), "{:?}", app.message);
+    };
+    let place_power = |app: &mut PcbApp, id: &str, value: &str, x_nm: i64| {
+        let def = app.session.libraries().latest_symbol("power", id).unwrap();
+        let rev = app.session.revision();
+        app.run(
+            PLACE_SYMBOL,
+            &json!({"library":"power","definition":id,"definition_revision":def.revision(),"definition_digest":sources::symbol_digest(&def).unwrap(),"value":value,"x_nm":x_nm,"y_nm":0,"expected_revision":rev}),
+        );
+        assert!(app.message.is_none(), "{:?}", app.message);
+    };
+    let connect = |app: &mut PcbApp, from: (usize, &str), to: (usize, &str)| {
+        let (a, b) = {
+            let p = app.session.project().unwrap();
+            let pin = |idx: usize, num: &str| p.symbols()[idx].terminals().into_iter().find(|t| t.number() == num).unwrap();
+            (pin(from.0, from.1), pin(to.0, to.1))
+        };
+        let rev = app.session.revision();
+        app.run(CONNECT_PINS, &json!({"from":a.inspect(),"to":b.inspect(),"expected_revision":rev}));
+        assert!(app.message.is_none(), "{:?}", app.message);
+    };
+
+    place(&mut app, "op-amp", 0);
+    place(&mut app, "resistor", 50_800_000);
+    place_power(&mut app, "3v3", "+3V3", 101_600_000);
+    place_power(&mut app, "gnd", "GND", 152_400_000);
+    connect(&mut app, (0, "V+"), (1, "1"));
+    connect(&mut app, (2, "1"), (0, "V+"));
+    connect(&mut app, (3, "1"), (0, "V-"));
+    connect(&mut app, (0, "+"), (0, "OUT"));
+    connect(&mut app, (0, "-"), (1, "2"));
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("Electrical rules check");
+
+    let (shown, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, erc::Status::Current);
+    assert_eq!(shown.no_connect().unwrap().total_findings, 0);
+    assert_eq!(shown.no_connect().unwrap().total_markers, 0);
+    let power = shown.power_nets().unwrap();
+    assert_eq!((power.total_findings, power.warning_count, power.error_count), (2, 2, 0));
+
+    assert!(h.query_by_label("No problems found.").is_none(), "power-net warnings must prevent empty-state wording");
+    h.get_by_label("No-connect markers: 0 · Findings: 2");
+    assert!(h.query_by_label("Remove marker").is_none(), "power-net findings have no no-connect marker to remove");
+    for finding in &power.findings {
+        h.get_by_label(finding.message.as_str());
+        assert!(finding.message.contains("external-supply marker"), "{}", finding.message);
+        h.get_by_label(&format!("Show {}", finding.net));
+    }
+
+    // Live MCP reads the exact same ERC report while the dialog is open.
+    let ctx = h.ctx.clone();
+    let request = json!({"method":"engine.execute","params":{"command":erc::REPORT,"params":{},"inspect":false}});
+    let read = {
+        let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+        pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap()
+    };
+    assert_eq!(read["erc_report"], serde_json::to_value(&*shown).unwrap());
+
+    // Clicking "Show +3V3" closes the dialog and selects the op-amp on that rail.
+    let op_amp_id = h.state().session.project().unwrap().symbols()[0].id();
+    click(&mut h, "Show +3V3");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(op_amp_id.as_str()));
+
+    // Wiring a power_out pin onto +3V3 clears its warning on rerun, leaving only GND.
+    {
+        let app = h.state_mut();
+        let mut documents =
+            sources::Documents::from([("library.json".into(), new_library("erc-gui-power", "GUI power test", "MIT OR Apache-2.0").unwrap())]);
+        let mut symbol = Item::new(ItemKind::Symbol).unwrap();
+        symbol.id = "reg".into();
+        symbol.name = "Regulator".into();
+        let Some(Primitive::Pin { name, electrical_type, .. }) = symbol.objects.get_mut(&1) else { panic!("pin 1") };
+        *name = Some("IN".into());
+        *electrical_type = ElectricalType::Passive;
+        let Some(Primitive::Pin { name, electrical_type, .. }) = symbol.objects.get_mut(&3) else { panic!("pin 2") };
+        *name = Some("VOUT".into());
+        *electrical_type = ElectricalType::PowerOut;
+        let editor = AuthoringSession::new(symbol, false).unwrap();
+        let prepared = app.session.execute(sources::PREPARE_PUBLICATION, &json!({"item":editor.snapshot().as_ref(),"documents":&documents})).unwrap();
+        documents.extend(serde_json::from_value::<sources::Documents>(prepared["documents"].clone()).unwrap());
+        app.session.execute(sources::LOAD, &json!({"source":"erc-gui-power","documents":documents})).unwrap();
+        let def = app.session.libraries().symbol("erc-gui-power", "reg", 1).unwrap();
+        let rev = app.session.revision();
+        app.run(
+            PLACE_SYMBOL,
+            &json!({"library":"erc-gui-power","definition":"reg","definition_revision":1,"definition_digest":sources::symbol_digest(&def).unwrap(),"x_nm":203_200_000,"y_nm":0,"expected_revision":rev}),
+        );
+        connect(app, (4, "2"), (0, "V+"));
+        connect(app, (4, "1"), (1, "2"));
+    }
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    assert!(h.query_by_label("Show +3V3").is_none(), "+3V3 is now supplied by power_out");
+    h.get_by_label("Show GND");
 }

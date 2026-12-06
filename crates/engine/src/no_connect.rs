@@ -179,6 +179,20 @@ impl Project {
         Some(Target { part: symbol.component_id(), terminal: terminal.number().into() })
     }
 
+    /// Nets that carry at least one wire attached to a component terminal.
+    ///
+    /// A version-7 symbol with stacked pins shares a connectivity net even when nothing external
+    /// connects to it; both no-connect and power-net checks require either a wire or an authored
+    /// net name so bare stacked pins stay unconnected rather than double-reported.
+    pub(crate) fn wired_net_indices(&self, graph: &crate::schematic::Connectivity) -> BTreeSet<usize> {
+        self.sheets
+            .iter()
+            .flat_map(|sheet| sheet.wires.iter())
+            .flat_map(|wire| wire.terminals())
+            .filter_map(|terminal| graph.net_index_for(terminal))
+            .collect()
+    }
+
     /// Check current connectivity without modifying graph caches' semantic contents or authored
     /// state. A wire stub or named contact counts as a connection; repeated bare appearances
     /// alone do not. Missing/type-changed records produce findings instead of suppressing others.
@@ -186,13 +200,7 @@ impl Project {
         let mut locations = BTreeMap::new();
         let graph = self.borrowed_electrical_connectivity();
         // A shared symbol contact is a net even when it has no external connection.
-        let wired_nets: BTreeSet<_> = self
-            .sheets
-            .iter()
-            .flat_map(|sheet| sheet.wires.iter())
-            .flat_map(|wire| wire.terminals())
-            .filter_map(|terminal| graph.net_index_for(terminal))
-            .collect();
+        let wired_nets = self.wired_net_indices(graph);
         for sheet in self.sheets.iter() {
             let target = SheetTarget { project: self.id(), sheet: sheet.sheet_id };
             let Some(view) = self.for_sheet(target) else { continue };

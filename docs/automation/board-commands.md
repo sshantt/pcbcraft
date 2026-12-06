@@ -207,7 +207,10 @@ Registered rules so far:
 - `no_connect`: `result.no_connect_check` matches what
   `schematic.check_no_connects` returns under that key.
 - `power_nets`: `result.power_nets_check` reports `power_input_not_driven`
-  findings for nets with `power_in` pins and no `power_out` pin or power symbol
+  warnings for connected nets with `power_in` pins and no `power_out` pin
+  (ordinary power symbols label the rail without supplying it; each finding
+  names the rail, explains the external-supply marker remedy in `message` and
+  lists affected pins for navigation in both the ERC dialog and MCP)
   ([ERC power and ground nets](../schematic/erc-power-nets.md)).
 
 Two runs on one revision return identical bytes.

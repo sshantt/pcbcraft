@@ -1,11 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
-use crate::authoring::{Item, Kind as ItemKind, Primitive, Session as AuthoringSession, publishing::new_library};
+use crate::authoring::{Action, Item, Kind as ItemKind, Primitive, Session as AuthoringSession, publishing::new_library};
 use crate::erc::{REPORT, RUN, run};
 use crate::library::sources;
 use crate::persistence::encode_documents;
-use crate::schematic::{ElectricalType, Terminal};
+use crate::pin_functions;
+use crate::schematic::{AlternatePinFunction, ElectricalType, Point, Terminal};
 use crate::{CONNECT_PINS, PLACE_SYMBOL, Session};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -51,12 +52,30 @@ fn place_power(session: &mut Session, id: &str, value: &str, x_nm: i64) {
     );
 }
 
+/// Publish a synthetic symbol into `source` through the ordinary preparation and load commands,
+/// then place it on the schematic.
+fn publish_and_place(session: &mut Session, source: &str, symbol: Item, x_nm: i64) {
+    let id = symbol.id.clone();
+    let mut documents =
+        sources::Documents::from([("library.json".into(), new_library(source, "Synthetic power nets", "MIT OR Apache-2.0").unwrap())]);
+    let editor = AuthoringSession::new(symbol, false).unwrap();
+    let prepared = session.execute(sources::PREPARE_PUBLICATION, &json!({"item":editor.snapshot().as_ref(),"documents":&documents})).unwrap();
+    documents.extend(serde_json::from_value::<sources::Documents>(prepared["documents"].clone()).unwrap());
+    let loaded = session.execute(sources::LOAD, &json!({"source":source,"documents":documents})).unwrap();
+    let report = loaded.as_array().unwrap().iter().find(|entry| entry["source"] == source).unwrap();
+    assert_eq!(report["problems"], json!([]));
+    let definition = session.libraries().symbol(source, &id, 1).unwrap();
+    apply(
+        session,
+        PLACE_SYMBOL,
+        json!({"library":source,"definition":id,"definition_revision":1,"definition_digest":sources::symbol_digest(&definition).unwrap(),"x_nm":x_nm,"y_nm":0}),
+    );
+}
+
 /// Publish a synthetic regulator symbol (pin 1 `VIN` power_in, pin 2 `VOUT` power_out) through
 /// the ordinary preparation and load commands, then place it. No bundled symbol has a
 /// power_out pin, so the fixture authors one.
 fn place_regulator(session: &mut Session, x_nm: i64) {
-    let mut documents =
-        sources::Documents::from([("library.json".into(), new_library(LIBRARY, "Synthetic power nets", "MIT OR Apache-2.0").unwrap())]);
     let mut symbol = Item::new(ItemKind::Symbol).unwrap();
     symbol.id = "regulator".into();
     symbol.name = "Synthetic regulator".into();
@@ -66,19 +85,9 @@ fn place_regulator(session: &mut Session, x_nm: i64) {
     let Some(Primitive::Pin { name, electrical_type, .. }) = symbol.objects.get_mut(&3) else { panic!("fixture needs pin 2") };
     *name = Some("VOUT".into());
     *electrical_type = ElectricalType::PowerOut;
-    let editor = AuthoringSession::new(symbol, false).unwrap();
-    let prepared = session.execute(sources::PREPARE_PUBLICATION, &json!({"item":editor.snapshot().as_ref(),"documents":&documents})).unwrap();
-    documents.extend(serde_json::from_value::<sources::Documents>(prepared["documents"].clone()).unwrap());
-    let loaded = session.execute(sources::LOAD, &json!({"source":LIBRARY,"documents":documents})).unwrap();
-    let source = loaded.as_array().unwrap().iter().find(|source| source["source"] == LIBRARY).unwrap();
-    assert_eq!(source["problems"], json!([]));
+    publish_and_place(session, LIBRARY, symbol, x_nm);
     let definition = session.libraries().symbol(LIBRARY, "regulator", 1).unwrap();
     assert_eq!(definition.pins().iter().map(|pin| pin.electrical_type).collect::<Vec<_>>(), [ElectricalType::PowerIn, ElectricalType::PowerOut]);
-    apply(
-        session,
-        PLACE_SYMBOL,
-        json!({"library":LIBRARY,"definition":"regulator","definition_revision":1,"definition_digest":sources::symbol_digest(&definition).unwrap(),"x_nm":x_nm,"y_nm":0}),
-    );
 }
 
 /// The power-net report of a fresh run on the current revision.
@@ -86,47 +95,50 @@ fn report(session: &Session) -> Report {
     run(session.project().unwrap(), session.revision()).power_nets().unwrap().clone()
 }
 
-/// Done test: an op-amp's V+ on a net with only a resistor is one error naming the net and
-/// the V+ pin; wiring a regulator's power_out pin onto that net clears it.
+/// Done test: multiple `power_in` pins on a rail with only passives and ordinary power symbols
+/// produce one navigable warning naming the rail and explaining the explicit external-supply
+/// marker remedy; wiring a `power_out` pin onto that rail clears it.
 #[test]
-fn power_input_on_passive_net_is_error_until_a_regulator_drives_it() {
+fn power_inputs_on_rail_with_passives_and_power_symbols_warn_until_driven() {
     let mut session = project();
     place(&mut session, "op-amp", 0);
-    place(&mut session, "resistor", 50_800_000);
-    connect(&mut session, (0, "V+"), (1, "1"));
+    place(&mut session, "op-amp", 50_800_000);
+    place(&mut session, "resistor", 101_600_000);
+    place_power(&mut session, "3v3", "+3V3", 152_400_000);
+    connect(&mut session, (0, "V+"), (1, "V+"));
+    connect(&mut session, (1, "V+"), (2, "1"));
+    connect(&mut session, (3, "1"), (0, "V+"));
 
     let undriven = report(&session);
-    assert_eq!(undriven.nets_checked, 1, "V- is on no net and is left to the no-connect rule");
-    assert_eq!((undriven.total_findings, undriven.error_count, undriven.warning_count), (1, 1, 0));
+    assert_eq!(undriven.nets_checked, 1, "unwired V- pins are left to the no-connect rule");
+    assert_eq!((undriven.total_findings, undriven.error_count, undriven.warning_count), (1, 0, 1));
     assert!(!undriven.truncated);
     let finding = &undriven.findings[0];
     assert_eq!(finding.rule, RULE_ID);
     assert_eq!(finding.kind, Kind::PowerInputNotDriven);
-    assert_eq!(finding.severity, Severity::Error);
-    let project = session.project().unwrap();
-    let net = project.borrowed_electrical_connectivity();
-    let index = net.net_index_for(pin_of(&session, 0, "V+")).unwrap();
-    assert_eq!(finding.net, net.net_name(index));
-    assert_eq!((finding.total_members, finding.members_truncated), (1, false));
-    let op_amp = project.components().next().unwrap();
-    assert_eq!(finding.members[0].part, op_amp.id());
-    assert_eq!(finding.members[0].reference, op_amp.reference());
-    assert_eq!(finding.members[0].terminal, "V+");
-    assert_eq!(finding.members[0].appearances.len(), 1);
+    assert_eq!(finding.severity, Severity::Warning);
+    assert_eq!(finding.net, "+3V3");
+    assert!(finding.message.contains("+3V3"), "{}", finding.message);
+    assert!(finding.message.contains("external-supply marker"), "{}", finding.message);
+    assert_eq!((finding.total_members, finding.members_truncated), (2, false));
+    assert_eq!(finding.members.iter().map(|member| member.terminal.as_str()).collect::<Vec<_>>(), ["V+", "V+"]);
+    assert_ne!(finding.members[0].part, finding.members[1].part);
+    assert!(finding.members.iter().all(|member| member.appearances.len() == 1));
     assert!(finding.key.starts_with("power_nets/power_input_not_driven/"), "{}", finding.key);
 
-    place_regulator(&mut session, 101_600_000);
-    connect(&mut session, (2, "2"), (0, "V+"));
+    place_regulator(&mut session, 203_200_000);
+    connect(&mut session, (4, "2"), (0, "V+"));
     let driven = report(&session);
     assert_eq!(driven.nets_checked, 1);
-    assert_eq!(driven.total_findings, 0);
+    assert_eq!((driven.total_findings, driven.error_count, driven.warning_count), (0, 0, 0));
     assert!(driven.findings.is_empty());
 }
 
-/// A power symbol declares the supply of the net it sits on: its own power_in terminal is the
-/// source, not a consumer, and a consumer wired to it is supplied.
+/// Ordinary power symbols label a rail without supplying it: a bare power symbol on a passive
+/// net does not self-flag as a consumer, while `power_in` pins wired only to ordinary `+3V3`
+/// and `GND` power symbols produce one warning per undriven rail naming that rail.
 #[test]
-fn power_symbol_supplies_its_net() {
+fn ordinary_power_symbols_label_rails_without_supplying_them() {
     let mut session = project();
     place(&mut session, "resistor", 0);
     place_power(&mut session, "gnd", "GND", 25_400_000);
@@ -138,12 +150,21 @@ fn power_symbol_supplies_its_net() {
     place_power(&mut session, "3v3", "+3V3", 76_200_000);
     connect(&mut session, (3, "1"), (2, "V+"));
     connect(&mut session, (1, "1"), (2, "V-"));
-    let supplied = report(&session);
-    assert_eq!((supplied.nets_checked, supplied.total_findings), (2, 0));
+    let undriven = report(&session);
+    assert_eq!((undriven.nets_checked, undriven.total_findings, undriven.error_count, undriven.warning_count), (2, 2, 0, 2));
+    let mut nets = undriven.findings.iter().map(|finding| finding.net.as_str()).collect::<Vec<_>>();
+    nets.sort_unstable();
+    assert_eq!(nets, ["+3V3", "GND"]);
+    for finding in &undriven.findings {
+        assert_eq!(finding.severity, Severity::Warning);
+        assert!(finding.message.contains(&finding.net), "{}", finding.message);
+        assert!(finding.message.contains("external-supply marker"), "{}", finding.message);
+        assert_eq!(finding.total_members, 1, "power symbol terminal is excluded from members");
+    }
 }
 
-/// Several unsupplied power inputs on one net give one finding listing all of them, with a
-/// key that does not depend on report order.
+/// Several unsupplied power inputs on one unnamed net give one warning listing all of them,
+/// with a key that does not depend on report order.
 #[test]
 fn power_inputs_without_any_source_are_one_finding() {
     let mut session = project();
@@ -151,8 +172,9 @@ fn power_inputs_without_any_source_are_one_finding() {
     place(&mut session, "op-amp", 50_800_000);
     connect(&mut session, (0, "V+"), (1, "V+"));
     let first = report(&session);
-    assert_eq!((first.nets_checked, first.total_findings), (1, 1));
+    assert_eq!((first.nets_checked, first.total_findings, first.error_count, first.warning_count), (1, 1, 0, 1));
     let finding = &first.findings[0];
+    assert_eq!(finding.severity, Severity::Warning);
     assert_eq!(finding.total_members, 2);
     assert_eq!(finding.members.iter().map(|member| member.terminal.as_str()).collect::<Vec<_>>(), ["V+", "V+"]);
     assert_ne!(finding.members[0].part, finding.members[1].part);
@@ -160,6 +182,100 @@ fn power_inputs_without_any_source_are_one_finding() {
     place(&mut session, "resistor", 101_600_000);
     let again = report(&session);
     assert_eq!(again.findings[0].key, finding.key, "an unrelated edit keeps the finding key");
+}
+
+/// Selected alternate pin functions govern both a pin's effective electrical type (`PowerIn` /
+/// `PowerOut`) and the effective pin name reported in finding members.
+#[test]
+fn alternate_pin_functions_govern_power_role_and_member_name() {
+    let mut session = project();
+    let item = Item::new(ItemKind::Symbol).unwrap();
+    let mut pin1 = item.objects[&1].clone();
+    let Primitive::Pin { name, electrical_type, alternates, .. } = &mut pin1 else { panic!("fixture needs pin 1") };
+    *name = Some("GPIO1".into());
+    *electrical_type = ElectricalType::Bidirectional;
+    *alternates = vec![AlternatePinFunction { name: "VDD_ALT".into(), electrical_type: ElectricalType::PowerIn }];
+    let mut pin2 = item.objects[&3].clone();
+    let Primitive::Pin { name, electrical_type, alternates, .. } = &mut pin2 else { panic!("fixture needs pin 2") };
+    *name = Some("AUX_OUT".into());
+    *electrical_type = ElectricalType::Passive;
+    *alternates = vec![AlternatePinFunction { name: "VREG_OUT".into(), electrical_type: ElectricalType::PowerOut }];
+    let mut editor = AuthoringSession::new(item, false).unwrap();
+    editor.execute(0, Action::Replace { object: 1, primitive: pin1 }).unwrap();
+    editor.execute(1, Action::Replace { object: 3, primitive: pin2 }).unwrap();
+    let mut symbol = (*editor.snapshot()).clone();
+    symbol.id = "mux-power".into();
+    symbol.name = "Alternate power pin test".into();
+
+    publish_and_place(&mut session, "alt-power-test", symbol, 0);
+    place(&mut session, "resistor", 50_800_000);
+    connect(&mut session, (0, "1"), (1, "1"));
+
+    let part = session.project().unwrap().symbols()[0].component_id();
+    let before = report(&session);
+    assert_eq!((before.nets_checked, before.total_findings), (0, 0), "primary bidirectional pin is not power_in");
+
+    apply(&mut session, pin_functions::SET, json!({"target":{"part":part,"terminal":"1"},"function":"VDD_ALT"}));
+    let as_power_in = report(&session);
+    assert_eq!((as_power_in.nets_checked, as_power_in.total_findings, as_power_in.warning_count), (1, 1, 1));
+    assert_eq!(as_power_in.findings[0].members[0].terminal, "1");
+    assert_eq!(as_power_in.findings[0].members[0].name.as_deref(), Some("VDD_ALT"));
+
+    connect(&mut session, (0, "2"), (0, "1"));
+    assert_eq!(report(&session).total_findings, 1, "primary passive pin 2 does not supply the rail");
+
+    apply(&mut session, pin_functions::SET, json!({"target":{"part":part,"terminal":"2"},"function":"VREG_OUT"}));
+    let driven = report(&session);
+    assert_eq!((driven.nets_checked, driven.total_findings), (1, 0), "alternate power_out pin supplies the rail");
+
+    apply(&mut session, pin_functions::SET, json!({"target":{"part":part,"terminal":"2"},"function":null}));
+    assert_eq!(report(&session).total_findings, 1, "clearing the power_out alternate restores the warning");
+
+    apply(&mut session, pin_functions::SET, json!({"target":{"part":part,"terminal":"1"},"function":null}));
+    let cleared = report(&session);
+    assert_eq!((cleared.nets_checked, cleared.total_findings), (0, 0), "clearing the power_in alternate stops checking the rail");
+}
+
+/// Unconnected stacked `power_in` pins on a version-7 symbol share a connectivity net without
+/// any wire or net name; they belong to `no_connect` and must not be double-reported by
+/// `power_nets` until a wire or authored net label connects them.
+#[test]
+fn unconnected_v7_stacked_power_in_pins_are_not_double_reported() {
+    let mut session = project();
+    let mut symbol = Item::new(ItemKind::Symbol).unwrap();
+    symbol.format = "pcbcraft-library-item/7".into();
+    symbol.id = "stacked-power".into();
+    symbol.name = "Stacked power pins".into();
+    let stacked_at = Point { x_nm: -10_160_000, y_nm: 0 };
+    let Some(Primitive::Pin { name, electrical_type, at, .. }) = symbol.objects.get_mut(&1) else { panic!("fixture needs pin 1") };
+    *name = Some("VDD1".into());
+    *electrical_type = ElectricalType::PowerIn;
+    *at = stacked_at;
+    let Some(Primitive::Pin { name, electrical_type, at, .. }) = symbol.objects.get_mut(&3) else { panic!("fixture needs pin 2") };
+    *name = Some("VDD2".into());
+    *electrical_type = ElectricalType::PowerIn;
+    *at = stacked_at;
+    publish_and_place(&mut session, "stacked-power-test", symbol, 0);
+
+    let proj = session.project().unwrap();
+    assert_eq!(proj.symbols()[0].definition.format_version, 7);
+    let graph = proj.borrowed_electrical_connectivity();
+    assert!(graph.net_index_for(pin_of(&session, 0, "1")).is_some(), "v7 stacked pins form a shared-contact net in connectivity");
+    let nc = proj.check_no_connects(session.revision());
+    assert_eq!(nc.total_findings, 2, "bare stacked pins stay unconnected in no_connect");
+    let bare = report(&session);
+    assert_eq!((bare.nets_checked, bare.total_findings), (0, 0), "bare stacked power_in pins must not be double-reported by power_nets");
+
+    place(&mut session, "resistor", 50_800_000);
+    connect(&mut session, (0, "1"), (1, "1"));
+    let nc_wired = session.project().unwrap().check_no_connects(session.revision());
+    assert!(
+        !nc_wired.findings.iter().any(|finding| finding.target.part == session.project().unwrap().symbols()[0].component_id()),
+        "wiring one stacked pin connects both"
+    );
+    let wired = report(&session);
+    assert_eq!((wired.nets_checked, wired.total_findings, wired.warning_count), (1, 1, 1));
+    assert_eq!(wired.findings[0].total_members, 2);
 }
 
 /// The report names the revision it ran on, and running it through the shared command never
@@ -190,7 +306,10 @@ fn erc_run_leaves_revision_and_undo_untouched() {
     let result = &entry["result"]["power_nets_check"];
     assert_eq!(result["revision"], revision);
     assert_eq!(result["project"], json!(before.id()));
+    assert_eq!(result["error_count"], 0);
+    assert_eq!(result["warning_count"], 1);
     assert_eq!(result["findings"][0]["kind"], "power_input_not_driven");
-    assert_eq!(result["findings"][0]["severity"], "error");
+    assert_eq!(result["findings"][0]["severity"], "warning");
+    assert!(result["findings"][0]["message"].as_str().unwrap().contains("external-supply marker"));
     assert_eq!(result["findings"][0]["members"][0]["terminal"], "V+");
 }

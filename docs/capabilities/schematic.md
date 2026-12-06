@@ -170,11 +170,11 @@ read-only check with navigable missing, incompatible and connected-target
 findings, including unmarked dangling wire ends. Marker edits preserve the actual
 netlist and physical DRC findings. Marked targets block new wires and endpoint
 attachments through both GUI and MCP until the mark is removed; automatic wire
-hover/start is suppressed throughout their magnetic target area. The on-demand ERC report
-(**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs a shared rule registry with
-this no-connect check and [power and ground net checks](../schematic/erc-power-nets.md)
-(`power_input_not_driven`); pin-type conflict checks, remaining power rules and incremental
-scheduling remain with #47/#245/#243.
+hover/start is suppressed throughout their magnetic target area. The on-demand ERC report (**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs a
+shared rule registry with this no-connect check and
+[power and ground net checks](../schematic/erc-power-nets.md) (`power_input_not_driven` warnings,
+navigable in the ERC dialog and MCP); external-supply markers, pin-type conflict checks, remaining
+power rules and incremental scheduling remain with #47/#245/#243.
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)
 cover schematic browsing, Rules, PCB inspection and fitted pad/via/track overlays.

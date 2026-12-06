@@ -1,14 +1,18 @@
 //! Power and ground net checks.
 //!
-//! Supply identity comes only from the electrical role each library definition declares: a
-//! `power_in` pin consumes a supply, a `power_out` pin provides one, and a power symbol (a
-//! definition with an explicit power behavior, named by its component's Value) declares the
-//! global supply its net belongs to. Symbol drawings and display names are never read.
+//! Supply identity comes only from the electrical role each library definition declares (respecting
+//! any selected alternate pin function): a `power_in` pin consumes a supply, a `power_out` pin
+//! provides one, and an ordinary power symbol (a definition with an explicit power behavior, named
+//! by its component's Value) labels the global rail without supplying it. Symbol drawings and
+//! display names are never read.
 //!
-//! The first check is `power_input_not_driven`: a net that carries at least one `power_in`
-//! pin but no `power_out` pin and no power symbol is an error naming the net and its `power_in`
-//! pins. A power symbol's own terminal counts as the net's supply, not as a consumer. Pins that
-//! are on no net at all are left to the no-connect rule.
+//! The first check is `power_input_not_driven`: a connected net that carries at least one
+//! `power_in` pin but no `power_out` pin (or explicit external-supply marker, once declared) gets
+//! one warning naming the rail, listing its `power_in` pins for navigation, and explaining that
+//! an externally powered rail can be cleared with an explicit external-supply marker. A power
+//! symbol's own terminal is excluded from consumers so a bare power symbol on a passive net does
+//! not self-flag, and does not mark the net supplied. Pins that are on no wired or named net
+//! (including bare version-7 stacked pins) are left to the no-connect rule.
 //!
 //! Each net is aggregated once, deduplicating logical terminals drawn on several units of one
 //! part, so the work grows with the number of placed pins, not with pin pairs.
@@ -78,6 +82,8 @@ pub struct Finding {
     pub net_id: Option<Uuid>,
     /// Net display name, as the Net Inspector and netlist show it.
     pub net: String,
+    /// Human-readable explanation naming the rail and how to resolve the finding.
+    pub message: String,
     /// Exact number of pins this finding names.
     pub total_members: usize,
     /// Whether `members` is a bounded prefix of those pins.
@@ -113,17 +119,18 @@ type PinKey = (u64, usize);
 struct NetPower {
     /// Consuming `power_in` pins (power symbol terminals excluded), with their appearances.
     inputs: BTreeMap<PinKey, Vec<Appearance>>,
-    /// Whether a `power_out` pin or a power symbol supplies the net.
+    /// Whether a `power_out` pin supplies the net.
     supplied: bool,
     /// The net's first logical pin of any kind, which anchors a key without a net identity.
     first: Option<PinKey>,
 }
 
 impl Project {
-    /// Evaluate the power and ground net checks on every electrical net. Read-only: changes no
-    /// project data, history or revision.
+    /// Evaluate the power and ground net checks on every connected electrical net. Read-only:
+    /// changes no project data, history or revision.
     pub fn check_power_nets(&self, revision: u64) -> Report {
         let electrical = self.borrowed_electrical_connectivity();
+        let wired_nets = self.wired_net_indices(electrical);
         let net_ids = self.persistent_net_ids().unwrap_or_default();
         let mut nets: BTreeMap<usize, NetPower> = BTreeMap::new();
 
@@ -140,6 +147,9 @@ impl Project {
                     let Some(net_index) = electrical.net_index_for(terminal) else {
                         continue;
                     };
+                    if !wired_nets.contains(&net_index) && electrical.net_names(net_index).is_empty() {
+                        continue;
+                    }
                     let Some(pin_index) = part.definition.pin_index(terminal.number()) else {
                         continue;
                     };
@@ -149,11 +159,13 @@ impl Project {
                     let key = (symbol.component, pin_index);
                     let net = nets.entry(net_index).or_default();
                     net.first = Some(net.first.map_or(key, |first| first.min(key)));
+                    // Ordinary power symbols label a rail without supplying it; exclude the power
+                    // symbol's own terminal from consumers so a passive net does not self-flag.
                     if power_terminal == Some(terminal.number()) {
-                        net.supplied = true;
                         continue;
                     }
-                    match pin.electrical_type {
+                    let (_, electrical_type) = self.effective_pin(part, pin);
+                    match electrical_type {
                         crate::schematic::ElectricalType::PowerOut => net.supplied = true,
                         crate::schematic::ElectricalType::PowerIn => {
                             net.inputs.entry(key).or_default().push(Appearance { sheet: sheet.target, symbol: symbol.id(), at });
@@ -182,7 +194,7 @@ impl Project {
                 continue;
             }
             report.total_findings += 1;
-            report.error_count += 1;
+            report.warning_count += 1;
             if report.findings.len() >= MAX_FINDINGS {
                 continue;
             }
@@ -204,13 +216,18 @@ impl Project {
                 .filter_map(|((component, pin_index), appearances)| self.power_member(component, pin_index, appearances))
                 .collect::<Vec<_>>();
             let kind = Kind::PowerInputNotDriven;
+            let net_name = electrical.net_name(net_index);
+            let message = format!(
+                "Power rail {net_name} has power_in pins with no power_out source. Connect a power_out pin or add an explicit external-supply marker if it is powered externally."
+            );
             report.findings.push(Finding {
                 key: format!("{RULE_ID}/{}/{scope_key}", kind.as_str()),
                 rule: RULE_ID,
                 kind,
-                severity: Severity::Error,
+                severity: Severity::Warning,
                 net_id,
-                net: electrical.net_name(net_index),
+                net: net_name,
+                message,
                 total_members,
                 members_truncated: total_members > members.len(),
                 members,
@@ -220,11 +237,12 @@ impl Project {
         report
     }
 
-    /// Name one logical component pin and every place it is drawn.
+    /// Name one logical component pin and every place it is drawn, using its effective pin name.
     fn power_member(&self, component: u64, pin_index: usize, appearances: Vec<Appearance>) -> Option<Member> {
         let part = self.components.get(&component)?;
         let pin = part.definition.pins().get(pin_index)?;
-        Some(Member { part: part.id(), reference: part.reference().to_owned(), terminal: pin.number.clone(), name: pin.name.clone(), appearances })
+        let (name, _) = self.effective_pin(part, pin);
+        Some(Member { part: part.id(), reference: part.reference().to_owned(), terminal: pin.number.clone(), name: name.map(str::to_owned), appearances })
     }
 }
 
