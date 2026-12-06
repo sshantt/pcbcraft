@@ -601,6 +601,25 @@ fn binary_project_assets_round_trip_in_their_own_manifest_list() {
     );
 }
 
+/// Oversized binary project assets are refused under the 8 MiB asset limit, never misreported as
+/// the 18 MiB JSON `document_bytes` cap, in both split-document and root/wrapped packed opens.
+#[test]
+fn oversized_binary_project_asset_never_reports_document_bytes() {
+    let path = format!("assets/{}", "a".repeat(64));
+    for size in [MAX_ASSET_BYTES + 1, MAX_DOCUMENT_BYTES + 1] {
+        let mut input = documents(&session());
+        input.insert(path.clone(), vec![0u8; size]);
+        let direct = decode_documents(&input).unwrap_err();
+        assert_eq!(direct, format!("{path}: asset payload is empty or exceeds its size limit"));
+        assert!(!direct.contains("document_bytes"), "{direct}");
+        for prefix in ["", "wrapped/"] {
+            let error = decode_packed(&zip_files(&input, prefix, false)).err().unwrap();
+            assert_eq!(error, format!("{prefix}{path}: asset payload is empty or exceeds its size limit"));
+            assert!(!error.contains("document_bytes"), "{error}");
+        }
+    }
+}
+
 /// ZIP links and payloads over per-part limits are refused before document adoption.
 #[test]
 fn rejects_links_oversized_parts_and_truncated_archives() {

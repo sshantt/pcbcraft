@@ -284,11 +284,22 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
             continue;
         }
         deflated &= entry.compression() == CompressionMethod::Deflated;
-        let limit = if path.ends_with(MANIFEST) { MANIFEST_LIMIT } else { MAX_DOCUMENT_BYTES };
+        let is_asset_entry = !is_apple_metadata(path)
+            && (super::assets::is_asset_path(path) || path.split_once('/').is_some_and(|(_, relative)| super::assets::is_asset_path(relative)));
+        let limit = if path.ends_with(MANIFEST) {
+            MANIFEST_LIMIT
+        } else if is_asset_entry {
+            super::assets::MAX_ASSET_BYTES
+        } else {
+            MAX_DOCUMENT_BYTES
+        };
         let size = entry.size();
         if size > limit as u64 {
+            if is_asset_entry {
+                return Err(format!("{name}: asset payload is empty or exceeds its size limit"));
+            }
             // Name both supported entry points in size refusals, even before layout selection.
-            let is_document = |path| path == LEGACY_ENTRY_POINT || super::is_document_path(path);
+            let is_document = |path| path == LEGACY_ENTRY_POINT || (super::is_document_path(path) && !super::assets::is_asset_path(path));
             if !path.ends_with(MANIFEST)
                 && !is_apple_metadata(path)
                 && (is_document(path) || path.split_once('/').is_some_and(|(_, relative)| is_document(relative)))

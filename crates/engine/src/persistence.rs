@@ -18,6 +18,7 @@ use crate::{
 mod archive;
 pub(crate) mod assets;
 pub use archive::ArchiveEncoder;
+pub use assets::{MAX_ASSET_BYTES, is_asset_path};
 mod documents;
 pub(crate) use documents::{BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, check_board_document_size, document_row_framing_bytes};
 #[cfg(test)]

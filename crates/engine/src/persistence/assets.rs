@@ -4,9 +4,11 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub(crate) type Payloads = BTreeMap<String, Arc<[u8]>>;
-pub(crate) const MAX_ASSET_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum number of bytes in one binary project asset payload.
+pub const MAX_ASSET_BYTES: usize = 8 * 1024 * 1024;
 
-pub(super) fn is_asset_path(path: &str) -> bool {
+/// Return whether `path` is a content-addressed binary project asset (`assets/<64-hex>`).
+pub fn is_asset_path(path: &str) -> bool {
     path.strip_prefix("assets/")
         .is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch)))
 }
