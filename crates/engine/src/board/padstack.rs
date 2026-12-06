@@ -584,26 +584,20 @@ pub(crate) fn validate_footprint(
         return Err("layer-specific pads require a configured copper stackup".into());
     }
     for (number, pad) in &footprint.pad_overrides {
-        let default = definition.and_then(|d| d.pads.iter().find(|candidate| candidate.number == *number));
-        if !default.is_some_and(|default| {
-            let mut default_geometry = default.clone();
-            default_geometry.process = None;
-            let default_process = default.process.unwrap_or_default();
-            let process_ok = match pad.process {
-                None => pad != &default_geometry,
-                Some(process) => {
-                    process.bounds_valid() && process.zone_settings() == default_process.zone_settings() && process != default_process
-                }
-            };
-            process_ok
-                && pad.number == *number
-                && pad.center == default.center
-                && pad.copper == default.copper
-                && pad.valid_placed_override()
-        }) {
+        let Some(default) = definition.and_then(|d| d.pads.iter().find(|candidate| candidate.number == *number)) else {
+            return Err(format!("Footprint {} has an invalid board override for pad {number}", footprint.id));
+        };
+        let mut default_geometry = default.clone();
+        default_geometry.process = None;
+        let default_process = default.process.unwrap_or_default();
+        let process_ok = match pad.process {
+            None => pad != &default_geometry,
+            Some(process) => process.bounds_valid() && process.zone_settings() == default_process.zone_settings() && process != default_process,
+        };
+        if !(process_ok && pad.number == *number && pad.center == default.center && pad.copper == default.copper && pad.valid_placed_override()) {
             return Err(format!("Footprint {} has an invalid board override for pad {number}", footprint.id));
         }
-        let process = effective_pad_process(Some(pad), default.expect("validated above"))
+        let process = effective_pad_process(Some(pad), default)
             .unwrap_or_default()
             .inherit(definition.and_then(|definition| definition.process).unwrap_or_default())
             .inherit(board_process);
