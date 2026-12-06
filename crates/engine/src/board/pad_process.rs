@@ -105,6 +105,16 @@ impl Session {
     }
 }
 
+/// Non-aperture (zone and copper-clearance) fields of [`Process`], kept pinned on placed pads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ZoneSettings {
+    clearance_nm: Option<i64>,
+    zone_connection: Option<Connection>,
+    thermal_gap_nm: Option<i64>,
+    thermal_spoke_width_nm: Option<i64>,
+    thermal_spoke_angle_mdeg: Option<u32>,
+}
+
 /// Optional manufacturing and zone overrides for a footprint or one physical pad.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -181,8 +191,14 @@ impl Process {
     }
 
     /// The zone and copper-clearance fields that remain governed by the footprint definition.
-    pub(super) fn zone_settings(self) -> (Option<i64>, Option<Connection>, Option<i64>, Option<i64>, Option<u32>) {
-        (self.clearance_nm, self.zone_connection, self.thermal_gap_nm, self.thermal_spoke_width_nm, self.thermal_spoke_angle_mdeg)
+    pub(super) fn zone_settings(self) -> ZoneSettings {
+        ZoneSettings {
+            clearance_nm: self.clearance_nm,
+            zone_connection: self.zone_connection,
+            thermal_gap_nm: self.thermal_gap_nm,
+            thermal_spoke_width_nm: self.thermal_spoke_width_nm,
+            thermal_spoke_angle_mdeg: self.thermal_spoke_angle_mdeg,
+        }
     }
 
     /// Resolve one face's authored solder-mask expansion override, falling back to the shared margin.

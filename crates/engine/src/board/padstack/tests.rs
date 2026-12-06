@@ -872,9 +872,11 @@ fn board_local_windowed_paste_override_needs_board_format_67() {
 #[test]
 fn shared_command_pad_process_gerber_mask_plus_50um_and_paste_minus_50um() {
     use crate::board::{definition::basic_components, pad_process::Process, track::tests::view};
-    use crate::persistence::{APERTURE_RULES_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, decode_documents, encode_documents};
-    use crate::{EXPORT_FABRICATION, SET_PAD_PROPERTIES};
+    use crate::persistence::{decode_documents, encode_documents};
+    use crate::EXPORT_FABRICATION;
     use serde_json::{Value, json};
+    const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
+    const APERTURE_RULES_BOARD_FORMAT: &str = "pcbcraft-board/69";
 
     let mut definition = basic_components("resistor-0402").unwrap().as_ref().clone();
     for pad in &mut definition.pads {
@@ -941,7 +943,7 @@ fn shared_command_pad_process_gerber_mask_plus_50um_and_paste_minus_50um() {
     let board_json: Value = serde_json::from_slice(&saved[&path]).unwrap();
     assert_eq!(board_json["format"], APERTURE_RULES_BOARD_FORMAT);
     let reopened = decode_documents(&saved).unwrap();
-    assert_eq!(encode_documents(&reopened).unwrap(), saved);
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
     let mut lowered = saved.clone();
     let text = String::from_utf8(saved[&path].clone()).unwrap();
     lowered.insert(path, text.replacen(APERTURE_RULES_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, 1).into_bytes());
@@ -966,9 +968,10 @@ fn per_side_pad_process_and_board_aperture_rules_distinguish_from_rule_from_zero
         pad_process::{Connection, Process},
         track::tests::view,
     };
-    use crate::persistence::{APERTURE_RULES_BOARD_FORMAT, decode_documents, encode_documents};
-    use crate::{EXPORT_FABRICATION, SET_APERTURE_RULES, SET_FOOTPRINT_TRANSFORM, SET_PAD_PROPERTIES};
+    use crate::persistence::{decode_documents, encode_documents};
+    use crate::{EXPORT_FABRICATION, SET_APERTURE_RULES, SET_FOOTPRINT_TRANSFORM};
     use serde_json::{Value, json};
+    const APERTURE_RULES_BOARD_FORMAT: &str = "pcbcraft-board/69";
 
     // 1. SMD board: prove board-rule (+60 um mask, -30 um paste) differs from explicit 0 nm.
     let mut smd = basic_components("resistor-0402").unwrap().as_ref().clone();
@@ -1044,7 +1047,7 @@ fn per_side_pad_process_and_board_aperture_rules_distinguish_from_rule_from_zero
     let path = cleared.keys().find(|name| name.starts_with("boards/") && name.ends_with(".json")).unwrap().clone();
     let board_json: Value = serde_json::from_slice(&cleared[&path]).unwrap();
     assert_ne!(board_json["format"], APERTURE_RULES_BOARD_FORMAT);
-    assert_eq!(encode_documents(&decode_documents(&cleared).unwrap()).unwrap(), cleared);
+    assert_eq!(encode_documents(decode_documents(&cleared).unwrap()).unwrap(), cleared);
 
     // 2. Through-hole board: prove independent mounting vs opposite mask expansion & bottom flip.
     let mut tht = basic_components("header-1x02-254").unwrap().as_ref().clone();
