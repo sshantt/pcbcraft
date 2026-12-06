@@ -528,6 +528,8 @@ pub(crate) struct Board {
     pub(crate) vias: Vec<track::Via>,
     /// Protection of vias without their own value; `None` leaves them unspecified.
     pub(crate) via_protection: Option<via_protection::ViaProtection>,
+    /// Board-level solder-mask and solder-paste expansion defaults for inheriting pads.
+    pub(crate) aperture_rules: Option<pad_process::BoardApertureRules>,
     /// Exact circular tracks; unsupported conductive consumers must refuse this board.
     pub(crate) arcs: Vec<arc::ArcTrack>,
     /// Board-owned straight via intent, never generated polygon coordinates.
@@ -559,6 +561,7 @@ impl Board {
             tracks,
             vias,
             via_protection,
+            aperture_rules,
             arcs,
             teardrops,
             definitions,
@@ -582,6 +585,7 @@ impl Board {
             && tracks == &other.tracks
             && vias == &other.vias
             && via_protection == &other.via_protection
+            && aperture_rules == &other.aperture_rules
             && arcs == &other.arcs
             && teardrops == &other.teardrops
             && definitions == &other.definitions

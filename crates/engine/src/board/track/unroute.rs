@@ -209,6 +209,7 @@ async fn delete_candidate(project: &Project, tracks: &[Uuid], vias: &[Uuid]) -> 
         tracks: kept_tracks,
         vias: kept_vias,
         via_protection: source.via_protection,
+        aperture_rules: source.aperture_rules,
         arcs: copy_items(&source.arcs).await,
         teardrops: copy_items(&source.teardrops).await,
         definitions: copy_map(&source.definitions).await,

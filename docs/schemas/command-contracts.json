@@ -13020,6 +13020,58 @@
         "type": "object"
       }
     },
+    "pcb.set_aperture_rules": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rules": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "additionalProperties": false,
+                "minProperties": 1,
+                "properties": {
+                  "mask_margin_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  },
+                  "paste_margin_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  },
+                  "paste_ratio_ppm": {
+                    "maximum": 1000000,
+                    "minimum": -1000000,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "expected_revision",
+          "rules"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.set_assembly_profile": {
       "params": {
         "additionalProperties": false,
@@ -14687,6 +14739,9 @@
           "board": {
             "format": "uuid",
             "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
           },
           "expected_revision": {
             "minimum": 0,

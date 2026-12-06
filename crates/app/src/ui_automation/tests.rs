@@ -2475,6 +2475,51 @@ fn named_pad_properties_keep_layer_fields_scoped_until_apply() {
     }
 }
 
+/// Pad Properties dialog exposes mask and paste expansion mode controls (From rule vs Explicit),
+/// applies explicit per-pad process overrides via the shared command, and supports undo.
+#[test]
+fn named_pad_properties_dialog_edits_mask_and_paste_expansion() {
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600., 1050.));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let target = board.target;
+    let footprint = board.footprints().next().unwrap();
+    let number = footprint.pads[0].number.clone();
+    let footprint_id = footprint.id.clone();
+    let pad = Pad::parse(&footprint_id, &number).unwrap().on_board(target.board);
+    let view = h.state().views.active.id().0;
+    let scope = format!("pad_properties:{view}:{footprint_id}:{number}");
+    let apply = format!("{scope}:apply");
+    let mask_mode = format!("{scope}:mask_mode");
+    let paste_mode = format!("{scope}:paste_mode");
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    h.state_mut().open_board_properties(crate::board_canvas::PropertiesTarget::Pad(pad));
+    h.run();
+    click_handle(&mut h, &mask_mode);
+    click_handle(&mut h, &format!("{mask_mode}:explicit"));
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{scope}:mask_margin")})).is_ok());
+    click_handle(&mut h, &paste_mode);
+    click_handle(&mut h, &format!("{paste_mode}:explicit"));
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{scope}:paste_margin")})).is_ok());
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{scope}:paste_ratio")})).is_ok());
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    click_handle(&mut h, &apply);
+    let board = h.state().session.project().unwrap().board_view(target).unwrap();
+    let process = board.pad_properties(&footprint_id, &number).unwrap().effective.process.expect("explicit process saved");
+    assert_eq!(process.mask_margin_nm, Some(0));
+    assert_eq!(process.paste_margin_nm, Some(0));
+    assert_eq!(h.state().session.revision(), revision + 1);
+    h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Catalog filters use native category and field identities and apply personal settings only.
 #[test]
 fn named_catalog_filter_edits_are_applied_through_preferences() {

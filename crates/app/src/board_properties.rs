@@ -32,7 +32,13 @@ pub(super) struct Edit {
 #[derive(Debug)]
 enum Fields {
     Footprint { original: Pose, pose: Pose },
-    Pad { original: Box<RectPad>, default: Box<RectPad>, pad: Box<RectPad>, overridden: bool },
+    Pad {
+        original: Box<RectPad>,
+        default: Box<RectPad>,
+        pad: Box<RectPad>,
+        inherited_process: pcbcraft_engine::board::pad_process::Process,
+        overridden: bool,
+    },
 }
 
 impl Edit {
@@ -101,6 +107,7 @@ impl PcbApp {
                         original: Box::new(pad.effective.clone()),
                         default: Box::new(pad.default.clone()),
                         pad: Box::new(pad.effective.clone()),
+                        inherited_process: pad.inherited_process,
                         overridden: pad.overridden,
                     },
                 )
@@ -142,9 +149,10 @@ impl PcbApp {
                             footprint_preview(ui, footprint.clone(), edit.source, board.setup(), *pose);
                         }
                     }
-                    Fields::Pad { original, default, pad, overridden } => {
+                    Fields::Pad { original, default, pad, inherited_process, overridden } => {
                         ui.label(format!("Pad {} · {}", pad.number, if *overridden { "Board override" } else { "Footprint default" }));
                         let layers = pad_properties::layer_choices(board, footprint.bottom);
+                        let inherited = *inherited_process;
                         let fields = |ui: &mut Ui, pad: &mut RectPad| {
                             ui.add_enabled_ui(can_edit, |ui| {
                                 let id = ui.make_persistent_id("pad_form");
@@ -154,7 +162,7 @@ impl PcbApp {
                                     *pad = (**default).clone();
                                 }
                                 pad_properties::default_fields(ui, id, pad, unit, &handle);
-                                pad_properties::stack_fields(ui, id.with("stack"), pad, unit, Some(&layers), Some(&handle))
+                                pad_properties::stack_fields(ui, id.with("stack"), pad, unit, Some(&layers), Some(inherited), Some(&handle))
                             })
                             .inner
                         };

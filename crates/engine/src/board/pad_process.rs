@@ -1,7 +1,8 @@
 //! Authored footprint and pad process intent, resolved independently for each pad.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, sync::Arc};
 
 use super::{
     definition::{CopperBinding, MAX_OFFSET_NM, PadShape, RectPad},
@@ -9,6 +10,100 @@ use super::{
     view::BoardView,
     zones,
 };
+use crate::{CommandError, Session};
+
+/// Set or clear the board-level solder-mask and solder-paste expansion defaults.
+pub const SET_APERTURE_RULES: &str = "pcb.set_aperture_rules";
+
+/// Board-level solder-mask and solder-paste expansion defaults applied to pads that inherit
+/// ("from rule") rather than declare an explicit per-pad or per-footprint margin or ratio.
+/// An explicit `0` on a pad or footprint overrides these defaults to exact copper-sized openings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoardApertureRules {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub mask_margin_nm: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub paste_margin_nm: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub paste_ratio_ppm: Option<i32>,
+}
+
+impl BoardApertureRules {
+    /// Require nonempty, bounded board-level aperture defaults when authored.
+    pub fn valid(self) -> bool {
+        self != Self::default()
+            && [self.mask_margin_nm, self.paste_margin_nm]
+                .into_iter()
+                .flatten()
+                .all(|value| (-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&i64::from(value)))
+            && self.paste_ratio_ppm.is_none_or(|value| (-1_000_000..=1_000_000).contains(&value))
+    }
+
+    /// Project the board-level aperture defaults into the shared inheritance chain.
+    pub fn as_process(self) -> Process {
+        Process {
+            mask_margin_nm: self.mask_margin_nm,
+            paste_margin_nm: self.paste_margin_nm,
+            paste_ratio_ppm: self.paste_ratio_ppm,
+            ..Process::default()
+        }
+    }
+
+    /// Closed JSON Schema for the `rules` parameter of [`SET_APERTURE_RULES`].
+    pub fn schema() -> Value {
+        json!({
+            "anyOf": [
+                {"type": "null"},
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "minProperties": 1,
+                    "properties": {
+                        "mask_margin_nm": {"type": "integer", "minimum": -MAX_OFFSET_NM, "maximum": MAX_OFFSET_NM},
+                        "paste_margin_nm": {"type": "integer", "minimum": -MAX_OFFSET_NM, "maximum": MAX_OFFSET_NM},
+                        "paste_ratio_ppm": {"type": "integer", "minimum": -1_000_000, "maximum": 1_000_000}
+                    }
+                }
+            ]
+        })
+    }
+
+    /// Validate a JSON `rules` parameter: either `null` or a valid nonempty rules object.
+    pub(crate) fn valid_param(value: &Value) -> bool {
+        serde_json::from_value::<Option<Self>>(value.clone()).is_ok_and(|rules| rules.is_none_or(Self::valid))
+    }
+}
+
+impl BoardView<'_> {
+    /// The authored board-level solder-mask and solder-paste defaults, or `None` when built-in 0 nm applies.
+    pub fn aperture_rules(self) -> Option<BoardApertureRules> {
+        self.project().board.aperture_rules
+    }
+}
+
+impl Session {
+    /// Set or clear board-level solder-mask and solder-paste expansion rules in one undoable edit.
+    pub(crate) fn set_aperture_rules(&mut self, params: &Value) -> Result<(), CommandError> {
+        self.check_revision(params)?;
+        let project = self.open_project()?;
+        let rules = serde_json::from_value::<Option<BoardApertureRules>>(params["rules"].clone())
+            .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+        if let Some(rules) = rules
+            && !rules.valid()
+        {
+            return Err(CommandError::InvalidParams("aperture rules must set at least one bounded mask or paste setting".into()));
+        }
+        if project.board.aperture_rules == rules {
+            return Ok(());
+        }
+        let mut next = project.clone();
+        let board = Arc::make_mut(&mut next.board);
+        board.aperture_rules = rules;
+        super::padstack::validate_board(board).map_err(CommandError::InvalidParams)?;
+        self.change(next)
+    }
+}
 
 /// Optional manufacturing and zone overrides for a footprint or one physical pad.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -22,6 +117,24 @@ pub struct Process {
     pub paste_margin_nm: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub paste_ratio_ppm: Option<i32>,
+    /// Optional mounting-face solder-mask expansion override in nanometres.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub mounting_mask_margin_nm: Option<i32>,
+    /// Optional opposite-face solder-mask expansion override in nanometres.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub opposite_mask_margin_nm: Option<i32>,
+    /// Optional mounting-face solder-paste expansion override in nanometres.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub mounting_paste_margin_nm: Option<i32>,
+    /// Optional opposite-face solder-paste expansion override in nanometres.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub opposite_paste_margin_nm: Option<i32>,
+    /// Optional mounting-face solder-paste ratio override in parts per million.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub mounting_paste_ratio_ppm: Option<i32>,
+    /// Optional opposite-face solder-paste ratio override in parts per million.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub opposite_paste_ratio_ppm: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub zone_connection: Option<Connection>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
@@ -49,21 +162,81 @@ impl Process {
         self != Self::default()
             && self.thermal_spoke_angle_mdeg.is_none_or(|angle| angle < 360_000)
             && self.clearance_nm.is_none_or(|value| (0..=MAX_OFFSET_NM).contains(&value))
-            && [self.mask_margin_nm, self.paste_margin_nm]
+            && [
+                self.mask_margin_nm,
+                self.paste_margin_nm,
+                self.mounting_mask_margin_nm,
+                self.opposite_mask_margin_nm,
+                self.mounting_paste_margin_nm,
+                self.opposite_paste_margin_nm,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|value| (-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&i64::from(value)))
+            && [self.paste_ratio_ppm, self.mounting_paste_ratio_ppm, self.opposite_paste_ratio_ppm]
                 .into_iter()
                 .flatten()
-                .all(|value| (-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&i64::from(value)))
-            && self.paste_ratio_ppm.is_none_or(|value| (-1_000_000..=1_000_000).contains(&value))
+                .all(|value| (-1_000_000..=1_000_000).contains(&value))
             && [self.thermal_gap_nm, self.thermal_spoke_width_nm].into_iter().flatten().all(|value| (1..=MAX_OFFSET_NM).contains(&value))
     }
 
-    /// An explicit pad value wins independently for each setting.
+    /// The zone and copper-clearance fields that remain governed by the footprint definition.
+    pub(super) fn zone_settings(self) -> (Option<i64>, Option<Connection>, Option<i64>, Option<i64>, Option<u32>) {
+        (self.clearance_nm, self.zone_connection, self.thermal_gap_nm, self.thermal_spoke_width_nm, self.thermal_spoke_angle_mdeg)
+    }
+
+    /// Resolve one face's authored solder-mask expansion override, falling back to the shared margin.
+    pub fn side_mask_margin_nm(self, mounting: bool) -> Option<i32> {
+        if mounting { self.mounting_mask_margin_nm } else { self.opposite_mask_margin_nm }.or(self.mask_margin_nm)
+    }
+
+    /// Resolve one face's authored solder-paste expansion override, falling back to the shared margin.
+    pub fn side_paste_margin_nm(self, mounting: bool) -> Option<i32> {
+        if mounting { self.mounting_paste_margin_nm } else { self.opposite_paste_margin_nm }.or(self.paste_margin_nm)
+    }
+
+    /// Resolve one face's authored solder-paste ratio override, falling back to the shared ratio.
+    pub fn side_paste_ratio_ppm(self, mounting: bool) -> Option<i32> {
+        if mounting { self.mounting_paste_ratio_ppm } else { self.opposite_paste_ratio_ppm }.or(self.paste_ratio_ppm)
+    }
+
+    /// An explicit pad value wins independently for each setting, preserving per-side overrides.
     pub fn inherit(self, footprint: Self) -> Self {
+        let (mask_margin_nm, mounting_mask_margin_nm, opposite_mask_margin_nm) = inherit_pair(
+            self.mask_margin_nm,
+            self.mounting_mask_margin_nm,
+            self.opposite_mask_margin_nm,
+            footprint.mask_margin_nm,
+            footprint.mounting_mask_margin_nm,
+            footprint.opposite_mask_margin_nm,
+        );
+        let (paste_margin_nm, mounting_paste_margin_nm, opposite_paste_margin_nm) = inherit_pair(
+            self.paste_margin_nm,
+            self.mounting_paste_margin_nm,
+            self.opposite_paste_margin_nm,
+            footprint.paste_margin_nm,
+            footprint.mounting_paste_margin_nm,
+            footprint.opposite_paste_margin_nm,
+        );
+        let (paste_ratio_ppm, mounting_paste_ratio_ppm, opposite_paste_ratio_ppm) = inherit_pair(
+            self.paste_ratio_ppm,
+            self.mounting_paste_ratio_ppm,
+            self.opposite_paste_ratio_ppm,
+            footprint.paste_ratio_ppm,
+            footprint.mounting_paste_ratio_ppm,
+            footprint.opposite_paste_ratio_ppm,
+        );
         Self {
             clearance_nm: self.clearance_nm.or(footprint.clearance_nm),
-            mask_margin_nm: self.mask_margin_nm.or(footprint.mask_margin_nm),
-            paste_margin_nm: self.paste_margin_nm.or(footprint.paste_margin_nm),
-            paste_ratio_ppm: self.paste_ratio_ppm.or(footprint.paste_ratio_ppm),
+            mask_margin_nm,
+            paste_margin_nm,
+            paste_ratio_ppm,
+            mounting_mask_margin_nm,
+            opposite_mask_margin_nm,
+            mounting_paste_margin_nm,
+            opposite_paste_margin_nm,
+            mounting_paste_ratio_ppm,
+            opposite_paste_ratio_ppm,
             zone_connection: self.zone_connection.or(footprint.zone_connection),
             thermal_gap_nm: self.thermal_gap_nm.or(footprint.thermal_gap_nm),
             thermal_spoke_width_nm: self.thermal_spoke_width_nm.or(footprint.thermal_spoke_width_nm),
@@ -84,19 +257,23 @@ impl Process {
         (connection, self.thermal_gap_nm.unwrap_or(zone.thermal_gap_nm), self.thermal_spoke_width_nm.unwrap_or(zone.spoke_width_nm))
     }
 
-    /// Whether any inherited manufactured opening needs a nonzero offset.
-    pub(super) fn offsets_apertures(self) -> bool {
-        self.mask_margin_nm.unwrap_or(0) != 0 || self.paste_margin_nm.unwrap_or(0) != 0 || self.paste_ratio_ppm.unwrap_or(0) != 0
+    /// Whether any inherited manufactured opening needs a nonzero offset on either face.
+    pub fn offsets_apertures(self) -> bool {
+        [true, false].into_iter().any(|mounting| {
+            self.side_mask_margin_nm(mounting).unwrap_or(0) != 0
+                || self.side_paste_margin_nm(mounting).unwrap_or(0) != 0
+                || self.side_paste_ratio_ppm(mounting).unwrap_or(0) != 0
+        })
     }
 
     /// Resolve an affected inherited face in footprint coordinates. Explicit apertures and
     /// separate paste openings outrank the process defaults. The nested option distinguishes
     /// inherited behavior from an opening that an offset closes.
-    pub(super) fn derived_aperture(self, pad: &RectPad, mounting: bool, paste: bool) -> Result<Option<Option<OffsetLand>>, &'static str> {
+    pub fn derived_aperture(self, pad: &RectPad, mounting: bool, paste: bool) -> Result<Option<Option<OffsetLand>>, &'static str> {
         let (margin, ratio) = if paste {
-            (self.paste_margin_nm.unwrap_or(0), f64::from(self.paste_ratio_ppm.unwrap_or(0)) / 1_000_000.)
+            (self.side_paste_margin_nm(mounting).unwrap_or(0), f64::from(self.side_paste_ratio_ppm(mounting).unwrap_or(0)) / 1_000_000.)
         } else {
-            (self.mask_margin_nm.unwrap_or(0), 0.)
+            (self.side_mask_margin_nm(mounting).unwrap_or(0), 0.)
         };
         if (margin == 0 && ratio == 0.) || paste && pad.copper == CopperBinding::AllCopper || !mounting && pad.copper == CopperBinding::ComponentSide
         {
@@ -137,6 +314,23 @@ impl Process {
         }
         Ok(())
     }
+}
+
+/// Associatively merge a shared/mounting/opposite setting across two inheritance levels.
+fn inherit_pair(
+    self_shared: Option<i32>,
+    self_mounting: Option<i32>,
+    self_opposite: Option<i32>,
+    fallback_shared: Option<i32>,
+    fallback_mounting: Option<i32>,
+    fallback_opposite: Option<i32>,
+) -> (Option<i32>, Option<i32>, Option<i32>) {
+    if self_mounting.is_none() && self_opposite.is_none() && fallback_mounting.is_none() && fallback_opposite.is_none() {
+        return (self_shared.or(fallback_shared), None, None);
+    }
+    let mounting = self_mounting.or(self_shared).or(fallback_mounting).or(fallback_shared);
+    let opposite = self_opposite.or(self_shared).or(fallback_opposite).or(fallback_shared);
+    if mounting == opposite { (mounting, None, None) } else { (None, mounting, opposite) }
 }
 
 /// Index only pads with authored process intent so ordinary copper objects stay cheap to prepare.

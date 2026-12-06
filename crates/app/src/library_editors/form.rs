@@ -139,7 +139,7 @@ impl Draft {
             }
         }
         if pad {
-            hidden.extend(["copper", "pad_stack", "opposite_copper"]);
+            hidden.extend(["copper", "pad_stack", "opposite_copper", "process"]);
             if self.value["pad"]["shape"] != "rounded_rectangle" {
                 hidden.push("corner_radius_nm");
             }
@@ -194,19 +194,24 @@ impl Draft {
             self.numbers.remove(".pad.corner_radius_nm");
         }
         if pad && let Some(mut authored) = self.pad_for_stack() {
-            let before = (authored.pad_stack.clone(), authored.opposite_copper.clone());
+            let before = (authored.pad_stack.clone(), authored.opposite_copper.clone(), authored.process);
             crate::pad_properties::stack_fields(
                 ui,
                 ui.make_persistent_id(("pad-stack", self.object)),
                 &mut authored,
                 Unit::Mm,
                 None,
+                None,
                 Some(&format!("{scope}:stack")),
             );
-            if (&before.0, &before.1) != (&authored.pad_stack, &authored.opposite_copper)
+            if (&before.0, &before.1, &before.2) != (&authored.pad_stack, &authored.opposite_copper, &authored.process)
                 && let Some(fields) = self.value["pad"].as_object_mut()
             {
-                for (key, value) in [("pad_stack", json!(authored.pad_stack)), ("opposite_copper", json!(authored.opposite_copper))] {
+                for (key, value) in [
+                    ("pad_stack", json!(authored.pad_stack)),
+                    ("opposite_copper", json!(authored.opposite_copper)),
+                    ("process", json!(authored.process)),
+                ] {
                     if value.is_null() {
                         fields.remove(key);
                     } else {
@@ -943,5 +948,60 @@ mod assembly_label_form_tests {
         draft.value["assembly_label"] = json!({"position": defaults.position});
         session.execute(session.revision(), draft.action().unwrap()).unwrap();
         assert_eq!(session.snapshot().assembly_label.unwrap().position, Some(Point { x_nm: 100_000_000, y_nm: 0 }));
+    }
+
+    /// Footprint Editor pad form authors per-pad mask/paste expansion and per-side overrides,
+    /// round-trips them through native footprint export, and supports undo.
+    #[test]
+    fn pad_form_authors_mask_paste_expansion_and_per_side_overrides() {
+        use pcbcraft_engine::authoring::Primitive;
+        use pcbcraft_engine::board::pad_process::Process;
+
+        let mut session = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        let pad_id = session.snapshot().objects.iter().find(|object| matches!(object.primitive, Primitive::Pad { .. })).unwrap().id;
+        let mut draft = Draft::new(&session.snapshot(), Some(pad_id), session.revision());
+        let mut pad = draft.pad_for_stack().unwrap();
+        assert_eq!(pad.process, None);
+
+        // Set explicit +50 um mask, -50 um paste, and -10% paste ratio, then sync into draft.
+        let authored = Process {
+            mask_margin_nm: Some(50_000),
+            paste_margin_nm: Some(-50_000),
+            paste_ratio_ppm: Some(-100_000),
+            ..Process::default()
+        };
+        pad.process = Some(authored);
+        draft.value["pad"].as_object_mut().unwrap().insert("process".into(), json!(pad.process));
+        session.execute(session.revision(), draft.action().unwrap()).unwrap();
+
+        let saved_pad = match &session.snapshot().objects.iter().find(|o| o.id == pad_id).unwrap().primitive {
+            Primitive::Pad { pad } => pad.clone(),
+            _ => panic!("expected pad"),
+        };
+        assert_eq!(saved_pad.process, Some(authored));
+        let exported = session.snapshot().export_native().unwrap();
+        let exported_pad = exported["pads"].as_array().unwrap().iter().find(|p| p["number"] == saved_pad.number).unwrap();
+        assert_eq!(exported_pad["process"]["mask_margin_nm"], 50_000);
+        assert_eq!(exported_pad["process"]["paste_margin_nm"], -50_000);
+        assert_eq!(exported_pad["process"]["paste_ratio_ppm"], -100_000);
+
+        // Author independent per-side mask overrides and verify undo restores the shared override.
+        let mut draft2 = Draft::new(&session.snapshot(), Some(pad_id), session.revision());
+        let per_side = Process { mounting_mask_margin_nm: Some(50_000), opposite_mask_margin_nm: Some(120_000), ..Process::default() };
+        draft2.value["pad"].as_object_mut().unwrap().insert("process".into(), json!(Some(per_side)));
+        session.execute(session.revision(), draft2.action().unwrap()).unwrap();
+        assert_eq!(draft_pad(&session, pad_id).process, Some(per_side));
+
+        session.undo().unwrap();
+        assert_eq!(draft_pad(&session, pad_id).process, Some(authored));
+        session.undo().unwrap();
+        assert_eq!(draft_pad(&session, pad_id).process, None);
+    }
+
+    fn draft_pad(session: &Session, id: u64) -> pcbcraft_engine::board::definition::RectPad {
+        match &session.snapshot().objects.iter().find(|o| o.id == id).unwrap().primitive {
+            pcbcraft_engine::authoring::Primitive::Pad { pad } => pad.clone(),
+            _ => panic!("expected pad"),
+        }
     }
 }

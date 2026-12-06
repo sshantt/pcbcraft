@@ -280,7 +280,7 @@ impl Parameter {
                     .filter_map(|source| crate::command(source.id()))
                     .map(|native| {
                         object(
-                            json!({"command":{"const":native.id},"params":native.parameter_schema(Some("expected_revision"))}),
+                            json!({"command":{"const":native.id},"params":native.parameter_schema(&["expected_revision", "dry_run"])}),
                             &["command", "params"],
                         )
                     })
@@ -306,7 +306,8 @@ impl Parameter {
             Self::Draft => super::wire::object::<_, Draft>(value.clone()).is_ok_and(|draft| draft.refs.iter().all(Reference::valid)),
             Self::Edit => super::wire::object::<_, Changes>(value.clone())
                 .is_ok_and(|edit| edit.repick.is_none_or(|draft| draft.refs.iter().all(Reference::valid))),
-            Self::Intent => super::wire::object::<_, Intent>(value.clone()).is_ok_and(|i| !i.params.contains_key("expected_revision")),
+            Self::Intent => super::wire::object::<_, Intent>(value.clone())
+                .is_ok_and(|i| !i.params.contains_key("expected_revision") && !i.params.contains_key("dry_run")),
         };
         valid.then_some(()).ok_or("must be a bounded typed relation input")
     }

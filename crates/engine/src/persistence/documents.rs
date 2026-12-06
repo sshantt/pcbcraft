@@ -132,6 +132,9 @@ pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
 /// Format 67 vocabulary plus via protection on a via or as the board default. Written only
 /// when protection is present, so boards without it keep their earlier format.
 pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
+/// Format 68 vocabulary plus board-level mask/paste aperture rules or placed pad process
+/// overrides. Written only when either is present, so boards without them keep earlier formats.
+pub(crate) const APERTURE_RULES_BOARD_FORMAT: &str = "pcbcraft-board/69";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -451,6 +454,8 @@ struct BoardDocument {
     local_nets: Option<Vec<crate::board::local_nets::Row>>,
     #[serde(default, deserialize_with = "present")]
     via_protection: Option<crate::board::via_protection::ViaProtection>,
+    #[serde(default, deserialize_with = "present")]
+    aperture_rules: Option<crate::board::pad_process::BoardApertureRules>,
     #[serde(default, deserialize_with = "present")]
     arcs: Option<Vec<crate::board::arc::ArcTrack>>,
     #[serde(default, deserialize_with = "present")]
@@ -1166,6 +1171,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             relations: None,
             local_nets: None,
             via_protection: None,
+            aperture_rules: None,
             zones: None,
             pour_keepouts: None,
             rules: None,
@@ -1188,10 +1194,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let supports_via_protection = board.format == VIA_PROTECTION_BOARD_FORMAT;
+    let supports_aperture_rules = board.format == APERTURE_RULES_BOARD_FORMAT;
+    let has_aperture_rules = board.aperture_rules.is_some()
+        || board.footprints.iter().any(|footprint| footprint.pad_overrides.values().any(|pad| pad.process.is_some()));
+    if supports_aperture_rules != has_aperture_rules {
+        return Err("board.json: aperture rules or placed pad process overrides require board format 69, and format 69 requires one".into());
+    }
+    let supports_via_protection = supports_aperture_rules || board.format == VIA_PROTECTION_BOARD_FORMAT;
     let has_via_protection =
         board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
-    if supports_via_protection != has_via_protection {
+    if (board.format == VIA_PROTECTION_BOARD_FORMAT && !has_via_protection) || (!supports_via_protection && has_via_protection) {
         return Err("board.json: via protection requires board format 68, and format 68 requires a via protection or board default".into());
     }
     let windowed_paste = board.format == WINDOWED_PASTE_BOARD_FORMAT;
@@ -1548,7 +1560,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            VIA_PROTECTION_BOARD_FORMAT
+            APERTURE_RULES_BOARD_FORMAT
+            | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
@@ -1564,7 +1577,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            VIA_PROTECTION_BOARD_FORMAT
+            APERTURE_RULES_BOARD_FORMAT
+            | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
@@ -1876,6 +1890,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     Arc::make_mut(&mut project_data.board).assembly_profiles = board.assembly_profiles.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).outline = board.outline;
     Arc::make_mut(&mut project_data.board).via_protection = board.via_protection;
+    Arc::make_mut(&mut project_data.board).aperture_rules = board.aperture_rules;
     Arc::make_mut(&mut project_data.board).pad_override_format = board.format == PAD_OVERRIDE_BOARD_FORMAT
         || (supports_board_only && project_data.board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()));
     for assignment in board.assignments.into_iter().flatten() {
@@ -2091,7 +2106,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = VIA_PROTECTION_BOARD_FORMAT;
+    const NEWEST: &'static str = APERTURE_RULES_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3746,6 +3761,12 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project) -> Result<(), 
     if let Some(protection) = board.via_protection {
         writeln!(bytes, "  \"via_protection\": \"{}\",", protection.as_str()).map_err(|e| e.to_string())?;
     }
+    if let Some(rules) = board.aperture_rules {
+        if !rules.valid() {
+            return Err("board aperture rules must set at least one bounded mask or paste setting".into());
+        }
+        writeln!(bytes, "  \"aperture_rules\": {},", serde_json::to_string(&rules).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -3776,6 +3797,8 @@ struct BoardPlacementFormat {
     has_pad_overrides: bool,
     /// Whether a board-local pad override carries separate paste openings (board format 67).
     has_windowed_overrides: bool,
+    /// Whether a board-local pad override carries process expansion overrides (board format 69).
+    has_process_overrides: bool,
 }
 
 impl BoardPlacementFormat {
@@ -3784,16 +3807,19 @@ impl BoardPlacementFormat {
         self.has_board_only |= footprint.board_reference.is_some();
         self.has_pad_overrides |= !footprint.pad_overrides.is_empty();
         self.has_windowed_overrides |= footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings);
+        self.has_process_overrides |= footprint.pad_overrides.values().any(|pad| pad.process.is_some());
     }
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes. Via protection needs the newest header and a
-/// windowed pad override the one before it, so placement facts are always read; metered writers supply them from their existing
-/// footprint pass.
+/// header needs keeps its earlier format and bytes. Aperture rules and placed pad process
+/// overrides need format 69, via protection format 68, and windowed pad overrides format 67, so
+/// placement facts are always read; metered writers supply them from their existing footprint pass.
 fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
     let placements = placement_format();
-    if board.via_protection.is_some() || board.vias.iter().any(|via| via.protection.is_some()) {
+    if board.aperture_rules.is_some() || placements.has_process_overrides {
+        APERTURE_RULES_BOARD_FORMAT
+    } else if board.via_protection.is_some() || board.vias.iter().any(|via| via.protection.is_some()) {
         VIA_PROTECTION_BOARD_FORMAT
     } else if placements.has_windowed_overrides {
         WINDOWED_PASTE_BOARD_FORMAT

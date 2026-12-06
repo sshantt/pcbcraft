@@ -865,3 +865,233 @@ fn board_local_windowed_paste_override_needs_board_format_67() {
     raised.insert(path, text.replacen(PAD_OVERRIDE_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, 1).into_bytes());
     assert!(decode_documents(&raised).unwrap_err().contains("format 67 requires one"));
 }
+
+/// Shared-command Gerber test proving `+50 um` mask expansion and `-50 um` paste expansion on a
+/// placed pad via `pcb.set_pad_properties` (with `dry_run`, live apply, `pcb.export_fabrication`,
+/// `edit.undo`/`edit.redo`, and format-69 persistence round-trip).
+#[test]
+fn shared_command_pad_process_gerber_mask_plus_50um_and_paste_minus_50um() {
+    use crate::board::{definition::basic_components, pad_process::Process, track::tests::view};
+    use crate::persistence::{APERTURE_RULES_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, decode_documents, encode_documents};
+    use crate::{EXPORT_FABRICATION, SET_PAD_PROPERTIES};
+    use serde_json::{Value, json};
+
+    let mut definition = basic_components("resistor-0402").unwrap().as_ref().clone();
+    for pad in &mut definition.pads {
+        pad.shape = PadShape::Rectangle;
+        pad.width_nm = 1_000_000;
+        pad.height_nm = 1_000_000;
+        pad.corner_radius_nm = 0;
+        pad.process = None;
+    }
+    let (mut session, footprint_id, _) = place_windowed(definition);
+    let fab_file = |session: &mut crate::Session, suffix: &str| -> String {
+        let exported = session.execute(EXPORT_FABRICATION, &json!({})).unwrap();
+        let files = exported["fabrication"]["files"].as_array().unwrap();
+        files
+            .iter()
+            .find(|file| file["name"].as_str().is_some_and(|name| name.ends_with(suffix)))
+            .unwrap_or_else(|| panic!("missing fabrication file ending in {suffix}"))["contents"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // Baseline: both pads use nominal 1.000000 x 1.000000 mm mask and paste apertures.
+    let baseline_mask = fab_file(&mut session, "-Mask_Top.gbr");
+    let baseline_paste = fab_file(&mut session, "-Paste_Top.gbr");
+    assert!(baseline_mask.contains("1.000000X1.000000"), "{baseline_mask}");
+    assert!(baseline_paste.contains("1.000000X1.000000"), "{baseline_paste}");
+
+    let mut edited = view(&session).pad_properties(&footprint_id, "1").unwrap().effective.clone();
+    edited.process = Some(Process { mask_margin_nm: Some(50_000), paste_margin_nm: Some(-50_000), ..Process::default() });
+
+    // Dry run previews the document change without advancing revision or mutating state.
+    let before_docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let rev_before = session.revision();
+    let dry = session
+        .execute(
+            SET_PAD_PROPERTIES,
+            &json!({"footprint":footprint_id,"pad":"1","properties":edited,"expected_revision":rev_before,"dry_run":true}),
+        )
+        .unwrap();
+    assert_eq!(dry["provisional"], true);
+    assert!(!dry["changes"].as_array().unwrap().is_empty());
+    assert_eq!(session.revision(), rev_before);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_docs);
+
+    // Live apply through the shared command updates Gerber mask (+50 um/side -> 1.100000 mm)
+    // and paste (-50 um/side -> 0.900000 mm) apertures while pad "2" stays 1.000000 mm.
+    session
+        .execute(
+            SET_PAD_PROPERTIES,
+            &json!({"footprint":footprint_id,"pad":"1","properties":edited,"expected_revision":rev_before}),
+        )
+        .unwrap();
+    let mask_after = fab_file(&mut session, "-Mask_Top.gbr");
+    let paste_after = fab_file(&mut session, "-Paste_Top.gbr");
+    assert!(mask_after.contains("1.100000X1.100000"), "expected +50 um/edge mask aperture in:\n{mask_after}");
+    assert!(mask_after.contains("1.000000X1.000000"), "pad 2 should remain nominal in:\n{mask_after}");
+    assert!(paste_after.contains("0.900000X0.900000"), "expected -50 um/edge paste aperture in:\n{paste_after}");
+    assert!(paste_after.contains("1.000000X1.000000"), "pad 2 should remain nominal in:\n{paste_after}");
+
+    // Format-69 persistence round-trip and downgrade refusal.
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let path = saved.keys().find(|name| name.starts_with("boards/") && name.ends_with(".json")).unwrap().clone();
+    let board_json: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(board_json["format"], APERTURE_RULES_BOARD_FORMAT);
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(encode_documents(&reopened).unwrap(), saved);
+    let mut lowered = saved.clone();
+    let text = String::from_utf8(saved[&path].clone()).unwrap();
+    lowered.insert(path, text.replacen(APERTURE_RULES_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, 1).into_bytes());
+    assert!(decode_documents(&lowered).unwrap_err().contains("format 69"));
+
+    // Undo and redo restore exact Gerber outputs.
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(fab_file(&mut session, "-Mask_Top.gbr"), baseline_mask);
+    assert_eq!(fab_file(&mut session, "-Paste_Top.gbr"), baseline_paste);
+    session.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(fab_file(&mut session, "-Mask_Top.gbr"), mask_after);
+    assert_eq!(fab_file(&mut session, "-Paste_Top.gbr"), paste_after);
+}
+
+/// Board-level `pcb.set_aperture_rules` ("from rule" mode) is distinct from explicit `0 nm`,
+/// independent per-side mounting/opposite overrides follow bottom placement flip and inherit
+/// unset faces from board rules, and zone-setting changes on placed pads remain refused.
+#[test]
+fn per_side_pad_process_and_board_aperture_rules_distinguish_from_rule_from_zero() {
+    use crate::board::{
+        definition::{CopperBinding, basic_components},
+        pad_process::{Connection, Process},
+        track::tests::view,
+    };
+    use crate::persistence::{APERTURE_RULES_BOARD_FORMAT, decode_documents, encode_documents};
+    use crate::{EXPORT_FABRICATION, SET_APERTURE_RULES, SET_FOOTPRINT_TRANSFORM, SET_PAD_PROPERTIES};
+    use serde_json::{Value, json};
+
+    // 1. SMD board: prove board-rule (+60 um mask, -30 um paste) differs from explicit 0 nm.
+    let mut smd = basic_components("resistor-0402").unwrap().as_ref().clone();
+    for pad in &mut smd.pads {
+        pad.shape = PadShape::Rectangle;
+        pad.width_nm = 1_000_000;
+        pad.height_nm = 1_000_000;
+        pad.corner_radius_nm = 0;
+        pad.process = Some(Process { zone_connection: Some(Connection::Solid), ..Process::default() });
+    }
+    let (mut session, footprint_id, _) = place_windowed(smd);
+    let fab_file = |session: &mut crate::Session, suffix: &str| -> String {
+        let exported = session.execute(EXPORT_FABRICATION, &json!({})).unwrap();
+        let files = exported["fabrication"]["files"].as_array().unwrap();
+        files.iter().find(|file| file["name"].as_str().is_some_and(|name| name.ends_with(suffix))).unwrap()["contents"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // Dry-run board aperture rules first.
+    let rev = session.revision();
+    let dry = session
+        .execute(
+            SET_APERTURE_RULES,
+            &json!({"expected_revision":rev,"rules":{"mask_margin_nm":60_000,"paste_margin_nm":-30_000},"dry_run":true}),
+        )
+        .unwrap();
+    assert_eq!(dry["provisional"], true);
+    assert_eq!(session.revision(), rev);
+
+    // Live apply board aperture rules.
+    session
+        .execute(SET_APERTURE_RULES, &json!({"expected_revision":rev,"rules":{"mask_margin_nm":60_000,"paste_margin_nm":-30_000}}))
+        .unwrap();
+    assert_eq!(session.inspect()["project"]["board"]["aperture_rules"]["mask_margin_nm"], 60_000);
+    assert_eq!(session.inspect()["project"]["board"]["aperture_rules"]["paste_margin_nm"], -30_000);
+
+    // Set pad "1" to explicit 0 nm while keeping its inherited zone_connection; pad "2" stays from-rule.
+    let mut pad1_zero = view(&session).pad_properties(&footprint_id, "1").unwrap().effective.clone();
+    pad1_zero.process = Some(Process {
+        zone_connection: Some(Connection::Solid),
+        mask_margin_nm: Some(0),
+        paste_margin_nm: Some(0),
+        ..Process::default()
+    });
+    session
+        .execute(SET_PAD_PROPERTIES, &json!({"footprint":footprint_id,"pad":"1","properties":pad1_zero,"expected_revision":session.revision()}))
+        .unwrap();
+
+    let mask = fab_file(&mut session, "-Mask_Top.gbr");
+    let paste = fab_file(&mut session, "-Paste_Top.gbr");
+    // Pad 2 (from rule): +60 um/edge -> 1.120000 mm mask, -30 um/edge -> 0.940000 mm paste.
+    // Pad 1 (explicit 0 nm): exact 1.000000 mm mask and paste.
+    assert!(mask.contains("1.120000X1.120000"), "from-rule pad should use +60 um board mask rule:\n{mask}");
+    assert!(mask.contains("1.000000X1.000000"), "explicit 0 nm pad should override board mask rule:\n{mask}");
+    assert!(paste.contains("0.940000X0.940000"), "from-rule pad should use -30 um board paste rule:\n{paste}");
+    assert!(paste.contains("1.000000X1.000000"), "explicit 0 nm pad should override board paste rule:\n{paste}");
+
+    // Changing zone settings on a placed pad is still refused.
+    let mut bad_zone = pad1_zero.clone();
+    bad_zone.process.as_mut().unwrap().zone_connection = Some(Connection::None);
+    assert!(
+        session
+            .execute(SET_PAD_PROPERTIES, &json!({"footprint":footprint_id,"pad":"1","properties":bad_zone,"expected_revision":session.revision()}))
+            .is_err()
+    );
+
+    // Clearing aperture rules and pad override restores earlier board format cleanly.
+    session.execute(SET_PAD_PROPERTIES, &json!({"footprint":footprint_id,"pad":"1","properties":null,"expected_revision":session.revision()})).unwrap();
+    session.execute(SET_APERTURE_RULES, &json!({"expected_revision":session.revision(),"rules":null})).unwrap();
+    let cleared = encode_documents(session.snapshot().unwrap()).unwrap();
+    let path = cleared.keys().find(|name| name.starts_with("boards/") && name.ends_with(".json")).unwrap().clone();
+    let board_json: Value = serde_json::from_slice(&cleared[&path]).unwrap();
+    assert_ne!(board_json["format"], APERTURE_RULES_BOARD_FORMAT);
+    assert_eq!(encode_documents(&decode_documents(&cleared).unwrap()).unwrap(), cleared);
+
+    // 2. Through-hole board: prove independent mounting vs opposite mask expansion & bottom flip.
+    let mut tht = basic_components("header-1x02-254").unwrap().as_ref().clone();
+    for pad in &mut tht.pads {
+        pad.shape = PadShape::Circle;
+        pad.copper = CopperBinding::AllCopper;
+        pad.width_nm = 1_500_000;
+        pad.height_nm = 1_500_000;
+        pad.drill_nm = Some(800_000);
+        pad.process = None;
+    }
+    let (mut tht_session, tht_id, origin) = place_windowed(tht);
+    tht_session
+        .execute(SET_APERTURE_RULES, &json!({"expected_revision":tht_session.revision(),"rules":{"mask_margin_nm":60_000}}))
+        .unwrap();
+    let mut per_side = view(&tht_session).pad_properties(&tht_id, "1").unwrap().effective.clone();
+    per_side.process = Some(Process { mounting_mask_margin_nm: Some(50_000), opposite_mask_margin_nm: Some(120_000), ..Process::default() });
+    tht_session
+        .execute(SET_PAD_PROPERTIES, &json!({"footprint":tht_id,"pad":"1","properties":per_side,"expected_revision":tht_session.revision()}))
+        .unwrap();
+
+    // Top placement: mounting (+50 um -> 1.600000) on Mask_Top, opposite (+120 um -> 1.740000) on Mask_Bottom.
+    let top_mask = fab_file(&mut tht_session, "-Mask_Top.gbr");
+    let bot_mask = fab_file(&mut tht_session, "-Mask_Bottom.gbr");
+    assert!(top_mask.contains("C,1.600000"), "mounting +50 um on Mask_Top:\n{top_mask}");
+    assert!(bot_mask.contains("C,1.740000"), "opposite +120 um on Mask_Bottom:\n{bot_mask}");
+
+    // Flip to back: mounting (+50 um -> 1.600000) moves to Mask_Bottom, opposite (+120 um -> 1.740000) to Mask_Top.
+    tht_session
+        .execute(
+            SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint":tht_id,"x_nm":origin.x_nm,"y_nm":origin.y_nm,"rotation":0,"side":"back","expected_revision":tht_session.revision()}),
+        )
+        .unwrap();
+    let flipped_top = fab_file(&mut tht_session, "-Mask_Top.gbr");
+    let flipped_bot = fab_file(&mut tht_session, "-Mask_Bottom.gbr");
+    assert!(flipped_top.contains("C,1.740000"), "flipped opposite +120 um on Mask_Top:\n{flipped_top}");
+    assert!(flipped_bot.contains("C,1.600000"), "flipped mounting +50 um on Mask_Bottom:\n{flipped_bot}");
+
+    // Mounting explicit (+50 um) with opposite unset ("from rule") inherits board +60 um (1.620000) on opposite face.
+    let mut mixed = view(&tht_session).pad_properties(&tht_id, "1").unwrap().effective.clone();
+    mixed.process = Some(Process { mounting_mask_margin_nm: Some(50_000), opposite_mask_margin_nm: None, ..Process::default() });
+    tht_session
+        .execute(SET_PAD_PROPERTIES, &json!({"footprint":tht_id,"pad":"1","properties":mixed,"expected_revision":tht_session.revision()}))
+        .unwrap();
+    let mixed_top = fab_file(&mut tht_session, "-Mask_Top.gbr");
+    let mixed_bot = fab_file(&mut tht_session, "-Mask_Bottom.gbr");
+    assert!(mixed_bot.contains("C,1.600000"), "mounting explicit +50 um on Mask_Bottom:\n{mixed_bot}");
+    assert!(mixed_top.contains("C,1.620000"), "opposite from-rule inherits +60 um on Mask_Top:\n{mixed_top}");
+}

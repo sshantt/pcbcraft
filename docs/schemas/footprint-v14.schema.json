@@ -1259,6 +1259,36 @@
           "type": "integer",
           "minimum": -1000000,
           "maximum": 1000000
+        },
+        "mounting_mask_margin_nm": {
+          "type": "integer",
+          "minimum": -100000000,
+          "maximum": 100000000
+        },
+        "opposite_mask_margin_nm": {
+          "type": "integer",
+          "minimum": -100000000,
+          "maximum": 100000000
+        },
+        "mounting_paste_margin_nm": {
+          "type": "integer",
+          "minimum": -100000000,
+          "maximum": 100000000
+        },
+        "opposite_paste_margin_nm": {
+          "type": "integer",
+          "minimum": -100000000,
+          "maximum": 100000000
+        },
+        "mounting_paste_ratio_ppm": {
+          "type": "integer",
+          "minimum": -1000000,
+          "maximum": 1000000
+        },
+        "opposite_paste_ratio_ppm": {
+          "type": "integer",
+          "minimum": -1000000,
+          "maximum": 1000000
         }
       },
       "minProperties": 1

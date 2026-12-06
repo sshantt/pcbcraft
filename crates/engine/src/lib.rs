@@ -61,6 +61,7 @@ pub use board::track::{
     UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
+pub use board::pad_process::SET_APERTURE_RULES;
 pub use board::via_protection::SET_VIA_PROTECTION;
 pub use session_scope::{SessionScope, is_read_command};
 
@@ -266,6 +267,8 @@ enum ParamKind {
     TestPointSides,
     /// A via protection name, or null to follow the board default.
     ViaProtection,
+    /// Board-level solder-mask and solder-paste expansion defaults, or null to clear.
+    ApertureRules,
     /// An assembly profile UUID from inspection.
     AssemblyProfileId,
     /// Immutable assembly profile content, or null to retire the addressed profile.
@@ -500,6 +503,7 @@ impl ParamKind {
             Self::TestPointPurpose => json!({"type":"string","enum":["assembly","fabrication"]}),
             Self::TestPointSides => json!({"enum":["top","bottom","both",null]}),
             Self::ViaProtection => board::via_protection::schema(),
+            Self::ApertureRules => board::pad_process::BoardApertureRules::schema(),
             Self::AssemblyProfileId => json!({"type":"string","format":"uuid"}),
             Self::OutputRecipeId => non_nil_uuid_schema(),
             Self::OutputRecipeContent => board::output_recipe::schema(),
@@ -994,6 +998,8 @@ impl ParamKind {
             Self::TestPointSides => Err("must be top, bottom, both or null"),
             Self::ViaProtection if value.is_null() || value.as_str().and_then(board::via_protection::ViaProtection::parse).is_some() => Ok(()),
             Self::ViaProtection => Err("must be open, tented_top, tented_bottom, tented, plugged, filled, filled_capped or null"),
+            Self::ApertureRules if board::pad_process::BoardApertureRules::valid_param(value) => Ok(()),
+            Self::ApertureRules => Err("must set at least one bounded mask or paste setting, or be null"),
             Self::OutputRecipeId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
             Self::OutputRecipeId => Err("must identify an output recipe by non-nil UUID"),
             Self::OutputRecipeContent if board::output_recipe::valid_content(value) => Ok(()),
@@ -1242,13 +1248,13 @@ impl Command {
     /// Describe the command and its required inputs for discovery by MCP clients. Sheet-scoped
     /// commands gain an optional `sheet`. Connected reshape flags describe which drag mode accepts them.
     pub fn to_json(&self) -> Value {
-        json!({"id": self.id, "title": self.title, "summary": self.summary, "params": self.parameter_schema(None)})
+        json!({"id": self.id, "title": self.title, "summary": self.summary, "params": self.parameter_schema(&[])})
     }
 
     /// Build a closed parameter schema directly from typed entries. Nested review
-    /// intents omit the outer revision, but use the same native parameter declarations.
-    fn parameter_schema(&self, omit: Option<&str>) -> Value {
-        let included = || self.params.iter().filter(|p| Some(p.name) != omit);
+    /// intents omit the outer revision and preview flag, but use the same native parameter declarations.
+    fn parameter_schema(&self, omit: &[&str]) -> Value {
+        let included = || self.params.iter().filter(|p| !omit.contains(&p.name));
         let mut params: Map<String, Value> = included()
             .map(|p| {
                 let mut schema = p.kind.schema();
@@ -2405,6 +2411,12 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::PlacedPadProperties,
             },
             EXPECTED_REVISION,
+            Param {
+                required: false,
+                name: "dry_run",
+                summary: "Validate and report proposed document changes without editing the project or history",
+                kind: ParamKind::Flag,
+            },
         ],
     },
     Command {
@@ -2951,6 +2963,27 @@ const CATALOG: &[Command] = &[
                 required: true,
                 summary: "Protection name, or null to follow or clear the board default",
                 kind: ParamKind::ViaProtection,
+            },
+        ],
+    },
+    Command {
+        id: SET_APERTURE_RULES,
+        title: "Set Board Mask and Paste Rules",
+        summary: "Set or clear the board-level default solder-mask expansion, solder-paste expansion and solder-paste ratio used by pads in 'from rule' mode. Explicit per-pad or per-footprint margins (including 0 nm) override these defaults. One undoable edit; dry_run previews without editing.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param {
+                name: "rules",
+                required: true,
+                summary: "Board-level mask/paste expansion defaults, or null to restore built-in 0 nm defaults",
+                kind: ParamKind::ApertureRules,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Validate and report proposed document changes without editing the project or history",
+                kind: ParamKind::Flag,
             },
         ],
     },
@@ -4640,6 +4673,7 @@ impl Session {
             | SET_COPPER_LOCKED
             | SET_TEST_POINT
             | SET_VIA_PROTECTION
+            | SET_APERTURE_RULES
             | DRAW_WIRE
             | DELETE_WIRE
             | SLICE_WIRE
@@ -4707,7 +4741,7 @@ impl Session {
                 "id": p.id(),
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
-                "boards": p.boards().map(|board| { let routed = board.inspect_routed(); json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})}).collect::<Vec<_>>(),
+                "boards": p.boards().map(|board| { let routed = board.inspect_routed(); json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "aperture_rules":board.aperture_rules(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})}).collect::<Vec<_>>(),
                 "sheets": p.sheets().map(|sheet| json!({"id":sheet.target.sheet, "name":sheet.name, "parent":p.parent_sheet(sheet.target).map(|s|s.id()), "file":format!("sheets/{}.json",sheet.target.sheet), "page":p.for_sheet(sheet.target).and_then(|sheet|sheet.page()).map(sheets::page::Page::inspect), "schematic":p.for_sheet(sheet.target).map(|sheet|sheet.inspect_schematic())})).collect::<Vec<_>>(),
                 "netlist":p.electrical_connectivity().inspect(),
                 "components": p.components.values().map(|part| {
@@ -5337,6 +5371,7 @@ impl Session {
                 | SET_COPPER_LOCKED
                 | SET_TEST_POINT
                 | SET_VIA_PROTECTION
+                | SET_APERTURE_RULES
         ) {
             self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
         }
@@ -5753,6 +5788,7 @@ impl Session {
             SET_COPPER_LOCKED => self.set_copper_locked(params)?,
             SET_TEST_POINT => self.set_test_point(params)?,
             SET_VIA_PROTECTION => self.set_via_protection(params)?,
+            SET_APERTURE_RULES => self.set_aperture_rules(params)?,
             MERGE_TRACKS => {
                 self.merge_tracks(params)?;
             }
@@ -6734,9 +6770,12 @@ impl Session {
 }
 
 /// Whether this call is an edit's dry run, answered with the proposed native document changes
-/// instead of a new revision: symbol fields and net labels with `dry_run: true`.
+/// instead of a new revision: symbol fields, net labels, pad properties and aperture rules with `dry_run: true`.
 pub fn is_document_preview(id: &str, params: &Value) -> bool {
-    matches!(id, SET_SYMBOL_FIELDS | net_labels::ADD | net_labels::SET | net_labels::DELETE) && params["dry_run"].as_bool() == Some(true)
+    matches!(
+        id,
+        SET_SYMBOL_FIELDS | net_labels::ADD | net_labels::SET | net_labels::DELETE | board::padstack::SET_PAD_PROPERTIES | SET_APERTURE_RULES
+    ) && params["dry_run"].as_bool() == Some(true)
 }
 
 /// Whether `id` with `params` is a footprint move whose result names the tracks it drags:

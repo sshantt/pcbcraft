@@ -5,6 +5,7 @@ use pcbcraft_chrome::{automation, controls, properties, units::Unit};
 use pcbcraft_engine::{
     board::{
         definition::{CopperBinding, PadShape, RectPad},
+        pad_process::Process,
         padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack},
         setup::Stratum,
         view::BoardView,
@@ -39,7 +40,7 @@ pub(super) fn placed(
     ui.add_enabled_ui(enabled && !auth.locked, |ui| {
         egui::ScrollArea::vertical().id_salt(id).max_height(440.).show(ui, |ui| {
             default_fields(ui, id, &mut draft, unit, &handle);
-            stack_fields(ui, id.with("stack"), &mut draft, unit, Some(&layers), Some(&handle));
+            stack_fields(ui, id.with("stack"), &mut draft, unit, Some(&layers), Some(auth.inherited_process), Some(&handle));
         });
         ui.horizontal_wrapped(|ui| {
             let apply = ui.add_enabled_ui(draft != *auth.effective, |ui| controls::button(ui, "Apply")).inner;
@@ -111,13 +112,14 @@ pub(super) struct StackPreview {
     pub(super) opening: Option<OffsetLand>,
 }
 
-/// Edit layer overrides using either the placed board's named layers or reusable selectors.
+/// Edit layer overrides and mask/paste expansion using either the placed board's named layers or reusable selectors.
 pub(super) fn stack_fields(
     ui: &mut Ui,
     id: Id,
     pad: &mut RectPad,
     unit: Unit,
     board_layers: Option<&[(CopperSelector, String)]>,
+    inherited_process: Option<Process>,
     handle: Option<&str>,
 ) -> StackPreview {
     let default_layers = || {
@@ -198,15 +200,6 @@ pub(super) fn stack_fields(
     let scope = handle.map(|handle| format!("{handle}:opening:{selection}"));
     feature_fields(ui, aperture_id.with(&selection), ("Opening", scope.as_deref()), feature, default.clone(), unit, true);
     let opening_override = feature.clone();
-    let surface = if opposite { CopperSelector::Opposite } else { CopperSelector::Mounting };
-    let opening = if opening_override.is_some() {
-        preview_feature(opening_override, default)
-    } else if (paste && pad.copper == CopperBinding::AllCopper) || (opposite && pad.copper == CopperBinding::ComponentSide) {
-        None
-    } else {
-        let copper = stack.copper.iter().find(|entry| entry.layer == surface).map(|entry| entry.feature.clone());
-        preview_feature(copper, default)
-    };
     ui.data_mut(|data| data.insert_temp(aperture_id, selection));
     let mut comparison = original;
     comparison.adopt_legacy_stack();
@@ -214,7 +207,282 @@ pub(super) fn stack_fields(
         pad.opposite_copper = None;
         pad.pad_stack = (stack != PadStack::default()).then(|| Box::new(stack));
     }
+    process_fields(ui, id.with("process"), pad, unit, inherited_process, handle);
+    let surface = if opposite { CopperSelector::Opposite } else { CopperSelector::Mounting };
+    let effective_process = pad.process.unwrap_or_default().inherit(inherited_process.unwrap_or_default());
+    let opening = if opening_override.is_some() {
+        preview_feature(opening_override, default)
+    } else if (paste && pad.copper == CopperBinding::AllCopper) || (opposite && pad.copper == CopperBinding::ComponentSide) {
+        None
+    } else if let Ok(Some(derived)) = effective_process.derived_aperture(pad, !opposite, paste) {
+        derived
+    } else {
+        let copper = pad.pad_stack.as_deref().and_then(|s| s.copper.iter().find(|entry| entry.layer == surface).map(|entry| entry.feature.clone()));
+        preview_feature(copper, default)
+    };
     StackPreview { land, opening }
+}
+
+/// Edit per-pad solder-mask and solder-paste expansion margins and paste ratio, supporting
+/// inherited "From rule" mode, explicit shared values (including 0 nm), and independent per-side
+/// mounting/opposite overrides.
+fn process_fields(ui: &mut Ui, id: Id, pad: &mut RectPad, unit: Unit, inherited: Option<Process>, handle: Option<&str>) {
+    ui.separator();
+    ui.label("Mask & paste expansion");
+    let mut process = pad.process.unwrap_or_default();
+    let allow_opposite = pad.copper == CopperBinding::AllCopper
+        || pad.opposite_copper.is_some()
+        || process.opposite_mask_margin_nm.is_some()
+        || process.opposite_paste_margin_nm.is_some()
+        || process.opposite_paste_ratio_ppm.is_some();
+
+    let mask_mode = if process.mounting_mask_margin_nm.is_some() || process.opposite_mask_margin_nm.is_some() {
+        "per_side"
+    } else if process.mask_margin_nm.is_some() {
+        "explicit"
+    } else {
+        "from_rule"
+    };
+    let mut selected_mask = mask_mode.to_owned();
+    let mut mask_options = vec![("from_rule", "From rule".into()), ("explicit", "Explicit".into())];
+    if allow_opposite {
+        mask_options.push(("per_side", "Per side".into()));
+    }
+    choice(ui, "Mask expansion", id.with("mask_mode"), &mut selected_mask, &mask_options, handle.map(|h| format!("{h}:mask_mode")).as_deref());
+    if selected_mask != mask_mode {
+        match selected_mask.as_str() {
+            "from_rule" => {
+                process.mask_margin_nm = None;
+                process.mounting_mask_margin_nm = None;
+                process.opposite_mask_margin_nm = None;
+            }
+            "explicit" => {
+                let seed = process.mounting_mask_margin_nm.or(process.opposite_mask_margin_nm).or(process.mask_margin_nm).unwrap_or(0);
+                process.mask_margin_nm = Some(seed);
+                process.mounting_mask_margin_nm = None;
+                process.opposite_mask_margin_nm = None;
+            }
+            "per_side" => {
+                let shared = process.mask_margin_nm;
+                process.mounting_mask_margin_nm = process.mounting_mask_margin_nm.or(shared).or(Some(0));
+                process.opposite_mask_margin_nm = process.opposite_mask_margin_nm.or(shared);
+                process.mask_margin_nm = None;
+            }
+            _ => {}
+        }
+    }
+    match selected_mask.as_str() {
+        "from_rule" => {
+            if let Some(inherited) = inherited {
+                let effective = inherited.side_mask_margin_nm(true).unwrap_or(0);
+                ui.label(format!("Rule mask: {} {}", pcbcraft_chrome::units::edit_label(i64::from(effective), unit), unit.symbol()));
+            }
+        }
+        "explicit" => {
+            if let Some(margin) = &mut process.mask_margin_nm {
+                margin_i32(ui, "Mask margin", margin, unit, handle.map(|h| format!("{h}:mask_margin")).as_deref());
+            }
+        }
+        "per_side" => {
+            side_margin_fields(
+                ui,
+                id.with("mounting_mask"),
+                "Mounting mask",
+                &mut process.mounting_mask_margin_nm,
+                unit,
+                handle.map(|h| format!("{h}:mounting_mask")).as_deref(),
+            );
+            side_margin_fields(
+                ui,
+                id.with("opposite_mask"),
+                "Opposite mask",
+                &mut process.opposite_mask_margin_nm,
+                unit,
+                handle.map(|h| format!("{h}:opposite_mask")).as_deref(),
+            );
+        }
+        _ => {}
+    }
+
+    let paste_mode = if process.mounting_paste_margin_nm.is_some()
+        || process.opposite_paste_margin_nm.is_some()
+        || process.mounting_paste_ratio_ppm.is_some()
+        || process.opposite_paste_ratio_ppm.is_some()
+    {
+        "per_side"
+    } else if process.paste_margin_nm.is_some() || process.paste_ratio_ppm.is_some() {
+        "explicit"
+    } else {
+        "from_rule"
+    };
+    let mut selected_paste = paste_mode.to_owned();
+    let mut paste_options = vec![("from_rule", "From rule".into()), ("explicit", "Explicit".into())];
+    if allow_opposite {
+        paste_options.push(("per_side", "Per side".into()));
+    }
+    choice(ui, "Paste expansion", id.with("paste_mode"), &mut selected_paste, &paste_options, handle.map(|h| format!("{h}:paste_mode")).as_deref());
+    if selected_paste != paste_mode {
+        match selected_paste.as_str() {
+            "from_rule" => {
+                process.paste_margin_nm = None;
+                process.paste_ratio_ppm = None;
+                process.mounting_paste_margin_nm = None;
+                process.opposite_paste_margin_nm = None;
+                process.mounting_paste_ratio_ppm = None;
+                process.opposite_paste_ratio_ppm = None;
+            }
+            "explicit" => {
+                let seed_margin = process.mounting_paste_margin_nm.or(process.opposite_paste_margin_nm).or(process.paste_margin_nm).unwrap_or(0);
+                let seed_ratio = process.mounting_paste_ratio_ppm.or(process.opposite_paste_ratio_ppm).or(process.paste_ratio_ppm);
+                process.paste_margin_nm = Some(seed_margin);
+                process.paste_ratio_ppm = seed_ratio;
+                process.mounting_paste_margin_nm = None;
+                process.opposite_paste_margin_nm = None;
+                process.mounting_paste_ratio_ppm = None;
+                process.opposite_paste_ratio_ppm = None;
+            }
+            "per_side" => {
+                let shared_margin = process.paste_margin_nm;
+                let shared_ratio = process.paste_ratio_ppm;
+                process.mounting_paste_margin_nm = process.mounting_paste_margin_nm.or(shared_margin).or(Some(0));
+                process.opposite_paste_margin_nm = process.opposite_paste_margin_nm.or(shared_margin);
+                process.mounting_paste_ratio_ppm = process.mounting_paste_ratio_ppm.or(shared_ratio);
+                process.opposite_paste_ratio_ppm = process.opposite_paste_ratio_ppm.or(shared_ratio);
+                process.paste_margin_nm = None;
+                process.paste_ratio_ppm = None;
+            }
+            _ => {}
+        }
+    }
+    match selected_paste.as_str() {
+        "from_rule" => {
+            if let Some(inherited) = inherited {
+                let effective = inherited.side_paste_margin_nm(true).unwrap_or(0);
+                let ratio_pct = f64::from(inherited.side_paste_ratio_ppm(true).unwrap_or(0)) / 10_000.0;
+                ui.label(format!(
+                    "Rule paste: {} {}, {:.2}%",
+                    pcbcraft_chrome::units::edit_label(i64::from(effective), unit),
+                    unit.symbol(),
+                    ratio_pct
+                ));
+            }
+        }
+        "explicit" => {
+            let mut margin = process.paste_margin_nm.unwrap_or(0);
+            if margin_i32(ui, "Paste margin", &mut margin, unit, handle.map(|h| format!("{h}:paste_margin")).as_deref()) {
+                process.paste_margin_nm = Some(margin);
+            }
+            ratio_ppm_field(ui, "Paste ratio", &mut process.paste_ratio_ppm, handle.map(|h| format!("{h}:paste_ratio")).as_deref());
+        }
+        "per_side" => {
+            side_paste_fields(
+                ui,
+                id.with("mounting_paste"),
+                "Mounting paste",
+                &mut process.mounting_paste_margin_nm,
+                &mut process.mounting_paste_ratio_ppm,
+                unit,
+                handle.map(|h| format!("{h}:mounting_paste")).as_deref(),
+            );
+            side_paste_fields(
+                ui,
+                id.with("opposite_paste"),
+                "Opposite paste",
+                &mut process.opposite_paste_margin_nm,
+                &mut process.opposite_paste_ratio_ppm,
+                unit,
+                handle.map(|h| format!("{h}:opposite_paste")).as_deref(),
+            );
+        }
+        _ => {}
+    }
+
+    pad.process = (process != Process::default()).then_some(process);
+}
+
+/// Edit one face's optional solder-mask expansion: either inherited ("From rule") or an explicit margin.
+fn side_margin_fields(ui: &mut Ui, id: Id, label: &str, value: &mut Option<i32>, unit: Unit, handle: Option<&str>) {
+    let mode = if value.is_some() { "explicit" } else { "from_rule" };
+    let mut selected = mode.to_owned();
+    choice(
+        ui,
+        label,
+        id.with("mode"),
+        &mut selected,
+        &[("from_rule", "From rule".into()), ("explicit", "Explicit".into())],
+        handle.map(|h| format!("{h}:mode")).as_deref(),
+    );
+    if selected != mode {
+        *value = (selected == "explicit").then_some(0);
+    }
+    if let Some(margin) = value {
+        margin_i32(ui, &format!("{label} margin"), margin, unit, handle.map(|h| format!("{h}:margin")).as_deref());
+    }
+}
+
+/// Edit one face's optional solder-paste margin and ratio: either inherited ("From rule") or explicit.
+fn side_paste_fields(
+    ui: &mut Ui,
+    id: Id,
+    label: &str,
+    margin: &mut Option<i32>,
+    ratio: &mut Option<i32>,
+    unit: Unit,
+    handle: Option<&str>,
+) {
+    let mode = if margin.is_some() || ratio.is_some() { "explicit" } else { "from_rule" };
+    let mut selected = mode.to_owned();
+    choice(
+        ui,
+        label,
+        id.with("mode"),
+        &mut selected,
+        &[("from_rule", "From rule".into()), ("explicit", "Explicit".into())],
+        handle.map(|h| format!("{h}:mode")).as_deref(),
+    );
+    if selected != mode {
+        if selected == "explicit" {
+            *margin = Some(0);
+        } else {
+            *margin = None;
+            *ratio = None;
+        }
+    }
+    if selected == "explicit" {
+        let mut current = margin.unwrap_or(0);
+        if margin_i32(ui, &format!("{label} margin"), &mut current, unit, handle.map(|h| format!("{h}:margin")).as_deref()) {
+            *margin = Some(current);
+        }
+        ratio_ppm_field(ui, &format!("{label} ratio"), ratio, handle.map(|h| format!("{h}:ratio")).as_deref());
+    }
+}
+
+/// Signed i32 margin editor bounded to the native offset limit, returning true when edited.
+fn margin_i32(ui: &mut Ui, label: &str, value: &mut i32, unit: Unit, handle: Option<&str>) -> bool {
+    let limit = pcbcraft_engine::board::MAX_REFERENCE_OFFSET_NM;
+    let mut wide = i64::from(*value);
+    let response = length_in_range(ui, label, &mut wide, unit, -limit..=limit);
+    if let Some(handle) = handle {
+        automation::publish(ui, &response, handle);
+    }
+    if response.changed() {
+        *value = wide.clamp(-limit, limit) as i32;
+        return true;
+    }
+    false
+}
+
+/// Percentage paste-ratio editor storing exact parts-per-million only on explicit edits.
+fn ratio_ppm_field(ui: &mut Ui, label: &str, value: &mut Option<i32>, handle: Option<&str>) {
+    let mut pct = f64::from(value.unwrap_or(0)) / 10_000.0;
+    let response = properties::field(ui, label, |ui| ui.add(egui::DragValue::new(&mut pct).range(-100.0..=100.0).speed(0.5).suffix("%")));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, response.enabled(), label));
+    if let Some(handle) = handle {
+        automation::publish(ui, &response, handle);
+    }
+    if response.changed() {
+        *value = Some((pct * 10_000.0).round().clamp(-1_000_000.0, 1_000_000.0) as i32);
+    }
 }
 
 /// Show inherited geometry and explicit omissions with the same rules as fabrication.

@@ -510,6 +510,7 @@ pub(crate) fn valid_properties(value: &serde_json::Value) -> bool {
 pub struct PlacedPadProperties<'a> {
     pub default: &'a super::definition::RectPad,
     pub effective: &'a super::definition::RectPad,
+    pub inherited_process: super::pad_process::Process,
     pub overridden: bool,
     pub locked: bool,
 }
@@ -521,7 +522,11 @@ impl<'a> super::view::BoardView<'a> {
         let definition = self.project().board.definition_for(placed)?;
         let default = definition.pads.iter().find(|candidate| candidate.number == pad)?;
         let local = placed.pad_overrides.get(pad);
-        Some(PlacedPadProperties { default, effective: local.unwrap_or(default), overridden: local.is_some(), locked: placed.locked })
+        let inherited_process = definition
+            .process
+            .unwrap_or_default()
+            .inherit(self.project().board.aperture_rules.unwrap_or_default().as_process());
+        Some(PlacedPadProperties { default, effective: local.unwrap_or(default), inherited_process, overridden: local.is_some(), locked: placed.locked })
     }
 }
 
@@ -534,7 +539,8 @@ pub(crate) fn validate_footprint(
     order: Option<&[Uuid]>,
     has_padstacks: bool,
 ) -> Result<(), String> {
-    if !has_padstacks && footprint.pad_overrides.is_empty() {
+    let board_process = board.aperture_rules.unwrap_or_default().as_process();
+    if !has_padstacks && footprint.pad_overrides.is_empty() && board.aperture_rules.is_none() {
         return Ok(());
     }
     let definition = board.definition_for(footprint);
@@ -544,22 +550,31 @@ pub(crate) fn validate_footprint(
     for (number, pad) in &footprint.pad_overrides {
         let default = definition.and_then(|d| d.pads.iter().find(|candidate| candidate.number == *number));
         if !default.is_some_and(|default| {
-            let mut default = default.clone();
-            default.process = None;
-            pad.process.is_none()
+            pad.process.is_none_or(|process| process.zone_settings() == default.process.unwrap_or_default().zone_settings())
                 && pad.number == *number
                 && pad.center == default.center
                 && pad.copper == default.copper
                 && pad.valid()
-                && pad != &default
+                && pad != default
         }) {
             return Err(format!("Footprint {} has an invalid board override for pad {number}", footprint.id));
         }
-        let process = default
-            .and_then(|default| default.process)
+        let process = pad
+            .process
             .unwrap_or_default()
-            .inherit(definition.and_then(|definition| definition.process).unwrap_or_default());
+            .inherit(definition.and_then(|definition| definition.process).unwrap_or_default())
+            .inherit(board_process);
         process.validate_apertures(pad).map_err(|why| format!("Footprint {} pad {number} process opening: {why}", footprint.id))?;
+    }
+    if board.aperture_rules.is_some() {
+        let footprint_process = definition.and_then(|definition| definition.process).unwrap_or_default();
+        for default in definition.into_iter().flat_map(|definition| &definition.pads) {
+            if footprint.pad_overrides.contains_key(&default.number) {
+                continue;
+            }
+            let process = default.process.unwrap_or_default().inherit(footprint_process).inherit(board_process);
+            process.validate_apertures(default).map_err(|why| format!("Footprint {} pad {} process opening: {why}", footprint.id, default.number))?;
+        }
     }
     if has_padstacks || footprint.pad_overrides.values().any(|pad| pad.pad_stack.as_ref().is_some_and(|stack| !stack.copper.is_empty())) {
         for default in definition.into_iter().flat_map(|definition| &definition.pads) {
@@ -578,9 +593,17 @@ pub(crate) fn validate_footprint(
 /// Check compatible reusable bindings and validate board-local replacements against the pinned
 /// pad and current copper stackup. The same check serves published edits and native reopen.
 pub(crate) fn validate_board(board: &super::Board) -> Result<(), String> {
+    if let Some(rules) = board.aperture_rules
+        && !rules.valid()
+    {
+        return Err("board aperture rules must set at least one bounded mask or paste setting".into());
+    }
     let padstack_definitions: std::collections::BTreeSet<_> =
         board.definitions.iter().filter_map(|(key, definition)| definition.has_padstacks().then_some(key)).collect();
-    if padstack_definitions.is_empty() && board.footprints().iter().all(|footprint| footprint.pad_overrides.is_empty()) {
+    if padstack_definitions.is_empty()
+        && board.aperture_rules.is_none()
+        && board.footprints().iter().all(|footprint| footprint.pad_overrides.is_empty())
+    {
         return Ok(());
     }
     let order = board.setup.as_ref().map(copper_order);
@@ -627,15 +650,13 @@ impl crate::Session {
         let properties = view.pad_properties(id, number).ok_or_else(|| CommandError::NotFound("unknown physical pad".into()))?;
         let mut replacement = serde_json::from_value::<Option<super::definition::RectPad>>(params["properties"].clone())
             .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
-        let mut default = properties.default.clone();
-        let inherited_process = default.process.take();
-        if let Some(pad) = &mut replacement {
-            if pad.process.is_some() && pad.process != inherited_process {
-                return Err(CommandError::InvalidParams("Edit pad zone process settings in the footprint definition.".into()));
-            }
-            pad.process = None;
+        let default = properties.default;
+        if let Some(pad) = &replacement
+            && pad.process.unwrap_or_default().zone_settings() != default.process.unwrap_or_default().zone_settings()
+        {
+            return Err(CommandError::InvalidParams("Edit pad zone process settings in the footprint definition.".into()));
         }
-        if replacement.as_ref() == Some(&default) {
+        if replacement.as_ref() == Some(default) {
             replacement = None;
         }
         if replacement.as_ref() == properties.overridden.then_some(properties.effective) {

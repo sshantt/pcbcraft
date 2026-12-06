@@ -678,16 +678,11 @@ impl<'a> BoardView<'a> {
                                 let membership = copper_layers.as_ref()?;
                                 let stack = resolve_pad_stack(footprint, physical, membership);
                                 let definition = definition?;
-                                let authored = if footprint.pad_overrides.contains_key(&physical.number) {
-                                    definition
-                                        .pads
-                                        .iter()
-                                        .find(|candidate| candidate.number == physical.number)
-                                        .and_then(|candidate| candidate.process)
-                                } else {
-                                    physical.process
-                                };
-                                let process = authored.unwrap_or_default().inherit(definition.process.unwrap_or_default());
+                                let process = physical
+                                    .process
+                                    .unwrap_or_default()
+                                    .inherit(definition.process.unwrap_or_default())
+                                    .inherit(self.project.board.aperture_rules.unwrap_or_default().as_process());
                                 with_derived_apertures(stack, footprint, physical, membership, process)
                             })
                             .map(Box::new);
