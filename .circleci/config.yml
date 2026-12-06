@@ -1,0 +1,525 @@
+version: 2.1
+
+parameters:
+  mode:
+    type: enum
+    enum: ["full", "quick"]
+    default: "full"
+  target_sha:
+    type: string
+    default: ""
+  kind:
+    type: string
+    default: "full"
+  build_jobs:
+    type: integer
+    default: 3
+  plain_tests:
+    type: string
+    default: "pcbcraft-geometry::step_board"
+
+executors:
+  linux-large:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: large
+
+commands:
+  prepare-machine:
+    parameters:
+      install_nextest:
+        type: boolean
+        default: true
+      install_build_deps:
+        type: boolean
+        default: true
+    steps:
+      - run:
+          name: Host info and 12G swap
+          command: |
+            set -euo pipefail
+            echo "=== Host ==="
+            uname -a
+            echo "nproc=$(nproc)"
+            free -h
+            df -h /
+            if [ ! -f /swapfile-wbpcb ]; then
+              sudo fallocate -l 12G /swapfile-wbpcb
+              sudo chmod 600 /swapfile-wbpcb
+              sudo mkswap /swapfile-wbpcb
+              sudo swapon /swapfile-wbpcb
+            fi
+            swapon --show
+      - checkout
+      - run:
+          name: Checkout exact target SHA
+          command: |
+            set -euo pipefail
+            TARGET="<< pipeline.parameters.target_sha >>"
+            if [ -n "$TARGET" ]; then
+              if ! git cat-file -e "$TARGET^{commit}" 2>/dev/null; then
+                git fetch --unshallow || git fetch origin "$TARGET"
+              fi
+              git checkout --detach "$TARGET"
+              ACTUAL="$(git rev-parse HEAD)"
+              if [ "$ACTUAL" != "$TARGET" ]; then
+                echo "HEAD $ACTUAL != expected $TARGET" >&2
+                exit 1
+              fi
+              echo "Checked out exact SHA: $ACTUAL"
+            else
+              echo "HEAD: $(git rev-parse HEAD)"
+            fi
+      - when:
+          condition: << parameters.install_build_deps >>
+          steps:
+            - run:
+                name: Install build deps, Rust toolchain, and cargo-nextest
+                command: |
+                  set -euo pipefail
+                  sudo apt-get update -qq
+                  sudo apt-get install -y -qq --no-install-recommends \
+                    pkg-config libdbus-1-dev libxkbcommon-dev libwayland-dev mold time
+                  export PATH="$HOME/.cargo/bin:$PATH"
+                  if ! command -v rustup >/dev/null 2>&1; then
+                    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --component rustfmt,clippy
+                  fi
+                  if [ -f rust-toolchain.toml ] || [ -f rust-toolchain ]; then
+                    rustup show
+                    rustup component add rustfmt clippy || true
+                  else
+                    rustup toolchain install stable --component rustfmt,clippy --no-self-update
+                    rustup default stable
+                  fi
+                  echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> "$BASH_ENV"
+                  rustc --version
+                  cargo --version
+                  mold --version
+                  if [ "<< parameters.install_nextest >>" = "true" ]; then
+                    if ! command -v cargo-nextest >/dev/null 2>&1; then
+                      curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin"
+                    fi
+                    cargo nextest --version
+                  fi
+      - unless:
+          condition: << parameters.install_build_deps >>
+          steps:
+            - run:
+                name: Ensure rustfmt toolchain
+                command: |
+                  set -euo pipefail
+                  export PATH="$HOME/.cargo/bin:$PATH"
+                  if ! command -v rustup >/dev/null 2>&1; then
+                    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --component rustfmt
+                  fi
+                  if [ -f rust-toolchain.toml ] || [ -f rust-toolchain ]; then
+                    rustup show
+                    rustup component add rustfmt || true
+                  else
+                    rustup toolchain install stable --component rustfmt --no-self-update
+                    rustup default stable
+                  fi
+                  echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> "$BASH_ENV"
+                  rustc --version
+
+  purge-workspace-target:
+    steps:
+      - run:
+          name: Purge local/workspace crate artifacts from target/ci
+          command: |
+            set -euo pipefail
+            if [ ! -d target/ci ]; then
+              echo "No target/ci directory to purge"
+              exit 0
+            fi
+            rm -rf target/ci/incremental
+            python3 -c '
+            import json, os, shutil, subprocess
+
+            try:
+                raw = subprocess.check_output(
+                    ["cargo", "metadata", "--format-version", "1", "--locked", "--offline"],
+                    stderr=subprocess.DEVNULL,
+                )
+            except subprocess.CalledProcessError:
+                raw = subprocess.check_output(
+                    ["cargo", "metadata", "--no-deps", "--format-version", "1"]
+                )
+            meta = json.loads(raw)
+            names = set()
+            for pkg in meta.get("packages", []):
+                if pkg.get("source") is not None:
+                    continue
+                for n in (pkg["name"], pkg["name"].replace("-", "_"), pkg["name"].replace("_", "-")):
+                    names.add(n)
+                for tgt in pkg.get("targets", []):
+                    tn = tgt["name"]
+                    for n in (tn, tn.replace("-", "_"), tn.replace("_", "-")):
+                        names.add(n)
+
+            def matches_local(entry):
+                candidates = [entry]
+                if entry.startswith("lib"):
+                    candidates.append(entry[3:])
+                for c in candidates:
+                    noext = c.split(".", 1)[0]
+                    prefix = noext.rsplit("-", 1)[0]
+                    if noext in names or prefix in names:
+                        return True
+                return False
+
+            removed = 0
+            for sub in ("target/ci/.fingerprint", "target/ci/build"):
+                if not os.path.isdir(sub):
+                    continue
+                for entry in os.listdir(sub):
+                    if matches_local(entry):
+                        p = os.path.join(sub, entry)
+                        shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
+                        removed += 1
+            for sub in ("target/ci/deps", "target/ci/examples", "target/ci"):
+                if not os.path.isdir(sub):
+                    continue
+                for entry in os.listdir(sub):
+                    p = os.path.join(sub, entry)
+                    if (os.path.isfile(p) or os.path.islink(p)) and matches_local(entry):
+                        os.remove(p)
+                        removed += 1
+            print(f"Purged {removed} local-crate artifacts ({len(names)} target names) from target/ci")
+            '
+
+jobs:
+  full-test:
+    executor: linux-large
+    environment:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - prepare-machine:
+          install_nextest: true
+          install_build_deps: true
+      - restore_cache:
+          name: Restore Cargo registry & git cache
+          keys:
+            - v2-cargo-{{ checksum "Cargo.lock" }}
+            - v2-cargo-
+      - restore_cache:
+          name: Restore full-test target/ci cache
+          keys:
+            - v3-target-full-{{ checksum "Cargo.lock" }}
+            - v2-target-full-{{ checksum "Cargo.lock" }}
+            - v3-target-full-
+            - v2-target-full-
+      - purge-workspace-target
+      - run:
+          name: cargo build --profile ci --workspace --all-targets
+          no_output_timeout: 50m
+          environment:
+            CARGO_BUILD_JOBS: << pipeline.parameters.build_jobs >>
+          command: |
+            set -euo pipefail
+            /usr/bin/time -v cargo build --locked --profile ci --workspace --all-targets
+            free -h
+            swapon --show
+            du -sh target || true
+      - run:
+          name: cargo nextest run --workspace
+          no_output_timeout: 30m
+          environment:
+            CARGO_BUILD_JOBS: << pipeline.parameters.build_jobs >>
+            WBPCB_PLAIN_TESTS: << pipeline.parameters.plain_tests >>
+          command: |
+            set -euo pipefail
+            cfg="/tmp/wbpcb-nextest.toml"
+            printf '[store]\ndir = "target/nextest"\n[profile.wbpcb]\nfail-fast = false\n[profile.wbpcb.junit]\npath = "junit.xml"\n' > "$cfg"
+            args=()
+            plain=""
+            for b in $WBPCB_PLAIN_TESTS; do
+              plain="${plain:+$plain | }binary_id($b)"
+            done
+            if [ -n "$plain" ]; then
+              args+=(-E "not ($plain)")
+            fi
+            /usr/bin/time -v cargo nextest run \
+              --config-file "$cfg" \
+              --profile wbpcb \
+              --cargo-profile ci \
+              --locked \
+              --workspace \
+              "${args[@]}"
+      - run:
+          name: Collect JUnit report
+          when: always
+          command: |
+            mkdir -p test-results/nextest
+            if [ -f target/nextest/wbpcb/junit.xml ]; then
+              cp target/nextest/wbpcb/junit.xml test-results/nextest/junit.xml
+              ls -lh test-results/nextest/junit.xml
+            else
+              echo "No JUnit file produced"
+            fi
+      - store_test_results:
+          path: test-results
+      - store_artifacts:
+          path: test-results
+      - run:
+          name: Plain harness=false tests
+          no_output_timeout: 15m
+          environment:
+            CARGO_BUILD_JOBS: << pipeline.parameters.build_jobs >>
+            WBPCB_PLAIN_TESTS: << pipeline.parameters.plain_tests >>
+          command: |
+            set -euo pipefail
+            for b in $WBPCB_PLAIN_TESTS; do
+              target="${b#*::}"
+              /usr/bin/time -v cargo test --locked --profile ci --workspace --test "$target"
+            done
+      - run:
+          name: cargo test --doc --workspace
+          no_output_timeout: 15m
+          environment:
+            CARGO_BUILD_JOBS: << pipeline.parameters.build_jobs >>
+          command: |
+            set -euo pipefail
+            /usr/bin/time -v cargo test --locked --profile ci --workspace --doc
+      - run:
+          name: Prune ephemeral dirs before cache save
+          command: |
+            rm -rf target/nextest target/ci/incremental
+      - purge-workspace-target
+      - run:
+          name: Cache size summary before save
+          command: |
+            du -sh target/ci "$HOME/.cargo/registry" "$HOME/.cargo/git" || true
+      - save_cache:
+          name: Save Cargo registry & git cache
+          key: v2-cargo-{{ checksum "Cargo.lock" }}
+          paths:
+            - ~/.cargo/registry
+            - ~/.cargo/git
+      - save_cache:
+          name: Save full-test target/ci cache
+          key: v3-target-full-{{ checksum "Cargo.lock" }}
+          paths:
+            - target/ci
+      - run:
+          name: Final memory and disk summary
+          when: always
+          command: |
+            free -h
+            swapon --show
+            du -sh target "$HOME/.cargo" || true
+
+  full-lint:
+    executor: linux-large
+    environment:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - prepare-machine:
+          install_nextest: false
+          install_build_deps: true
+      - restore_cache:
+          name: Restore Cargo registry & git cache
+          keys:
+            - v2-cargo-{{ checksum "Cargo.lock" }}
+            - v2-cargo-
+      - restore_cache:
+          name: Restore full-lint target/ci cache
+          keys:
+            - v3-target-lint-{{ checksum "Cargo.lock" }}
+            - v2-target-lint-{{ checksum "Cargo.lock" }}
+            - v3-target-lint-
+            - v2-target-lint-
+      - purge-workspace-target
+      - run:
+          name: cargo fmt --all --check
+          command: |
+            set -euo pipefail
+            /usr/bin/time -v cargo fmt --all --check
+      - run:
+          name: cargo clippy --workspace --all-targets
+          no_output_timeout: 45m
+          environment:
+            CARGO_BUILD_JOBS: << pipeline.parameters.build_jobs >>
+          command: |
+            set -euo pipefail
+            /usr/bin/time -v cargo clippy --locked --profile ci --workspace --all-targets -- -D warnings
+      - run:
+          name: cargo clippy performance-harness
+          no_output_timeout: 20m
+          environment:
+            CARGO_BUILD_JOBS: << pipeline.parameters.build_jobs >>
+          command: |
+            set -euo pipefail
+            /usr/bin/time -v cargo clippy --locked --profile ci -p pcbcraft-app --features performance-harness --all-targets -- -D warnings
+      - run:
+          name: Performance harness tests
+          no_output_timeout: 20m
+          environment:
+            CARGO_BUILD_JOBS: << pipeline.parameters.build_jobs >>
+          command: |
+            set -euo pipefail
+            /usr/bin/time -v cargo test --locked --profile ci -p pcbcraft-app --features performance-harness performance::
+      - run:
+          name: Prune ephemeral dirs before lint cache save
+          command: |
+            rm -rf target/ci/incremental
+      - purge-workspace-target
+      - run:
+          name: Lint cache size summary before save
+          command: |
+            du -sh target/ci || true
+      - save_cache:
+          name: Save Cargo registry & git cache
+          key: v2-cargo-{{ checksum "Cargo.lock" }}
+          paths:
+            - ~/.cargo/registry
+            - ~/.cargo/git
+      - save_cache:
+          name: Save full-lint target/ci cache
+          key: v3-target-lint-{{ checksum "Cargo.lock" }}
+          paths:
+            - target/ci
+      - run:
+          name: Final memory and disk summary
+          when: always
+          command: |
+            free -h
+            swapon --show
+            du -sh target "$HOME/.cargo" || true
+
+  quick-job:
+    executor: linux-large
+    environment:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - when:
+          condition:
+            equal: ["fmt", << pipeline.parameters.kind >>]
+          steps:
+            - prepare-machine:
+                install_nextest: false
+                install_build_deps: false
+      - when:
+          condition:
+            equal: ["lint", << pipeline.parameters.kind >>]
+          steps:
+            - prepare-machine:
+                install_nextest: false
+                install_build_deps: true
+            - restore_cache:
+                name: Restore Cargo registry & git cache
+                keys:
+                  - v2-cargo-{{ checksum "Cargo.lock" }}
+                  - v2-cargo-
+            - restore_cache:
+                name: Restore lint target/ci cache
+                keys:
+                  - v3-target-lint-{{ checksum "Cargo.lock" }}
+                  - v2-target-lint-{{ checksum "Cargo.lock" }}
+                  - v3-target-lint-
+                  - v2-target-lint-
+            - purge-workspace-target
+      - when:
+          condition:
+            and:
+              - not:
+                  equal: ["fmt", << pipeline.parameters.kind >>]
+              - not:
+                  equal: ["lint", << pipeline.parameters.kind >>]
+          steps:
+            - prepare-machine:
+                install_nextest: true
+                install_build_deps: true
+            - restore_cache:
+                name: Restore Cargo registry & git cache
+                keys:
+                  - v2-cargo-{{ checksum "Cargo.lock" }}
+                  - v2-cargo-
+            - restore_cache:
+                name: Restore full target/ci cache for crate tests
+                keys:
+                  - v3-target-full-{{ checksum "Cargo.lock" }}
+                  - v2-target-full-{{ checksum "Cargo.lock" }}
+                  - v3-target-full-
+                  - v2-target-full-
+            - purge-workspace-target
+      - run:
+          name: Run quick check
+          no_output_timeout: 45m
+          environment:
+            CARGO_BUILD_JOBS: << pipeline.parameters.build_jobs >>
+            WBPCB_KIND: << pipeline.parameters.kind >>
+            WBPCB_PLAIN_TESTS: << pipeline.parameters.plain_tests >>
+          command: |
+            set -euo pipefail
+            case "$WBPCB_KIND" in
+              fmt)
+                /usr/bin/time -v cargo fmt --all --check
+                ;;
+              lint)
+                /usr/bin/time -v cargo clippy --locked --profile ci --workspace --all-targets -- -D warnings
+                ;;
+              test-crate:*)
+                rest="${WBPCB_KIND#test-crate:}"
+                pkg="${rest%%/*}"
+                filt=""
+                if [ "$rest" != "$pkg" ]; then
+                  filt="${rest#*/}"
+                fi
+                cfg="/tmp/wbpcb-nextest.toml"
+                printf '[store]\ndir = "target/nextest"\n[profile.wbpcb]\nfail-fast = false\n[profile.wbpcb.junit]\npath = "junit.xml"\n' > "$cfg"
+                args=()
+                if [ -n "$filt" ]; then
+                  args+=("$filt")
+                fi
+                plain=""
+                for b in $WBPCB_PLAIN_TESTS; do
+                  if [ "${b%%::*}" = "$pkg" ]; then
+                    plain="${plain:+$plain | }binary_id($b)"
+                  fi
+                done
+                if [ -n "$plain" ]; then
+                  args+=(-E "not ($plain)")
+                fi
+                /usr/bin/time -v cargo nextest run \
+                  --config-file "$cfg" \
+                  --profile wbpcb \
+                  --cargo-profile ci \
+                  --locked \
+                  -p "$pkg" \
+                  "${args[@]}"
+                ;;
+              *)
+                echo "Unknown quick kind: $WBPCB_KIND" >&2
+                exit 2
+                ;;
+            esac
+      - run:
+          name: Collect JUnit report
+          when: always
+          command: |
+            mkdir -p test-results/nextest
+            if [ -f target/nextest/wbpcb/junit.xml ]; then
+              cp target/nextest/wbpcb/junit.xml test-results/nextest/junit.xml
+            fi
+      - store_test_results:
+          path: test-results
+
+workflows:
+  full:
+    when:
+      equal: [full, << pipeline.parameters.mode >>]
+    jobs:
+      - full-test
+      - full-lint
+  quick:
+    when:
+      equal: [quick, << pipeline.parameters.mode >>]
+    jobs:
+      - quick-job
