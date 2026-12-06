@@ -14,6 +14,17 @@ use pcbcraft_engine::{
 };
 use serde_json::{Value, json};
 
+/// Encode an edited placed pad for `pcb.set_pad_properties`, using an explicit empty
+/// `Process` (`{}`) when clearing a footprint pad's mask/paste-only `default.process` back
+/// to "From rule" so it is not confused with a geometry-only override that inherits `default`.
+pub(super) fn placed_payload(draft: &RectPad, default: &RectPad) -> RectPad {
+    let mut pad = draft.clone();
+    if pad.process.is_none() && default.process.is_some() {
+        pad.process = Some(Process::default());
+    }
+    pad
+}
+
 /// Read and stage the selected pad's board-local properties until Apply or Reset.
 pub(super) fn placed(
     ui: &mut Ui,
@@ -27,11 +38,12 @@ pub(super) fn placed(
     let (footprint, number) = address;
     let handle = format!("pad_inspector:{}:{footprint}:{number}", view.0);
     let auth = board.pad_properties(footprint, number)?;
+    let initial = auth.editable();
     let id = ui.make_persistent_id(("pad-properties", board.target.board, footprint, number));
     let mut draft = ui
         .data_mut(|data| data.get_temp::<(u64, RectPad)>(id))
         .filter(|(captured, _)| *captured == revision)
-        .map_or_else(|| auth.effective.clone(), |(_, pad)| pad);
+        .map_or_else(|| initial.clone(), |(_, pad)| pad);
     let placement = board.footprint(footprint)?;
     let layers = layer_choices(board, placement.bottom);
     let mut action = None;
@@ -43,10 +55,10 @@ pub(super) fn placed(
             stack_fields(ui, id.with("stack"), &mut draft, unit, Some(&layers), Some(auth.inherited_process), true, Some(&handle));
         });
         ui.horizontal_wrapped(|ui| {
-            let apply = ui.add_enabled_ui(draft != *auth.effective, |ui| controls::button(ui, "Apply")).inner;
+            let apply = ui.add_enabled_ui(draft != initial, |ui| controls::button(ui, "Apply")).inner;
             automation::publish(ui, &apply, format!("{handle}:apply"));
             if apply.clicked() {
-                action = Some(json!({"footprint":footprint,"pad":number,"properties":draft}));
+                action = Some(json!({"footprint":footprint,"pad":number,"properties":placed_payload(&draft, auth.default)}));
             }
             if auth.overridden {
                 let reset = controls::button(ui, "Reset to footprint");
@@ -249,7 +261,7 @@ fn process_fields(ui: &mut Ui, id: Id, pad: &mut RectPad, unit: Unit, inherited:
     };
     let mut selected_mask = mask_mode.to_owned();
     let mut mask_options = vec![("from_rule", "From rule".into()), ("explicit", "Explicit".into())];
-    if allow_opposite {
+    if allow_opposite || process.mounting_mask_margin_nm.is_some() {
         mask_options.push(("per_side", "Per side".into()));
     }
     choice(ui, "Mask expansion", id.with("mask_mode"), &mut selected_mask, &mask_options, handle.map(|h| format!("{h}:mask_mode")).as_deref());
@@ -321,7 +333,7 @@ fn process_fields(ui: &mut Ui, id: Id, pad: &mut RectPad, unit: Unit, inherited:
     };
     let mut selected_paste = paste_mode.to_owned();
     let mut paste_options = vec![("from_rule", "From rule".into()), ("explicit", "Explicit".into())];
-    if allow_opposite {
+    if allow_opposite || process.mounting_paste_margin_nm.is_some() || process.mounting_paste_ratio_ppm.is_some() {
         paste_options.push(("per_side", "Per side".into()));
     }
     choice(ui, "Paste expansion", id.with("paste_mode"), &mut selected_paste, &paste_options, handle.map(|h| format!("{h}:paste_mode")).as_deref());
@@ -337,9 +349,9 @@ fn process_fields(ui: &mut Ui, id: Id, pad: &mut RectPad, unit: Unit, inherited:
             }
             "explicit" => {
                 let seed_margin = process.mounting_paste_margin_nm.or(process.opposite_paste_margin_nm).or(process.paste_margin_nm).unwrap_or(0);
-                let seed_ratio = process.mounting_paste_ratio_ppm.or(process.opposite_paste_ratio_ppm).or(process.paste_ratio_ppm);
+                let seed_ratio = process.mounting_paste_ratio_ppm.or(process.opposite_paste_ratio_ppm).or(process.paste_ratio_ppm).unwrap_or(0);
                 process.paste_margin_nm = Some(seed_margin);
-                process.paste_ratio_ppm = seed_ratio;
+                process.paste_ratio_ppm = Some(seed_ratio);
                 process.mounting_paste_margin_nm = None;
                 process.opposite_paste_margin_nm = None;
                 process.mounting_paste_ratio_ppm = None;
@@ -349,8 +361,8 @@ fn process_fields(ui: &mut Ui, id: Id, pad: &mut RectPad, unit: Unit, inherited:
                 let shared_margin = process.paste_margin_nm;
                 let shared_ratio = process.paste_ratio_ppm;
                 process.mounting_paste_margin_nm = process.mounting_paste_margin_nm.or(shared_margin).or(Some(0));
+                process.mounting_paste_ratio_ppm = process.mounting_paste_ratio_ppm.or(shared_ratio).or(Some(0));
                 process.opposite_paste_margin_nm = process.opposite_paste_margin_nm.or(shared_margin);
-                process.mounting_paste_ratio_ppm = process.mounting_paste_ratio_ppm.or(shared_ratio);
                 process.opposite_paste_ratio_ppm = process.opposite_paste_ratio_ppm.or(shared_ratio);
                 process.paste_margin_nm = None;
                 process.paste_ratio_ppm = None;
@@ -358,6 +370,7 @@ fn process_fields(ui: &mut Ui, id: Id, pad: &mut RectPad, unit: Unit, inherited:
             _ => {}
         }
     }
+    let inherited_rules = inherited.unwrap_or_default();
     match selected_paste.as_str() {
         "from_rule" => {
             if let Some(inherited) = inherited {
@@ -372,11 +385,21 @@ fn process_fields(ui: &mut Ui, id: Id, pad: &mut RectPad, unit: Unit, inherited:
             }
         }
         "explicit" => {
-            let mut margin = process.paste_margin_nm.unwrap_or(0);
-            if margin_i32(ui, "Paste margin", &mut margin, unit, handle.map(|h| format!("{h}:paste_margin")).as_deref()) {
-                process.paste_margin_nm = Some(margin);
-            }
-            ratio_ppm_field(ui, "Paste ratio", &mut process.paste_ratio_ppm, handle.map(|h| format!("{h}:paste_ratio")).as_deref());
+            optional_margin_i32(
+                ui,
+                "Paste margin",
+                &mut process.paste_margin_nm,
+                inherited_rules.side_paste_margin_nm(true).unwrap_or(0),
+                unit,
+                handle.map(|h| format!("{h}:paste_margin")).as_deref(),
+            );
+            optional_ratio_ppm_field(
+                ui,
+                "Paste ratio",
+                &mut process.paste_ratio_ppm,
+                inherited_rules.side_paste_ratio_ppm(true).unwrap_or(0),
+                handle.map(|h| format!("{h}:paste_ratio")).as_deref(),
+            );
         }
         "per_side" => {
             side_paste_fields(
@@ -385,6 +408,7 @@ fn process_fields(ui: &mut Ui, id: Id, pad: &mut RectPad, unit: Unit, inherited:
                 "Mounting paste",
                 &mut process.mounting_paste_margin_nm,
                 &mut process.mounting_paste_ratio_ppm,
+                (inherited_rules.side_paste_margin_nm(true).unwrap_or(0), inherited_rules.side_paste_ratio_ppm(true).unwrap_or(0)),
                 unit,
                 handle.map(|h| format!("{h}:mounting_paste")).as_deref(),
             );
@@ -394,6 +418,7 @@ fn process_fields(ui: &mut Ui, id: Id, pad: &mut RectPad, unit: Unit, inherited:
                 "Opposite paste",
                 &mut process.opposite_paste_margin_nm,
                 &mut process.opposite_paste_ratio_ppm,
+                (inherited_rules.side_paste_margin_nm(false).unwrap_or(0), inherited_rules.side_paste_ratio_ppm(false).unwrap_or(0)),
                 unit,
                 handle.map(|h| format!("{h}:opposite_paste")).as_deref(),
             );
@@ -425,7 +450,17 @@ fn side_margin_fields(ui: &mut Ui, id: Id, label: &str, value: &mut Option<i32>,
 }
 
 /// Edit one face's optional solder-paste margin and ratio: either inherited ("From rule") or explicit.
-fn side_paste_fields(ui: &mut Ui, id: Id, label: &str, margin: &mut Option<i32>, ratio: &mut Option<i32>, unit: Unit, handle: Option<&str>) {
+#[allow(clippy::too_many_arguments)]
+fn side_paste_fields(
+    ui: &mut Ui,
+    id: Id,
+    label: &str,
+    margin: &mut Option<i32>,
+    ratio: &mut Option<i32>,
+    inherited: (i32, i32),
+    unit: Unit,
+    handle: Option<&str>,
+) {
     let mode = if margin.is_some() || ratio.is_some() { "explicit" } else { "from_rule" };
     let mut selected = mode.to_owned();
     choice(
@@ -439,17 +474,30 @@ fn side_paste_fields(ui: &mut Ui, id: Id, label: &str, margin: &mut Option<i32>,
     if selected != mode {
         if selected == "explicit" {
             *margin = Some(0);
+            *ratio = Some(0);
         } else {
             *margin = None;
             *ratio = None;
         }
     }
     if selected == "explicit" {
-        let mut current = margin.unwrap_or(0);
-        if margin_i32(ui, &format!("{label} margin"), &mut current, unit, handle.map(|h| format!("{h}:margin")).as_deref()) {
-            *margin = Some(current);
+        optional_margin_i32(ui, &format!("{label} margin"), margin, inherited.0, unit, handle.map(|h| format!("{h}:margin")).as_deref());
+        optional_ratio_ppm_field(ui, &format!("{label} ratio"), ratio, inherited.1, handle.map(|h| format!("{h}:ratio")).as_deref());
+    }
+}
+
+/// Optional signed i32 margin editor that displays the actual inherited rule value when unset
+/// (rather than a misleading 0 mm) and lets the user pin or override it explicitly.
+fn optional_margin_i32(ui: &mut Ui, label: &str, value: &mut Option<i32>, inherited_nm: i32, unit: Unit, handle: Option<&str>) {
+    if let Some(margin) = value {
+        margin_i32(ui, label, margin, unit, handle);
+    } else {
+        let mut shown = inherited_nm;
+        if margin_i32(ui, label, &mut shown, unit, handle) {
+            *value = Some(shown);
+        } else if ui.small_button(format!("Override {label} (from rule)")).clicked() {
+            *value = Some(inherited_nm);
         }
-        ratio_ppm_field(ui, &format!("{label} ratio"), ratio, handle.map(|h| format!("{h}:ratio")).as_deref());
     }
 }
 
@@ -468,9 +516,10 @@ fn margin_i32(ui: &mut Ui, label: &str, value: &mut i32, unit: Unit, handle: Opt
     false
 }
 
-/// Percentage paste-ratio editor storing exact parts-per-million only on explicit edits.
-fn ratio_ppm_field(ui: &mut Ui, label: &str, value: &mut Option<i32>, handle: Option<&str>) {
-    let mut pct = f64::from(value.unwrap_or(0)) / 10_000.0;
+/// Percentage paste-ratio editor that displays the actual inherited rule ratio when unset
+/// (rather than a misleading 0%) and lets the user pin or override it explicitly.
+fn optional_ratio_ppm_field(ui: &mut Ui, label: &str, value: &mut Option<i32>, inherited_ppm: i32, handle: Option<&str>) {
+    let mut pct = f64::from(value.unwrap_or(inherited_ppm)) / 10_000.0;
     let response = properties::field(ui, label, |ui| ui.add(egui::DragValue::new(&mut pct).range(-100.0..=100.0).speed(0.5).suffix("%")));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, response.enabled(), label));
     if let Some(handle) = handle {
@@ -478,6 +527,8 @@ fn ratio_ppm_field(ui: &mut Ui, label: &str, value: &mut Option<i32>, handle: Op
     }
     if response.changed() {
         *value = Some((pct * 10_000.0).round().clamp(-1_000_000.0, 1_000_000.0) as i32);
+    } else if value.is_none() && ui.small_button(format!("Override {label} (from rule)")).clicked() {
+        *value = Some(inherited_ppm);
     }
 }
 

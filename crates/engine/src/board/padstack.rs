@@ -502,7 +502,26 @@ pub const SET_PAD_PROPERTIES: &str = "pcb.set_pad_properties";
 
 /// Validate the command's closed payload before the board can be edited.
 pub(crate) fn valid_properties(value: &serde_json::Value) -> bool {
-    serde_json::from_value::<Option<super::definition::RectPad>>(value.clone()).is_ok_and(|pad| pad.is_none_or(|pad| pad.valid()))
+    serde_json::from_value::<Option<super::definition::RectPad>>(value.clone()).is_ok_and(|pad| pad.is_none_or(|pad| pad.valid_placed_override()))
+}
+
+/// Resolve the effective per-pad process for a placed pad.
+///
+/// A board-local override with `process == None` (including all legacy format 60..68 overrides)
+/// inherits `default.process`. An explicit `Some(Process::default())` (`{}`) clears a footprint
+/// pad's mask/paste-only `default.process` back to "from rule" (`None`).
+pub(crate) fn effective_pad_process(
+    pad_override: Option<&super::definition::RectPad>,
+    default: &super::definition::RectPad,
+) -> Option<super::pad_process::Process> {
+    match pad_override {
+        Some(local) => match local.process {
+            Some(process) if process == super::pad_process::Process::default() => None,
+            Some(process) => Some(process),
+            None => default.process,
+        },
+        None => default.process,
+    }
 }
 
 /// Expose the exact pinned default and this placement's effective pad properties together.
@@ -513,6 +532,20 @@ pub struct PlacedPadProperties<'a> {
     pub inherited_process: super::pad_process::Process,
     pub overridden: bool,
     pub locked: bool,
+}
+
+impl PlacedPadProperties<'_> {
+    /// The effective per-pad process after resolving geometry-only overrides against `default`.
+    pub fn effective_process(&self) -> Option<super::pad_process::Process> {
+        effective_pad_process(self.overridden.then_some(self.effective), self.default)
+    }
+
+    /// Clone the effective pad with its resolved per-pad `process` populated for UI editing.
+    pub fn editable(&self) -> super::definition::RectPad {
+        let mut pad = self.effective.clone();
+        pad.process = self.effective_process();
+        pad
+    }
 }
 
 impl<'a> super::view::BoardView<'a> {
@@ -553,17 +586,27 @@ pub(crate) fn validate_footprint(
     for (number, pad) in &footprint.pad_overrides {
         let default = definition.and_then(|d| d.pads.iter().find(|candidate| candidate.number == *number));
         if !default.is_some_and(|default| {
-            pad.process.is_none_or(|process| process.zone_settings() == default.process.unwrap_or_default().zone_settings())
+            let mut default_geometry = default.clone();
+            default_geometry.process = None;
+            let default_process = default.process.unwrap_or_default();
+            let process_ok = match pad.process {
+                None => pad != &default_geometry,
+                Some(process) => {
+                    process.bounds_valid() && process.zone_settings() == default_process.zone_settings() && process != default_process
+                }
+            };
+            process_ok
                 && pad.number == *number
                 && pad.center == default.center
                 && pad.copper == default.copper
-                && pad.valid()
-                && pad != default
+                && pad.valid_placed_override()
         }) {
             return Err(format!("Footprint {} has an invalid board override for pad {number}", footprint.id));
         }
-        let process =
-            pad.process.unwrap_or_default().inherit(definition.and_then(|definition| definition.process).unwrap_or_default()).inherit(board_process);
+        let process = effective_pad_process(Some(pad), default.expect("validated above"))
+            .unwrap_or_default()
+            .inherit(definition.and_then(|definition| definition.process).unwrap_or_default())
+            .inherit(board_process);
         process.validate_apertures(pad).map_err(|why| format!("Footprint {} pad {number} process opening: {why}", footprint.id))?;
     }
     if board.aperture_rules.is_some() {
@@ -651,12 +694,20 @@ impl crate::Session {
         let mut replacement = serde_json::from_value::<Option<super::definition::RectPad>>(params["properties"].clone())
             .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
         let default = properties.default;
-        if let Some(pad) = &replacement
-            && pad.process.unwrap_or_default().zone_settings() != default.process.unwrap_or_default().zone_settings()
+        let default_process = default.process.unwrap_or_default();
+        let mut default_geometry = default.clone();
+        default_geometry.process = None;
+        if let Some(pad) = &mut replacement
+            && let Some(process) = pad.process
         {
-            return Err(CommandError::InvalidParams("Edit pad zone process settings in the footprint definition.".into()));
+            if process.zone_settings() != default_process.zone_settings() {
+                return Err(CommandError::InvalidParams("Edit pad zone process settings in the footprint definition.".into()));
+            }
+            if process == default_process {
+                pad.process = None;
+            }
         }
-        if replacement.as_ref() == Some(default) {
+        if replacement.as_ref() == Some(&default_geometry) {
             replacement = None;
         }
         if replacement.as_ref() == properties.overridden.then_some(properties.effective) {

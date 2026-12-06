@@ -721,11 +721,21 @@ impl RectPad {
 
     /// Require an enclosed anchor for SMD polygons and exactly one enclosed opening on plated pads.
     pub(crate) fn valid(&self) -> bool {
+        self.valid_with_process_rule(false)
+    }
+
+    /// Like [`Self::valid`], but permits an empty `Process` record (`{}`) used by board-local pad
+    /// overrides to clear a footprint pad's mask/paste process back to "from rule".
+    pub(crate) fn valid_placed_override(&self) -> bool {
+        self.valid_with_process_rule(true)
+    }
+
+    fn valid_with_process_rule(&self, allow_empty_process: bool) -> bool {
         let land = self.land();
         if !land.continuous_copper()
             || self.shape.has_paste_anchor_addback()
             || self.opposite_copper.as_ref().is_some_and(|land| land.shape.has_paste_anchor_addback())
-            || self.process.is_some_and(|process| !process.valid())
+            || self.process.is_some_and(|process| if allow_empty_process { !process.bounds_valid() } else { !process.valid() })
             || !super::post_machining::valid(&self.machining, self.drill_nm)
         {
             return false;

@@ -678,8 +678,8 @@ impl<'a> BoardView<'a> {
                                 let membership = copper_layers.as_ref()?;
                                 let stack = resolve_pad_stack(footprint, physical, membership);
                                 let definition = definition?;
-                                let process = physical
-                                    .process
+                                let default = definition.pads.iter().find(|candidate| candidate.number == physical.number).unwrap_or(physical);
+                                let process = super::padstack::effective_pad_process(footprint.pad_overrides.get(&physical.number), default)
                                     .unwrap_or_default()
                                     .inherit(definition.process.unwrap_or_default())
                                     .inherit(self.project.board.aperture_rules.unwrap_or_default().as_process());

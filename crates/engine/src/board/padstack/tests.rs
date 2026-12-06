@@ -1097,3 +1097,162 @@ fn per_side_pad_process_and_board_aperture_rules_distinguish_from_rule_from_zero
     assert!(mixed_bot.contains("C,1.600000"), "mounting explicit +50 um on Mask_Bottom:\n{mixed_bot}");
     assert!(mixed_top.contains("C,1.620000"), "opposite from-rule inherits +60 um on Mask_Top:\n{mixed_top}");
 }
+
+/// Legacy format 60..68 boards with `pad_overrides` (`process: None`) over a footprint pad's
+/// `default.process` (mask/paste margins and zone settings) preserve those margins on reopen,
+/// keep byte-exact format-60 round-trip, and accept geometry-only `set_pad_properties` edits
+/// without failing the zone-settings guard.
+#[test]
+fn legacy_pad_override_inherits_default_process_on_reopen_and_edit() {
+    use crate::board::{
+        definition::basic_components,
+        pad_process::{Connection, Process},
+        setup::Side,
+        track::tests::view,
+    };
+    use crate::persistence::{decode_documents, encode_documents};
+    use crate::{EXPORT_FABRICATION, SET_APERTURE_RULES};
+    use serde_json::{Value, json};
+    const PAD_OVERRIDE_BOARD_FORMAT: &str = "pcbcraft-board/60";
+    const APERTURE_RULES_BOARD_FORMAT: &str = "pcbcraft-board/69";
+
+    let mut definition = basic_components("resistor-0402").unwrap().as_ref().clone();
+    definition.format = crate::board::definition::CURRENT_FORMAT.into();
+    for pad in &mut definition.pads {
+        pad.shape = PadShape::Rectangle;
+        pad.width_nm = 1_000_000;
+        pad.height_nm = 1_000_000;
+        pad.corner_radius_nm = 0;
+        pad.process = Some(Process {
+            zone_connection: Some(Connection::Solid),
+            mask_margin_nm: Some(80_000),
+            paste_margin_nm: Some(-40_000),
+            ..Process::default()
+        });
+    }
+    let (mut session, footprint_id, _) = place_windowed(definition);
+
+    // Geometry-only edit from an existing MCP caller that omits `process` (`None`) on a pad
+    // whose footprint default has both zone_connection and mask/paste margins.
+    let mut legacy_geom = view(&session).pad_properties(&footprint_id, "1").unwrap().default.clone();
+    legacy_geom.width_nm = 1_200_000;
+    legacy_geom.process = None;
+    session
+        .execute(SET_PAD_PROPERTIES, &json!({"footprint":footprint_id,"pad":"1","properties":legacy_geom,"expected_revision":session.revision()}))
+        .unwrap();
+
+    // Saved board stays format 60 with `pad_overrides["1"].process` absent, and round-trips byte-exact.
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let path = saved.keys().find(|name| name.starts_with("boards/") && name.ends_with(".json")).unwrap().clone();
+    let board_json: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(board_json["format"], PAD_OVERRIDE_BOARD_FORMAT);
+    assert!(board_json["footprints"][0]["pad_overrides"]["1"].get("process").is_none());
+
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
+
+    // Reopened legacy board still inherits pad 1's +80 um mask and -40 um paste from `default.process`.
+    let reopened_view = reopened.board_view(reopened.board_target().unwrap()).unwrap();
+    let reopened_props = reopened_view.pad_properties(&footprint_id, "1").unwrap();
+    assert_eq!(reopened_props.effective_process(), reopened_props.default.process);
+    assert_eq!(reopened_props.editable().process, reopened_props.default.process);
+    let pad1 = &reopened_view.footprints().next().unwrap().pads[0];
+    assert_eq!(pad1.aperture_override(Side::Front, false).flatten().unwrap().size_nm, (1_360_000, 1_160_000));
+    assert_eq!(pad1.aperture_override(Side::Front, true).flatten().unwrap().size_nm, (1_120_000, 920_000));
+
+    // Upgrading the board to format 69 via `pcb.set_aperture_rules` does not drop pad 1's inherited
+    // footprint-pad margins, and editing geometry again via `process: None` succeeds.
+    session.execute(SET_APERTURE_RULES, &json!({"expected_revision":session.revision(),"rules":{"mask_margin_nm":20_000}})).unwrap();
+    let upgraded = encode_documents(session.snapshot().unwrap()).unwrap();
+    let upgraded_json: Value = serde_json::from_slice(&upgraded[&path]).unwrap();
+    assert_eq!(upgraded_json["format"], APERTURE_RULES_BOARD_FORMAT);
+    let pad1_after_rules = &view(&session).footprints().next().unwrap().pads[0];
+    assert_eq!(pad1_after_rules.aperture_override(Side::Front, false).flatten().unwrap().size_nm, (1_360_000, 1_160_000));
+
+    legacy_geom.height_nm = 1_100_000;
+    session
+        .execute(SET_PAD_PROPERTIES, &json!({"footprint":footprint_id,"pad":"1","properties":legacy_geom,"expected_revision":session.revision()}))
+        .unwrap();
+    let fab = session.execute(EXPORT_FABRICATION, &json!({})).unwrap();
+    let paste = fab["fabrication"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["name"].as_str().is_some_and(|name| name.ends_with("-Paste_Top.gbr")))
+        .unwrap()["contents"]
+        .as_str()
+        .unwrap();
+    assert!(paste.contains("1.120000X1.020000"), "legacy override must keep -40 um default paste margin:\n{paste}");
+}
+
+/// Clearing a footprint pad's mask/paste-only `default.process` back to "From rule" persists in
+/// format 69 (as `"process": {}`), survives save/reload without re-inheriting `default.process`,
+/// and inherits board aperture rules cleanly.
+#[test]
+fn placed_pad_clears_footprint_mask_paste_default_back_to_from_rule_in_format_69() {
+    use crate::board::{definition::basic_components, pad_process::Process, setup::Side, track::tests::view};
+    use crate::persistence::{decode_documents, encode_documents};
+    use crate::SET_APERTURE_RULES;
+    use serde_json::{Value, json};
+    const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
+    const APERTURE_RULES_BOARD_FORMAT: &str = "pcbcraft-board/69";
+
+    let mut definition = basic_components("resistor-0402").unwrap().as_ref().clone();
+    definition.format = crate::board::definition::CURRENT_FORMAT.into();
+    for pad in &mut definition.pads {
+        pad.shape = PadShape::Rectangle;
+        pad.width_nm = 1_000_000;
+        pad.height_nm = 1_000_000;
+        pad.corner_radius_nm = 0;
+        pad.process = Some(Process { mask_margin_nm: Some(80_000), paste_margin_nm: Some(-40_000), ..Process::default() });
+    }
+    let (mut session, footprint_id, _) = place_windowed(definition);
+
+    // Initially pad 1 uses its footprint pad's +80 um mask and -40 um paste margins.
+    let initial_pad1 = &view(&session).footprints().next().unwrap().pads[0];
+    assert_eq!(initial_pad1.aperture_override(Side::Front, false).flatten().unwrap().size_nm, (1_160_000, 1_160_000));
+    assert_eq!(initial_pad1.aperture_override(Side::Front, true).flatten().unwrap().size_nm, (920_000, 920_000));
+
+    // Clear pad 1 back to "From rule" using explicit empty `Process::default()` (`{}`).
+    let mut cleared = view(&session).pad_properties(&footprint_id, "1").unwrap().editable();
+    cleared.process = Some(Process::default());
+    session
+        .execute(SET_PAD_PROPERTIES, &json!({"footprint":footprint_id,"pad":"1","properties":cleared,"expected_revision":session.revision()}))
+        .unwrap();
+
+    // Pad 1 now resolves to nominal copper (0 nm built-in rule), while pad 2 keeps +80/-40 um.
+    let pads_after = &view(&session).footprints().next().unwrap().pads;
+    assert!(pads_after[0].aperture_override(Side::Front, false).is_none());
+    assert!(pads_after[0].aperture_override(Side::Front, true).is_none());
+    assert_eq!(pads_after[1].aperture_override(Side::Front, false).flatten().unwrap().size_nm, (1_160_000, 1_160_000));
+    assert_eq!(view(&session).pad_properties(&footprint_id, "1").unwrap().effective_process(), None);
+
+    // Persists in format 69 with `"process": {}`, refuses downgrade to 68, and survives reopen.
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let path = saved.keys().find(|name| name.starts_with("boards/") && name.ends_with(".json")).unwrap().clone();
+    let board_json: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(board_json["format"], APERTURE_RULES_BOARD_FORMAT);
+    assert_eq!(board_json["footprints"][0]["pad_overrides"]["1"]["process"], json!({}));
+
+    let mut lowered = saved.clone();
+    let text = String::from_utf8(saved[&path].clone()).unwrap();
+    lowered.insert(path.clone(), text.replacen(APERTURE_RULES_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, 1).into_bytes());
+    assert!(decode_documents(&lowered).unwrap_err().contains("format 69"));
+
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
+    let reopened_view = reopened.board_view(reopened.board_target().unwrap()).unwrap();
+    assert_eq!(reopened_view.pad_properties(&footprint_id, "1").unwrap().effective_process(), None);
+    let reopened_pad1 = &reopened_view.footprints().next().unwrap().pads[0];
+    assert!(reopened_pad1.aperture_override(Side::Front, false).is_none());
+    assert!(reopened_pad1.aperture_override(Side::Front, true).is_none());
+
+    // Setting board aperture rules now applies to cleared pad 1, while pad 2 keeps its +80/-40 um.
+    session
+        .execute(SET_APERTURE_RULES, &json!({"expected_revision":session.revision(),"rules":{"mask_margin_nm":30_000,"paste_margin_nm":-10_000}}))
+        .unwrap();
+    let pads_with_rules = &view(&session).footprints().next().unwrap().pads;
+    assert_eq!(pads_with_rules[0].aperture_override(Side::Front, false).flatten().unwrap().size_nm, (1_060_000, 1_060_000));
+    assert_eq!(pads_with_rules[0].aperture_override(Side::Front, true).flatten().unwrap().size_nm, (980_000, 980_000));
+    assert_eq!(pads_with_rules[1].aperture_override(Side::Front, false).flatten().unwrap().size_nm, (1_160_000, 1_160_000));
+}

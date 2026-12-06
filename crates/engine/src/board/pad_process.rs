@@ -167,10 +167,10 @@ pub enum Connection {
 }
 
 impl Process {
-    /// Require nonempty, bounded overrides before storing process intent.
-    pub(super) fn valid(self) -> bool {
-        self != Self::default()
-            && self.thermal_spoke_angle_mdeg.is_none_or(|angle| angle < 360_000)
+    /// Check that every present process field is within native bounds (allowing an empty record
+    /// when a board-local pad override intentionally clears a footprint pad's mask/paste process).
+    pub(super) fn bounds_valid(self) -> bool {
+        self.thermal_spoke_angle_mdeg.is_none_or(|angle| angle < 360_000)
             && self.clearance_nm.is_none_or(|value| (0..=MAX_OFFSET_NM).contains(&value))
             && [
                 self.mask_margin_nm,
@@ -188,6 +188,11 @@ impl Process {
                 .flatten()
                 .all(|value| (-1_000_000..=1_000_000).contains(&value))
             && [self.thermal_gap_nm, self.thermal_spoke_width_nm].into_iter().flatten().all(|value| (1..=MAX_OFFSET_NM).contains(&value))
+    }
+
+    /// Require nonempty, bounded overrides before storing process intent on a footprint definition.
+    pub(super) fn valid(self) -> bool {
+        self != Self::default() && self.bounds_valid()
     }
 
     /// The zone and copper-clearance fields that remain governed by the footprint definition.

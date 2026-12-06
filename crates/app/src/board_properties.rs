@@ -80,9 +80,9 @@ impl Edit {
                 json!({"board":board,"expected_revision":expected_revision,"footprint":footprint,
                     "x_nm":pose.position.x_nm,"y_nm":pose.position.y_nm,"rotation":pose.rotation,"side":if pose.bottom {"back"} else {"front"}}),
             )),
-            Fields::Pad { original, pad, .. } if original != pad => Some((
+            Fields::Pad { original, default, pad, .. } if original != pad => Some((
                 pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES,
-                json!({"board":board,"expected_revision":expected_revision,"footprint":footprint,"pad":pad.number,"properties":pad}),
+                json!({"board":board,"expected_revision":expected_revision,"footprint":footprint,"pad":pad.number,"properties":pad_properties::placed_payload(pad, default)}),
             )),
             _ => None,
         }
@@ -104,12 +104,13 @@ impl PcbApp {
                 let data = address.inspect();
                 let Some((footprint, number)) = data["footprint"].as_str().zip(data["pad"].as_str()) else { return };
                 let Some(pad) = board.pad_properties(footprint, number) else { return };
+                let editable = pad.editable();
                 (
                     footprint.to_owned(),
                     Fields::Pad {
-                        original: Box::new(pad.effective.clone()),
+                        original: Box::new(editable.clone()),
                         default: Box::new(pad.default.clone()),
-                        pad: Box::new(pad.effective.clone()),
+                        pad: Box::new(editable),
                         inherited_process: pad.inherited_process,
                         overridden: pad.overridden,
                     },

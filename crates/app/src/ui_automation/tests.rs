@@ -2513,12 +2513,90 @@ fn named_pad_properties_dialog_edits_mask_and_paste_expansion() {
 
     click_handle(&mut h, &apply);
     let board = h.state().session.project().unwrap().board_view(target).unwrap();
-    let process = board.pad_properties(&footprint_id, &number).unwrap().effective.process.expect("explicit process saved");
+    let process = board.pad_properties(&footprint_id, &number).unwrap().effective_process().expect("explicit process saved");
     assert_eq!(process.mask_margin_nm, Some(0));
     assert_eq!(process.paste_margin_nm, Some(0));
+    assert_eq!(process.paste_ratio_ppm, Some(0));
     assert_eq!(h.state().session.revision(), revision + 1);
     h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Switching Paste expansion to Explicit commits explicit 0 mm / 0% (overriding nonzero board
+/// `paste_margin_nm` and `paste_ratio_ppm` rules instead of silently inheriting them), and a
+/// ratio-only pad displays the inherited board margin rather than a misleading 0 mm.
+#[test]
+fn named_pad_properties_explicit_paste_overrides_nonzero_board_ratio_rule() {
+    use pcbcraft_engine::board::{Pad, pad_process::Process, padstack::SET_PAD_PROPERTIES, setup::Side};
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600., 1050.));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::SET_APERTURE_RULES,
+            &json!({"expected_revision":rev,"rules":{"paste_margin_nm":-30_000,"paste_ratio_ppm":-100_000}}),
+        )
+        .unwrap();
+    h.run();
+
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let target = board.target;
+    let footprint = board.footprints().next().unwrap();
+    let pad1_num = footprint.pads[0].number.clone();
+    let pad2_num = footprint.pads[1].number.clone();
+    let footprint_id = footprint.id.clone();
+    // Both pads initially inherit the nonzero board paste rules.
+    assert!(footprint.pads[0].aperture_override(Side::Front, true).is_some());
+    assert!(footprint.pads[1].aperture_override(Side::Front, true).is_some());
+
+    let pad1 = Pad::parse(&footprint_id, &pad1_num).unwrap().on_board(target.board);
+    let view = h.state().views.active.id().0;
+    let scope = format!("pad_properties:{view}:{footprint_id}:{pad1_num}");
+    let paste_mode = format!("{scope}:paste_mode");
+    let apply = format!("{scope}:apply");
+
+    h.state_mut().open_board_properties(crate::board_canvas::PropertiesTarget::Pad(pad1));
+    h.run();
+    click_handle(&mut h, &paste_mode);
+    click_handle(&mut h, &format!("{paste_mode}:explicit"));
+    click_handle(&mut h, &apply);
+
+    let board = h.state().session.project().unwrap().board_view(target).unwrap();
+    let process = board.pad_properties(&footprint_id, &pad1_num).unwrap().effective_process().expect("explicit paste saved");
+    assert_eq!(process.paste_margin_nm, Some(0));
+    assert_eq!(process.paste_ratio_ppm, Some(0));
+    let fp_after = board.footprint(&footprint_id).unwrap();
+    assert!(
+        fp_after.pads[0].aperture_override(Side::Front, true).is_none(),
+        "explicit 0 mm / 0% must override nonzero board paste_margin_nm and paste_ratio_ppm rules"
+    );
+    assert!(fp_after.pads[1].aperture_override(Side::Front, true).is_some(), "pad 2 must still inherit board paste rules");
+
+    // Pre-existing ratio-only pad (paste_margin_nm == None) displays the inherited -0.03 mm rule
+    // rather than 0 mm and keeps Apply disabled until explicitly edited.
+    let mut ratio_only = board.pad_properties(&footprint_id, &pad2_num).unwrap().editable();
+    ratio_only.process = Some(Process { paste_ratio_ppm: Some(-50_000), ..Process::default() });
+    let rev2 = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint_id,"pad":pad2_num,"properties":ratio_only,"expected_revision":rev2}))
+        .unwrap();
+    let pad2 = Pad::parse(&footprint_id, &pad2_num).unwrap().on_board(target.board);
+    let scope2 = format!("pad_properties:{view}:{footprint_id}:{pad2_num}");
+    h.state_mut().open_board_properties(crate::board_canvas::PropertiesTarget::Pad(pad2));
+    h.run();
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{scope2}:apply")})).unwrap_err().contains("disabled"));
+    assert_eq!(
+        h.get_by_role_and_label(egui::Role::SpinButton, "Paste margin").accesskit_node().numeric_value(),
+        Some(-0.03),
+        "unset paste_margin_nm must show the inherited board margin rather than 0 mm"
+    );
 }
 
 /// Catalog filters use native category and field identities and apply personal settings only.

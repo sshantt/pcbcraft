@@ -951,25 +951,61 @@ mod assembly_label_form_tests {
         assert_eq!(session.snapshot().assembly_label.unwrap().position, Some(Point { x_nm: 100_000_000, y_nm: 0 }));
     }
 
-    /// Footprint Editor pad form authors per-pad mask/paste expansion and per-side overrides,
-    /// round-trips them through native footprint export, and supports undo.
+    /// Footprint Editor pad form renders mask/paste expansion controls through `Draft::show`
+    /// (respecting compact vs expanded visibility), syncs edits into `draft.value["pad"]["process"]`,
+    /// preserves SMD `per_side` options, round-trips through native export, and supports undo.
     #[test]
     fn pad_form_authors_mask_paste_expansion_and_per_side_overrides() {
+        use egui::{Key, Modifiers};
+        use egui_kittest::{Harness, kittest::Queryable};
         use pcbcraft_engine::authoring::{Action, Primitive};
         use pcbcraft_engine::board::pad_process::Process;
 
+        let set_spin = |h: &mut Harness<'_, Draft>, label: &str, value: &str| {
+            h.get_by_role_and_label(egui::Role::SpinButton, label).click();
+            h.run();
+            h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+            h.run();
+            h.get_by_role_and_label(egui::Role::SpinButton, label).type_text(value);
+            h.run();
+            h.key_press(Key::Enter);
+            h.run();
+        };
+
         let mut session = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
         let pad_id = *session.snapshot().objects.iter().find(|(_, primitive)| matches!(primitive, Primitive::Pad { .. })).unwrap().0;
-        let mut draft = Draft::new(&session.snapshot(), Some(pad_id), session.revision());
-        let mut pad = draft.pad_for_stack().unwrap();
-        assert_eq!(pad.process, None);
 
-        // Set explicit +50 um mask, -50 um paste, and -10% paste ratio, then sync into draft.
+        // 1. Compact mode (`expanded = false`) hides process controls when the pad has no process.
+        {
+            let draft = Draft::new(&session.snapshot(), Some(pad_id), session.revision());
+            let h = Harness::builder()
+                .with_size(egui::vec2(600., 900.))
+                .build_ui_state(|ui, draft| Draft::show(draft, ui, false, false, "test_pad"), draft);
+            assert!(h.query_by_role_and_label(egui::Role::ComboBox, "Mask expansion").is_none());
+            assert!(h.query_by_role_and_label(egui::Role::ComboBox, "Paste expansion").is_none());
+        }
+
+        // 2. Expanded mode (`expanded = true`) renders controls via `Draft::show` and syncs back.
+        let draft = Draft::new(&session.snapshot(), Some(pad_id), session.revision());
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(600., 900.))
+            .build_ui_state(|ui, draft| Draft::show(draft, ui, true, false, "test_pad"), draft);
+        h.get_by_role_and_label(egui::Role::ComboBox, "Mask expansion").click();
+        h.run();
+        h.get_by_label("Explicit").click();
+        h.run();
+        set_spin(&mut h, "Mask margin", "0.05");
+        h.get_by_role_and_label(egui::Role::ComboBox, "Paste expansion").click();
+        h.run();
+        h.get_by_label("Explicit").click();
+        h.run();
+        set_spin(&mut h, "Paste margin", "-0.05");
+        set_spin(&mut h, "Paste ratio", "-10");
+
         let authored =
             Process { mask_margin_nm: Some(50_000), paste_margin_nm: Some(-50_000), paste_ratio_ppm: Some(-100_000), ..Process::default() };
-        pad.process = Some(authored);
-        draft.value["pad"].as_object_mut().unwrap().insert("process".into(), json!(pad.process));
-        session.execute(session.revision(), draft.action().unwrap()).unwrap();
+        assert_eq!(h.state().value["pad"]["process"], json!(authored), "Draft::show must sync process into draft.value");
+        session.execute(session.revision(), h.state().action().unwrap()).unwrap();
 
         let saved_pad = draft_pad(&session, pad_id);
         assert_eq!(saved_pad.process, Some(authored));
@@ -979,12 +1015,53 @@ mod assembly_label_form_tests {
         assert_eq!(exported_pad["process"]["paste_margin_nm"], -50_000);
         assert_eq!(exported_pad["process"]["paste_ratio_ppm"], -100_000);
 
-        // Author independent per-side mask overrides and verify undo restores the shared override.
-        let mut draft2 = Draft::new(&session.snapshot(), Some(pad_id), session.revision());
-        let per_side = Process { mounting_mask_margin_nm: Some(50_000), opposite_mask_margin_nm: Some(120_000), ..Process::default() };
-        draft2.value["pad"].as_object_mut().unwrap().insert("process".into(), json!(Some(per_side)));
-        session.execute(session.revision(), draft2.action().unwrap()).unwrap();
-        assert_eq!(draft_pad(&session, pad_id).process, Some(per_side));
+        // 3. Compact mode (`expanded = false`) reveals process controls when the pad already has `process`.
+        {
+            let compact_draft = Draft::new(&session.snapshot(), Some(pad_id), session.revision());
+            let mut h_compact = Harness::builder()
+                .with_size(egui::vec2(600., 900.))
+                .build_ui_state(|ui, draft| Draft::show(draft, ui, false, false, "test_pad"), compact_draft);
+            assert!(h_compact.query_by_role_and_label(egui::Role::ComboBox, "Mask expansion").is_some());
+            h_compact.get_by_role_and_label(egui::Role::ComboBox, "Mask expansion").click();
+            h_compact.run();
+            h_compact.get_by_label("From rule").click();
+            h_compact.run();
+            assert!(h_compact.state().value["pad"]["process"].get("mask_margin_nm").is_none());
+        }
+
+        // 4. Through-hole pad authors independent per-side mask overrides through `Draft::show`, and undo works.
+        let tht_draft = Draft::new(&session.snapshot(), Some(pad_id), session.revision());
+        let mut h_tht = Harness::builder()
+            .with_size(egui::vec2(600., 1100.))
+            .build_ui_state(|ui, draft| Draft::show(draft, ui, true, false, "test_pad"), tht_draft);
+        h_tht.get_by_role_and_label(egui::Role::ComboBox, "Pad type").click();
+        h_tht.run();
+        h_tht.get_by_label("Through hole").click();
+        h_tht.run();
+        h_tht.get_by_role_and_label(egui::Role::ComboBox, "Mask expansion").click();
+        h_tht.run();
+        h_tht.get_by_label("Per side").click();
+        h_tht.run();
+        set_spin(&mut h_tht, "Opposite mask margin", "0.12");
+        session.execute(session.revision(), h_tht.state().action().unwrap()).unwrap();
+        let saved_tht = draft_pad(&session, pad_id).process.unwrap();
+        assert_eq!(saved_tht.mounting_mask_margin_nm, Some(50_000));
+        assert_eq!(saved_tht.opposite_mask_margin_nm, Some(120_000));
+
+        // 5. SMD pad with mounting-only per-side fields still includes "Per side" in both choice lists.
+        let mut smd_per_side = Draft::new(&session.snapshot(), Some(pad_id), session.revision());
+        smd_per_side.value["pad"]["copper"] = json!("component_side");
+        smd_per_side.value["pad"]["drill_nm"] = Value::Null;
+        smd_per_side.value["pad"]["process"] = json!(Process {
+            mounting_mask_margin_nm: Some(40_000),
+            mounting_paste_margin_nm: Some(-20_000),
+            ..Process::default()
+        });
+        let h_smd = Harness::builder()
+            .with_size(egui::vec2(600., 1100.))
+            .build_ui_state(|ui, draft| Draft::show(draft, ui, true, false, "test_pad"), smd_per_side);
+        assert_eq!(h_smd.get_by_role_and_label(egui::Role::ComboBox, "Mask expansion").value().as_deref(), Some("Per side"));
+        assert_eq!(h_smd.get_by_role_and_label(egui::Role::ComboBox, "Paste expansion").value().as_deref(), Some("Per side"));
 
         session.execute(session.revision(), Action::Undo).unwrap();
         assert_eq!(draft_pad(&session, pad_id).process, Some(authored));
