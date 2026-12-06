@@ -599,7 +599,7 @@ mod tests {
                     opened.project.object_keys().map(|key| (key, opened.project.object_uuid(key.0, key.1).unwrap())).collect();
                 assert!(!expected_uuids.is_empty());
                 let first_sheet = opened.project.sheet_target().id();
-                let symbol = opened.project.symbols[0].id();
+                let symbol = opened.project.symbols()[0].id();
                 let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(opened));
 
                 // An unedited save leaves the pre-UUID files untouched and keeps the true baseline.
@@ -630,7 +630,7 @@ mod tests {
                 let reopened = pcbcraft_storage::open(&path).unwrap();
                 assert!(reopened.saves_object_ids(), "{encoding:?} edit_sheet={edit_sheet}");
                 if edit_sheet {
-                    assert_eq!(reopened.symbols[0].position.x_nm, 1_270_000);
+                    assert_eq!(reopened.symbols()[0].position.x_nm, 1_270_000);
                 } else {
                     assert_eq!(reopened.name, "Upgraded headless");
                 }
