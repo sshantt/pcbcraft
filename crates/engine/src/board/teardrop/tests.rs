@@ -496,6 +496,65 @@ mod regeneration {
         session.apply(ADD_VIA, &json!({"at":point(5_000_000,20_000_000),"expected_revision":session.revision()})).unwrap();
     }
 
+    /// On a board with an unrelated teardrop, a via dropped inside a zone onto copper whose net
+    /// cannot be resolved is refused with the `target` hint and nothing changes; it is never saved
+    /// without the zone's net. A via inside the zone that touches no copper still takes the zone's
+    /// net, and an explicit target places the refused via.
+    #[test]
+    fn zone_via_touching_copper_on_a_teardrop_board_needs_an_explicit_target() {
+        let (mut session, intent) = checked_site();
+        let layer = intent.derive(view(&session)).unwrap().layer;
+        // Zone edits refuse active teardrops, so author the zone and its copper first and then
+        // reopen the saved board with the same teardrop, as a loaded document would hold it.
+        session
+            .apply(
+                EDIT_TEARDROPS,
+                &json!({"board":intent.board.board,"expected_revision":session.revision(),"edits":{"add":[],"remove":[intent.id]}}),
+            )
+            .unwrap();
+        let anchor = session.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+        let target = json!({"kind":"derived","anchor":anchor});
+        let corners = [point(7_000_000, 27_000_000), point(13_000_000, 27_000_000), point(13_000_000, 33_000_000), point(7_000_000, 33_000_000)];
+        session
+            .apply(crate::board::zones::ADD_ZONE, &json!({"layer":layer,"target":target,"points":corners,"expected_revision":session.revision()}))
+            .unwrap();
+        let net = view(&session).zones().last().unwrap().net;
+        session
+            .apply(
+                ADD_TRACKS,
+                &json!({"layer":layer,"width_nm":100_000,"points":[point(9_000_000,30_000_000),point(11_000_000,30_000_000)],
+                    "expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let mut project = session.project().unwrap().clone();
+        std::sync::Arc::make_mut(&mut project.board).teardrops = vec![Record::from(intent)];
+        let saved = encode_documents(std::sync::Arc::new(project)).unwrap();
+        session.open_snapshot(crate::persistence::decode_documents(&saved).unwrap());
+        assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
+        assert_eq!(view(&session).zones().len(), 1);
+        let via_at = |session: &Session, at: Point| view(session).vias().iter().find(|via| via.at == at).cloned();
+        let sized = |at: Point, revision: u64| json!({"at":at,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":revision});
+
+        let on_track = point(10_000_000, 30_000_000);
+        let before = session.snapshot().unwrap();
+        let error = session.apply(ADD_VIA, &sized(on_track, session.revision())).unwrap_err().to_string();
+        assert!(error.contains("straight via teardrops"), "{error}");
+        assert!(error.contains("pass `target` to `pcb.add_via`"), "{error}");
+        assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert!(via_at(&session, on_track).is_none());
+
+        let clear = point(12_000_000, 32_000_000);
+        session.apply(ADD_VIA, &sized(clear, session.revision())).unwrap();
+        assert_eq!(via_at(&session, clear).unwrap().net_assignment.map(|address| address.net), Some(net));
+        assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
+
+        let mut explicit = sized(on_track, session.revision());
+        explicit["target"] = target;
+        session.apply(ADD_VIA, &explicit).unwrap();
+        assert_eq!(via_at(&session, on_track).unwrap().net_assignment.map(|address| address.net), Some(net));
+        assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
+    }
+
     /// Regenerating many saved teardrops honors small step budgets across both derivation and
     /// clearance checks; dropping the job mid-pass leaves project, revision and Undo unchanged.
     #[test]
@@ -537,6 +596,7 @@ mod regeneration {
                     at,
                     diameter_nm: 500_000,
                     drill_nm: 300_000,
+                    protection: None,
                     test_points: Default::default(),
                 });
                 board_data.tracks.push(Track {
@@ -646,8 +706,9 @@ mod regeneration {
     }
 
     /// At the 8,192-teardrop cap, neither the final regeneration transition nor the final
-    /// completion step re-derives teardrops or performs an unbudgeted whole-board encode count;
-    /// mid-pass cancellation leaves project, revision and Undo unchanged.
+    /// completion step re-derives teardrops or performs an unbudgeted whole-board encode count.
+    /// The spatial index, attachment sites and contact tables are freed at most 16 entries per
+    /// unit before the swap; mid-pass cancellation leaves project, revision and Undo unchanged.
     #[test]
     fn regeneration_final_step_is_bounded_at_max_intents_and_cancel_leaves_session_unchanged() {
         use crate::board::teardrop::regeneration::take_work;
@@ -689,6 +750,7 @@ mod regeneration {
                     at,
                     diameter_nm: 500_000,
                     drill_nm: 300_000,
+                    protection: None,
                     test_points: Default::default(),
                 });
                 board_data.tracks.push(Track {
@@ -775,6 +837,7 @@ mod regeneration {
         let mut visited = 0usize;
         let mut checked = 0usize;
         let mut kept = 0usize;
+        let mut released = 0usize;
         let _ = take_work();
         for _ in 0..1_000_000 {
             let progress = job.progress();
@@ -797,8 +860,9 @@ mod regeneration {
             visited += work.visited;
             checked += work.checked;
             kept += work.kept;
+            released += work.released;
             assert!(derives + work.indexed <= budget);
-            assert!(work.visited + work.checked <= budget * 16);
+            assert!(work.visited + work.checked + work.released <= budget * 16);
             assert!(work.kept <= derives && !work.swapped);
             assert!(!done);
             assert_eq!(records, 0);
@@ -821,7 +885,9 @@ mod regeneration {
         assert!(indexed >= COUNT * 2);
         assert_eq!(kept, COUNT);
         assert!((COUNT..COUNT * 256).contains(&visited), "sparse index traversal visited {visited} nodes");
-        eprintln!("regeneration_index indexed={indexed} visited={visited} checked={checked} kept={kept}");
+        // The attachment sites alone are COUNT entries; the index nodes and contact tables add more.
+        assert!(released > COUNT, "released {released} working-state entries");
+        eprintln!("regeneration_index indexed={indexed} visited={visited} checked={checked} kept={kept} released={released}");
 
         // First header unit (validated opening, zero teardrop re-derivation).
         let _ = (take_derive_calls(), take_board_record_writes());
@@ -984,6 +1050,7 @@ mod regeneration {
                     at,
                     diameter_nm: 500_000,
                     drill_nm: 300_000,
+                    protection: None,
                     test_points: Default::default(),
                 });
                 board_data.tracks.push(Track {
@@ -1128,6 +1195,7 @@ mod regeneration {
         let mut steps = 0usize;
         let mut previous_total = 0usize;
         let _ = take_board_record_writes();
+        crate::board::zones::ZONE_TOTAL_WALKS.set(0);
         while !single.step(&committed, 1).unwrap() {
             assert!(take_board_record_writes() <= 1);
             steps += 1;
@@ -1139,6 +1207,8 @@ mod regeneration {
         }
         assert!(take_board_record_writes() <= 1);
         assert!(steps >= header_units);
+        // Polling after every unit walks the zones once, at the first poll, not once per poll.
+        assert_eq!(crate::board::zones::ZONE_TOTAL_WALKS.get(), 1);
         assert_eq!(single.progress(&committed), (total, total));
         assert_eq!(single.byte_count(), saved_board);
 
@@ -1200,6 +1270,7 @@ mod regeneration {
                     at,
                     diameter_nm: 500_000,
                     drill_nm: 300_000,
+                    protection: None,
                     test_points: Default::default(),
                 });
                 board_data.tracks.push(Track {
@@ -1477,6 +1548,7 @@ mod regeneration {
                 at,
                 diameter_nm: 500_000,
                 drill_nm: 300_000,
+                protection: None,
                 test_points: Default::default(),
             });
             board_data.tracks.push(Track {
@@ -1865,16 +1937,17 @@ mod regeneration {
             State::Retired { snapshot: crate::board::update::capture_source(&project).unwrap(), reason: Retirement::Removed, successors: Vec::new() };
         let registry = Arc::make_mut(&mut project.net_registry);
         let template = registry.record(address.net).unwrap().clone();
+        let records = Arc::make_mut(&mut registry.records);
         for i in 0..999u32 {
-            registry.records.push(crate::nets::Record {
+            records.push(crate::nets::Record {
                 id: Uuid::from_u128(10_000 + u128::from(i)),
                 generated_number: Some(10_000 + i),
                 state: retired.clone(),
                 ..template.clone()
             });
         }
-        registry.records.sort_by_key(|record| record.id);
-        assert!(registry.records.binary_search_by_key(&address.net, |r| r.id).unwrap() >= 999);
+        records.sort_by_key(|record| record.id);
+        assert!(records.binary_search_by_key(&address.net, |r| r.id).unwrap() >= 999);
         let board = Arc::make_mut(&mut project.board);
         let items = &mut board.drawings.as_mut().unwrap().items;
         let outer = items[0].clone();
@@ -1944,6 +2017,83 @@ mod regeneration {
         assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
         session.apply("edit.undo", &Value::Null).unwrap();
         assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), bytes);
+    }
+
+    /// The move outline's edge index, profile and union-find lists grow with the outline. On an
+    /// outline of 4,092 closed edges, every regeneration `step(1)` stays within one unit's sixteen
+    /// node visits, checks and releases, and release units free the outline builder before the
+    /// swap, instead of the unit that completes the outline dropping it whole.
+    #[test]
+    fn regeneration_releases_a_many_edge_move_outline_in_bounded_units() {
+        use crate::board::{
+            drc::{MOVE_OUTLINE_RELEASED, MOVE_OUTLINE_STEPS},
+            teardrop::regeneration::take_work,
+        };
+        use std::sync::Arc;
+
+        let (mut session, intent) = checked_site();
+        let mut project = session.project().unwrap().clone();
+        let board = Arc::make_mut(&mut project.board);
+        let items = &mut board.drawings.as_mut().unwrap().items;
+        let outer = items[0].clone();
+        assert_eq!(items.len(), 1);
+        // 511 closed squares of eight vertices (corners and side midpoints), clear of the site.
+        for i in 0..511i64 {
+            let (x, y) = ((i % 32) * 500_000, (i / 32) * 500_000);
+            let corners = [(0, 0), (50_000, 0), (100_000, 0), (100_000, 50_000), (100_000, 100_000), (50_000, 100_000), (0, 100_000), (0, 50_000)];
+            items.push(crate::board::drawing::Drawing {
+                id: Uuid::from_u128(20_000 + i as u128),
+                points: corners.iter().map(|&(dx, dy)| point(x + dx, y + dy)).collect(),
+                ..outer.clone()
+            });
+        }
+        items.sort_by_key(|item| item.id);
+        let edges: usize = items.iter().map(|item| item.points.len()).sum();
+        assert_eq!(edges, 4 + 511 * 8);
+        session.open_snapshot(Arc::new(project));
+        let revision = session.revision();
+        let params = json!({"tracks":[intent.track],"vias":[intent.via],"dx_nm":200_000,"dy_nm":200_000,"expected_revision":revision});
+        let mut job = session.prepare_copper_edit(MOVE_TRACKS, &params).unwrap();
+        for _ in 0..100_000 {
+            if job.progress().stage == "Regenerating teardrops" {
+                break;
+            }
+            assert!(!job.step(256));
+        }
+        assert_eq!(job.progress().stage, "Regenerating teardrops");
+        let _ = take_work();
+        MOVE_OUTLINE_STEPS.set(0);
+        MOVE_OUTLINE_RELEASED.set(0);
+        let (mut outline_steps, mut released, mut calls) = (0usize, 0usize, 0usize);
+        for _ in 0..1_000_000 {
+            if job.progress().stage != "Regenerating teardrops" {
+                break;
+            }
+            assert!(!job.step(1));
+            let work = take_work();
+            let steps = MOVE_OUTLINE_STEPS.replace(0);
+            assert!(work.visited + work.checked + work.released <= 16 && steps <= 16, "{steps} outline decisions, {} released", work.released);
+            outline_steps += steps;
+            released += work.released;
+            calls += 1;
+        }
+        assert_eq!(job.progress().stage, "Checking board size");
+        let outline_released = MOVE_OUTLINE_RELEASED.replace(0);
+        assert!(outline_steps >= edges, "{outline_steps} outline decisions");
+        // At least one arena node per eight indexed edges, plus the four union-find lists.
+        assert!(outline_released >= edges / 8 + 4, "released {outline_released} outline-builder entries");
+        assert!(released >= outline_released && calls > outline_released / 16);
+        let mut done = false;
+        for _ in 0..1_000_000 {
+            if job.step(256) {
+                done = true;
+                break;
+            }
+        }
+        assert!(done);
+        session.commit_copper_edit(job.take_result().unwrap().unwrap()).unwrap();
+        assert_eq!(session.revision(), revision + 1);
+        assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
     }
 
     /// A native move yields inside keepout validation even at the board-wide vertex limit.
@@ -2084,5 +2234,205 @@ mod regeneration {
         assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
         assert_eq!(session.revision(), revision);
         assert_eq!((session.undo.len(), session.redo.len()), history);
+    }
+
+    /// A footprint-owned cutout belongs to the profile a move is checked against. Moving the via
+    /// and its track into the opening is refused with authoring's own decision by the stepped job
+    /// and by apply, leaving the snapshot, revision and history unchanged. A move clear of the
+    /// opening still publishes.
+    #[test]
+    fn move_into_footprint_cutout_is_refused_like_authoring() {
+        use crate::board::{definition::USER_ARTWORK_FORMAT, geometry::Contour};
+        use std::sync::Arc;
+
+        let (mut session, intent) = checked_site();
+        let mut project = session.project().unwrap().clone();
+        let board = Arc::make_mut(&mut project.board);
+        let key = board.footprints()[0].key().unwrap();
+        let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        definition.format = USER_ARTWORK_FORMAT.to_owned();
+        // A 4 mm square opening, 18 mm from the footprint origin and clear of every pad.
+        definition.outline_cutouts =
+            vec![vec![point(4_000_000, 16_000_000), point(8_000_000, 16_000_000), point(8_000_000, 20_000_000), point(4_000_000, 20_000_000)]];
+        session.open_snapshot(Arc::new(project));
+
+        let board = view(&session);
+        let cutouts: Vec<_> = board.footprint_outline().collect();
+        assert!(!cutouts.is_empty() && cutouts.iter().all(|cutout| cutout.closed));
+        board.profile_drawings().unwrap();
+        let via = board.vias()[0].at;
+        let ring = &cutouts[0].points;
+        let middle = |of: fn(&Point) -> i64| (ring.iter().map(of).min().unwrap() + ring.iter().map(of).max().unwrap()) / 2;
+        let (dx, dy) = (middle(|p| p.x_nm) - via.x_nm, middle(|p| p.y_nm) - via.y_nm);
+        let core = intent.derive(board).unwrap().vertices.map(|p| point(p.x_nm + dx, p.y_nm + dy));
+        let block = super::super::command::check_edge(board, &board.outline_edges(), &Contour::quadrilateral(core), None).unwrap().unwrap();
+        assert_eq!(block.rule, super::super::edit::Rule::OutsideBoardOutline);
+        assert_eq!(block.other_object, cutouts[0].id.to_string());
+        let expected = format!(
+            "teardrop {} blocked by {:?} at {} (gap {} nm; required {} nm)",
+            intent.id, block.rule, block.other_object, block.actual_nm, block.required_nm
+        );
+
+        let before = session.snapshot().unwrap();
+        let revision = session.revision();
+        let history = (session.undo.len(), session.redo.len());
+        let into = json!({"tracks":[intent.track],"vias":[intent.via],"dx_nm":dx,"dy_nm":dy,"expected_revision":revision});
+        let mut job = session.prepare_copper_edit(MOVE_TRACKS, &into).unwrap();
+        while !job.step(1) {}
+        assert!(matches!(job.take_result(), Err(CommandError::InvalidParams(message)) if message == expected));
+        drop(job);
+        assert!(matches!(session.apply(MOVE_TRACKS, &into), Err(CommandError::InvalidParams(message)) if message == expected));
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), history);
+
+        let (dx, dy) = (400_000, 200_000);
+        session.apply(MOVE_TRACKS, &json!({"tracks":[intent.track],"vias":[intent.via],"dx_nm":dx,"dy_nm":dy,"expected_revision":revision})).unwrap();
+        assert_eq!(session.revision(), revision + 1);
+        assert_eq!(view(&session).vias()[0].at, point(via.x_nm + dx, via.y_nm + dy));
+        assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
+    }
+
+    /// Resolving a profile with footprint-owned paths is stepped like the rest of a move. With a
+    /// 256-vertex opening on each footprint, every decision stays within its operation budget
+    /// and gives authoring's profile; a move yields many times inside the resolution, a cancel
+    /// there leaves the session unchanged, and the completed move resolves the profile once.
+    #[test]
+    fn move_steps_footprint_profile_resolution_and_cancels() {
+        let (session, intent) = round_opening_site(false);
+        assert_profile_resolution_is_stepped(session, intent);
+    }
+
+    /// The same with an authored stock outline drawn as four open paths that join into one
+    /// contour of 800 vertices. Copying the joined contour and converting it for the cutout
+    /// placement check run in slices within the same per-decision budget.
+    #[test]
+    fn move_steps_joined_outline_over_256_vertices_with_footprint_cutout() {
+        let (session, intent) = round_opening_site(true);
+        let board = view(&session);
+        assert!(board.authored_outline().iter().all(|drawing| !drawing.closed && drawing.points.len() <= 256));
+        let profile = board.profile_drawings().unwrap();
+        assert!(profile.iter().any(|drawing| drawing.closed && drawing.points.len() == 800), "the stock joins into one 800-vertex contour");
+        assert!(profile.iter().any(|drawing| drawing.closed && drawing.points.len() == 256), "the footprint cutout is in the profile");
+        assert_profile_resolution_is_stepped(session, intent);
+    }
+
+    /// A checked site with a 256-vertex round opening on footprint 0. With `joined_stock`, the
+    /// authored stock rectangle is replaced by four open paths of 201 vertices, one per side.
+    fn round_opening_site(joined_stock: bool) -> (Session, ViaTeardrop) {
+        use crate::board::{definition::USER_ARTWORK_FORMAT, setup::LayerPurpose};
+        use std::{f64::consts::TAU, sync::Arc};
+
+        let (mut session, intent) = checked_site();
+        let outline_layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let mut project = session.project().unwrap().clone();
+        let board = Arc::make_mut(&mut project.board);
+        if joined_stock {
+            let items = &mut board.drawings.as_mut().unwrap().items;
+            let stock = items.iter().position(|drawing| drawing.closed && drawing.layer == outline_layer).unwrap();
+            let template = items.remove(stock);
+            assert!(items.iter().all(|drawing| drawing.layer != outline_layer));
+            let corners = template.points.clone();
+            assert_eq!(corners.len(), 4);
+            for (side, (&from, &to)) in corners.iter().zip(corners.iter().cycle().skip(1)).enumerate() {
+                items.push(crate::board::drawing::Drawing {
+                    id: Uuid::from_u128(70 + side as u128),
+                    points: (0..=200)
+                        .map(|i| point(from.x_nm + (to.x_nm - from.x_nm) * i / 200, from.y_nm + (to.y_nm - from.y_nm) * i / 200))
+                        .collect(),
+                    closed: false,
+                    ..template.clone()
+                });
+            }
+        }
+        let key = board.footprints()[0].key().unwrap();
+        let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        definition.format = USER_ARTWORK_FORMAT.to_owned();
+        // A round opening inside the 4 mm square that the refusal test cuts, clear of every pad.
+        definition.outline_cutouts = vec![
+            (0..256)
+                .map(|i| {
+                    let angle = TAU * f64::from(i) / 256.;
+                    point(6_000_000 + (1_900_000. * angle.cos()).round() as i64, 18_000_000 + (1_900_000. * angle.sin()).round() as i64)
+                })
+                .collect(),
+        ];
+        session.open_snapshot(Arc::new(project));
+        (session, intent)
+    }
+
+    /// Run the profile resolution directly and inside a move: every decision within its
+    /// operation budget, authoring's profile as the result, many yields, a cancel that leaves the
+    /// session unchanged, and one resolution in the completed move.
+    fn assert_profile_resolution_is_stepped(mut session: Session, intent: ViaTeardrop) {
+        use crate::board::{
+            cutouts::{PROFILE_OPS_PER_DECISION, PROFILE_WORK, ProfileSteps},
+            drc::{MOVE_OUTLINE_RELEASED, MOVE_OUTLINE_STEPS},
+            setup::LayerPurpose,
+        };
+        use std::sync::Arc;
+
+        let board = view(&session);
+        let owned: Vec<_> = board.footprint_outline().collect();
+        assert!(!owned.is_empty() && owned.iter().all(|path| path.closed && path.points.len() == 256));
+        let expected = board.profile_drawings().unwrap();
+        let layers: std::collections::BTreeSet<_> =
+            board.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id).collect();
+        let mut steps = ProfileSteps::new(owned);
+        PROFILE_WORK.set(0);
+        let (mut decisions, mut total) = (0, 0);
+        let resolved = loop {
+            let profile = steps.step(board, &layers).unwrap();
+            let work = PROFILE_WORK.replace(0);
+            assert!(work <= PROFILE_OPS_PER_DECISION as u64);
+            decisions += 1;
+            total += work;
+            if let Some(profile) = profile {
+                break profile;
+            }
+        };
+        assert_eq!(resolved, expected);
+        assert!(decisions > 1024, "{decisions} decisions");
+
+        let before = session.snapshot().unwrap();
+        let revision = session.revision();
+        let history = (session.undo.len(), session.redo.len());
+        let params = json!({"tracks":[intent.track],"vias":[intent.via],"dx_nm":400_000,"dy_nm":200_000,"expected_revision":revision});
+        for cancel in [true, false] {
+            let mut job = session.prepare_copper_edit(MOVE_TRACKS, &params).unwrap();
+            MOVE_OUTLINE_STEPS.set(0);
+            MOVE_OUTLINE_RELEASED.set(0);
+            PROFILE_WORK.set(0);
+            let (mut work, mut yields) = (0, 0);
+            for _ in 0..500_000 {
+                let regenerating = job.progress().stage == "Regenerating teardrops";
+                let done = job.step(if regenerating { 1 } else { 256 });
+                let (outline, profile) = (MOVE_OUTLINE_STEPS.replace(0), PROFILE_WORK.replace(0));
+                if regenerating {
+                    assert!(outline <= 16 && profile <= 16 * PROFILE_OPS_PER_DECISION as u64, "{outline} decisions, {profile} operations");
+                }
+                work += profile;
+                yields += usize::from(profile > 0 && !done);
+                if done || (cancel && work >= total / 2) {
+                    break;
+                }
+            }
+            if cancel {
+                assert!(work >= total / 2 && work < total);
+                assert!(job.take_result().unwrap().is_none());
+                drop(job);
+                assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+                assert_eq!(session.revision(), revision);
+                assert_eq!((session.undo.len(), session.redo.len()), history);
+            } else {
+                assert_eq!(work, total, "the move resolves the profile once");
+                assert!(yields > 64, "{yields} yields");
+                // The resolved profile drawings are freed by release units, one drawing each.
+                assert!(MOVE_OUTLINE_RELEASED.replace(0) >= expected.len());
+                session.commit_copper_edit(job.take_result().unwrap().unwrap()).unwrap();
+            }
+        }
+        assert_eq!(session.revision(), revision + 1);
+        assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
     }
 }

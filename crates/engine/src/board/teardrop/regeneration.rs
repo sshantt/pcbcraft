@@ -31,8 +31,13 @@ pub(super) struct Work {
     pub visited: usize,
     pub checked: usize,
     pub kept: usize,
+    pub released: usize,
     pub swapped: bool,
 }
+
+/// Working-state entries (index nodes, outline-builder entries, attachment sites, outline paths,
+/// net rules and contact geometry) freed by one release unit, the same bound as a probe unit's node visits.
+const RELEASE_PER_UNIT: usize = 16;
 
 #[cfg(test)]
 thread_local! { static WORK: std::cell::RefCell<Work> = Default::default(); }
@@ -62,6 +67,8 @@ pub(in crate::board) struct Regeneration {
     project: Project,
     source: Source,
     geometry: Arc<BoardGeometry>,
+    /// The contact geometry's item count, fixed before its tables are released.
+    items: usize,
     records: usize,
     derive_next: usize,
     sites: BTreeSet<super::Site>,
@@ -70,13 +77,19 @@ pub(in crate::board) struct Regeneration {
     kept: Vec<Record>,
     indexed: usize,
     index: Index,
+    /// The outline builder stays after its outline is taken: its edge index, resolved profile and
+    /// union-find lists grow with the outline, so release units free them, not the completing unit.
     building_outline: Option<Box<MoveOutline>>,
     rules: Option<NetRules>,
     outline: Option<Outline>,
     clearance: i64,
+    /// Search margin: the greatest class rule, raised to every indexed authored pad clearance.
+    margin: i64,
     check_next: usize,
     probe: Option<Probe>,
     edge: Option<MoveEdge>,
+    /// Release units that freed working state after the last check.
+    released: usize,
 }
 
 impl Regeneration {
@@ -88,6 +101,7 @@ impl Regeneration {
         Self {
             project,
             source,
+            items: geometry.items.len(),
             geometry,
             records,
             derive_next: 0,
@@ -101,22 +115,26 @@ impl Regeneration {
             rules,
             outline: None,
             clearance,
+            margin: clearance,
             check_next: 0,
             probe: None,
             edge: None,
+            released: 0,
         }
     }
 
     /// Count completed records and keep progress monotone while a local probe is in flight.
+    /// Release units are counted as they run, with one more unit outstanding until the swap.
     pub(in crate::board) fn progress(&self) -> (usize, usize) {
-        let total = self.records.saturating_mul(2).saturating_add(self.geometry.items.len()).saturating_add(2);
+        let total = self.records.saturating_mul(2).saturating_add(self.items).saturating_add(2).saturating_add(self.released);
         let pruned = self.derive_next.saturating_sub(self.retained.len());
         let completed = self
             .derive_next
             .saturating_add(self.indexed)
             .saturating_add(usize::from(self.outline.is_some()))
             .saturating_add(self.check_next)
-            .saturating_add(pruned);
+            .saturating_add(pruned)
+            .saturating_add(self.released);
         (completed.min(total), total)
     }
 
@@ -140,7 +158,40 @@ impl Regeneration {
         Ok(false)
     }
 
-    /// A unit derives or indexes one item, or visits at most 16 probe nodes/decisions.
+    /// Free at most [`RELEASE_PER_UNIT`] working-state entries. Returns true once nothing is
+    /// left to free, so the final unit's drop is one deallocation per emptied container plus
+    /// the contact geometry's query index (one group per copper layer and one spanning group).
+    fn release_unit(&mut self) -> bool {
+        let mut left = self.index.release(RELEASE_PER_UNIT);
+        if let Some(builder) = &mut self.building_outline {
+            left = builder.release(left);
+            if left > 0 {
+                // Only emptied containers and the four-point legacy rectangle remain.
+                self.building_outline = None;
+            }
+        }
+        while left > 0 && self.sites.pop_first().is_some() {
+            left -= 1;
+        }
+        if let Some(outline) = &mut self.outline {
+            while left > 0 && outline.polygons.pop().is_some() {
+                left -= 1;
+            }
+        }
+        if let Some(rules) = &mut self.rules {
+            left = rules.release(left);
+        }
+        // A shared geometry is only a reference count here; its owner releases its tables.
+        if let Some(geometry) = Arc::get_mut(&mut self.geometry) {
+            left = geometry.release(left);
+        }
+        #[cfg(test)]
+        WORK.with_borrow_mut(|work| work.released += RELEASE_PER_UNIT - left);
+        left > 0
+    }
+
+    /// A unit derives or indexes one item, visits at most 16 probe nodes/decisions, or frees at
+    /// most [`RELEASE_PER_UNIT`] working-state entries after the last check.
     fn unit(&mut self) -> Result<bool, CommandError> {
         let board = self.project.board_view(self.source.target).ok_or_else(|| CommandError::NotFound("board is unavailable".into()))?;
         if self.derive_next < self.records {
@@ -181,6 +232,12 @@ impl Regeneration {
             return Ok(false);
         }
         if self.retained.is_empty() || self.check_next == self.retained.len() {
+            // Free the index, attachment sites and contact tables in bounded units first, so the
+            // completing unit and `finish` release no whole structure at once.
+            if !self.release_unit() {
+                self.released += 1;
+                return Ok(false);
+            }
             if self.kept.len() != self.records {
                 // The candidate board is already an owned copper edit; no clearance query holds a clone.
                 Arc::make_mut(&mut self.project.board).teardrops = std::mem::take(&mut self.kept);
@@ -191,6 +248,7 @@ impl Regeneration {
         }
         if let Some(item) = self.geometry.items.get(self.indexed) {
             self.index.insert(&item.contour, &item.layers, self.indexed);
+            self.margin = self.margin.max(item.local_clearance_nm);
             self.indexed += 1;
             #[cfg(test)]
             WORK.with_borrow_mut(|work| work.indexed += 1);
@@ -199,7 +257,6 @@ impl Regeneration {
         let Some(outline) = self.outline.as_ref() else {
             let builder = self.building_outline.get_or_insert_with(|| Box::new(MoveOutline::new(board)));
             let Some(outline) = builder.step(board)? else { return Ok(false) };
-            self.building_outline = None;
             if outline.polygons.is_empty() {
                 return Err(CommandError::Unavailable("teardrops require a closed Board Outline".into()));
             }
@@ -232,7 +289,7 @@ impl Regeneration {
                     }
                 }
                 let shape = contour(addition);
-                let search = Search::new(&self.index, &shape, addition.copper.layer, self.clearance as f64);
+                let search = Search::new(&self.index, &shape, addition.copper.layer, self.margin as f64);
                 Probe {
                     source,
                     island: item.island,
@@ -330,7 +387,11 @@ impl Regeneration {
                 let obstacle = self.obstacle(board, position)?;
                 let item =
                     self.geometry.items.get(obstacle.source).ok_or_else(|| CommandError::Unavailable("missing teardrop obstacle source".into()))?;
-                let required_nm = self.rules.as_ref().map_or(probe.clearance, |rules| probe.clearance.max(rules.clearance(&item.intended_nets)));
+                // As in authoring, a net-tie bridge is spaced by its member nets' classes and an
+                // authored pad clearance raises the requirement for that pad.
+                let spacing = self.geometry.spacing_memberships(obstacle.source);
+                let required_nm =
+                    self.rules.as_ref().map_or(probe.clearance, |rules| probe.clearance.max(rules.clearance(spacing))).max(item.local_clearance_nm);
                 let block = |rule| RuleBlock {
                     rule,
                     other_object: obstacle.added.map_or_else(|| item.name.clone(), |id| id.to_string()),
@@ -341,7 +402,7 @@ impl Regeneration {
                     return Err(blocked(addition.intent.record.id, block(Rule::ConflictingContact)));
                 }
                 let same_net = probe.members.len() == 1 && probe.members == item.intended_nets;
-                if !same_net && gap < required_nm as f64 && probe.spacing.is_none() {
+                if !same_net && too_close(&probe.shape, &obstacle.shape, gap, required_nm) && probe.spacing.is_none() {
                     probe.spacing = Some(block(Rule::CopperClearance));
                 }
             } else {
@@ -385,7 +446,8 @@ impl Regeneration {
         Ok(())
     }
 
-    /// Consume the validated candidate project only after the final unit completes.
+    /// Consume the validated candidate project only after the final unit completes. The working
+    /// state was already released in bounded units, so this drops emptied containers only.
     pub(in crate::board) fn finish(self) -> Project {
         self.project
     }
@@ -398,10 +460,40 @@ struct Obstacle<'a> {
     added: Option<Uuid>,
 }
 
+/// Decide spacing as authoring does: on an analytic contour a gap within the contact tolerance
+/// of the requirement meets it, so both paths accept or refuse the same taper.
+fn too_close(probe: &Contour, obstacle: &Contour, gap: f64, required_nm: i64) -> bool {
+    probe.clearance_gap(obstacle, gap, required_nm as f64) < required_nm as f64
+}
+
 /// Report the stable blocking object without publishing any candidate copper.
 fn blocked(id: Uuid, block: RuleBlock) -> CommandError {
     CommandError::InvalidParams(format!(
         "teardrop {id} blocked by {:?} at {} (gap {} nm; required {} nm)",
         block.rule, block.other_object, block.actual_nm, block.required_nm
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Contour, too_close};
+    use crate::schematic::Point;
+    use pcbcraft_geometry::planar::Regions;
+    use std::sync::Arc;
+
+    /// Authoring counts a gap within the contact tolerance of the requirement on an analytic
+    /// contour as meeting it. The regeneration decision does the same, keeps the raw comparison
+    /// between straight contours and still refuses a gap that is short by more than the tolerance.
+    #[test]
+    fn spacing_decision_normalizes_an_analytic_boundary_like_authoring() {
+        let at = Point { x_nm: 0, y_nm: 0 };
+        let taper = Contour::quadrilateral([at; 4]);
+        let analytic = Contour::from_regions(Arc::new(Regions::default()), at);
+        let required_nm = 200_000;
+        let in_band = required_nm as f64 - 5e-7;
+        assert!(!too_close(&taper, &analytic, in_band, required_nm));
+        assert!(too_close(&taper, &taper, in_band, required_nm));
+        assert!(too_close(&taper, &analytic, required_nm as f64 - 2e-6, required_nm));
+        assert!(!too_close(&taper, &analytic, required_nm as f64, required_nm));
+    }
 }

@@ -132,6 +132,13 @@ pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
 /// Closed silkscreen paths can carry an authored fill.
 pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
 pub(crate) const ZONE_HOLES_BOARD_FORMAT: &str = "pcbcraft-board/63";
+pub(crate) const LOCAL_NETS_BOARD_FORMAT: &str = "pcbcraft-board/66";
+/// Format 66 vocabulary plus separate paste openings in a board-local pad override. Written
+/// only when such an override exists, so boards without one keep their earlier format.
+pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
+/// Format 67 vocabulary plus via protection on a via or as the board default. Written only
+/// when protection is present, so boards without it keep their earlier format.
+pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -158,6 +165,44 @@ const STROKED_BOARD_FORMAT: &str = "pcbcraft-board/16";
 
 /// Relative portable paths and exact document bytes; folders carry no hash manifest.
 pub type Documents = BTreeMap<String, Vec<u8>>;
+
+/// Read a native JSON document's format tag without deserializing its authored data.
+pub fn document_format(bytes: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Header {
+        format: String,
+    }
+    serde_json::from_slice::<Header>(bytes).ok().map(|header| header.format)
+}
+
+/// Whether a decoded baseline already has the same managed headers the native writer would emit.
+/// Use during Open or on a file worker, not during rendering: this inspects the stored documents
+/// and the subset of authored records that choose the write format. Layout and package upgrades
+/// are the caller's responsibility.
+pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> bool {
+    let has_format = |path: &str, expected: &str| documents.get(path).and_then(|bytes| document_format(bytes)).as_deref() == Some(expected);
+    has_format(ENTRY_POINT, CURRENT_PROJECT_FORMAT)
+        && snapshot.board_document_path().is_none_or(|path| {
+            let format = board_write_format(&snapshot.board, || {
+                let mut placements = BoardPlacementFormat::default();
+                for footprint in snapshot.board.footprints() {
+                    placements.observe(footprint);
+                }
+                placements
+            });
+            has_format(&path, format)
+        })
+        && snapshot.instances_document_path().is_none_or(|path| has_format(&path, CURRENT_INSTANCES_FORMAT))
+        && snapshot.sheets.iter().all(|sheet| {
+            let format = sheet_write_format(sheet.labels.iter().any(|label| label.parent_pin.is_some()));
+            has_format(&format!("sheets/{}.json", sheet.sheet_id), format)
+        })
+}
+
+/// Select the sheet writer generation from the presence of an authored parent-pin position.
+fn sheet_write_format(has_parent_pin: bool) -> &'static str {
+    if has_parent_pin { SHEET_PIN_FORMAT } else { CURRENT_SHEET_FORMAT }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -405,6 +450,14 @@ impl From<&crate::wire::GeneratedLeg> for GeneratedLegRecord<'static> {
 #[serde(deny_unknown_fields)]
 struct BoardDocument {
     format: String,
+    /// Optional reference-only relations. Read the raw record until board format dispatch has
+    /// accepted the header. Older builds without relation support reject the field.
+    #[serde(default, deserialize_with = "present")]
+    relations: Option<Box<serde_json::value::RawValue>>,
+    #[serde(default, deserialize_with = "present")]
+    local_nets: Option<Vec<crate::board::local_nets::Row>>,
+    #[serde(default, deserialize_with = "present")]
+    via_protection: Option<crate::board::via_protection::ViaProtection>,
     #[serde(default, deserialize_with = "present")]
     arcs: Option<Vec<crate::board::arc::ArcTrack>>,
     #[serde(default, deserialize_with = "present")]
@@ -442,7 +495,11 @@ struct BoardDocument {
 
 /// Accept only paths owned by this format. Pinned item identities must match their files on decode.
 pub fn is_document_path(path: &str) -> bool {
-    if matches!(path, ENTRY_POINT | "board.json" | LIFECYCLE_PATH) || layout::is_board_path(path) || layout::is_instances_path(path) {
+    if matches!(path, ENTRY_POINT | "board.json" | LIFECYCLE_PATH)
+        || layout::is_board_path(path)
+        || layout::is_instances_path(path)
+        || super::assets::is_asset_path(path)
+    {
         return true;
     }
     let pieces: Vec<_> = path.split('/').collect();
@@ -1023,12 +1080,14 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         schematic_packages: Arc::default(),
         board: Arc::default(),
         named_graph: Arc::default(),
+        asset_payloads: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
         upgraded_from: None,
         layout: None,
         circuit_use: None,
         net_registry: Arc::default(),
+        net_records_proof: Default::default(),
         net_classes: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
@@ -1111,6 +1170,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     } else {
         BoardDocument {
             format: BOARD_FORMAT.into(),
+            relations: None,
+            local_nets: None,
+            via_protection: None,
             zones: None,
             pour_keepouts: None,
             rules: None,
@@ -1141,9 +1203,30 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         ));
     }
     let supports_junctions = supports_width_changes || board.format == JUNCTION_TEARDROP_BOARD_FORMAT;
-    let supports_text = supports_junctions || board.format == BOARD_TEXT_FORMAT;
-    let has_text = board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some()));
-    if (has_text && !supports_text) || (board.format == BOARD_TEXT_FORMAT && !has_text) {
+    let supports_via_protection = supports_junctions || board.format == VIA_PROTECTION_BOARD_FORMAT;
+    let has_via_protection =
+        board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
+    if (has_via_protection && !supports_via_protection) || (board.format == VIA_PROTECTION_BOARD_FORMAT && !has_via_protection) {
+        return Err("board.json: via protection requires board format 68, and format 68 requires a via protection or board default".into());
+    }
+    let windowed_paste = board.format == WINDOWED_PASTE_BOARD_FORMAT;
+    let has_windowed_paste =
+        board.footprints.iter().any(|footprint| footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings));
+    if (windowed_paste && !has_windowed_paste) || (!windowed_paste && !supports_via_protection && has_windowed_paste) {
+        return Err("board.json: separate paste openings in a pad override require board format 67 or later, and format 67 requires one".into());
+    }
+    let supports_local_nets = supports_via_protection || windowed_paste || board.format == LOCAL_NETS_BOARD_FORMAT;
+    let has_local_nets = board.local_nets.as_ref().is_some_and(|rows| !rows.is_empty());
+    if (board.format == LOCAL_NETS_BOARD_FORMAT && !has_local_nets)
+        || (!supports_local_nets && has_local_nets)
+        || board.local_nets.as_ref().is_some_and(Vec::is_empty)
+    {
+        return Err("board.json: a local net table requires board format 66 or later, and format 66 requires a nonempty local net table".into());
+    }
+    let supports_text = supports_local_nets || board.format == BOARD_TEXT_FORMAT;
+    if !supports_local_nets
+        && supports_text != board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some()))
+    {
         return Err("board.json: text requires board format 65, and format 65 requires a text drawing".into());
     }
     let supports_pour_keepouts = supports_text || board.format == POUR_KEEPOUT_BOARD_FORMAT;
@@ -1488,6 +1571,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (
             WIDTH_CHANGE_BOARD_FORMAT
             | JUNCTION_TEARDROP_BOARD_FORMAT
+            | VIA_PROTECTION_BOARD_FORMAT
+            | WINDOWED_PASTE_BOARD_FORMAT
+            | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
@@ -1503,6 +1589,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (
             WIDTH_CHANGE_BOARD_FORMAT
             | JUNCTION_TEARDROP_BOARD_FORMAT
+            | VIA_PROTECTION_BOARD_FORMAT
+            | WINDOWED_PASTE_BOARD_FORMAT
+            | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
@@ -1574,6 +1663,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (MATERIAL_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
         _ => return Err(format!("board.json: unsupported board format or incompatible setup: {}", board.format)),
     };
+    let relations = board
+        .relations
+        .as_deref()
+        .map(|raw| {
+            let path = board_path.as_deref().unwrap_or("board.json");
+            let record = crate::board::relations::Relations::decode_json(raw.get()).map_err(|error| format!("{path}: relations: {error}"))?;
+            record.validate().map_err(|error| format!("{path}: relations: {error}"))?;
+            Ok::<_, String>(Arc::new(record))
+        })
+        .transpose()?;
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
         return Err("board.json: named layer groups require board format 41, which requires at least one group.".into());
@@ -1599,7 +1698,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         if used.insert(path.clone()) {
             let value: serde_json::Value = parse(documents, &path)?;
-            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V8)?;
+            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V9)?;
             let definition = crate::library::read_saved_copy(value.clone()).map_err(|error| format!("{path}: {error}"))?;
             if definition.library != component.library
                 || definition.id != component.definition
@@ -1632,7 +1731,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::POLYGON_PAD_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::CURRENT_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
                 if definition.key() != key {
@@ -1678,7 +1777,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     {
         return Err("Project format 19 requires nonempty bounded no-connect intent.".into());
     }
-    if let Some(path) = documents.keys().find(|path| !used.contains(*path)) {
+    if let Some(path) = documents.keys().find(|path| !super::assets::is_asset_path(path) && !used.contains(*path)) {
         return Err(format!("{path}: unexpected or unused project document"));
     }
     let previous_format = project.format == PREVIOUS_PROJECT_FORMAT;
@@ -1702,6 +1801,26 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         Arc::make_mut(&mut project_data.schematic_packages).definitions = std::mem::take(&mut Arc::make_mut(&mut project_data.board).definitions);
     }
     project_data.numeric_id_high_water = numeric_id_high_water;
+    let payloads: super::assets::Payloads = documents
+        .iter()
+        .filter(|(path, _)| super::assets::is_asset_path(path))
+        .map(|(path, bytes)| (path.clone(), Arc::from(bytes.as_slice())))
+        .collect();
+    if !payloads.is_empty() && !current_format {
+        return Err(format!("project assets require {CURRENT_PROJECT_FORMAT}."));
+    }
+    for definition in project_data.board.definitions.values().chain(project_data.schematic_packages.definitions.values()) {
+        super::assets::check_references(definition, &payloads)?;
+    }
+    let mut checked_parts = BTreeSet::new();
+    for selection in selections.values() {
+        if checked_parts.insert(selection.resolved.definition.reference()) {
+            for definition in selection.resolved.footprints.values() {
+                super::assets::check_references(definition, &payloads)?;
+            }
+        }
+    }
+    project_data.asset_payloads = Arc::new(payloads);
     project_data.lifecycle = Arc::new(lifecycle);
     project_data.layout = storage_layout;
     project_data.prefer_compact_part_groups = compact_part_groups;
@@ -1774,22 +1893,24 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         baseline.validate_assets(project_data)?;
     }
+    Arc::make_mut(&mut project_data.board).relations = relations;
     Arc::make_mut(&mut project_data.board).setup = setup;
     Arc::make_mut(&mut project_data.board).silkscreen = board.silkscreen;
     Arc::make_mut(&mut project_data.board).rules = board.rules;
     Arc::make_mut(&mut project_data.board).placement_origin = board.placement_origin;
     Arc::make_mut(&mut project_data.board).assembly_profiles = board.assembly_profiles.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).outline = board.outline;
+    Arc::make_mut(&mut project_data.board).via_protection = board.via_protection;
     Arc::make_mut(&mut project_data.board).pad_override_format = board.format == PAD_OVERRIDE_BOARD_FORMAT
         || (supports_board_only && project_data.board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()));
     for assignment in board.assignments.into_iter().flatten() {
-        if !assignment.valid(project_data) || project_data.board.assignments.contains_key(&assignment.component) {
+        if assignment.check(project_data).is_err() || project_data.board.assignments.contains_key(&assignment.component) {
             return Err("board.json: duplicate, unresolved or incompatible footprint assignment".into());
         }
         Arc::make_mut(&mut project_data.board).assignments.insert(assignment.component, assignment);
     }
     for assignment in footprint_choices.into_iter().flatten() {
-        if !assignment.valid(project_data) || project_data.schematic_packages.assignments.contains_key(&assignment.component) {
+        if assignment.check(project_data).is_err() || project_data.schematic_packages.assignments.contains_key(&assignment.component) {
             return Err("project.json: duplicate, unresolved or incompatible footprint choice".into());
         }
         Arc::make_mut(&mut project_data.schematic_packages).assignments.insert(assignment.component, assignment);
@@ -1810,6 +1931,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     crate::board::arc::validate(project_data, &arcs).map_err(|error| format!("board.json: {error}"))?;
     arcs.sort_by_key(|arc| arc.id);
     Arc::make_mut(&mut project_data.board).arcs = arcs;
+    if let Some(rows) = board.local_nets {
+        let nets = crate::board::local_nets::LocalNets::from_rows(rows, &project_data.board).map_err(|error| format!("board.json: {error}"))?;
+        Arc::make_mut(&mut project_data.board).local_nets = Arc::new(nets);
+    }
     let mut teardrops = board.teardrops.unwrap_or_default();
     teardrops.sort_by_key(|record| record.id);
     Arc::make_mut(&mut project_data.board).teardrops = teardrops;
@@ -1853,6 +1978,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     board_data.pour_keepouts = board.pour_keepouts.unwrap_or_default();
     crate::board::zones::validate_pour_keepouts(project_data).map_err(|e| format!("board.json: {e}"))?;
     crate::board::padstack::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
+    crate::board::footprint_rule_area::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
     validate_watermark(&project)?;
     Ok(project)
@@ -1933,6 +2059,9 @@ pub(super) fn check_documents(documents: &Documents) -> Result<(), String> {
 
 /// Apply the same native path and per-file limit when reading or finishing a document.
 fn check_document_entry(path: &str, bytes: &[u8]) -> Result<(), String> {
+    if super::assets::is_asset_path(path) {
+        return super::assets::check_payload(path, bytes);
+    }
     if !is_document_path(path) {
         return Err(format!("{path}: unexpected project path"));
     }
@@ -2051,6 +2180,72 @@ pub fn encode_documents(project: Arc<Project>) -> Result<Documents, String> {
     }
 }
 
+/// Native capacity available to pair rows in one already encodable folder representation.
+/// Changing whether there are pairs changes the native headers and requires a fresh probe.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PairDocumentBudget {
+    pub(crate) has_pairs: bool,
+    pub(crate) pair_rows: usize,
+}
+
+/// Additional bytes around a compact JSON row in the native folder writer.
+pub(crate) fn document_row_framing_bytes(first: bool) -> usize {
+    RECORD_INDENT.len() + RECORD_END.len() + if first { 0 } else { RECORD_SEPARATOR.len() }
+}
+
+/// Reuse the ordinary folder writer and its compact-membership fallback incrementally.
+/// The encoded documents are temporary and never enter project history or the session cache.
+pub(crate) struct PairDocumentProbe {
+    home: String,
+    has_pairs: bool,
+    row_bytes: usize,
+    encoder: DocumentsEncoder,
+    finished: Option<(PairDocumentBudget, Documents)>,
+}
+
+impl PairDocumentProbe {
+    /// Retain an exact pair-only candidate after the registry row and compact size checks.
+    pub(crate) fn new(project: Arc<Project>, row_bytes: usize) -> Self {
+        let home = project.instances_document_path().unwrap_or_else(|| ENTRY_POINT.into());
+        let has_pairs = project.net_registry.has_pairs();
+        let mut encoder = DocumentsEncoder::new(project);
+        encoder.pair_capacity_only = true;
+        Self { home, has_pairs, row_bytes, encoder, finished: None }
+    }
+
+    /// Completed native writer units, including work in a discarded legacy envelope.
+    pub(crate) fn work_done(&self) -> usize {
+        self.encoder.work_done
+    }
+
+    /// Count headroom after the native writer completes and release temporary document buffers
+    /// piecemeal, rather than dropping the entire project's output in a single successful poll.
+    pub(crate) fn step(&mut self, records: usize) -> Result<Option<PairDocumentBudget>, crate::CommandError> {
+        if let Some((budget, documents)) = &mut self.finished {
+            for _ in 0..records {
+                self.encoder.work_done += 1;
+                if documents.pop_first().is_none() {
+                    return Ok(Some(*budget));
+                }
+            }
+            return Ok(None);
+        }
+        match self.encoder.step(records) {
+            Ok(None) => Ok(None),
+            Ok(Some(documents)) => {
+                let bytes = documents.get(&self.home).ok_or_else(|| crate::CommandError::InvalidParams("Missing encoded pair document.".into()))?;
+                let file_headroom = MAX_DOCUMENT_BYTES - bytes.len();
+                let folder_headroom = MAX_DOCUMENTS_BYTES - self.encoder.folder_bytes;
+                let budget = PairDocumentBudget { has_pairs: self.has_pairs, pair_rows: self.row_bytes + file_headroom.min(folder_headroom) };
+                self.finished = Some((budget, documents));
+                Ok(None)
+            }
+            Err(error) if self.encoder.size_limit_exceeded => Err(crate::CommandError::CapExceeded(error)),
+            Err(error) => Err(crate::CommandError::InvalidParams(error)),
+        }
+    }
+}
+
 /// Build historical test input from a current encoding and the requested legacy header.
 /// Only fields that the source snapshot has not adopted are removed. Tests that supply
 /// a mismatched feature/header combination still exercise the real reader's refusals.
@@ -2109,6 +2304,7 @@ pub struct DocumentsEncoder {
     project: Arc<Project>,
     documents: Documents,
     bytes: Vec<u8>,
+    work_done: usize,
     folder_bytes: usize,
     document_cursor: Option<String>,
     phase: u8,
@@ -2124,6 +2320,7 @@ pub struct DocumentsEncoder {
     membership_index: usize,
     use_compact_memberships: bool,
     size_limit_exceeded: bool,
+    pair_capacity_only: bool,
     header: ProjectHeaderFacts,
     sheet_has_parent_pin: bool,
     sheet_wire_index: BTreeMap<u64, usize>,
@@ -2160,6 +2357,7 @@ impl DocumentsEncoder {
             project,
             documents: Documents::new(),
             bytes: Vec::new(),
+            work_done: 0,
             folder_bytes: 0,
             document_cursor: None,
             phase: 26,
@@ -2175,6 +2373,7 @@ impl DocumentsEncoder {
             membership_index: 0,
             use_compact_memberships,
             size_limit_exceeded: false,
+            pair_capacity_only: false,
             header: ProjectHeaderFacts::default(),
             sheet_has_parent_pin: false,
             sheet_wire_index: BTreeMap::new(),
@@ -2200,7 +2399,11 @@ impl DocumentsEncoder {
         match self.step_records(records, MAX_DOCUMENT_BYTES) {
             Err(_) if self.size_limit_exceeded && !self.use_compact_memberships && !self.project.part_group_memberships.is_empty() => {
                 let project = self.project.clone();
+                let pair_capacity_only = self.pair_capacity_only;
+                let work_done = self.work_done;
                 *self = Self::new(project);
+                self.work_done = work_done;
+                self.pair_capacity_only = pair_capacity_only;
                 self.use_compact_memberships = true;
                 Ok(None)
             }
@@ -2260,6 +2463,7 @@ impl DocumentsEncoder {
     /// Advance within the caller's record budget, checking the active buffer against the document byte limit.
     fn step_records(&mut self, records: usize, document_byte_limit: usize) -> Result<Option<Documents>, String> {
         for _ in 0..records {
+            self.work_done += 1;
             match self.phase {
                 26 => {
                     let p = &self.project;
@@ -2309,7 +2513,7 @@ impl DocumentsEncoder {
                 36 => {
                     let p = &self.project;
                     if self.profile_validation.step(&p.assembly_profiles, &p.board.assembly_profiles)? {
-                        if p.has_sheet_occurrences() && !p.net_registry.records.is_empty() {
+                        if !self.pair_capacity_only && p.has_sheet_occurrences() && !p.net_registry.records.is_empty() {
                             let records = p.occurrence_instances();
                             Project::clone(p).install_sheet_instances(records.clone())?;
                             self.instance_records = Some(records);
@@ -2338,7 +2542,11 @@ impl DocumentsEncoder {
                         let records = p.occurrence_instances();
                         Project::clone(p).install_sheet_instances(records.clone())?;
                         self.instance_records = Some(records);
-                        if !p.net_registry.records.is_empty() {
+                        if self.pair_capacity_only {
+                            // The pair job already checked its relationship rows and registry size in batches.
+                            // The immutable records proof replaces a second topology/intent validation.
+                            p.net_registry.require_records_proof(p)?;
+                        } else if !p.net_registry.records.is_empty() || p.net_registry.has_pairs() {
                             // Validate a registry adopted by this save in metered steps; phase 39 returns here.
                             self.phase = 39;
                             continue;
@@ -2766,9 +2974,31 @@ impl DocumentsEncoder {
                     if self.board_checks.step(&self.project)? {
                         let format = self.board_checks.board_format(&self.project.board);
                         board_metadata_header(&mut self.bytes, &self.project, format)?;
+                        if self.project.board.relations.is_some() {
+                            self.bytes.write_all(b"  \"relations\": {\n    \"relations\": [\n").map_err(|error| error.to_string())?;
+                            self.cursor = 0;
+                            self.first = true;
+                            self.phase = BOARD_RELATIONS;
+                        } else {
+                            if self.project.board.baseline.is_some() {
+                                self.bytes.write_all(b"  \"baseline\": ").map_err(|error| error.to_string())?;
+                            }
+                            self.phase = 34;
+                        }
+                    }
+                }
+                BOARD_RELATIONS => {
+                    if let Some(relation) = self.project.board.relations.as_ref().and_then(|relations| relations.relations.get(self.cursor as usize))
+                    {
+                        record(&mut self.bytes, &mut self.first, relation)?;
+                        self.cursor += 1;
+                    } else {
+                        self.bytes.write_all(b"    ]\n  },\n").map_err(|error| error.to_string())?;
                         if self.project.board.baseline.is_some() {
                             self.bytes.write_all(b"  \"baseline\": ").map_err(|error| error.to_string())?;
                         }
+                        self.cursor = 0;
+                        self.first = true;
                         self.phase = 34;
                     }
                 }
@@ -2850,12 +3080,28 @@ impl DocumentsEncoder {
                 }
                 11 => {
                     if let Some(((library, id, revision), definition)) = self.footprint_definitions.pop_first() {
+                        super::assets::check_references(&definition, &self.project.asset_payloads)?;
                         crate::part_instances::storage::insert(
                             &mut self.documents,
                             format!("library/footprints/{library}/{id}.r{revision}.json"),
                             crate::board::definition::write_saved(&definition)?,
                         )?;
                     } else {
+                        self.document_cursor = None;
+                        self.phase = ASSET_PAYLOADS;
+                    }
+                }
+                ASSET_PAYLOADS => {
+                    let assets = &self.project.asset_payloads;
+                    let next = self.document_cursor.as_ref().map_or_else(
+                        || assets.first_key_value(),
+                        |path| assets.range((std::ops::Bound::Excluded(path.clone()), std::ops::Bound::Unbounded)).next(),
+                    );
+                    if let Some((path, bytes)) = next {
+                        self.documents.insert(path.clone(), bytes.to_vec());
+                        self.document_cursor = Some(path.clone());
+                    } else {
+                        self.document_cursor = None;
                         self.phase = 32;
                     }
                 }
@@ -3019,7 +3265,7 @@ impl DocumentsEncoder {
     /// Write the current sheet header and continue with its net labels.
     fn write_sheet_header(&mut self) -> Result<(), String> {
         self.cursor = 0;
-        let format = if self.sheet_has_parent_pin { SHEET_PIN_FORMAT } else { CURRENT_SHEET_FORMAT };
+        let format = sheet_write_format(self.sheet_has_parent_pin);
         sheet_header(&mut self.bytes, &self.project.sheets[self.sheet_cursor], format)?;
         self.phase = 12;
         Ok(())
@@ -3070,6 +3316,8 @@ impl DocumentsEncoder {
 }
 
 const SHEET_TEXTS: u8 = 41;
+const ASSET_PAYLOADS: u8 = 42;
+const BOARD_RELATIONS: u8 = 43;
 const BOARD_FOOTPRINTS_AFTER_ASSIGNMENTS: &[u8] = b"  ],\n  \"footprints\": [\n";
 const DOCUMENT_END: &[u8] = b"  ]\n}\n";
 
@@ -3107,21 +3355,23 @@ pub(crate) fn take_board_record_writes() -> usize {
 const SIZE_ZONES: u8 = 0;
 const SIZE_CHECKS: u8 = 1;
 const SIZE_HEADER: u8 = 2;
-const SIZE_BASELINE: u8 = 3;
-const SIZE_TAIL: u8 = 4;
-const SIZE_ROWS: u8 = 5;
-const SIZE_ASSIGNMENTS: u8 = 6;
-const SIZE_FOOTPRINTS: u8 = 7;
-const SIZE_DONE: u8 = 8;
+const SIZE_RELATIONS: u8 = 3;
+const SIZE_BASELINE: u8 = 4;
+const SIZE_TAIL: u8 = 5;
+const SIZE_ROWS: u8 = 6;
+const SIZE_ASSIGNMENTS: u8 = 7;
+const SIZE_FOOTPRINTS: u8 = 8;
+const SIZE_DONE: u8 = 9;
 
 /// Resumable native board document size check matching the Save writer byte-for-byte.
 ///
 /// It drives the Save writer's own step machines under a budget. One unit is one zone-edge batch
 /// ([`crate::board::zones::ZoneValidationSteps`]), one [`BoardChecks`] step, one
 /// [`BoardHeaderSteps`] step (the opening, one setup material, layer, stratum or layer group, or
-/// the setup closer), one [`crate::board::update::BaselineEncoding`] step, the metadata tail, one
-/// [`BoardRows`] step, or one assignment or footprint record. No unit serializes more than one
-/// board record. Dropping the check at any point cancels it cleanly.
+/// the setup closer), one board relation record or its closing framing, one
+/// [`crate::board::update::BaselineEncoding`] step, the metadata tail, one [`BoardRows`] step, or
+/// one assignment or footprint record. No unit serializes more than one board record. Dropping the
+/// check at any point cancels it cleanly.
 pub(crate) struct BoardSizeCheck {
     bytes: BoardByteCounter,
     phase: u8,
@@ -3138,6 +3388,9 @@ pub(crate) struct BoardSizeCheck {
     last_assignment: Option<u64>,
     first: bool,
     completed: usize,
+    /// Zone-validation units of the checked board, counted at the first poll. The check is stepped
+    /// and polled against one project, so later polls reuse it instead of walking every zone.
+    zone_units: std::sync::OnceLock<usize>,
 }
 
 impl BoardSizeCheck {
@@ -3161,6 +3414,7 @@ impl BoardSizeCheck {
             last_assignment: None,
             first: true,
             completed: 0,
+            zone_units: std::sync::OnceLock::new(),
         }
     }
 
@@ -3174,7 +3428,8 @@ impl BoardSizeCheck {
     /// the [`BoardChecks`] identity-set and pad-stack definition releases, the accepted baseline
     /// and the test-point scan in [`BoardRows`]: these start from lower bounds and grow while they
     /// are stepped, so `total` never decreases and equals `completed` once the check is done. No
-    /// poll scans a baseline.
+    /// poll scans a baseline, and only the first poll walks the zones (at most
+    /// [`crate::board::zones::MAX_ZONES`] zones and their hole rings); every other term is a list length.
     pub(crate) fn progress(&self, project: &Project) -> (usize, usize) {
         if self.phase == SIZE_DONE {
             return (self.completed, self.completed);
@@ -3185,15 +3440,18 @@ impl BoardSizeCheck {
         } else {
             self.checks.steps_lower_bound(project).max(self.checks_steps.saturating_add(1))
         };
+        let relations = board.relations.as_ref().map_or(0, |relations| relations.relations.len().saturating_add(1));
         let baseline = match &board.baseline {
             None => 0,
             Some(_) if self.phase > SIZE_BASELINE => self.baseline_steps,
             Some(baseline) => baseline_steps_lower_bound(baseline).max(self.baseline_steps.saturating_add(1)),
         };
         let rows = if self.phase > SIZE_ROWS { self.rows_steps } else { BoardRows::steps_lower_bound(board).max(self.rows_steps.saturating_add(1)) };
-        let total = crate::board::zones::ZoneValidationSteps::total(project)
+        let zones = *self.zone_units.get_or_init(|| crate::board::zones::ZoneValidationSteps::total(project));
+        let total = zones
             .saturating_add(checks)
             .saturating_add(BoardHeaderSteps::steps(project))
+            .saturating_add(relations)
             .saturating_add(baseline)
             .saturating_add(1)
             .saturating_add(rows)
@@ -3238,8 +3496,28 @@ impl BoardSizeCheck {
                     let done = self.header.step(&mut self.bytes, project, format)?;
                     self.unit(&mut budget);
                     if done {
+                        self.phase = SIZE_RELATIONS;
+                    }
+                }
+                SIZE_RELATIONS => {
+                    // Relations are optional data under the current board format and are omitted when none exist.
+                    let Some(relations) = &board.relations else {
+                        self.phase = SIZE_BASELINE;
+                        continue;
+                    };
+                    if self.cursor == 0 && self.first {
+                        self.bytes.write_all(b"  \"relations\": {\n    \"relations\": [\n").map_err(|error| error.to_string())?;
+                    }
+                    if let Some(relation) = relations.relations.get(self.cursor) {
+                        record(&mut self.bytes, &mut self.first, relation)?;
+                        self.cursor += 1;
+                    } else {
+                        self.bytes.write_all(b"    ]\n  },\n").map_err(|error| error.to_string())?;
+                        self.cursor = 0;
+                        self.first = true;
                         self.phase = SIZE_BASELINE;
                     }
+                    self.unit(&mut budget);
                 }
                 SIZE_BASELINE => {
                     let Some(baseline) = &board.baseline else {
@@ -3317,8 +3595,9 @@ fn baseline_steps_lower_bound(baseline: &crate::board::update::Baseline) -> usiz
     8usize.saturating_add(baseline.components.len().saturating_mul(2)).saturating_add(baseline.nets.len().saturating_mul(13))
 }
 
-/// Check the native board document before adopting an edited board with copper, package maps
-/// or test-point marks. Use the native writer's header, record framing, serialized fields and closing bytes.
+/// Check the native board document before adopting an edited board with copper, package maps,
+/// test-point marks or board relations. Use the native writer's header, record framing, serialized
+/// fields and closing bytes.
 pub(crate) fn check_board_document_size(project: &Project) -> Result<(), String> {
     let mut check = BoardSizeCheck::new(true);
     while !check.step(project, usize::MAX)? {}
@@ -3489,6 +3768,9 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project) -> Result<(), 
     if let Some(outline) = &board.outline {
         writeln!(bytes, "  \"outline\": {},", serde_json::to_string(outline).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     }
+    if let Some(protection) = board.via_protection {
+        writeln!(bytes, "  \"via_protection\": \"{}\",", protection.as_str()).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -3511,8 +3793,62 @@ struct BoardChecks {
     copper_order: Option<Vec<uuid::Uuid>>,
     definition_cursor: Option<crate::board::definition::Key>,
     padstack_definitions: BTreeSet<crate::board::definition::Key>,
+    placement_format: BoardPlacementFormat,
+}
+
+/// Board write features gathered one footprint at a time by the incremental validator.
+#[derive(Clone, Copy, Default)]
+struct BoardPlacementFormat {
     has_board_only: bool,
     has_pad_overrides: bool,
+    /// Whether a board-local pad override carries separate paste openings (board format 67).
+    has_windowed_overrides: bool,
+}
+
+impl BoardPlacementFormat {
+    /// Record the placement fields that require a newer board header.
+    fn observe(&mut self, footprint: &Footprint) {
+        self.has_board_only |= footprint.board_reference.is_some();
+        self.has_pad_overrides |= !footprint.pad_overrides.is_empty();
+        self.has_windowed_overrides |= footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings);
+    }
+}
+
+/// Select the native writer's generation, newest first, so a board without the records a
+/// header needs keeps its earlier format and bytes. Metered writers pass precomputed teardrop
+/// and placement flags from their incremental passes.
+fn board_write_format_from(board: &Board, has_width_changes: bool, has_junctions: bool, placements: BoardPlacementFormat) -> &'static str {
+    if has_width_changes {
+        WIDTH_CHANGE_BOARD_FORMAT
+    } else if has_junctions {
+        JUNCTION_TEARDROP_BOARD_FORMAT
+    } else if board.via_protection.is_some() || board.vias.iter().any(|via| via.protection.is_some()) {
+        VIA_PROTECTION_BOARD_FORMAT
+    } else if placements.has_windowed_overrides {
+        WINDOWED_PASTE_BOARD_FORMAT
+    } else if !board.local_nets.is_empty() {
+        LOCAL_NETS_BOARD_FORMAT
+    } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some())) {
+        BOARD_TEXT_FORMAT
+    } else if !board.pour_keepouts.is_empty() {
+        POUR_KEEPOUT_BOARD_FORMAT
+    } else if board.zones.iter().any(|zone| !zone.holes.is_empty()) {
+        ZONE_HOLES_BOARD_FORMAT
+    } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled)) {
+        FILLED_DRAWING_BOARD_FORMAT
+    } else if placements.has_board_only {
+        BOARD_ONLY_FORMAT
+    } else if board.pad_override_format || placements.has_pad_overrides {
+        PAD_OVERRIDE_BOARD_FORMAT
+    } else {
+        CURRENT_BOARD_FORMAT
+    }
+}
+
+fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
+    let has_width_changes = board.teardrops.iter().any(|record| record.width_change.is_some());
+    let has_junctions = board.teardrops.iter().any(|record| record.host_track.is_some());
+    board_write_format_from(board, has_width_changes, has_junctions, placement_format())
 }
 
 impl BoardChecks {
@@ -3658,8 +3994,8 @@ impl BoardChecks {
                     let has_padstacks =
                         !self.padstack_definitions.is_empty() && footprint.key().is_some_and(|key| self.padstack_definitions.contains(&key));
                     crate::board::padstack::validate_footprint(board, footprint, self.copper_order.as_deref(), has_padstacks)?;
-                    self.has_board_only |= footprint.board_reference.is_some();
-                    self.has_pad_overrides |= !footprint.pad_overrides.is_empty();
+                    crate::board::footprint_rule_area::validate_placement(board, footprint, self.copper_order.as_deref().unwrap_or_default())?;
+                    self.placement_format.observe(footprint);
                     self.index += 1;
                 } else if self.padstack_definitions.is_empty() {
                     return Ok(true);
@@ -3677,31 +4013,12 @@ impl BoardChecks {
         Ok(false)
     }
 
-    /// Select the board write format from the metered footprint pass without rescanning placements.
+    /// Select the board write format from the metered teardrop and footprint passes without rescanning placements.
     fn board_format(&self, board: &crate::board::Board) -> &'static str {
         let has_width_changes = self.width_changes || (self.skip_teardrops && board.teardrops.iter().any(|r| r.width_change.is_some()));
         let has_junctions = self.junctions != 0 || (self.skip_teardrops && board.teardrops.iter().any(|r| r.host_track.is_some()));
-        if has_width_changes {
-            WIDTH_CHANGE_BOARD_FORMAT
-        } else if has_junctions {
-            JUNCTION_TEARDROP_BOARD_FORMAT
-        } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some())) {
-            BOARD_TEXT_FORMAT
-        } else if !board.pour_keepouts.is_empty() {
-            POUR_KEEPOUT_BOARD_FORMAT
-        } else if board.zones.iter().any(|zone| !zone.holes.is_empty()) {
-            ZONE_HOLES_BOARD_FORMAT
-        } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled)) {
-            FILLED_DRAWING_BOARD_FORMAT
-        } else if self.has_board_only {
-            BOARD_ONLY_FORMAT
-        } else if board.pad_override_format || self.has_pad_overrides {
-            PAD_OVERRIDE_BOARD_FORMAT
-        } else {
-            CURRENT_BOARD_FORMAT
-        }
+        board_write_format_from(board, has_width_changes, has_junctions, self.placement_format)
     }
-
     fn advance(&mut self) {
         self.phase += 1;
         self.index = 0;
@@ -3719,8 +4036,8 @@ struct BoardRows {
 
 impl BoardRows {
     /// Lower bound on this pass's steps from list lengths alone: one per graphics layer and item,
-    /// zone, pour keepout, arc, teardrop, track, footprint and via plus the delimiters. Each test-point mark on a
-    /// footprint pad adds one more step, found only while stepping.
+    /// zone, pour keepout, arc, teardrop, track, footprint, via and local-net row plus the delimiters. Each
+    /// test-point mark on a footprint pad adds one more step, found only while stepping.
     fn steps_lower_bound(board: &crate::board::Board) -> usize {
         let list = |len: usize| if len == 0 { 1 } else { len.saturating_add(2) };
         let graphics = board.drawings.as_ref().map_or(0, |graphics| graphics.layers.len().saturating_add(graphics.items.len()).saturating_add(2));
@@ -3734,6 +4051,7 @@ impl BoardRows {
             .saturating_add(list(board.vias.len()))
             .saturating_add(board.footprints().len().saturating_add(1))
             .saturating_add(board.vias.len().saturating_add(1))
+            .saturating_add(list(board.local_nets.rows().len()))
             .saturating_add(1)
     }
 
@@ -3796,7 +4114,8 @@ impl BoardRows {
                 }
             }
             10 => self.optional_rows(bytes, b"  \"pour_keepouts\": [\n", &board.pour_keepouts)?,
-            11 => {
+            11 => self.optional_rows(bytes, b"  \"local_nets\": [\n", board.local_nets.rows())?,
+            12 => {
                 let open: &[u8] = if board.assignments.is_empty() { b"  \"footprints\": [\n" } else { b"  \"assignments\": [\n" };
                 bytes.write_all(open).map_err(|error| error.to_string())?;
                 return Ok(true);
@@ -3972,6 +4291,115 @@ mod tests {
         assert!(checked, "the empty baseline must start emitting within the step bound");
     }
 
+    /// Each board relation consumes one encoder step and counts against the board limit before phase 34.
+    #[test]
+    fn incomplete_relations_step_checks_board_document_size() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        for x in [0_i64, 10_000_000] {
+            session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+            let id = *session.project().unwrap().components.keys().next_back().unwrap();
+            let def = crate::board::definition::basic_components("resistor-0402").unwrap();
+            session
+                .apply(
+                    crate::ASSIGN_FOOTPRINT,
+                    &json!({
+                        "component": format!("component-{id}"),
+                        "library": def.library,
+                        "definition": def.id,
+                        "definition_revision": def.revision,
+                        "mapping": {"1": "1", "2": "2"},
+                        "expected_revision": session.revision(),
+                    }),
+                )
+                .unwrap();
+            session
+                .apply(
+                    crate::PLACE_ASSIGNED_FOOTPRINT,
+                    &json!({
+                        "component": format!("component-{id}"),
+                        "x_nm": x + 3_000_000,
+                        "y_nm": 2_000_000 + x / 2,
+                        "expected_revision": session.revision(),
+                    }),
+                )
+                .unwrap();
+        }
+        let fp = |session: &mut Session, index: usize| {
+            let id = session.project().unwrap().board.footprints()[index].id;
+            let features = session.execute(crate::board::relations::commands::FEATURES, &json!({"fp": format!("footprint-{id}")})).unwrap();
+            features["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|item| (item["reference"]["tag"] == "fp.origin").then(|| item["reference"].clone()))
+                .unwrap()
+        };
+        let first_fp = fp(&mut session, 0);
+        let second_fp = fp(&mut session, 1);
+        for kind in ["horizontal", "vertical"] {
+            session
+                .execute(
+                    crate::board::relations::commands::ADD,
+                    &json!({"expected_revision": session.revision(), "relation": {"kind": kind, "refs": [first_fp, second_fp]}}),
+                )
+                .unwrap();
+        }
+        let snapshot = session.snapshot().unwrap();
+        assert_eq!(snapshot.board.relations.as_ref().unwrap().relations.len(), 2);
+
+        let at_relations = || {
+            let mut encoder = DocumentsEncoder::new(snapshot.clone());
+            for _ in 0..128 {
+                assert!(encoder.step(1).unwrap().is_none());
+                if encoder.phase == super::BOARD_RELATIONS {
+                    break;
+                }
+            }
+            assert_eq!(encoder.phase, super::BOARD_RELATIONS);
+            encoder
+        };
+        let mut reference = at_relations();
+        let mut fits = at_relations();
+        let mut too_large = at_relations();
+        assert!(reference.step(1).unwrap().is_none());
+        assert_eq!(reference.phase, super::BOARD_RELATIONS, "second relation must still be pending");
+        let written = reference.bytes.len();
+        assert!(fits.step_records(1, written).unwrap().is_none());
+        assert_eq!(fits.bytes, reference.bytes);
+        assert_eq!(too_large.step_records(1, written - 1).unwrap_err(), "encoded document exceeds its size limit");
+        assert!(too_large.size_limit_exceeded);
+        assert_eq!(too_large.phase, super::BOARD_RELATIONS);
+        assert!(reference.step(1).unwrap().is_none());
+        assert_eq!(reference.phase, super::BOARD_RELATIONS);
+        assert!(reference.step(1).unwrap().is_none());
+        assert_eq!(reference.phase, 34);
+
+        let documents = encode_documents(snapshot.clone()).unwrap();
+        let saved = &documents[&project_board_path(&documents[ENTRY_POINT]).unwrap().unwrap()];
+        let mut whole = BoardSizeCheck::new(true);
+        assert!(whole.step(&snapshot, usize::MAX).unwrap());
+        assert_eq!(whole.byte_count(), saved.len());
+        let final_total = whole.progress(&snapshot).1;
+        let mut check = BoardSizeCheck::new(true);
+        let mut previous_total = 0;
+        let mut steps = 0;
+        assert_progress(check.progress(&snapshot), 0, &mut previous_total, final_total);
+        loop {
+            let _ = take_board_record_writes();
+            let done = check.step(&snapshot, 1).unwrap();
+            assert!(take_board_record_writes() <= 1);
+            if done {
+                break;
+            }
+            steps += 1;
+            assert_progress(check.progress(&snapshot), steps, &mut previous_total, final_total);
+        }
+        assert_eq!(check.progress(&snapshot), (final_total, final_total));
+        assert_eq!(steps, final_total);
+        assert_eq!(check.byte_count(), saved.len());
+    }
+
     use super::{BoardHeaderSteps, BoardSizeCheck, HEADER_GROUPS, SIZE_BASELINE, SIZE_HEADER, baseline_steps_lower_bound, take_board_record_writes};
     use super::{ENTRY_POINT, Point, Project, board_metadata_header, check_board_document_size, encode_documents, project_board_path};
     use crate::board::track::tests::{copper_layers, routed_fixture, view};
@@ -4126,6 +4554,36 @@ mod tests {
             assert!(total > initial_total);
         }
         assert_eq!(check.byte_count(), saved.len());
+    }
+
+    /// The rows estimate counts the local-net list, so writing it does not grow the progress total:
+    /// a board without test-point marks takes exactly the estimated steps, with and without rows.
+    #[test]
+    fn board_rows_estimate_counts_local_net_rows() {
+        use super::BoardRows;
+        use crate::board::local_nets::{LocalNets, Row};
+
+        /// Write the rows into a scratch buffer and count every step, the last one included.
+        fn steps(board: &crate::board::Board) -> usize {
+            let mut rows = BoardRows::default();
+            let mut sink = Vec::<u8>::new();
+            let mut count = 1usize;
+            while !rows.step(&mut sink, board).unwrap() {
+                count += 1;
+            }
+            count
+        }
+
+        let plain = routed_fixture().snapshot().unwrap();
+        let mut named = (*plain).clone();
+        let rows = vec![Row::Net { id: 1, name: "LOCAL_A".into() }, Row::Net { id: 2, name: "LOCAL_B".into() }];
+        let nets = LocalNets::from_rows(rows, &named.board).unwrap();
+        Arc::make_mut(&mut named.board).local_nets = Arc::new(nets);
+        assert_eq!(named.board.local_nets.rows().len(), 2);
+        assert_eq!(steps(&plain.board), BoardRows::steps_lower_bound(&plain.board));
+        assert_eq!(steps(&named.board), BoardRows::steps_lower_bound(&named.board));
+        // An empty list is one step; two rows are an opening, two rows and a closing step.
+        assert_eq!(BoardRows::steps_lower_bound(&named.board), BoardRows::steps_lower_bound(&plain.board) + 3);
     }
 
     /// Build a strictly convex `count`-vertex polygon in nanometres for zone validation tests.

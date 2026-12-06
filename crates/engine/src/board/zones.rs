@@ -116,6 +116,29 @@ pub struct Zone {
     pub options: Options,
 }
 
+impl Zone {
+    /// Whether `at` lies in the authored zone, including the outer edge and excluding cutouts
+    /// and their edges. The test uses exact integer arithmetic.
+    pub fn contains(&self, at: Point) -> bool {
+        outline_contains(&self.points, at) && !self.holes.iter().any(|hole| outline_contains(hole, at))
+    }
+}
+
+/// Count crossings of a ray toward +x, including points on the outline itself.
+fn outline_contains(points: &[Point], at: Point) -> bool {
+    let mut inside = false;
+    for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+        let side = orient(a, b, at);
+        if side == 0 && (a.x_nm.min(b.x_nm)..=a.x_nm.max(b.x_nm)).contains(&at.x_nm) && (a.y_nm.min(b.y_nm)..=a.y_nm.max(b.y_nm)).contains(&at.y_nm) {
+            return true;
+        }
+        if (a.y_nm > at.y_nm) != (b.y_nm > at.y_nm) && ((b.y_nm > a.y_nm && side > 0) || (b.y_nm < a.y_nm && side < 0)) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
 /// A board-local rule area that excludes derived zone copper.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -383,6 +406,11 @@ pub(crate) struct ZoneValidationSteps {
     area: i128,
     rows: ZoneValidation,
 }
+#[cfg(test)]
+thread_local! {
+    /// Walks of every zone by [`ZoneValidationSteps::total`] on this test thread.
+    pub(crate) static ZONE_TOTAL_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 impl ZoneValidationSteps {
     /// Start before checking board-wide limits and the first zone.
     pub(crate) fn new() -> Self {
@@ -390,6 +418,8 @@ impl ZoneValidationSteps {
     }
     /// Work units required to validate every zone on the board (zero when no zones exist).
     pub(crate) fn total(project: &Project) -> usize {
+        #[cfg(test)]
+        ZONE_TOTAL_WALKS.set(ZONE_TOTAL_WALKS.get() + 1);
         project.board.zones.iter().fold(0usize, |acc, zone| acc.saturating_add(zone_validation_units(zone)))
     }
     /// Advance at most `budget` zone-validation units, decrementing it by the units completed.
@@ -473,7 +503,9 @@ impl ZoneValidationSteps {
     }
 }
 impl Project {
-    /// Report historical net state instead of silently redirecting a zone after a merge or split.
+    /// Report a zone net's registry state. The edit that retires a net moves its zones to a
+    /// unique recorded successor (see `Project::reconcile_nets`); ambiguous, removed and older
+    /// historical identities stay on the zone and are reported here rather than guessed.
     pub fn zone_net_state(&self, net: Uuid) -> &'static str {
         match self.net_registry.record(net).map(|r| &r.state) {
             Some(State::Active {}) => "active",
