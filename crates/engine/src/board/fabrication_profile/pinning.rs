@@ -9,7 +9,7 @@ use super::{
     BoundedWriter, CANONICAL_LENGTH_UNIT, CANONICAL_RATIO_UNIT, CANONICAL_SIZE_ERROR, CURRENT_FORMAT, FabricationProfile, MAX_OFFERED_STACKUPS,
     MAX_PROFILE_BYTES, keyed_list,
 };
-use crate::{CommandError, Project, board::BoardView};
+use crate::{CommandError, Project, board::view::BoardView};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

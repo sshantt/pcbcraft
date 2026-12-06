@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     CommandError, INITIALIZE_BOARD_SETUP, Project, SET_ASSEMBLY_PROFILE, SET_OUTPUT_RECIPE, SET_RULES, Session, SessionScope,
-    board::{BoardView, materials::Source, zones::PourKeepout},
+    board::{materials::Source, view::BoardView, zones::PourKeepout},
     persistence::{
         CURRENT_BOARD_FORMAT, CURRENT_PROJECT_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT, FABRICATION_PROFILE_BOARD_FORMAT,
         FABRICATION_PROFILE_PROJECT_FORMAT, MAX_DOCUMENT_BYTES, decode_documents, decode_packed, encode, encode_documents, encode_packed,
