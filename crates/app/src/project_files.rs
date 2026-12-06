@@ -183,7 +183,7 @@ impl Upgrades {
             changes.push("add paper to older sheets");
         }
         if self.object_ids {
-            changes.push("record permanent object IDs");
+            changes.push("upgrade the project format to record permanent object IDs");
         }
         let summary = match changes.as_slice() {
             [] => return None,
@@ -191,7 +191,8 @@ impl Upgrades {
             [first, second] => format!("{first} and {second}"),
             [head @ .., last] => format!("{} and {last}", head.join(", ")),
         };
-        Some(format!("Project opened · {save} will {summary}"))
+        let compatibility = if self.object_ids { "; the saved file will require a newer build" } else { "" };
+        Some(format!("Project opened · {save} will {summary}{compatibility}"))
     }
 }
 
@@ -800,6 +801,24 @@ mod name_tests {
         assert_eq!(download_file_name("Dual LED demo"), "Dual LED demo.pc");
         assert_eq!(download_file_name("Power: 5V/3V3"), "Power- 5V-3V3.pc");
         assert_eq!(download_file_name(" .. "), "project.pc");
+    }
+
+    /// Adopting permanent object IDs tells the user explicitly that Save upgrades the project
+    /// format and that the saved file will require a newer build, alone or alongside other upgrades.
+    #[test]
+    fn object_id_upgrade_notice_warns_that_the_saved_file_requires_a_newer_build() {
+        use super::Upgrades;
+        let save = if crate::IN_BROWSER { "Download" } else { "Save" };
+        assert_eq!(Upgrades::default().notice(), None);
+        let id_only = format!(
+            "Project opened · {save} will upgrade the project format to record permanent object IDs; the saved file will require a newer build"
+        );
+        assert_eq!(Upgrades { object_ids: true, ..Upgrades::default() }.notice(), Some(id_only));
+        let all = format!(
+            "Project opened · {save} will migrate bundled library references, add paper to older sheets and upgrade the project format to record permanent object IDs; the saved file will require a newer build"
+        );
+        assert_eq!(Upgrades { libraries: true, paper: true, object_ids: true }.notice(), Some(all));
+        assert_eq!(Upgrades { paper: true, ..Upgrades::default() }.notice(), Some(format!("Project opened · {save} will add paper to older sheets")));
     }
 }
 

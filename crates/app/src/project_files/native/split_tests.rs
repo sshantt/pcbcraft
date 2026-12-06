@@ -253,7 +253,8 @@ fn previous_split_folder_opens_previews_and_saves_in_place() {
     assert!(!ids.is_empty());
     assert!(!files.dirty(&s), "opening a legacy project does not invent electrical edits");
     assert!(files.open_notice().contains("add paper to older sheets"), "{}", files.open_notice());
-    assert!(files.open_notice().contains("record permanent object IDs"), "{}", files.open_notice());
+    assert!(files.open_notice().contains("upgrade the project format to record permanent object IDs"), "{}", files.open_notice());
+    assert!(files.open_notice().contains("require a newer build"), "{}", files.open_notice());
     let result = save(s.snapshot().unwrap(), Some(previous), None);
     assert!(matches!(complete(&mut files, &mut s, result), Some(Update::Message(_))));
     assert_eq!(s.revision(), revision);
