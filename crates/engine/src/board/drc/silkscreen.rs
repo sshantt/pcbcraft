@@ -80,7 +80,7 @@ impl Capture {
             }
             for side in [Side::Front, Side::Back] {
                 let index = face(side);
-                if let Some(land) = pad.solder_mask_opening(side, self.copper[index]) {
+                for land in pad.solder_mask_openings(side, self.copper[index]) {
                     self.openings[index].push(Shape { item: Arc::from(format!("{}:{}", footprint.id, pad.number)), contour: land.contour() });
                 }
             }

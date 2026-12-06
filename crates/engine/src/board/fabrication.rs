@@ -1002,7 +1002,7 @@ impl BoardView<'_> {
             }
             let mut gerber = Gerber::new(frame);
             for (pad, placed_cardinal, ..) in &pads {
-                if let Some(land) = pad.solder_mask_opening(surface, layer) {
+                for land in pad.solder_mask_openings(surface, layer) {
                     gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
             }

@@ -544,24 +544,123 @@ fn footprint_preview_bounds_dense_single_pad_replies() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
-/// A revision whose only change is a pad's list of separate paste openings is refused by name,
-/// not reported as an unchanged pad that Apply would accept.
+/// Footprint revision review and adoption support adding, editing, and removing separate paste
+/// and solder-mask opening lists without a spurious copper contact check, and still require Board
+/// Setup when adopting a pad stack onto an unconfigured board.
 #[test]
-fn footprint_preview_refuses_a_revision_that_changes_only_paste_windows() {
+fn footprint_preview_and_apply_support_windowed_paste_and_mask_openings() {
     use crate::board::padstack::{LandGeometry, OffsetLand, PadStack};
-    let opening = |x_nm| OffsetLand {
-        geometry: LandGeometry { width_nm: 100_000, height_nm: 100_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+    use crate::persistence::decode_documents;
+
+    let opening = |width_nm, x_nm| OffsetLand {
+        geometry: LandGeometry { width_nm, height_nm: 100_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
         offset: crate::schematic::Point { x_nm, y_nm: 0 },
     };
+    let pair = |width_nm| vec![opening(width_nm, -100_000), opening(width_nm, 100_000)];
+
+    // 1. Adding mounting paste openings reports only `paste` with no loose ends, and applies cleanly.
     let (mut session, _, params) = fixture(
-        |pad| pad.pad_stack = Some(Box::new(PadStack { mounting_paste_openings: vec![opening(-100_000), opening(100_000)], ..PadStack::default() })),
+        |pad| pad.pad_stack = Some(Box::new(PadStack { mounting_paste_openings: pair(100_000), ..PadStack::default() })),
         false,
     );
-    let revision = session.revision();
+    let front = layer(&session, Side::Front);
+    edit(&mut session, ADD_TRACKS, json!({"layer":front,"width_nm":100_000,"points":[{"x_nm":100_000,"y_nm":0},{"x_nm":500_000,"y_nm":0}]}));
+    let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap();
+    let pad = &report["delta"]["pads"][0];
+    assert_eq!(pad["number"], "2");
+    assert_eq!(pad["changes"], json!(["paste"]));
+    assert_eq!(pad["before"]["paste_sides"], json!(["front"]));
+    assert_eq!(pad["after"]["paste_sides"], json!(["front"]));
+    assert_eq!(pad["after"]["mask_sides"], json!(["front"]));
+    assert_eq!(pad["after"]["geometry"]["pad_stack"]["mounting_paste_openings"].as_array().unwrap().len(), 2);
+    assert_eq!(pad["loose_ends"], json!([]));
+
+    let mut apply_params = params.clone();
+    apply_params["acceptance"] = report["acceptance"].clone();
+    apply_params["expected_revision"] = report["revision"].clone();
+    apply_params["mapping"] = json!({"1":"1","2":"2"});
+    session.execute(crate::APPLY_FOOTPRINT_REVISION, &apply_params).unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    let mut reopened_session = Session::default();
+    reopened_session.open_snapshot(reopened);
+    let board = reopened_session.project().unwrap().boards().next().unwrap();
+    let placed_pad = board.footprints().next().unwrap().pads.into_iter().find(|p| p.number == "2").unwrap();
+    assert_eq!(placed_pad.paste_openings(Side::Front).len(), 2);
+
+    // 2. Editing an existing paste opening list reports `paste` even though paste_sides is unchanged.
+    let (mut session, _, params) = fixture_with_original(
+        |pad| pad.pad_stack = Some(Box::new(PadStack { mounting_paste_openings: pair(100_000), ..PadStack::default() })),
+        |pad| pad.pad_stack = Some(Box::new(PadStack { mounting_paste_openings: pair(120_000), ..PadStack::default() })),
+        false,
+    );
+    let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap();
+    assert_eq!(report["delta"]["pads"][0]["changes"], json!(["paste"]));
+    assert_eq!(report["delta"]["pads"][0]["loose_ends"], json!([]));
+
+    // 3. Adding mounting + opposite mask opening lists on an SMD pad reports `mask`, updates mask_sides,
+    //    and applies & persists in format 16.
+    let (mut session, _, params) = fixture(
+        |pad| {
+            pad.pad_stack = Some(Box::new(PadStack {
+                mounting_mask_openings: pair(120_000),
+                opposite_mask_openings: pair(100_000),
+                ..PadStack::default()
+            }))
+        },
+        false,
+    );
+    let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap();
+    let pad = &report["delta"]["pads"][0];
+    assert_eq!(pad["number"], "2");
+    assert_eq!(pad["changes"], json!(["mask"]));
+    assert_eq!(pad["before"]["mask_sides"], json!(["front"]));
+    assert_eq!(pad["after"]["mask_sides"], json!(["front", "back"]));
+    assert_eq!(pad["after"]["geometry"]["pad_stack"]["mounting_mask_openings"].as_array().unwrap().len(), 2);
+    assert_eq!(pad["after"]["geometry"]["pad_stack"]["opposite_mask_openings"].as_array().unwrap().len(), 2);
+    assert_eq!(pad["loose_ends"], json!([]));
+
+    let mut apply_params = params.clone();
+    apply_params["acceptance"] = report["acceptance"].clone();
+    apply_params["expected_revision"] = report["revision"].clone();
+    apply_params["mapping"] = json!({"1":"1","2":"2"});
+    session.execute(crate::APPLY_FOOTPRINT_REVISION, &apply_params).unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    let mut reopened_session = Session::default();
+    reopened_session.open_snapshot(reopened);
+    let board = reopened_session.project().unwrap().boards().next().unwrap();
+    let placed_pad = board.footprints().next().unwrap().pads.into_iter().find(|p| p.number == "2").unwrap();
+    assert_eq!(placed_pad.mask_openings(Side::Front).len(), 2);
+    assert_eq!(placed_pad.mask_openings(Side::Back).len(), 2);
+
+    // 4. Editing a mask opening list without changing sides still reports `mask`.
+    let (mut session, _, params) = fixture_with_original(
+        |pad| pad.pad_stack = Some(Box::new(PadStack { mounting_mask_openings: pair(100_000), ..PadStack::default() })),
+        |pad| pad.pad_stack = Some(Box::new(PadStack { mounting_mask_openings: pair(140_000), ..PadStack::default() })),
+        false,
+    );
+    let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap();
+    assert_eq!(report["delta"]["pads"][0]["changes"], json!(["mask"]));
+
+    // 5. Removing an opening list back to inherited still reports `paste`.
+    let (mut session, _, params) = fixture_with_original(
+        |pad| pad.pad_stack = Some(Box::new(PadStack { mounting_paste_openings: pair(100_000), ..PadStack::default() })),
+        |pad| pad.pad_stack = None,
+        false,
+    );
+    let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap();
+    assert_eq!(report["delta"]["pads"][0]["changes"], json!(["paste"]));
+
+    // 6. A board without Board Setup still refuses adopting a pad stack with opening lists.
+    let (mut session, _, params) = fixture(
+        |pad| pad.pad_stack = Some(Box::new(PadStack { mounting_paste_openings: pair(100_000), ..PadStack::default() })),
+        false,
+    );
+    Arc::make_mut(&mut Arc::make_mut(session.project.as_mut().unwrap()).board).setup = None;
     let error = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap_err();
     assert_eq!(error.code(), crate::error_codes::ErrorCode::Unavailable);
-    assert!(error.to_string().contains("separate paste openings"), "{error}");
-    assert_eq!(session.revision(), revision);
+    assert!(error.to_string().contains("Initialize Board Setup"), "{error}");
 }
 
 /// Target errors, unavailable catalog content, and a conflicting latest revision never substitute

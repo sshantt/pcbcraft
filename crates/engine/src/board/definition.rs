@@ -38,8 +38,11 @@ pub(crate) const USER_ARTWORK_FORMAT: &str = "pcbcraft-footprint/14";
 /// Format 14 plus separate (windowed) paste openings on a pad face. Written only when a pad
 /// carries a paste opening list, so other definitions keep their earlier format and bytes.
 pub(crate) const WINDOWED_PASTE_FORMAT: &str = "pcbcraft-footprint/15";
+/// Format 15 plus separate (windowed) solder-mask openings on a pad face. Written only when a pad
+/// carries a solder-mask opening list, so other definitions keep their earlier format and bytes.
+pub(crate) const WINDOWED_MASK_FORMAT: &str = "pcbcraft-footprint/16";
 /// Every native footprint format this build reads, oldest first.
-pub(crate) const FORMATS: [&str; 10] = [
+pub(crate) const FORMATS: [&str; 11] = [
     LEGACY_FORMAT,
     NPTH_FORMAT,
     SLOT_FORMAT,
@@ -50,6 +53,7 @@ pub(crate) const FORMATS: [&str; 10] = [
     POLYGON_PAD_FORMAT,
     USER_ARTWORK_FORMAT,
     WINDOWED_PASTE_FORMAT,
+    WINDOWED_MASK_FORMAT,
 ];
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
@@ -547,6 +551,11 @@ impl RectPad {
             || self.pad_stack.as_ref().is_some_and(|stack| stack.has_concave_polygon())
     }
 
+    /// Whether a face carries separate solder-mask openings, which need footprint format 16.
+    pub(crate) fn has_mask_openings(&self) -> bool {
+        self.pad_stack.as_ref().is_some_and(|stack| stack.has_mask_openings())
+    }
+
     /// Whether a face carries separate paste openings, which need footprint format 15.
     pub(crate) fn has_paste_openings(&self) -> bool {
         self.pad_stack.as_ref().is_some_and(|stack| stack.has_paste_openings())
@@ -612,6 +621,7 @@ impl RectPad {
         if let Some(stack) = &self.pad_stack
             && (self.opposite_copper.is_some()
                 || !stack.valid(self.center, self.copper, self.drill_nm, self.plated_slot.is_some())
+                || stack.validate_mask_openings(self).is_err()
                 || stack.validate_paste_openings(self).is_err())
         {
             return false;
@@ -832,6 +842,15 @@ impl FootprintDefinition {
             || !self.outline_cutouts.is_empty()
             || !self.outline_segments.is_empty()
             || !self.mechanical_slots.is_empty();
+        let has_mask_openings = self.pads.iter().any(RectPad::has_mask_openings);
+        if (self.format == WINDOWED_MASK_FORMAT) != has_mask_openings {
+            return Err(format!(
+                "separate solder-mask openings require {WINDOWED_MASK_FORMAT}, and {WINDOWED_MASK_FORMAT} requires a pad with separate solder-mask openings"
+            ));
+        }
+        if self.format == WINDOWED_MASK_FORMAT {
+            return Ok(());
+        }
         let has_paste_openings = self.pads.iter().any(RectPad::has_paste_openings);
         if (self.format == WINDOWED_PASTE_FORMAT) != has_paste_openings {
             return Err(format!(
@@ -916,6 +935,7 @@ impl FootprintDefinition {
         }
         for pad in &self.pads {
             if let Some(stack) = &pad.pad_stack {
+                stack.validate_mask_openings(pad).map_err(|why| format!("pad {} mask openings: {why}", pad.number))?;
                 stack.validate_paste_openings(pad).map_err(|why| format!("pad {} paste openings: {why}", pad.number))?;
             }
         }
@@ -939,7 +959,7 @@ impl FootprintDefinition {
                 && self.reference_images.is_empty()
                 && (self.layer_artwork.is_empty()
                     && !self.fields.iter().any(|field| field.visible && field.layer.is_some())
-                    && (!matches!(self.format.as_str(), CURRENT_FORMAT | USER_ARTWORK_FORMAT | WINDOWED_PASTE_FORMAT)
+                    && (!matches!(self.format.as_str(), CURRENT_FORMAT | USER_ARTWORK_FORMAT | WINDOWED_PASTE_FORMAT | WINDOWED_MASK_FORMAT)
                         || (self.artwork.is_empty() && self.silkscreen.is_empty()))))
             || numbers.len() != self.pads.len()
             || self.pads.iter().any(|p| crate::schematic::PinNumber::new(&p.number).is_none())

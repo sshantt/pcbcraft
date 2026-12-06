@@ -433,6 +433,38 @@ class Footprint14CandidateTests(unittest.TestCase):
                 result = self.check(document, enable=False)
                 self.assertEqual(result.returncode != 0, bool(expected), (stack, result.stderr))
 
+    def test_native_footprint_windowed_mask_openings(self):
+        """Accept 2 to 64 simple solder-mask openings per face in format 16 only, never beside a single mask opening."""
+        document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
+        window = {"geometry": {"width_nm": 200000, "height_nm": 200000, "rotation": 0, "shape": "rectangle"},
+                  "offset": {"x_nm": -130000, "y_nm": 0}}
+        windows = [window, dict(window, offset={"x_nm": 130000, "y_nm": 0})]
+        document["format"] = "pcbcraft-footprint/16"
+        stack = document["pads"][0]["pad_stack"] = {
+            "mounting_mask_openings": windows,
+            "mounting_paste_openings": windows,
+        }
+        result = self.check(document, enable=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Opposite mask openings are valid even on a component-side pad (unlike opposite paste openings).
+        document["pads"][0]["pad_stack"] = {"opposite_mask_openings": windows}
+        result = self.check(document, enable=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Closed earlier formats reject the mask opening lists.
+        for earlier in ("pcbcraft-footprint/14", "pcbcraft-footprint/15"):
+            self.assertNotEqual(self.check(dict(document, format=earlier), enable=False).returncode, 0, earlier)
+        for invalid in (
+            {"mounting_mask_openings": [window]},
+            {"mounting_mask_openings": [window] * 65},
+            dict(stack, mounting_mask={"kind": "omitted"}),
+            {"opposite_mask_openings": windows, "opposite_mask": {"kind": "omitted"}},
+            {"mounting_mask_openings": [dict(window, geometry=dict(window["geometry"], shape={"trapezoid": {"kind": "x", "delta_nm": 1000}})), window]},
+            # Format 16 needs at least one pad with a mask opening list.
+            {"mounting_paste_openings": windows},
+        ):
+            document["pads"][0]["pad_stack"] = invalid
+            self.assertNotEqual(self.check(document, enable=False).returncode, 0, invalid)
+
     def test_candidate_supports_extended_land_shapes_in_the_pad_stack(self):
         """Use extended lands on an inner layer and an independently derived mask opening."""
         document = self.example()

@@ -114,8 +114,9 @@ impl Process {
                 (true, true) => &stack.mounting_paste,
                 (false, true) => &stack.opposite_paste,
             };
-            // Separate paste openings are explicit, so process paste offsets leave them unchanged.
-            if aperture.is_some() || paste && !stack.paste_openings(mounting).is_empty() {
+            // Separate mask or paste openings are explicit, so process offsets leave them unchanged.
+            let has_list = if paste { !stack.paste_openings(mounting).is_empty() } else { !stack.mask_openings(mounting).is_empty() };
+            if aperture.is_some() || has_list {
                 return Ok(None);
             }
             if let Some(entry) = stack.copper.iter().find(|entry| entry.layer == side) {

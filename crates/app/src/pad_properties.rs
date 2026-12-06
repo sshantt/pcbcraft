@@ -5,7 +5,7 @@ use pcbcraft_chrome::{automation, controls, properties, units::Unit};
 use pcbcraft_engine::{
     board::{
         definition::{CopperBinding, PadShape, RectPad},
-        padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack},
+        padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, MAX_MASK_OPENINGS, MAX_PASTE_OPENINGS, OffsetLand, PadStack},
         setup::Stratum,
         view::BoardView,
     },
@@ -108,7 +108,7 @@ pub(super) fn default_fields(ui: &mut Ui, id: Id, draft: &mut RectPad, unit: Uni
 /// The local geometry for the currently selected copper and process layers.
 pub(super) struct StackPreview {
     pub(super) land: Option<OffsetLand>,
-    pub(super) opening: Option<OffsetLand>,
+    pub(super) openings: Vec<OffsetLand>,
 }
 
 /// Edit layer overrides using either the placed board's named layers or reusable selectors.
@@ -189,23 +189,43 @@ pub(super) fn stack_fields(
         .unwrap_or_else(|| "mounting_mask".into());
     let selector = handle.map(|handle| format!("{handle}:aperture"));
     choice(ui, "Aperture", aperture_id, &mut selection, &aperture_choices, selector.as_deref());
-    let (opposite, paste, feature) = match selection.as_str() {
-        "opposite_mask" => (true, false, &mut stack.opposite_mask),
-        "mounting_paste" => (false, true, &mut stack.mounting_paste),
-        "opposite_paste" => (true, true, &mut stack.opposite_paste),
-        _ => (false, false, &mut stack.mounting_mask),
+    let (opposite, paste, max_openings) = match selection.as_str() {
+        "opposite_mask" => (true, false, MAX_MASK_OPENINGS),
+        "mounting_paste" => (false, true, MAX_PASTE_OPENINGS),
+        "opposite_paste" => (true, true, MAX_PASTE_OPENINGS),
+        _ => (false, false, MAX_MASK_OPENINGS),
     };
-    let scope = handle.map(|handle| format!("{handle}:opening:{selection}"));
-    feature_fields(ui, aperture_id.with(&selection), ("Opening", scope.as_deref()), feature, default.clone(), unit, true);
-    let opening_override = feature.clone();
     let surface = if opposite { CopperSelector::Opposite } else { CopperSelector::Mounting };
-    let opening = if opening_override.is_some() {
-        preview_feature(opening_override, default)
+    let copper = stack.copper.iter().find(|entry| entry.layer == surface).map(|entry| entry.feature.clone());
+    let seed_reference = preview_feature(copper.clone(), default.clone()).unwrap_or_else(|| default.clone());
+    let (feature, openings) = match selection.as_str() {
+        "opposite_mask" => (&mut stack.opposite_mask, &mut stack.opposite_mask_openings),
+        "mounting_paste" => (&mut stack.mounting_paste, &mut stack.mounting_paste_openings),
+        "opposite_paste" => (&mut stack.opposite_paste, &mut stack.opposite_paste_openings),
+        _ => (&mut stack.mounting_mask, &mut stack.mounting_mask_openings),
+    };
+    let allow_multiple = !paste || !opposite || pad.copper == CopperBinding::AllCopper || !openings.is_empty();
+    let scope = handle.map(|handle| format!("{handle}:opening:{selection}"));
+    aperture_fields(
+        ui,
+        aperture_id.with(&selection),
+        ("Opening", scope.as_deref()),
+        feature,
+        openings,
+        default.clone(),
+        &seed_reference,
+        unit,
+        allow_multiple,
+        max_openings,
+    );
+    let preview_openings = if !openings.is_empty() {
+        openings.clone()
+    } else if feature.is_some() {
+        preview_feature(feature.clone(), default).into_iter().collect()
     } else if (paste && pad.copper == CopperBinding::AllCopper) || (opposite && pad.copper == CopperBinding::ComponentSide) {
-        None
+        Vec::new()
     } else {
-        let copper = stack.copper.iter().find(|entry| entry.layer == surface).map(|entry| entry.feature.clone());
-        preview_feature(copper, default)
+        preview_feature(copper, default).into_iter().collect()
     };
     ui.data_mut(|data| data.insert_temp(aperture_id, selection));
     let mut comparison = original;
@@ -214,7 +234,7 @@ pub(super) fn stack_fields(
         pad.opposite_copper = None;
         pad.pad_stack = (stack != PadStack::default()).then(|| Box::new(stack));
     }
-    StackPreview { land, opening }
+    StackPreview { land, openings: preview_openings }
 }
 
 /// Show inherited geometry and explicit omissions with the same rules as fabrication.
@@ -223,6 +243,160 @@ fn preview_feature(value: Option<LayerFeature>, default: OffsetLand) -> Option<O
         None => Some(default),
         Some(LayerFeature::Shape { land }) => Some(land),
         Some(LayerFeature::Omitted) => None,
+    }
+}
+
+/// Edit one process aperture face: inherit from copper, author a single shape, author a list of
+/// 2 to `max_openings` separate openings, or omit the opening completely.
+#[allow(clippy::too_many_arguments)]
+fn aperture_fields(
+    ui: &mut Ui,
+    id: Id,
+    field: (&str, Option<&str>),
+    feature: &mut Option<LayerFeature>,
+    openings: &mut Vec<OffsetLand>,
+    default: OffsetLand,
+    seed_reference: &OffsetLand,
+    unit: Unit,
+    allow_multiple: bool,
+    max_openings: usize,
+) {
+    let (label, handle) = field;
+    let mode = if !openings.is_empty() {
+        "multiple"
+    } else {
+        match feature {
+            None => "inherit",
+            Some(LayerFeature::Omitted) => "omit",
+            Some(LayerFeature::Shape { .. }) => "custom",
+        }
+    };
+    let mut selection = mode.to_owned();
+    let mut options = vec![("inherit", "Inherit".into()), ("custom", "Custom".into())];
+    if allow_multiple {
+        options.push(("multiple", "Multiple openings".into()));
+    }
+    options.push(("omit", "Omit".into()));
+    let mode_handle = handle.map(|handle| format!("{handle}:mode"));
+    choice(ui, label, id, &mut selection, &options, mode_handle.as_deref());
+    if selection != mode {
+        match selection.as_str() {
+            "omit" => {
+                openings.clear();
+                *feature = Some(LayerFeature::Omitted);
+            }
+            "custom" => {
+                let land = openings.first().cloned().unwrap_or(default);
+                openings.clear();
+                *feature = Some(LayerFeature::Shape { land });
+            }
+            "multiple" => {
+                *feature = None;
+                if openings.len() < 2 {
+                    *openings = seed_openings(seed_reference);
+                }
+            }
+            _ => {
+                openings.clear();
+                *feature = None;
+            }
+        }
+    }
+    if let Some(LayerFeature::Shape { land }) = feature {
+        land_fields(ui, id, land, unit, true, handle);
+    } else if !openings.is_empty() {
+        let add_handle = handle.map(|handle| format!("{handle}:add"));
+        if action_button(ui, openings.len() < max_openings, "Add opening", add_handle.as_deref()).clicked() {
+            openings.push(next_opening(openings));
+        }
+        let mut remove = None;
+        let count = openings.len();
+        for (index, opening) in openings.iter_mut().enumerate() {
+            let item_handle = handle.map(|handle| format!("{handle}:item:{index}"));
+            let title = format!("Opening {}", index + 1);
+            let body = |ui: &mut Ui| {
+                land_fields(ui, id.with(("opening", index)), opening, unit, true, item_handle.as_deref());
+                let remove_handle = item_handle.as_ref().map(|item| format!("{item}:remove"));
+                if action_button(ui, count > 2, "Remove opening", remove_handle.as_deref()).clicked() {
+                    remove = Some(index);
+                }
+            };
+            if let Some(item_handle) = &item_handle {
+                controls::named_collapsing(ui, id.with(("item", index)), &title, index == 0, None, item_handle.clone(), body);
+            } else {
+                controls::collapsing(ui, id.with(("item", index)), &title, index == 0, None, body);
+            }
+        }
+        if let Some(index) = remove {
+            openings.remove(index);
+        }
+    }
+}
+
+/// Seed two valid, non-overlapping rectangular openings centered within a reference land so
+/// switching to multiple openings starts in a valid state.
+fn seed_openings(reference: &OffsetLand) -> Vec<OffsetLand> {
+    let (w, h, cx, cy) = match &reference.geometry.shape {
+        PadShape::Polygon { points, .. } if !points.is_empty() => {
+            let (min_x, max_x) = points.iter().fold((i64::MAX, i64::MIN), |(lo, hi), p| (lo.min(p.x_nm), hi.max(p.x_nm)));
+            let (min_y, max_y) = points.iter().fold((i64::MAX, i64::MIN), |(lo, hi), p| (lo.min(p.y_nm), hi.max(p.y_nm)));
+            ((max_x - min_x).max(1), (max_y - min_y).max(1), (min_x + max_x) / 2, (min_y + max_y) / 2)
+        }
+        _ => (reference.geometry.width_nm.max(1), reference.geometry.height_nm.max(1), 0, 0),
+    };
+    let rotation = reference.geometry.rotation;
+    let (win_w, win_h, dx, dy) = if w >= h {
+        let win_w = (w / 3).max(1);
+        let win_h = (h / 2).max(1);
+        let dx = (w / 4).max(win_w / 2 + 1);
+        (win_w, win_h, dx, 0)
+    } else {
+        let win_w = (w / 2).max(1);
+        let win_h = (h / 3).max(1);
+        let dy = (h / 4).max(win_h / 2 + 1);
+        (win_w, win_h, 0, dy)
+    };
+    let limit = pcbcraft_engine::board::MAX_REFERENCE_OFFSET_NM;
+    let place = |sx: i64, sy: i64| {
+        let (rx, ry) = pcbcraft_engine::board::rotate(cx.saturating_add(sx), cy.saturating_add(sy), rotation);
+        OffsetLand {
+            geometry: LandGeometry { width_nm: win_w, height_nm: win_h, rotation, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+            offset: Point {
+                x_nm: reference.offset.x_nm.saturating_add(rx).clamp(-limit, limit),
+                y_nm: reference.offset.y_nm.saturating_add(ry).clamp(-limit, limit),
+            },
+        }
+    };
+    vec![place(-dx, -dy), place(dx, dy)]
+}
+
+/// Clone the last opening shifted along its local X axis so newly added entries do not overlap.
+fn next_opening(openings: &[OffsetLand]) -> OffsetLand {
+    let limit = pcbcraft_engine::board::MAX_REFERENCE_OFFSET_NM;
+    let mut added = openings.last().cloned().unwrap_or(OffsetLand {
+        geometry: LandGeometry { width_nm: 200_000, height_nm: 200_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+        offset: Point { x_nm: 0, y_nm: 0 },
+    });
+    let step = added.geometry.width_nm.saturating_add((added.geometry.width_nm / 4).max(1));
+    let (dx, dy) = pcbcraft_engine::board::rotate(step, 0, added.geometry.rotation);
+    let candidate = Point { x_nm: added.offset.x_nm.saturating_add(dx), y_nm: added.offset.y_nm.saturating_add(dy) };
+    if candidate.x_nm.abs() <= limit && candidate.y_nm.abs() <= limit {
+        added.offset = candidate;
+    } else {
+        added.offset = Point {
+            x_nm: added.offset.x_nm.saturating_sub(dx).clamp(-limit, limit),
+            y_nm: added.offset.y_nm.saturating_sub(dy).clamp(-limit, limit),
+        };
+    }
+    added
+}
+
+/// Render an enabled/disabled action button with an optional live automation handle.
+fn action_button(ui: &mut Ui, enabled: bool, label: &str, handle: Option<&str>) -> egui::Response {
+    if let Some(handle) = handle {
+        controls::named_button(ui, enabled, label, handle)
+    } else {
+        controls::enabled_button(ui, enabled, label)
     }
 }
 

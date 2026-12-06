@@ -196,7 +196,8 @@ margin around the opening. A [format 8 footprint](footprint-schema.md) can overr
 copper of a circular plated pad. In format 9, **Pad Properties** can override
 copper on individual layers and define separate mask and paste openings.
 A format 15 pad can carry a [windowed paste pattern](footprint-schema-v14.md#windowed-paste-openings)
-of several paste openings on one face.
+of several paste openings on one face, and a format 16 pad can similarly carry
+several solder-mask openings on one face.
 The connector's barrel still spans the board when an inner land is omitted.
 Fabrication export writes straight plated and non-plated slots in their
 respective drill files, using the finished slot width. See the

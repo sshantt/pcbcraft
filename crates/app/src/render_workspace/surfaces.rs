@@ -69,7 +69,7 @@ pub(super) fn visit(
                 if let Some(message) = footprint.pads.iter().find_map(PadView::aperture_error) {
                     return Err(pcbcraft_geometry::GeometryError::new(pcbcraft_geometry::ErrorCode::OperationFailed, message));
                 }
-                for land in footprint.pads.iter().filter_map(|pad| outer_pad_land(pad, footprint.bottom, side, copper_layer)) {
+                for land in footprint.pads.iter().flat_map(|pad| outer_pad_mask_openings(pad, footprint.bottom, side, copper_layer)) {
                     openings.push(land.analytic_material().map_or_else(|| land.contour().planar_region(board1_xy, 0), Regions::reflect_y)?);
                 }
                 for graphic in footprint.user_graphics.iter().filter(|graphic| graphic.layer == mask.id) {
@@ -199,6 +199,15 @@ fn visit_mask_over_copper(
         }
     }
     Ok(())
+}
+
+/// Use explicit windowed solder-mask openings when authored, otherwise the effective single opening.
+fn outer_pad_mask_openings(pad: &PadView, bottom: bool, side: Side, layer: Option<uuid::Uuid>) -> Vec<PadLand> {
+    let windowed = pad.mask_openings(side);
+    if !windowed.is_empty() {
+        return windowed.to_vec();
+    }
+    outer_pad_land(pad, bottom, side, layer).into_iter().collect()
 }
 
 /// Use the effective land on configured boards and the mounting side on legacy boards.

@@ -9,8 +9,9 @@ footprint artwork on user layers and creates matching board layers. The shared
 `app.library_edit` action `set_user_artwork` replaces both arrays in one
 revision-checked, undoable operation. Editor drafts carrying these records use
 `pcbcraft-library-item/10`. The [format 15 schema](../schemas/footprint-v15.schema.json)
-is format 14 plus [windowed paste openings](#windowed-paste-openings); format 14 itself
-stays closed to them.
+is format 14 plus [windowed paste openings](#windowed-paste-openings), and the
+[format 16 schema](../schemas/footprint-v16.schema.json) adds windowed
+solder-mask openings; earlier formats stay closed to them.
 
 The [extended candidate](../schemas/footprint-v14-candidate.schema.json)
 describes the additional data discussed below. Validate it offline with
@@ -148,36 +149,55 @@ The reader refuses a list with fewer than two or more than 64 openings, so a
 pad with one opening keeps its format 9 `mounting_paste` or `opposite_paste`
 encoding. A face lists either one opening or several, not both. Each opening
 is a rectangle, rounded rectangle, circle or oval with a positive size. Its
-bounding rectangle must lie on the copper land of the same face: that face's
-copper override, otherwise the shared land. A component-side pad has no
-opposite-face copper, so it cannot list opposite-face openings. The land must be convex, so
-compound, chamfered, trapezoid and concave lands cannot hold windows yet. Two
+filled shape must lie inside the copper land of the same face: that face's
+copper override, otherwise the shared land, including compound, chamfered,
+trapezoid and polygon lands. A component-side pad has no
+opposite-face copper, so it cannot list opposite-face openings. Two
 openings must not overlap or touch. Process paste margins and ratios do not
 resize the openings.
 Footprint revision review (`library.preview_footprint_revision` and adoption)
-refuses a revision whose pads list openings, before or after the change, until
-it can describe a change to them.
+reviews and applies changes to paste and solder-mask opening lists without
+requiring a copper contact check when copper is unchanged, reporting `paste`
+and/or `mask` in `delta.pads`.
 
-A definition that uses either list is written as `pcbcraft-footprint/15`,
-which keeps every format 14 feature; footprints without a list keep their
-format and bytes. The reader refuses a list under format 14 or earlier, and
-refuses format 15 without one. Editor drafts with a list use
-`pcbcraft-library-item/11`. A board-local **Pad Properties** override carries
-its own copy of the pad stack, openings included; a board with such an
-override is saved as `pcbcraft-board/67` (see
+In `pcbcraft-footprint/16`, `pad_stack` also accepts `mounting_mask_openings`
+and `opposite_mask_openings` with the same 2 to 64 simple non-overlapping
+shapes. A face lists either one mask override (`mounting_mask` /
+`opposite_mask`) or a mask opening list, not both. Unlike paste openings,
+solder-mask openings are not required to stay inside the copper land (so
+non-solder-mask-defined openings and opposite-face mask openings on surface
+pads remain valid). Process solder-mask margins do not resize explicit mask
+opening lists. Silkscreen-to-mask clearance DRC, the 3D board mask preview,
+and solder-mask Gerber export consume every opening in the list.
+
+A definition that uses a mask opening list is written as `pcbcraft-footprint/16`
+(which also accepts paste opening lists and every format 14 feature), while a
+definition with only paste opening lists uses `pcbcraft-footprint/15`;
+footprints without either list keep their earlier format and bytes. The reader
+refuses a paste list under format 14 or earlier, refuses a mask list under
+format 15 or earlier, refuses format 15 without a paste opening list, and
+refuses format 16 without a mask opening list. Editor drafts use
+`pcbcraft-library-item/11` for paste opening lists and
+`pcbcraft-library-item/12` for mask opening lists. A board-local **Pad Properties**
+override carries its own copy of the pad stack, openings included; a board with
+such an override is saved as `pcbcraft-board/67` (paste lists) or
+`pcbcraft-board/68` (mask lists; see
 [native project storage](../formats/native-project-storage.md#current-board-records)).
 
-Placement, rotation and flips move the openings with the pad. The paste
-Gerber of the face writes each opening as a separate paste opening, and that
-face gets no full-land paste opening. At right-angle placements a rectangle
+Placement, rotation and flips move paste and mask openings with the pad. The
+face's paste or solder-mask Gerber writes each opening separately, and that
+face gets no full-land derived opening. At right-angle placements a rectangle
 or oval opening is a standard R or O flash. At other angles a rectangle is
 written as a filled region with its exact corners and an oval as a stroke
-with round ends; a circle is always a flash. The other paste face and the
-copper layers get none of them.
-The Footprint Editor and Pad Properties do not edit the lists yet;
-library sources and `pcb.set_pad_properties` can set them. PCB Layout
-does not draw paste openings; the Manufacturing review shows them in the paste
-layer.
+with round ends; a circle is always a flash. The other face and the copper
+layers get none of them.
+Both the Footprint Editor and Pad Properties expose a **Multiple openings**
+mode for mounting and opposite paste and solder-mask faces, allowing authors
+to add, edit and remove individual openings (2 to 64 per face) with live
+preview in the pad stack diagram; library sources and `pcb.set_pad_properties`
+can also set them. PCB Layout does not draw paste openings; the Manufacturing
+review shows them in the paste layer, and the 3D view cuts every solder-mask
+opening.
 
 `mechanical_slots` carries non-plated obround openings independent of the
 electrical pads. The centre, width, length and rotation of a finished slot are

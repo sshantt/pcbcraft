@@ -136,6 +136,14 @@ pub struct PadStack {
     pub mounting_paste: Option<LayerFeature>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub opposite_paste: Option<LayerFeature>,
+    /// Two or more separate solder-mask openings on the mounting face. They replace that face's
+    /// single mask aperture, carry no copper, and need footprint format 16, or board format 68
+    /// when only a board-local pad override carries them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "present_mask_openings")]
+    pub mounting_mask_openings: Vec<OffsetLand>,
+    /// Two or more separate solder-mask openings on the opposite face, with the same rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "present_mask_openings")]
+    pub opposite_mask_openings: Vec<OffsetLand>,
     /// Two or more separate paste openings on the mounting face, for a windowed stencil. They
     /// replace that face's single paste aperture, carry no copper, and need footprint format 15,
     /// or board format 67 when only a board-local pad override carries them.
@@ -146,8 +154,21 @@ pub struct PadStack {
     pub opposite_paste_openings: Vec<OffsetLand>,
 }
 
+/// Most separate solder-mask openings one pad face can carry.
+pub const MAX_MASK_OPENINGS: usize = 64;
+
 /// Most separate paste openings one pad face can carry.
 pub const MAX_PASTE_OPENINGS: usize = 64;
+
+/// A present mask opening list must hold at least two openings, so a single opening keeps its
+/// `mounting_mask` or `opposite_mask` encoding and an empty list cannot vanish on save.
+fn present_mask_openings<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<OffsetLand>, D::Error> {
+    let openings = Vec::<OffsetLand>::deserialize(deserializer)?;
+    if !(2..=MAX_MASK_OPENINGS).contains(&openings.len()) {
+        return Err(serde::de::Error::custom(format!("a mask opening list holds 2 to {MAX_MASK_OPENINGS} openings")));
+    }
+    Ok(openings)
+}
 
 /// A present opening list must hold at least two openings, so a single opening keeps its
 /// `mounting_paste` or `opposite_paste` encoding and an empty list cannot vanish on save.
@@ -187,7 +208,7 @@ impl PadStack {
     }
 
     /// Transform the authored orientations and offset vectors around the pad's own center,
-    /// including every separate paste opening. Fails when an offset leaves native bounds.
+    /// including every separate mask or paste opening. Fails when an offset leaves native bounds.
     pub(crate) fn transformed(mut self, transform: crate::library_graphics::Transform) -> Result<Self, String> {
         let zero = Point { x_nm: 0, y_nm: 0 };
         let vector = crate::library_graphics::Transform { pivot: zero, offset: zero, ..transform };
@@ -204,6 +225,8 @@ impl PadStack {
                 LayerFeature::Shape { land } => Some(land),
                 LayerFeature::Omitted => None,
             })
+            .chain(self.mounting_mask_openings.iter_mut())
+            .chain(self.opposite_mask_openings.iter_mut())
             .chain(self.mounting_paste_openings.iter_mut())
             .chain(self.opposite_paste_openings.iter_mut());
         for land in lands {
@@ -212,6 +235,17 @@ impl PadStack {
             land.geometry.shape = land.geometry.shape.reflected_local(transform);
         }
         Ok(self)
+    }
+
+    /// Separate solder-mask openings on the mounting or opposite face. Empty when that face uses
+    /// its single mask aperture or the pad-derived opening.
+    pub fn mask_openings(&self, mounting: bool) -> &[OffsetLand] {
+        if mounting { &self.mounting_mask_openings } else { &self.opposite_mask_openings }
+    }
+
+    /// Whether either face has a windowed solder-mask pattern, which needs footprint format 16.
+    pub fn has_mask_openings(&self) -> bool {
+        !self.mounting_mask_openings.is_empty() || !self.opposite_mask_openings.is_empty()
     }
 
     /// Separate paste openings on the mounting or opposite face. Empty when that face uses
@@ -225,15 +259,55 @@ impl PadStack {
         !self.mounting_paste_openings.is_empty() || !self.opposite_paste_openings.is_empty()
     }
 
+    /// Check both faces' separate solder-mask openings against the pad they belong to. Each face
+    /// lists either nothing or 2 to [`MAX_MASK_OPENINGS`] openings and then has no single mask
+    /// aperture. Every opening is a rectangle, rounded rectangle, circle or oval with positive
+    /// size and a valid offset, and no two openings on the same face overlap or touch. Like a
+    /// single explicit mask aperture, separate mask openings may extend beyond copper (NSMD) or
+    /// open an opposite face independently of copper. Process mask margins do not resize them.
+    pub(crate) fn validate_mask_openings(&self, pad: &super::definition::RectPad) -> Result<(), &'static str> {
+        for mounting in [true, false] {
+            let openings = self.mask_openings(mounting);
+            if openings.is_empty() {
+                continue;
+            }
+            if !(2..=MAX_MASK_OPENINGS).contains(&openings.len()) {
+                return Err("a face lists 2 to 64 separate mask openings");
+            }
+            let single = if mounting { &self.mounting_mask } else { &self.opposite_mask };
+            if single.is_some() {
+                return Err("a face uses either one mask opening or a list of openings, not both");
+            }
+            let mut placed = Vec::with_capacity(openings.len());
+            for opening in openings {
+                if !matches!(opening.geometry.shape, PadShape::Rectangle | PadShape::RoundedRectangle | PadShape::Circle | PadShape::Oval) {
+                    return Err("a separate mask opening is a rectangle, rounded rectangle, circle or oval");
+                }
+                if !opening.valid(pad.center, None) {
+                    return Err("a separate mask opening needs a positive size, a valid corner radius and an offset within bounds");
+                }
+                let opening = opening.place(pad.center, &|point| point).ok_or("a separate mask opening offset is outside native bounds")?;
+                placed.push(opening.contour());
+            }
+            for (index, a) in placed.iter().enumerate() {
+                if placed[index + 1..].iter().any(|b| a.touches(b)) {
+                    return Err("separate mask openings must not overlap or touch");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Check both faces' separate paste openings against the pad they belong to. Each face lists
     /// either nothing or 2 to [`MAX_PASTE_OPENINGS`] openings and then has no single paste
     /// aperture. Every opening is a rectangle, rounded rectangle, circle or oval with positive
-    /// size and a valid offset; its bounding rectangle lies on the convex copper land of the same
-    /// face (the face's copper override, else the shared land); and no two openings overlap or
-    /// touch. A component-side pad has no opposite-face copper, so it rejects opposite-face
-    /// openings. The reference land's own size and offset are checked before it is placed, so an
-    /// out-of-range land is reported instead of overflowing. Process paste margins do not resize
-    /// the openings. Returns the first rule broken.
+    /// size and a valid offset; it lies within the copper land of the same face (the face's copper
+    /// override, else the shared land), including compound, chamfered, trapezoid and concave
+    /// lands checked by exact planar containment; and no two openings overlap or touch. A
+    /// component-side pad has no opposite-face copper, so it rejects opposite-face openings. The
+    /// reference land's own size and offset are checked before it is placed, so an out-of-range
+    /// land is reported instead of overflowing. Process paste margins do not resize the openings.
+    /// Returns the first rule broken.
     pub(crate) fn validate_paste_openings(&self, pad: &super::definition::RectPad) -> Result<(), &'static str> {
         for mounting in [true, false] {
             let openings = self.paste_openings(mounting);
@@ -251,14 +325,23 @@ impl PadStack {
                 return Err("separate paste openings need a copper land on the same face; a component-side pad has no opposite-face copper");
             }
             let reference = self.paste_reference_land(pad, mounting).ok_or("separate paste openings need a copper land on the same face")?;
-            if reference.geometry.shape.uses_analytic_material() || reference.geometry.shape.needs_concave_format() {
-                return Err("separate paste openings need a convex rectangle, rounded rectangle, circle, oval or polygon land");
-            }
             if !reference.valid(pad.center, None) {
                 return Err("separate paste openings need a copper land with a positive size and an offset within bounds");
             }
             let land = reference.place(pad.center, &|point| point).ok_or("the copper land offset is outside native bounds")?;
             let contour = land.contour();
+            let exact_land = if reference.geometry.shape.uses_analytic_material() || reference.geometry.shape.needs_concave_format() {
+                let regions = if let Some(regions) = land.analytic_material() {
+                    std::borrow::Cow::Borrowed(regions)
+                } else {
+                    std::borrow::Cow::Owned(
+                        contour.planar_region(|point| [point.x_nm, point.y_nm], 0).map_err(|_| "the copper land could not be resolved")?,
+                    )
+                };
+                Some(regions)
+            } else {
+                None
+            };
             let mut placed = Vec::with_capacity(openings.len());
             for opening in openings {
                 if !matches!(opening.geometry.shape, PadShape::Rectangle | PadShape::RoundedRectangle | PadShape::Circle | PadShape::Oval) {
@@ -268,10 +351,26 @@ impl PadStack {
                     return Err("a separate paste opening needs a positive size, a valid corner radius and an offset within bounds");
                 }
                 let opening = opening.place(pad.center, &|point| point).ok_or("a separate paste opening offset is outside native bounds")?;
-                if opening.corners.iter().any(|&corner| contour.boundary_margin_nm(corner) < 0.) {
+                let opening_contour = opening.contour();
+                let inside = if let Some(land_regions) = &exact_land {
+                    if land_regions.covers_box(opening_contour.bounds()).unwrap_or(false) {
+                        true
+                    } else {
+                        let opening_region = opening_contour
+                            .planar_region(|point| [point.x_nm, point.y_nm], 0)
+                            .map_err(|_| "a separate paste opening could not be resolved")?;
+                        opening_region
+                            .boolean(land_regions, pcbcraft_geometry::planar::Operation::Difference)
+                            .map_err(|_| "a separate paste opening could not be checked against the pad's copper land")?
+                            .is_empty()
+                    }
+                } else {
+                    !opening.corners.iter().any(|&corner| contour.boundary_margin_nm(corner) < 0.)
+                };
+                if !inside {
                     return Err("a separate paste opening extends beyond the pad's copper land");
                 }
-                placed.push(opening.contour());
+                placed.push(opening_contour);
             }
             for (index, a) in placed.iter().enumerate() {
                 if placed[index + 1..].iter().any(|b| a.touches(b)) {
@@ -309,6 +408,7 @@ impl PadStack {
                     }
                     && !(binding == CopperBinding::ComponentSide
                         && entry.feature == LayerFeature::Omitted
+                        && !self.has_mask_openings()
                         && !self.has_paste_openings()
                         && ![&self.mounting_mask, &self.opposite_mask, &self.mounting_paste, &self.opposite_paste]
                             .into_iter()

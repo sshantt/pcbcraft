@@ -289,14 +289,14 @@ impl Preview {
     }
 }
 
-/// Paint the chosen copper layer and opening as the pad draft changes.
+/// Paint the chosen copper layer and opening(s) as the pad draft changes.
 fn pad_preview(ui: &mut Ui, pad: &RectPad, original: &RectPad, draft: pad_properties::StackPreview) {
     let local = |point| point;
     let land = draft.land.and_then(|land| land.place(pad.center, &local));
-    let aperture = draft.opening.and_then(|opening| opening.place(pad.center, &local));
+    let apertures: Vec<_> = draft.openings.into_iter().filter_map(|opening| opening.place(pad.center, &local)).collect();
     let slot = pad.plated_slot.and_then(|slot| slot.resolve(pad.center, 0, false));
     let radius = original.width_nm.max(original.height_nm).max(slot.map_or(0, |slot| slot.width_nm())).max(pad.drill_nm.unwrap_or(0)) / 2;
-    let points = land.iter().chain(aperture.iter()).flat_map(PadLand::bounds_points).chain(slot.into_iter().flat_map(|slot| slot.cap_centres()));
+    let points = land.iter().chain(&apertures).flat_map(PadLand::bounds_points).chain(slot.into_iter().flat_map(|slot| slot.cap_centres()));
     let preview = Preview::new(ui, pad.center, points, radius);
     let tokens = Tokens::get();
     if let Some(land) = land {
@@ -308,7 +308,7 @@ fn pad_preview(ui: &mut Ui, pad: &RectPad, original: &RectPad, draft: pad_proper
     if let Some(slot) = slot {
         preview.slot(slot);
     }
-    if let Some(aperture) = aperture {
+    for aperture in apertures {
         preview.painter.add(board::pad_outline(&preview.pad_drawing(aperture), Stroke::new(1.5, tokens.board_ink)));
     }
 }

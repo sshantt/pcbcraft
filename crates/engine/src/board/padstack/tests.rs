@@ -845,3 +845,342 @@ fn board_local_windowed_paste_override_needs_board_format_67() {
     raised.insert(path, text.replacen(PAD_OVERRIDE_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, 1).into_bytes());
     assert!(decode_documents(&raised).unwrap_err().contains("format 67 requires one"));
 }
+
+/// Separate paste openings are accepted on compound, chamfered, trapezoid, and concave polygon
+/// lands when every window lies inside the actual copper contour, and rejected when any window
+/// protrudes into a chamfer, taper, gap, or concave notch.
+#[test]
+fn windowed_paste_openings_accept_compound_chamfered_trapezoid_and_concave_lands() {
+    use crate::board::compound_pad::{Anchor, CompoundPad, Primitive as CompoundPrimitive};
+    use crate::board::definition::{PadShape, WINDOWED_PASTE_FORMAT, basic_components};
+    use std::sync::Arc;
+
+    let small = |x_nm, y_nm| OffsetLand {
+        geometry: LandGeometry { width_nm: 160_000, height_nm: 160_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+        offset: Point { x_nm, y_nm },
+    };
+    let base_with_shape = |shape: PadShape, width_nm: i64, height_nm: i64, openings: Vec<OffsetLand>| {
+        let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+        definition.format = WINDOWED_PASTE_FORMAT.into();
+        let pad = &mut definition.pads[0];
+        pad.width_nm = width_nm;
+        pad.height_nm = height_nm;
+        pad.shape = shape;
+        pad.corner_radius_nm = 0;
+        pad.pad_stack = Some(Box::new(PadStack { mounting_paste_openings: openings, ..PadStack::default() }));
+        definition
+    };
+
+    // 1. Chamfered rectangle (1000 × 1000 µm with 35% corner chamfer on all 4 corners):
+    //    Valid near the center; invalid pushed into a chamfered corner.
+    let chamfered = PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 350_000, chamfered: [true; 4], offset_nm: 0 };
+    base_with_shape(chamfered.clone(), 1_000_000, 1_000_000, vec![small(-150_000, 0), small(150_000, 0)]).validate().unwrap();
+    let err = base_with_shape(chamfered, 1_000_000, 1_000_000, vec![small(-400_000, 400_000), small(150_000, 0)]).validate().unwrap_err();
+    assert!(err.contains("beyond the pad"), "chamfered outside should fail: {err}");
+
+    // 2. Trapezoid (1000 × 1000 µm, delta_nm = [250_000, 0]):
+    //    Two windows well inside the body pass; one pushed into a narrowed corner fails.
+    let trapezoid = PadShape::Trapezoid { delta_nm: [250_000, 0], offset_nm: 0 };
+    base_with_shape(trapezoid.clone(), 1_000_000, 1_000_000, vec![small(-120_000, 0), small(120_000, 0)]).validate().unwrap();
+    let top_err = base_with_shape(trapezoid.clone(), 1_000_000, 1_000_000, vec![small(-400_000, 400_000), small(0, -200_000)]).validate();
+    let bot_err = base_with_shape(trapezoid, 1_000_000, 1_000_000, vec![small(-400_000, -400_000), small(0, 200_000)]).validate();
+    assert!(
+        top_err.as_ref().is_err_and(|e| e.contains("beyond the pad")) || bot_err.as_ref().is_err_and(|e| e.contains("beyond the pad")),
+        "trapezoid corner should fail: top={top_err:?}, bot={bot_err:?}"
+    );
+
+    // 3. Compound land (600 × 600 µm anchor rectangle + 400 × 200 µm right wing extending to X=+500 µm):
+    //    One window on the anchor and one on the wing passes; one in the upper-right empty notch fails.
+    let wing = CompoundPrimitive::Polygon {
+        points: [(100_000, -100_000), (500_000, -100_000), (500_000, 100_000), (100_000, 100_000)].map(|(x_nm, y_nm)| Point { x_nm, y_nm }).into(),
+        stroke_nm: 0,
+        filled: true,
+    };
+    let compound = PadShape::Compound {
+        geometry: Arc::new(CompoundPad { anchor: Anchor::Rectangle, primitives: vec![wing] }),
+        offset_nm: 0,
+        paste_anchor_height_nm: None,
+    };
+    let narrow = |x_nm, y_nm| OffsetLand {
+        geometry: LandGeometry { width_nm: 140_000, height_nm: 140_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+        offset: Point { x_nm, y_nm },
+    };
+    base_with_shape(compound.clone(), 600_000, 600_000, vec![narrow(-100_000, 0), narrow(400_000, 0)]).validate().unwrap();
+    let err = base_with_shape(compound, 600_000, 600_000, vec![narrow(-100_000, 0), narrow(400_000, 220_000)]).validate().unwrap_err();
+    assert!(err.contains("beyond the pad"), "compound empty corner should fail: {err}");
+
+    // 4. Concave L-shaped polygon land (1000 × 1000 µm with upper-right 500 × 500 µm quadrant removed):
+    //    Two windows in the two arms of the L pass; a window in the concave cutout fails.
+    let l_shape = PadShape::Polygon {
+        points: [(-500_000, -500_000), (500_000, -500_000), (500_000, 0), (0, 0), (0, 500_000), (-500_000, 500_000)]
+            .map(|(x_nm, y_nm)| Point { x_nm, y_nm })
+            .into(),
+        stroke_nm: 0,
+    };
+    base_with_shape(l_shape.clone(), 1_000_000, 1_000_000, vec![small(-250_000, 250_000), small(250_000, -250_000)]).validate().unwrap();
+    let err = base_with_shape(l_shape, 1_000_000, 1_000_000, vec![small(-250_000, 250_000), small(250_000, 250_000)]).validate().unwrap_err();
+    assert!(err.contains("beyond the pad"), "concave notch should fail: {err}");
+}
+
+/// The built-in 0402 resistor in format 16 with windowed solder-mask openings on pad 1.
+fn windowed_mask_resistor() -> crate::board::definition::FootprintDefinition {
+    use crate::board::definition::{WINDOWED_MASK_FORMAT, basic_components};
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = WINDOWED_MASK_FORMAT.into();
+    definition.pads[0].pad_stack = Some(Box::new(PadStack { mounting_mask_openings: windows(), ..PadStack::default() }));
+    definition
+}
+
+/// Separate solder-mask openings need format 16, survive a native round trip byte for byte, allow
+/// NSMD openings extending past copper and opposite-face openings on surface pads, and report
+/// broken rules by name.
+#[test]
+fn windowed_mask_openings_round_trip_validate_and_need_format_16() {
+    use crate::board::definition::{WINDOWED_MASK_FORMAT, WINDOWED_PASTE_FORMAT, basic_components, read_saved, write_saved};
+    use serde_json::Value;
+
+    let mut definition = windowed_mask_resistor();
+    definition.validate().unwrap();
+    let bytes = write_saved(&definition).unwrap();
+    let reopened = read_saved(&bytes).unwrap();
+    assert_eq!(*reopened, definition);
+    assert_eq!(write_saved(&reopened).unwrap(), bytes);
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["format"], WINDOWED_MASK_FORMAT);
+    assert_eq!(value["pads"][0]["pad_stack"]["mounting_mask_openings"].as_array().unwrap().len(), 4);
+
+    // Earlier formats refuse mask opening lists, and format 16 refuses a definition without one.
+    let required = format!("separate solder-mask openings require {WINDOWED_MASK_FORMAT}");
+    let mut older = value.clone();
+    older["format"] = WINDOWED_PASTE_FORMAT.into();
+    assert!(read_saved(&serde_json::to_vec(&older).unwrap()).unwrap_err().contains(&required));
+    definition.format = WINDOWED_PASTE_FORMAT.into();
+    assert!(write_saved(&definition).unwrap_err().contains(&required));
+
+    let mut without_mask = windowed_resistor();
+    without_mask.format = WINDOWED_MASK_FORMAT.into();
+    assert!(without_mask.validate().unwrap_err().contains(&required));
+
+    // Combining paste and mask opening lists in format 16 is valid.
+    let mut combined = windowed_mask_resistor();
+    combined.pads[0].pad_stack = Some(Box::new(PadStack {
+        mounting_mask_openings: windows(),
+        mounting_paste_openings: windows(),
+        ..PadStack::default()
+    }));
+    combined.validate().unwrap();
+
+    // NSMD mask openings beyond the copper land and opposite-face mask openings on an SMD pad are valid.
+    let mut nsmd = windowed_mask_resistor();
+    nsmd.pads[0].pad_stack = Some(Box::new(PadStack {
+        mounting_mask_openings: vec![window(-400_000, 0), window(400_000, 0)],
+        opposite_mask_openings: vec![window(-150_000, 0), window(150_000, 0)],
+        ..PadStack::default()
+    }));
+    nsmd.validate().unwrap();
+
+    // Invalid mask lists report by name.
+    let cases: Vec<(PadStack, &str)> = vec![
+        (PadStack { mounting_mask_openings: vec![window(0, 0)], ..PadStack::default() }, "2 to 64"),
+        (PadStack { mounting_mask_openings: vec![window(0, 0); MAX_MASK_OPENINGS + 1], ..PadStack::default() }, "2 to 64"),
+        (PadStack { mounting_mask_openings: vec![window(0, 0), window(100_000, 0)], ..PadStack::default() }, "overlap or touch"),
+        (
+            PadStack { mounting_mask: Some(LayerFeature::Omitted), mounting_mask_openings: windows(), ..PadStack::default() },
+            "not both",
+        ),
+        (
+            PadStack { opposite_mask: Some(LayerFeature::Omitted), opposite_mask_openings: windows(), ..PadStack::default() },
+            "not both",
+        ),
+    ];
+    for (stack, expected) in cases {
+        let mut bad = (*basic_components("resistor-0402").unwrap()).clone();
+        bad.format = WINDOWED_MASK_FORMAT.into();
+        bad.pads[0].pad_stack = Some(Box::new(stack));
+        let error = bad.validate().unwrap_err();
+        assert!(error.starts_with("pad 1 solder-mask openings: ") && error.contains(expected), "expected {expected:?}, got {error}");
+        assert!(!bad.pads[0].valid());
+    }
+}
+
+/// Windowed solder-mask openings flash every opening on the mask Gerber, follow flips, ignore
+/// pad process mask margin, and are checked individually by silkscreen-over-mask DRC.
+#[test]
+fn windowed_mask_exports_every_opening_follows_flips_drc_and_ignores_process_margin() {
+    use crate::SET_FOOTPRINT_TRANSFORM;
+    use crate::board::{
+        definition::SilkPath,
+        drc,
+        pad_process::Process,
+        setup::{LayerPurpose, Side},
+        track::tests::view,
+    };
+    use serde_json::json;
+
+    fn flashes(gerber: &str, shape: &str) -> usize {
+        let Some(code) = gerber.lines().find_map(|line| line.strip_prefix("%ADD")?.strip_suffix(&format!("{shape}*%")).map(str::to_owned)) else {
+            return 0;
+        };
+        let select = format!("D{code}*");
+        let mut selected = false;
+        gerber
+            .lines()
+            .filter(|line| {
+                if line.starts_with('D') {
+                    selected = *line == select;
+                }
+                selected && line.ends_with("D03*")
+            })
+            .count()
+    }
+    let all_flashes = |gerber: &str| gerber.lines().filter(|line| line.ends_with("D03*")).count();
+    const WINDOW: &str = "R,0.200000X0.200000";
+
+    let mut definition = windowed_mask_resistor();
+    // Pad-level mask margin must not resize explicit windowed mask openings.
+    definition.pads[0].process = Some(Process { mask_margin_nm: Some(50_000), ..Process::default() });
+    // Silkscreen stroke passing directly over pad 1's (-130, -130) µm mask window.
+    let pad1_center = definition.pads[0].center;
+    definition.silkscreen.push(SilkPath {
+        points: vec![
+            Point { x_nm: pad1_center.x_nm - 130_000, y_nm: pad1_center.y_nm - 130_000 },
+            Point { x_nm: pad1_center.x_nm - 130_000, y_nm: pad1_center.y_nm - 400_000 },
+        ],
+        closed: false,
+    });
+    let (mut session, id, origin) = place_windowed(definition);
+
+    // Silkscreen DRC detects overlap against the individual windowed mask opening.
+    let report = view(&session).check_design(drc::Rules::default());
+    assert!(
+        report.violations.iter().any(|violation| violation.kind == drc::Kind::SilkscreenClearance),
+        "expected silkscreen clearance violation against windowed mask opening, got {:?}",
+        report.violations
+    );
+
+    for bottom in [false, true] {
+        if bottom {
+            session
+                .apply(
+                    SET_FOOTPRINT_TRANSFORM,
+                    &json!({"footprint":id,"x_nm":origin.x_nm,"y_nm":origin.y_nm,"rotation":90,
+                    "side":"back","expected_revision":session.revision()}),
+                )
+                .unwrap();
+        }
+        let board = view(&session);
+        let pad = board.footprint(&id).unwrap().pads.into_iter().find(|pad| pad.number == "1").unwrap();
+        let (mounting, other) = if bottom { (Side::Back, Side::Front) } else { (Side::Front, Side::Back) };
+        assert_eq!(pad.mask_openings(mounting).len(), 4);
+        assert!(pad.mask_openings(other).is_empty());
+        let layer = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(mounting)).unwrap().id;
+        let resolved = pad.solder_mask_openings(mounting, Some(layer));
+        assert_eq!(resolved.len(), 4);
+        assert!(resolved.iter().all(|land| land.size_nm == (200_000, 200_000)));
+
+        let output = board.fabrication_outputs().unwrap();
+        let file = |suffix: &str| output.iter().find(|file| file.name.ends_with(suffix)).unwrap().contents.clone();
+        let (mounting_mask, other_mask, mounting_paste) =
+            if bottom { ("-Mask_Bottom.gbr", "-Mask_Top.gbr", "-Paste_Bottom.gbr") } else { ("-Mask_Top.gbr", "-Mask_Bottom.gbr", "-Paste_Top.gbr") };
+        let mask = file(mounting_mask);
+        assert_eq!(flashes(&mask, WINDOW), 4);
+        assert_eq!(all_flashes(&mask), 5);
+        assert_eq!(flashes(&file(other_mask), WINDOW), 0);
+        assert_eq!(flashes(&file(mounting_paste), WINDOW), 0);
+    }
+}
+
+/// A board-local pad override with separate solder-mask openings needs board format 68 and
+/// downgrades cleanly to format 67 or 60 when removed.
+#[test]
+fn board_local_windowed_mask_override_needs_board_format_68() {
+    use crate::board::track::tests::view;
+    use crate::persistence::{decode_documents, encode_documents, test_board_path};
+    use serde_json::{Value, json};
+    const PAD_OVERRIDE_BOARD_FORMAT: &str = "pcbcraft-board/60";
+    const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
+    const WINDOWED_MASK_BOARD_FORMAT: &str = "pcbcraft-board/68";
+
+    fn save(session: &crate::Session) -> (crate::persistence::Documents, String, Value) {
+        let documents = encode_documents(session.snapshot().unwrap()).unwrap();
+        let path = test_board_path(&documents);
+        let board = serde_json::from_slice(&documents[&path]).unwrap();
+        (documents, path, board)
+    }
+
+    let mut session = crate::Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    for (command, mut params) in [
+        (crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0})),
+        (crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2})),
+        (
+            crate::PLACE_FOOTPRINT,
+            json!({"symbol":"symbol-2","definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":10_000_000,"y_nm":10_000_000}),
+        ),
+    ] {
+        params["expected_revision"] = json!(session.revision());
+        session.apply(command, &params).unwrap();
+    }
+    let id = view(&session).footprints().next().unwrap().id;
+    let default = view(&session).pad_properties(&id, "1").unwrap().default.clone();
+    let mut windowed = default.clone();
+    windowed.pad_stack = Some(Box::new(PadStack {
+        mounting_mask_openings: windows(),
+        mounting_paste_openings: windows(),
+        ..PadStack::default()
+    }));
+    session.apply(SET_PAD_PROPERTIES, &json!({"footprint":id,"pad":"1","properties":windowed,"expected_revision":session.revision()})).unwrap();
+    let (saved, path, board) = save(&session);
+    assert_eq!(board["format"], WINDOWED_MASK_BOARD_FORMAT);
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
+    let mut reopened_session = crate::Session::default();
+    reopened_session.open_snapshot(reopened);
+    let pad = view(&reopened_session).footprint(&id).unwrap().pads.into_iter().find(|pad| pad.number == "1").unwrap();
+    assert_eq!(pad.mask_openings(crate::board::setup::Side::Front).len(), 4);
+    assert_eq!(pad.paste_openings(crate::board::setup::Side::Front).len(), 4);
+
+    // Older headers carrying mask openings are refused.
+    let text = String::from_utf8(saved[&path].clone()).unwrap();
+    for older in [WINDOWED_PASTE_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT] {
+        let mut changed = saved.clone();
+        changed.insert(path.clone(), text.replacen(WINDOWED_MASK_BOARD_FORMAT, older, 1).into_bytes());
+        assert!(decode_documents(&changed).unwrap_err().contains("require board format 68"));
+    }
+
+    // Removing mask openings while keeping paste openings downgrades to board format 67,
+    // and raising format to 68 without mask openings is refused.
+    let mut paste_only = default.clone();
+    paste_only.pad_stack = Some(Box::new(PadStack { mounting_paste_openings: windows(), ..PadStack::default() }));
+    session.apply(SET_PAD_PROPERTIES, &json!({"footprint":id,"pad":"1","properties":paste_only,"expected_revision":session.revision()})).unwrap();
+    let (paste_saved, path, board) = save(&session);
+    assert_eq!(board["format"], WINDOWED_PASTE_BOARD_FORMAT);
+    let mut raised = paste_saved.clone();
+    let text = String::from_utf8(paste_saved[&path].clone()).unwrap();
+    raised.insert(path, text.replacen(WINDOWED_PASTE_BOARD_FORMAT, WINDOWED_MASK_BOARD_FORMAT, 1).into_bytes());
+    assert!(decode_documents(&raised).unwrap_err().contains("format 68 requires one"));
+}
+
+/// Footprint authoring drafts with separate solder-mask openings save as library-item format 12
+/// and export as pcbcraft-footprint/16.
+#[test]
+fn authoring_draft_windowed_mask_uses_item_format_12_and_exports_format_16() {
+    use crate::authoring::{Item as Draft, Kind as DraftKind, Primitive};
+    use crate::board::definition::WINDOWED_MASK_FORMAT;
+
+    let mut draft = Draft::new(DraftKind::Footprint).unwrap();
+    let Primitive::Pad { pad } = draft.objects.get_mut(&1).unwrap() else { panic!("expected pad 1") };
+    pad.pad_stack = Some(Box::new(PadStack {
+        mounting_mask_openings: vec![window(-100_000, 0), window(100_000, 0)],
+        ..PadStack::default()
+    }));
+    draft.refresh_footprint_format();
+    let encoded = draft.encode().unwrap();
+    let raw: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(raw["format"], "pcbcraft-library-item/12");
+    let decoded = Draft::decode(&encoded).unwrap();
+    assert_eq!(decoded, draft);
+    let exported = decoded.footprint().unwrap();
+    assert_eq!(exported.format, WINDOWED_MASK_FORMAT);
+    exported.validate().unwrap();
+}

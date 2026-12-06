@@ -457,7 +457,7 @@
       }
     },
     "paste_openings": {
-      "description": "Two or more separate paste openings on one face, offset from the pad centre. The engine also requires each to lie on the face's convex copper land without overlapping or touching another.",
+      "description": "Two or more separate paste openings on one face, offset from the pad centre. The engine also requires each to lie on the face's copper land without overlapping or touching another.",
       "type": "array",
       "minItems": 2,
       "maxItems": 64,

@@ -40,6 +40,8 @@ const PADSTACK_ITEM_FORMAT: &str = "pcbcraft-library-item/9";
 const USER_ARTWORK_ITEM_FORMAT: &str = "pcbcraft-library-item/10";
 /// Library item format 10 plus separate paste openings on a footprint pad.
 const WINDOWED_PASTE_ITEM_FORMAT: &str = "pcbcraft-library-item/11";
+/// Library item format 11 plus separate solder-mask openings on a footprint pad.
+const WINDOWED_MASK_ITEM_FORMAT: &str = "pcbcraft-library-item/12";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -802,8 +804,11 @@ impl Item {
 
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     /// Choose the authoring format that can retain the complete definition, including analytic lands and pad groups.
-    /// Separate paste openings select format 11, which keeps every format 10 feature.
+    /// Separate solder-mask openings select format 12, and separate paste openings select format 11.
     fn footprint_format(&self) -> &'static str {
+        if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.has_mask_openings())) {
+            return WINDOWED_MASK_ITEM_FORMAT;
+        }
         if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.has_paste_openings())) {
             return WINDOWED_PASTE_ITEM_FORMAT;
         }
@@ -962,7 +967,9 @@ impl Item {
                     _ => return Err("A footprint cannot contain schematic primitives.".into()),
                 }
             }
-            let format = if pads.iter().any(footprint::RectPad::has_paste_openings) {
+            let format = if pads.iter().any(footprint::RectPad::has_mask_openings) {
+                footprint::WINDOWED_MASK_FORMAT
+            } else if pads.iter().any(footprint::RectPad::has_paste_openings) {
                 footprint::WINDOWED_PASTE_FORMAT
             } else if !self.user_layers.is_empty()
                 || !self.layer_artwork.is_empty()
@@ -1060,11 +1067,17 @@ impl Item {
                 | PADSTACK_ITEM_FORMAT
                 | USER_ARTWORK_ITEM_FORMAT
                 | WINDOWED_PASTE_ITEM_FORMAT
+                | WINDOWED_MASK_ITEM_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
             || (self.kind == Kind::Symbol
                 && matches!(
                     self.format.as_str(),
-                    NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT | USER_ARTWORK_ITEM_FORMAT | WINDOWED_PASTE_ITEM_FORMAT
+                    NPTH_FORMAT
+                        | SLOT_FORMAT
+                        | PADSTACK_ITEM_FORMAT
+                        | USER_ARTWORK_ITEM_FORMAT
+                        | WINDOWED_PASTE_ITEM_FORMAT
+                        | WINDOWED_MASK_ITEM_FORMAT
                 ))
             || (self.kind != Kind::Footprint
                 && (!self.user_layers.is_empty()

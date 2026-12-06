@@ -129,6 +129,9 @@ pub(crate) const LOCAL_NETS_BOARD_FORMAT: &str = "pcbcraft-board/66";
 /// Format 66 vocabulary plus separate paste openings in a board-local pad override. Written
 /// only when such an override exists, so boards without one keep their earlier format.
 pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
+/// Format 67 vocabulary plus separate solder-mask openings in a board-local pad override. Written
+/// only when such an override exists, so boards without one keep their earlier format.
+pub(crate) const WINDOWED_MASK_BOARD_FORMAT: &str = "pcbcraft-board/68";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -1177,13 +1180,23 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let windowed_paste = board.format == WINDOWED_PASTE_BOARD_FORMAT;
-    if windowed_paste
-        != board.footprints.iter().any(|footprint| footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings))
-    {
-        return Err("board.json: separate paste openings in a pad override require board format 67, and format 67 requires one".into());
+    let windowed_mask = board.format == WINDOWED_MASK_BOARD_FORMAT;
+    let has_windowed_mask = board
+        .footprints
+        .iter()
+        .any(|footprint| footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_mask_openings));
+    if windowed_mask != has_windowed_mask {
+        return Err("board.json: separate solder-mask openings in a pad override require board format 68, and format 68 requires one".into());
     }
-    let supports_local_nets = windowed_paste || board.format == LOCAL_NETS_BOARD_FORMAT;
+    let windowed_paste = board.format == WINDOWED_PASTE_BOARD_FORMAT;
+    let has_windowed_paste = board
+        .footprints
+        .iter()
+        .any(|footprint| footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings));
+    if (windowed_paste && !has_windowed_paste) || (!windowed_mask && !windowed_paste && has_windowed_paste) {
+        return Err("board.json: separate paste openings in a pad override require board format 67 or later, and format 67 requires one".into());
+    }
+    let supports_local_nets = windowed_mask || windowed_paste || board.format == LOCAL_NETS_BOARD_FORMAT;
     let has_local_nets = board.local_nets.as_ref().is_some_and(|rows| !rows.is_empty());
     if (board.format == LOCAL_NETS_BOARD_FORMAT && !has_local_nets)
         || (!supports_local_nets && has_local_nets)
@@ -1531,7 +1544,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            WINDOWED_PASTE_BOARD_FORMAT
+            WINDOWED_MASK_BOARD_FORMAT
+            | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
@@ -1546,7 +1560,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            WINDOWED_PASTE_BOARD_FORMAT
+            WINDOWED_MASK_BOARD_FORMAT
+            | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
@@ -1677,7 +1692,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::WINDOWED_PASTE_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::WINDOWED_MASK_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
                 if definition.key() != key {
@@ -2060,7 +2075,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = WINDOWED_PASTE_BOARD_FORMAT;
+    const NEWEST: &'static str = WINDOWED_MASK_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3694,6 +3709,8 @@ struct BoardPlacementFormat {
     has_pad_overrides: bool,
     /// Whether a board-local pad override carries separate paste openings (board format 67).
     has_windowed_overrides: bool,
+    /// Whether a board-local pad override carries separate solder-mask openings (board format 68).
+    has_windowed_mask_overrides: bool,
 }
 
 impl BoardPlacementFormat {
@@ -3702,6 +3719,7 @@ impl BoardPlacementFormat {
         self.has_board_only |= footprint.board_reference.is_some();
         self.has_pad_overrides |= !footprint.pad_overrides.is_empty();
         self.has_windowed_overrides |= footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings);
+        self.has_windowed_mask_overrides |= footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_mask_openings);
     }
 }
 
@@ -3711,7 +3729,9 @@ impl BoardPlacementFormat {
 /// footprint pass.
 fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
     let placements = placement_format();
-    if placements.has_windowed_overrides {
+    if placements.has_windowed_mask_overrides {
+        WINDOWED_MASK_BOARD_FORMAT
+    } else if placements.has_windowed_overrides {
         WINDOWED_PASTE_BOARD_FORMAT
     } else if !board.local_nets.is_empty() {
         LOCAL_NETS_BOARD_FORMAT

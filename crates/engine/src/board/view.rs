@@ -165,6 +165,9 @@ pub struct ResolvedPadStack {
     aperture_copper: Vec<(Uuid, PadLand)>,
     /// Index order is front mask, back mask, front paste, back paste.
     apertures: [Option<Option<PadLand>>; 4],
+    /// Separate windowed solder-mask openings on the front and back faces. A nonempty face also
+    /// stores an explicitly empty single mask aperture so nothing derives one from copper.
+    mask_openings: [Vec<PadLand>; 2],
     /// Separate windowed paste openings on the front and back faces. A nonempty face also
     /// stores an explicitly empty single paste aperture so nothing derives one from copper.
     paste_openings: [Vec<PadLand>; 2],
@@ -191,12 +194,20 @@ impl ResolvedPadStack {
             *id = layer(*id);
             move_land(land);
         }
-        for land in self.apertures.iter_mut().flatten().flatten().chain(self.paste_openings.iter_mut().flatten()) {
+        for land in self
+            .apertures
+            .iter_mut()
+            .flatten()
+            .flatten()
+            .chain(self.mask_openings.iter_mut().flatten())
+            .chain(self.paste_openings.iter_mut().flatten())
+        {
             move_land(land);
         }
         if flip {
             self.apertures.swap(0, 1);
             self.apertures.swap(2, 3);
+            self.mask_openings.swap(0, 1);
             self.paste_openings.swap(0, 1);
         }
     }
@@ -311,6 +322,13 @@ impl PadView {
         self.stack.as_ref()?.apertures[index].clone()
     }
 
+    /// Separate solder-mask openings on one board face, in board coordinates. Empty unless the pad
+    /// authors a windowed mask pattern for that face; [`Self::aperture_override`] then reports an
+    /// explicitly empty single mask opening on the same face.
+    pub fn mask_openings(&self, side: Side) -> &[PadLand] {
+        self.stack.as_ref().map_or(&[], |stack| &stack.mask_openings[usize::from(side == Side::Back)])
+    }
+
     /// Separate paste openings on one board face, in board coordinates. Empty unless the pad
     /// authors a windowed pattern for that face; [`Self::aperture_override`] then reports an
     /// explicitly empty single paste opening on the same face.
@@ -318,9 +336,17 @@ impl PadView {
         self.stack.as_ref().map_or(&[], |stack| &stack.paste_openings[usize::from(side == Side::Back)])
     }
 
-    /// Resolve the plotted opening on this mask face, including authored suppression.
-    pub(super) fn solder_mask_opening(&self, side: Side, copper_layer: Option<Uuid>) -> Option<PadLand> {
-        self.aperture_override(side, false).unwrap_or_else(|| copper_layer.and_then(|layer| self.aperture_copper_land_on(layer)))
+    /// Resolve all plotted openings on this mask face: an explicit windowed list, an explicit
+    /// single mask override, an authored suppression (empty), or the inherited copper land.
+    pub(super) fn solder_mask_openings(&self, side: Side, copper_layer: Option<Uuid>) -> Vec<PadLand> {
+        let windowed = self.mask_openings(side);
+        if !windowed.is_empty() {
+            return windowed.to_vec();
+        }
+        self.aperture_override(side, false)
+            .unwrap_or_else(|| copper_layer.and_then(|layer| self.aperture_copper_land_on(layer)))
+            .into_iter()
+            .collect()
     }
 
     /// A physical process opening could not be derived from this placement.
@@ -1102,6 +1128,11 @@ pub(super) fn resolve_pad_stack(
         resolved.apertures = [&stack.mounting_mask, &stack.opposite_mask, &stack.mounting_paste, &stack.opposite_paste]
             .map(|feature| feature.as_ref().map(|feature| feature.place_on(pad.center, footprint)));
         for (index, mounting) in [true, false].into_iter().enumerate() {
+            let mask = stack.mask_openings(mounting);
+            if !mask.is_empty() {
+                resolved.apertures[index] = Some(None);
+                resolved.mask_openings[index] = mask.iter().filter_map(|land| land.place_on(pad.center, footprint)).collect();
+            }
             let openings = stack.paste_openings(mounting);
             if !openings.is_empty() {
                 resolved.apertures[2 + index] = Some(None);
@@ -1111,6 +1142,7 @@ pub(super) fn resolve_pad_stack(
         if footprint.bottom {
             resolved.apertures.swap(0, 1);
             resolved.apertures.swap(2, 3);
+            resolved.mask_openings.swap(0, 1);
             resolved.paste_openings.swap(0, 1);
         }
         return Some(resolved);

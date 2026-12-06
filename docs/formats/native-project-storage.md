@@ -366,6 +366,17 @@ same historical records.
 ### Current board records
 
 Boards with a board-local pad override that lists
+[windowed solder-mask openings](../libraries/footprint-schema-v14.md#windowed-paste-openings)
+use `pcbcraft-board/68`. The override's `pad_stack` carries
+`mounting_mask_openings` or `opposite_mask_openings` with the same rules as a
+`pcbcraft-footprint/16` definition. Format 68 also accepts every format 67
+record. A board whose overrides list no mask openings keeps its earlier format,
+an older board header that carries a mask opening list is refused, and format
+68 without one is refused. Pinned footprints keep their own format, so a
+library footprint with mask windows is stored as `pcbcraft-footprint/16`
+without changing the board format.
+
+Boards with a board-local pad override that lists
 [windowed paste openings](../libraries/footprint-schema-v14.md#windowed-paste-openings)
 use `pcbcraft-board/67`. The override's `pad_stack` carries
 `mounting_paste_openings` or `opposite_paste_openings` with the same rules as

@@ -74,8 +74,17 @@ impl<'a> Land<'a> {
             CopperBinding::AllCopper => (&[Side::Front, Side::Back], &[]),
         };
         let [mounting_mask, opposite_mask, mounting_paste, opposite_paste] = overrides(pad);
-        let mask_sides = opening_sides(mask_sides, placement.bottom, mounting_mask, opposite_mask);
-        let paste_sides = opening_sides(paste_sides, placement.bottom, mounting_paste, opposite_paste);
+        let [mounting_mask_list, opposite_mask_list, mounting_paste_list, opposite_paste_list] = opening_lists(pad);
+        let mask_sides =
+            opening_sides(mask_sides, placement.bottom, mounting_mask, opposite_mask, !mounting_mask_list.is_empty(), !opposite_mask_list.is_empty());
+        let paste_sides = opening_sides(
+            paste_sides,
+            placement.bottom,
+            mounting_paste,
+            opposite_paste,
+            !mounting_paste_list.is_empty(),
+            !opposite_paste_list.is_empty(),
+        );
         Self {
             geometry: pad,
             board_center: center,
@@ -174,15 +183,28 @@ fn has_layer_specific_copper(pad: &RectPad) -> bool {
 }
 
 /// Resolve the board faces that carry one kind of opening. `derived` is the binding's default;
-/// a mounting or opposite override that supplies a shape opens that face and an omitted one closes it.
-fn opening_sides(derived: &'static [Side], bottom: bool, mounting: Option<&LayerFeature>, opposite: Option<&LayerFeature>) -> &'static [Side] {
+/// a mounting or opposite override that supplies a shape or opening list opens that face and an
+/// omitted override closes it.
+fn opening_sides(
+    derived: &'static [Side],
+    bottom: bool,
+    mounting: Option<&LayerFeature>,
+    opposite: Option<&LayerFeature>,
+    mounting_list: bool,
+    opposite_list: bool,
+) -> &'static [Side] {
     let (mounting_side, opposite_side) = if bottom { (Side::Back, Side::Front) } else { (Side::Front, Side::Back) };
-    let open = |side: Side, feature: Option<&LayerFeature>| match feature {
-        Some(LayerFeature::Shape { .. }) => true,
-        Some(LayerFeature::Omitted) => false,
-        None => derived.contains(&side),
+    let open = |side: Side, feature: Option<&LayerFeature>, has_list: bool| {
+        if has_list {
+            return true;
+        }
+        match feature {
+            Some(LayerFeature::Shape { .. }) => true,
+            Some(LayerFeature::Omitted) => false,
+            None => derived.contains(&side),
+        }
     };
-    let faces = [(mounting_side, open(mounting_side, mounting)), (opposite_side, open(opposite_side, opposite))];
+    let faces = [(mounting_side, open(mounting_side, mounting, mounting_list)), (opposite_side, open(opposite_side, opposite, opposite_list))];
     let front = faces.iter().any(|&(side, open)| open && side == Side::Front);
     let back = faces.iter().any(|&(side, open)| open && side == Side::Back);
     match (front, back) {
@@ -205,13 +227,20 @@ fn overrides(pad: &RectPad) -> [Option<&LayerFeature>; 4] {
     ]
 }
 
+/// List a pad's separate opening arrays as mounting mask, opposite mask, mounting paste and
+/// opposite paste. A missing `pad_stack` reads as four empty slices.
+fn opening_lists(pad: &RectPad) -> [&[super::padstack::OffsetLand]; 4] {
+    let Some(stack) = pad.pad_stack.as_deref() else {
+        return [&[]; 4];
+    };
+    [&stack.mounting_mask_openings, &stack.opposite_mask_openings, &stack.mounting_paste_openings, &stack.opposite_paste_openings]
+}
+
 /// Compare exact pad numbers; renumbering appears as an addition and a removal, not an inferred
 /// pairing. Visit changed old lands only and do not move endpoints or report net connectivity.
 /// Refuse over-budget replies without returning a partial result, even for a single pad.
 /// Refuse layer-specific copper, and any pad stack on a board without a copper stackup, since
 /// Apply could not encode it; the refusal names Board Setup.
-/// Refuse a revision with separate paste openings on either side: the comparison cannot yet
-/// describe a change to them, so preview and Apply both say so rather than report no change.
 pub(crate) fn compare<'a>(
     board: &Board,
     placement: &Footprint,
@@ -219,11 +248,6 @@ pub(crate) fn compare<'a>(
     candidate: &'a FootprintDefinition,
     pad_filter: Option<&str>,
 ) -> Result<Delta<'a>, CommandError> {
-    if [pinned, candidate].into_iter().flat_map(|definition| &definition.pads).any(RectPad::has_paste_openings) {
-        return Err(CommandError::Unavailable(
-            "Footprint revision review does not yet support pads with separate paste openings (paste windows).".into(),
-        ));
-    }
     if [pinned, candidate].into_iter().flat_map(|definition| &definition.pads).any(has_layer_specific_copper) {
         return Err(CommandError::Unavailable("Footprint replacement review does not yet support pads with layer-specific copper.".into()));
     }
@@ -309,8 +333,9 @@ fn describe(before: Option<&Land<'_>>, after: Option<&Land<'_>>) -> (Vec<Change>
     let profile = !same_outline(&before.contour, &after.contour);
     let layers = a.copper != b.copper;
     let (old_openings, new_openings) = (overrides(a), overrides(b));
-    let mask_override = old_openings[..2] != new_openings[..2];
-    let paste_override = old_openings[2..] != new_openings[2..];
+    let (old_lists, new_lists) = (opening_lists(a), opening_lists(b));
+    let mask_override = old_openings[..2] != new_openings[..2] || old_lists[..2] != new_lists[..2];
+    let paste_override = old_openings[2..] != new_openings[2..] || old_lists[2..] != new_lists[2..];
     let mask = profile || mask_override || before.mask_sides != after.mask_sides;
     let paste =
         (profile && (!before.paste_sides.is_empty() || !after.paste_sides.is_empty())) || paste_override || before.paste_sides != after.paste_sides;

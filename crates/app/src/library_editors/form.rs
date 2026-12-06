@@ -713,6 +713,9 @@ fn reconcile_pad_type(pad: &mut Value, kind: &str) {
             && let Ok(mut stack) = serde_json::from_value::<PadStack>(value.clone())
         {
             stack.copper.retain(|entry| kind == "smd" && entry.layer == CopperSelector::Mounting && entry.feature != LayerFeature::Omitted);
+            if kind == "smd" {
+                stack.opposite_paste_openings.clear();
+            }
             if stack == PadStack::default() {
                 pad.remove("pad_stack");
             } else {
@@ -752,9 +755,17 @@ mod pad_type_tests {
         assert_eq!((land.geometry.width_nm, land.geometry.height_nm), (pad.width_nm, pad.height_nm));
     }
 
-    /// Keep editable process apertures while removing only copper the new pad type cannot use.
+    /// Keep editable process apertures while removing only copper (and opposite paste windows on SMD)
+    /// that the new pad type cannot use.
     #[test]
     fn pad_stack_type_change_reconciles_incompatible_copper() {
+        let opening = |x_nm| {
+            json!({
+                "offset":{"x_nm":x_nm,"y_nm":0},
+                "geometry":{"width_nm":150000,"height_nm":150000,"rotation":0,"shape":"rectangle"}
+            })
+        };
+        let windows = json!([opening(-100000), opening(100000)]);
         let pad = json!({
             "opposite_copper":{"shape":"circle"},
             "pad_stack":{
@@ -765,7 +776,10 @@ mod pad_type_tests {
                     }}},
                     {"layer":{"side":"inner","index":1},"feature":{"kind":"omitted"}}
                 ],
-                "mounting_mask":{"kind":"omitted"}
+                "mounting_mask":{"kind":"omitted"},
+                "mounting_paste_openings": windows,
+                "opposite_paste_openings": windows,
+                "opposite_mask_openings": windows
             }
         });
         for (kind, copper_count) in [("smd", 1), ("plated_slot", 0), ("through_hole", 2)] {
@@ -774,7 +788,63 @@ mod pad_type_tests {
             let stack = &draft["pad_stack"];
             assert_eq!(stack["copper"].as_array().map_or(0, Vec::len), copper_count);
             assert_eq!(stack["mounting_mask"]["kind"], "omitted");
+            assert_eq!(stack["mounting_paste_openings"].as_array().map_or(0, Vec::len), 2);
+            assert_eq!(stack["opposite_mask_openings"].as_array().map_or(0, Vec::len), 2);
+            assert_eq!(stack.get("opposite_paste_openings").is_some(), kind != "smd");
             assert_eq!(draft.get("opposite_copper").is_some(), kind == "through_hole");
         }
+    }
+
+    /// Footprint Editor can author multiple paste and solder-mask openings, add and remove items,
+    /// and produce a valid pad replacement.
+    #[test]
+    fn pad_stack_windowed_paste_and_mask_openings_in_footprint_editor() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        use pcbcraft_engine::authoring::{Primitive, Session};
+        let item = Item::new(Kind::Footprint).unwrap();
+        let draft = Draft::new(&item, Some(1), 0);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(900., 900.))
+            .build_ui_state(|ui, draft| Draft::show(draft, ui, true, false, "test_definition"), draft);
+
+        // Select Mounting paste -> Multiple openings, add a third opening, then remove it back to 2.
+        h.get_by_role_and_label(egui::Role::ComboBox, "Aperture").click();
+        h.run();
+        h.get_by_label("Mounting paste").click();
+        h.run();
+        h.get_by_role_and_label(egui::Role::ComboBox, "Opening").click();
+        h.run();
+        h.get_by_label("Multiple openings").click();
+        h.run();
+        h.get_by_label("Add opening").click();
+        h.run();
+        assert_eq!(h.state().value["pad"]["pad_stack"]["mounting_paste_openings"].as_array().map(Vec::len), Some(3));
+        h.get_by_label("Opening 3").click();
+        h.run();
+        h.get_all_by_label("Remove opening").last().unwrap().click();
+        h.run();
+        assert_eq!(h.state().value["pad"]["pad_stack"]["mounting_paste_openings"].as_array().map(Vec::len), Some(2));
+
+        // Switch to Mounting mask -> Multiple openings as well.
+        h.get_by_role_and_label(egui::Role::ComboBox, "Aperture").click();
+        h.run();
+        h.get_by_label("Mounting mask").click();
+        h.run();
+        h.get_by_role_and_label(egui::Role::ComboBox, "Opening").click();
+        h.run();
+        h.get_by_label("Multiple openings").click();
+        h.run();
+
+        let action = h.state().action().unwrap();
+        let Action::Replace { primitive: Primitive::Pad { ref pad }, .. } = action else {
+            panic!("expected updated pad");
+        };
+        let stack = pad.pad_stack.as_deref().unwrap();
+        assert_eq!(stack.mounting_paste_openings.len(), 2);
+        assert_eq!(stack.mounting_mask_openings.len(), 2);
+        let mut document = Session::new(item, false).unwrap();
+        document.execute(0, action).unwrap();
+        let exported = document.snapshot().footprint().unwrap();
+        assert_eq!(exported.format, "pcbcraft-footprint/16");
     }
 }

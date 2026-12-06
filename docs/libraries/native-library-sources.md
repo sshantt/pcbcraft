@@ -228,13 +228,13 @@ change flags, and `center_shift_nm` for a same-number pair. An added or removed
 land has one absent side. Renumbering appears as an addition and removal; the
 query does not pair them or resolve the pad map. `delta.pad_numbers_changed`
 reports whether the complete number sets differ. The mask/paste fields list the
-board faces with a pad opening, including mask and paste overrides from a
+board faces with a pad opening, including single or windowed mask and paste
+overrides from a
 [per-layer pad stack](footprint-schema.md#per-layer-pad-stacks), not process
-expansions or separate technical-layer artwork. A change to an override alone
-reports `mask` or `paste` without a copper contact check. A revision whose pinned
-or candidate footprint has layer-specific copper (an opposite-face land or a pad
-stack copper entry), or separate paste openings
-([windowed paste](footprint-schema-v14.md#windowed-paste-openings)), is refused
+expansions or separate technical-layer artwork. A change to an override or
+opening list alone reports `mask` or `paste` without a copper contact check. A
+revision whose pinned or candidate footprint has layer-specific copper (an
+opposite-face land or a pad stack copper entry) is refused
 as `unavailable`. On a board without Board Setup,
 a revision that adds any pad stack is refused as `unavailable` by both the review
 and `pcb.apply_footprint_revision`, naming `pcb.initialize_board_setup`, because a

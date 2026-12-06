@@ -2263,6 +2263,70 @@ fn named_pad_properties_keep_layer_fields_scoped_until_apply() {
     }
 }
 
+/// Pad Properties stages, applies, and undoes multiple paste and solder-mask openings via live handles.
+#[test]
+fn named_pad_properties_windowed_paste_and_mask_edits_apply_and_undo() {
+    use pcbcraft_engine::{board::Pad, persistence::encode_documents};
+
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600., 1200.));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let target = board.target;
+    let footprint = board.footprints().next().unwrap();
+    let number = footprint.pads[0].number.clone();
+    let footprint_id = footprint.id.clone();
+    let pad = Pad::parse(&footprint_id, &number).unwrap().on_board(target.board);
+    let view = h.state().views.active.id().0;
+    let scope = format!("pad_properties:{view}:{footprint_id}:{number}");
+    let apply = format!("{scope}:apply");
+    let aperture = format!("{scope}:aperture");
+    let paste_scope = format!("{scope}:opening:mounting_paste");
+    let mask_scope = format!("{scope}:opening:mounting_mask");
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    h.state_mut().open_board_properties(crate::board_canvas::PropertiesTarget::Pad(pad));
+    h.run();
+
+    // Switch mounting paste to Multiple openings, verify item handles, add & remove a 3rd opening.
+    click_handle(&mut h, &aperture);
+    click_handle(&mut h, &format!("{aperture}:mounting_paste"));
+    click_handle(&mut h, &format!("{paste_scope}:mode"));
+    click_handle(&mut h, &format!("{paste_scope}:mode:multiple"));
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{paste_scope}:item:0:width")})).is_ok());
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{paste_scope}:item:1")})).is_ok());
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{paste_scope}:item:0:remove")})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, &format!("{paste_scope}:add"));
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{paste_scope}:item:0:remove")})).is_ok());
+    click_handle(&mut h, &format!("{paste_scope}:item:0"));
+    click_handle(&mut h, &format!("{paste_scope}:item:2"));
+    click_handle(&mut h, &format!("{paste_scope}:item:2:remove"));
+
+    // Switch mounting mask to Multiple openings as well.
+    click_handle(&mut h, &aperture);
+    click_handle(&mut h, &format!("{aperture}:mounting_mask"));
+    click_handle(&mut h, &format!("{mask_scope}:mode"));
+    click_handle(&mut h, &format!("{mask_scope}:mode:multiple"));
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{mask_scope}:item:0:width")})).is_ok());
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    click_handle(&mut h, &apply);
+    let board = h.state().session.project().unwrap().board_view(target).unwrap();
+    let stack = board.pad_properties(&footprint_id, &number).unwrap().effective.pad_stack.as_deref().unwrap();
+    assert_eq!(stack.mounting_paste_openings.len(), 2);
+    assert_eq!(stack.mounting_mask_openings.len(), 2);
+    assert!(stack.mounting_paste.is_none());
+    assert!(stack.mounting_mask.is_none());
+    assert_eq!(h.state().session.revision(), revision + 1);
+
+    h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Catalog filters use native category and field identities and apply personal settings only.
 #[test]
 fn named_catalog_filter_edits_are_applied_through_preferences() {
