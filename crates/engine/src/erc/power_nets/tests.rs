@@ -6,7 +6,7 @@ use crate::erc::{REPORT, RUN, run};
 use crate::library::sources;
 use crate::persistence::encode_documents;
 use crate::pin_functions;
-use crate::schematic::{AlternatePinFunction, ElectricalType, Point, Terminal};
+use crate::schematic::{AlternatePinFunction, ElectricalType, Terminal};
 use crate::{CONNECT_PINS, PLACE_SYMBOL, Session};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -242,20 +242,41 @@ fn alternate_pin_functions_govern_power_role_and_member_name() {
 #[test]
 fn unconnected_v7_stacked_power_in_pins_are_not_double_reported() {
     let mut session = project();
-    let mut symbol = Item::new(ItemKind::Symbol).unwrap();
-    symbol.format = "pcbcraft-library-item/7".into();
-    symbol.id = "stacked-power".into();
-    symbol.name = "Stacked power pins".into();
-    let stacked_at = Point { x_nm: -10_160_000, y_nm: 0 };
-    let Some(Primitive::Pin { name, electrical_type, at, .. }) = symbol.objects.get_mut(&1) else { panic!("fixture needs pin 1") };
-    *name = Some("VDD1".into());
-    *electrical_type = ElectricalType::PowerIn;
-    *at = stacked_at;
-    let Some(Primitive::Pin { name, electrical_type, at, .. }) = symbol.objects.get_mut(&3) else { panic!("fixture needs pin 2") };
-    *name = Some("VDD2".into());
-    *electrical_type = ElectricalType::PowerIn;
-    *at = stacked_at;
-    publish_and_place(&mut session, "stacked-power-test", symbol, 0);
+    let source = "stacked-power-test";
+    let symbol_doc = json!({
+        "format": crate::library::SYMBOL_FORMAT_V7,
+        "library": source,
+        "id": "stacked-power",
+        "revision": 1,
+        "name": "Stacked power pins",
+        "reference_prefix": "U",
+        "default_value": "Stacked",
+        "terminals": [
+            {"id": "1", "name": "VDD1", "electrical_type": "power_in"},
+            {"id": "2", "name": "VDD2", "electrical_type": "power_in"}
+        ],
+        "units": [{
+            "id": "main",
+            "drawing": [{"type": "rect", "min_nm": [-5_080_000, -5_080_000], "max_nm": [5_080_000, 5_080_000]}],
+            "pins": [
+                {"terminal": "1", "at_nm": [-10_160_000, 0]},
+                {"terminal": "2", "at_nm": [-10_160_000, 0]}
+            ]
+        }]
+    });
+    let documents = sources::Documents::from([
+        ("library.json".into(), new_library(source, "Synthetic stacked power", "MIT OR Apache-2.0").unwrap()),
+        ("symbols/stacked-power.json".into(), symbol_doc.to_string()),
+    ]);
+    let loaded = session.execute(sources::LOAD, &json!({"source":source,"documents":documents})).unwrap();
+    let load_report = loaded.as_array().unwrap().iter().find(|entry| entry["source"] == source).unwrap();
+    assert_eq!(load_report["problems"], json!([]));
+    let definition = session.libraries().symbol(source, "stacked-power", 1).unwrap();
+    apply(
+        &mut session,
+        PLACE_SYMBOL,
+        json!({"library":source,"definition":"stacked-power","definition_revision":1,"definition_digest":sources::symbol_digest(&definition).unwrap(),"x_nm":0,"y_nm":0}),
+    );
 
     let proj = session.project().unwrap();
     assert_eq!(proj.symbols()[0].definition.format_version, 7);
