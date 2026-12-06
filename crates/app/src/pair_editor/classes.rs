@@ -160,100 +160,101 @@ impl ClassEdit {
             "Save pair class",
             current && !preparing && dirty,
             |ui| {
-            if !current {
-                ui.label(shell::error("The project or view changed. Close and reopen Differential pairs."));
-            }
-            if let Some(error) = &self.error {
-                ui.label(shell::error(error));
-            }
-            if preparing && current {
-                ui.label("Checking native document capacity… Cancel to stop without losing this draft.");
-            }
-            egui::ScrollArea::vertical().id_salt("pair_class_form").auto_shrink([false, false]).show(ui, |ui| {
-                pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
-                if dirty {
-                    ui.label(if current {
-                        "Save or discard your changes before leaving this draft."
-                    } else {
-                        "Discard your changes to leave this stale draft."
-                    });
-                    let discard_button = ui.add_enabled_ui(!preparing, |ui| controls::button(ui, "Discard class changes")).inner;
-                    automation::publish(ui, &discard_button, format!("{scope}:discard"));
-                    discard = discard_button.clicked();
+                if !current {
+                    ui.label(shell::error("The project or view changed. Close and reopen Differential pairs."));
                 }
-                ui.add_enabled_ui(current && !preparing, |ui| {
-                    let class_filter = controls::search(
-                        ui,
-                        ui.scope_id().with("class_filter"),
-                        &mut self.class_filter,
-                        "Filter classes by name or ID",
-                        "Filter classes",
-                    );
-                    automation::publish(ui, &class_filter, format!("{scope}:class_filter"));
-                    self.refresh_class_entries(project);
-                    let class_label =
-                        Self::saved_class(project, self.id).map_or_else(|| "New class".into(), |class| choice_label(&class.name, class.id));
-                    ui.add_enabled_ui(!dirty, |ui| {
-                        chooser(
+                if let Some(error) = &self.error {
+                    ui.label(shell::error(error));
+                }
+                if preparing && current {
+                    ui.label("Checking native document capacity… Cancel to stop without losing this draft.");
+                }
+                egui::ScrollArea::vertical().id_salt("pair_class_form").auto_shrink([false, false]).show(ui, |ui| {
+                    pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
+                    if dirty {
+                        ui.label(if current {
+                            "Save or discard your changes before leaving this draft."
+                        } else {
+                            "Discard your changes to leave this stale draft."
+                        });
+                        let discard_button = ui.add_enabled_ui(!preparing, |ui| controls::button(ui, "Discard class changes")).inner;
+                        automation::publish(ui, &discard_button, format!("{scope}:discard"));
+                        discard = discard_button.clicked();
+                    }
+                    ui.add_enabled_ui(current && !preparing, |ui| {
+                        let class_filter = controls::search(
                             ui,
-                            "Existing pair class",
-                            &format!("{scope}:class"),
-                            &class_label,
-                            &self.existing_classes,
-                            &mut select,
+                            ui.scope_id().with("class_filter"),
+                            &mut self.class_filter,
+                            "Filter classes by name or ID",
                             "Filter classes",
                         );
-                    });
-                    let net_label = self
-                        .net_class
-                        .and_then(|id| project.net_classes().get(id))
-                        .map_or_else(|| "No net-class reference".into(), |class| choice_label(&class.name, class.id));
-                    chooser(
-                        ui,
-                        "Referenced net class",
-                        &format!("{scope}:net_class"),
-                        &net_label,
-                        &self.net_classes,
-                        &mut self.net_class,
-                        "Filter classes",
-                    );
-                    if self.net_class.is_some() {
-                        let clear = controls::button(ui, "Clear net-class reference");
-                        automation::publish(ui, &clear, format!("{scope}:clear_net_class"));
-                        if clear.clicked() {
-                            self.net_class = None;
-                        }
-                    }
-                    ui.add_enabled_ui(!dirty, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let new_button = controls::button(ui, "New pair class");
-                            automation::publish(ui, &new_button, format!("{scope}:new"));
-                            new = new_button.clicked();
-                            let remove_button = ui.add_enabled_ui(self.id.is_some(), |ui| controls::button(ui, "Remove pair class")).inner;
-                            automation::publish(ui, &remove_button, format!("{scope}:remove"));
-                            remove = remove_button.clicked();
+                        automation::publish(ui, &class_filter, format!("{scope}:class_filter"));
+                        self.refresh_class_entries(project);
+                        let class_label =
+                            Self::saved_class(project, self.id).map_or_else(|| "New class".into(), |class| choice_label(&class.name, class.id));
+                        ui.add_enabled_ui(!dirty, |ui| {
+                            chooser(
+                                ui,
+                                "Existing pair class",
+                                &format!("{scope}:class"),
+                                &class_label,
+                                &self.existing_classes,
+                                &mut select,
+                                "Filter classes",
+                            );
                         });
+                        let net_label = self
+                            .net_class
+                            .and_then(|id| project.net_classes().get(id))
+                            .map_or_else(|| "No net-class reference".into(), |class| choice_label(&class.name, class.id));
+                        chooser(
+                            ui,
+                            "Referenced net class",
+                            &format!("{scope}:net_class"),
+                            &net_label,
+                            &self.net_classes,
+                            &mut self.net_class,
+                            "Filter classes",
+                        );
+                        if self.net_class.is_some() {
+                            let clear = controls::button(ui, "Clear net-class reference");
+                            automation::publish(ui, &clear, format!("{scope}:clear_net_class"));
+                            if clear.clicked() {
+                                self.net_class = None;
+                            }
+                        }
+                        ui.add_enabled_ui(!dirty, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let new_button = controls::button(ui, "New pair class");
+                                automation::publish(ui, &new_button, format!("{scope}:new"));
+                                new = new_button.clicked();
+                                let remove_button = ui.add_enabled_ui(self.id.is_some(), |ui| controls::button(ui, "Remove pair class")).inner;
+                                automation::publish(ui, &remove_button, format!("{scope}:remove"));
+                                remove = remove_button.clicked();
+                            });
+                        });
+                        properties::named_text(ui, "Pair-class name", &mut self.name, format!("{scope}:name"));
+                        properties::named_text(ui, "Priority (higher wins)", &mut self.priority, format!("{scope}:priority"));
+                        properties::named_text(ui, "Minimum gap (nm)", &mut self.gap, format!("{scope}:gap"));
+                        properties::named_text(ui, "Width (nm)", &mut self.width, format!("{scope}:width"));
+                        properties::named_text(ui, "Neck gap (nm)", &mut self.neck_gap, format!("{scope}:neck_gap"));
+                        properties::named_text(ui, "Neck width (nm)", &mut self.neck_width, format!("{scope}:neck_width"));
+                        properties::named_text(ui, "Neck maximum length (nm)", &mut self.neck_length, format!("{scope}:neck_length"));
+                        if !self.layers.is_empty() {
+                            ui.label(format!("{} layer overrides retained; use the pair-classes command to change them.", self.layers.len()));
+                        }
+                        properties::named_text(ui, "Maximum uncoupled length (nm)", &mut self.uncoupled, format!("{scope}:uncoupled"));
+                        properties::named_text(ui, "Maximum skew (nm)", &mut self.skew, format!("{scope}:skew"));
+                        ui.label("Leave a dimension empty to give it no value. Classes do not affect routing.");
+                        self.show_members(ui, project, scope);
                     });
-                    properties::named_text(ui, "Pair-class name", &mut self.name, format!("{scope}:name"));
-                    properties::named_text(ui, "Priority (higher wins)", &mut self.priority, format!("{scope}:priority"));
-                    properties::named_text(ui, "Minimum gap (nm)", &mut self.gap, format!("{scope}:gap"));
-                    properties::named_text(ui, "Width (nm)", &mut self.width, format!("{scope}:width"));
-                    properties::named_text(ui, "Neck gap (nm)", &mut self.neck_gap, format!("{scope}:neck_gap"));
-                    properties::named_text(ui, "Neck width (nm)", &mut self.neck_width, format!("{scope}:neck_width"));
-                    properties::named_text(ui, "Neck maximum length (nm)", &mut self.neck_length, format!("{scope}:neck_length"));
-                    if !self.layers.is_empty() {
-                        ui.label(format!("{} layer overrides retained; use the pair-classes command to change them.", self.layers.len()));
-                    }
-                    properties::named_text(ui, "Maximum uncoupled length (nm)", &mut self.uncoupled, format!("{scope}:uncoupled"));
-                    properties::named_text(ui, "Maximum skew (nm)", &mut self.skew, format!("{scope}:skew"));
-                    ui.label("Leave a dimension empty to give it no value. Classes do not affect routing.");
-                    self.show_members(ui, project, scope);
+                    let back_button = ui.add_enabled_ui(!dirty && !preparing, |ui| controls::button(ui, "Back to pairs")).inner;
+                    automation::publish(ui, &back_button, format!("{scope}:back"));
+                    back = back_button.clicked();
                 });
-                let back_button = ui.add_enabled_ui(!dirty && !preparing, |ui| controls::button(ui, "Back to pairs")).inner;
-                automation::publish(ui, &back_button, format!("{scope}:back"));
-                back = back_button.clicked();
-            });
-        });
+            },
+        );
         // Recheck after rendering: a draft field and a navigation action can be delivered
         // in the same frame, before the disabled states reflect the edit.
         let dirty = self.changed(project);

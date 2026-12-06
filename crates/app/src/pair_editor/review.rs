@@ -100,38 +100,39 @@ impl Review {
             "Build review list",
             current && !busy,
             |ui| {
-            let back_button = controls::button(ui, "Back to pairs");
-            automation::publish(ui, &back_button, format!("{scope}:back"));
-            back = back_button.clicked();
-            if !current {
-                ui.label(shell::error("The project or view changed. Close and reopen Differential pairs."));
-            }
-            ui.label("Review only. No pairs or net IDs are created.");
-            if busy && current {
-                ui.label("Building pair review list…");
-            }
-            if let Some(error) = &self.error {
-                ui.label(shell::error(error));
-            }
-            ui.add_enabled_ui(current && !busy, |ui| {
-                let custom_box = controls::checkbox(ui, &mut self.custom, "Use custom suffixes");
-                automation::publish(ui, &custom_box, format!("{scope}:custom"));
-                changed = custom_box.changed();
-                if self.custom {
-                    changed |= properties::named_text(ui, "Positive suffix", &mut self.positive, format!("{scope}:positive_suffix")).changed();
-                    changed |= properties::named_text(ui, "Negative suffix", &mut self.negative, format!("{scope}:negative_suffix")).changed();
-                } else {
-                    ui.label("Default suffixes: _P/_N, +/-, _DP/_DN (case-sensitive).");
+                let back_button = controls::button(ui, "Back to pairs");
+                automation::publish(ui, &back_button, format!("{scope}:back"));
+                back = back_button.clicked();
+                if !current {
+                    ui.label(shell::error("The project or view changed. Close and reopen Differential pairs."));
                 }
-                if current
-                    && !changed
-                    && !busy
-                    && let Some(report) = &self.report
-                {
-                    show_report(ui, report, &mut self.page, index, scope);
+                ui.label("Review only. No pairs or net IDs are created.");
+                if busy && current {
+                    ui.label("Building pair review list…");
                 }
-            });
-        });
+                if let Some(error) = &self.error {
+                    ui.label(shell::error(error));
+                }
+                ui.add_enabled_ui(current && !busy, |ui| {
+                    let custom_box = controls::checkbox(ui, &mut self.custom, "Use custom suffixes");
+                    automation::publish(ui, &custom_box, format!("{scope}:custom"));
+                    changed = custom_box.changed();
+                    if self.custom {
+                        changed |= properties::named_text(ui, "Positive suffix", &mut self.positive, format!("{scope}:positive_suffix")).changed();
+                        changed |= properties::named_text(ui, "Negative suffix", &mut self.negative, format!("{scope}:negative_suffix")).changed();
+                    } else {
+                        ui.label("Default suffixes: _P/_N, +/-, _DP/_DN (case-sensitive).");
+                    }
+                    if current
+                        && !changed
+                        && !busy
+                        && let Some(report) = &self.report
+                    {
+                        show_report(ui, report, &mut self.page, index, scope);
+                    }
+                });
+            },
+        );
         if changed || !current {
             self.cancel();
             self.report = None;
