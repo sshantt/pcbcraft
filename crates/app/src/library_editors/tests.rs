@@ -2811,8 +2811,10 @@ fn apply_local_footprint_in_detached_window_preserves_caller_host_and_panels() {
 
     // Apply via live MCP while main_host is bound (detached return_view lives in detached_host).
     let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    ctx.set_embed_viewports(false);
     let mut apply_result = None;
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ui.ctx().show_viewport_deferred(crate::editor_windows::viewport(detached_host), egui::ViewportBuilder::default(), |_, _| {});
         apply_result =
             Some(app.run_window_command(ui.ctx(), "app.library_apply_local_footprint", &json!({"document":doc_id,"expected_revision":doc_rev})));
     });
@@ -2863,6 +2865,18 @@ fn apply_local_footprint_in_detached_window_preserves_caller_host_and_panels() {
     assert_eq!(app.views.active.definition, Some(second_doc));
 
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    egui::Context::set_immediate_viewport_renderer(|ctx, mut viewport| {
+        let mut input = egui::RawInput {
+            viewport_id: viewport.ids.this,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 760.0))),
+            time: Some(ctx.input(|i| i.time)),
+            ..Default::default()
+        };
+        input.viewports.insert(viewport.ids.this, egui::ViewportInfo { parent: Some(egui::ViewportId::ROOT), ..Default::default() });
+        let mut output = ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui));
+        output.textures_delta.clear();
+    });
+    h.ctx.set_embed_viewports(false);
     h.run();
     h.get_by_role_and_label(egui::Role::Button, "Library").click();
     h.run();
