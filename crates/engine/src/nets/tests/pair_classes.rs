@@ -660,7 +660,10 @@ fn read_only_session_resolves_pair_classes_without_editing() {
     let revision = reader.revision();
     let params = json!({"pair":pair,"expected_revision":revision});
     let actual = reader.execute(RESOLVE_PAIR_CLASS, &params).unwrap();
-    assert_eq!(actual["pair_class_resolution"], expected["pair_class_resolution"]);
+    let mut expected_resolution = expected["pair_class_resolution"].clone();
+    assert_eq!(expected_resolution["rule_revision"], session.revision());
+    expected_resolution["rule_revision"] = json!(revision);
+    assert_eq!(actual["pair_class_resolution"], expected_resolution);
     assert_eq!(actual["pair_class_resolution"]["gap_nm"]["value_nm"], 250000);
     assert_eq!(reader.apply(RESOLVE_PAIR_CLASS, &params).unwrap(), revision);
     let refused_set =

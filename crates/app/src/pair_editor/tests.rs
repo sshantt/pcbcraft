@@ -669,7 +669,10 @@ fn pair_class_form_matches_live_mcp_catalog_bytes() {
     h.run();
     h.get_by_role_and_label(egui::Role::TextInput, "Pair-class name").type_text("Differential signals");
     h.run();
-    h.get_by_role_and_label(egui::Role::CheckBox, &choice_label("Data", pair)).click();
+    let member = choice_label("Data", pair);
+    h.get_by_role_and_label(egui::Role::CheckBox, &member).scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::Role::CheckBox, &member).click();
     h.run();
     let before_save = h.state().session.revision();
     click(&mut h, "Save pair class");
