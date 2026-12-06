@@ -133,14 +133,14 @@ fn cursor_icon(h: &Harness<'_, PcbApp>) -> CursorIcon {
 }
 
 #[test]
-fn no_default_keys_and_assignable_in_preferences_shortcuts() -> TestResult {
+fn nav_mode_no_default_keys_and_assignable_in_preferences_shortcuts() -> TestResult {
     let default_app = PcbApp::default();
     for (id, label) in [
         (keymap::VIEW_PAN_MODE, "Pan Mode"),
         (keymap::VIEW_ORBIT_MODE, "Orbit Mode"),
         (keymap::VIEW_ZOOM_MODE, "Zoom Mode"),
     ] {
-        let entry = keymap::shortcut(id).expect("shortcut registered");
+        let entry = keymap::SHORTCUTS.iter().find(|entry| entry.id == id).expect("shortcut registered");
         assert_eq!(entry.section, "View");
         assert_eq!(entry.label, label);
         assert_eq!(entry.scope, keymap::Scope::Everywhere);
@@ -176,7 +176,7 @@ fn no_default_keys_and_assignable_in_preferences_shortcuts() -> TestResult {
 }
 
 #[test]
-fn toggle_repeat_suppression_switch_and_escape_priority() -> TestResult {
+fn nav_mode_toggle_repeat_suppression_switch_and_escape_priority() -> TestResult {
     let mut h = new_harness(app_with_nav_keys()?);
     enter_new_schematic(&mut h);
 
@@ -223,7 +223,7 @@ fn toggle_repeat_suppression_switch_and_escape_priority() -> TestResult {
 }
 
 #[test]
-fn starts_only_over_canvas_or_nav_bar_not_over_chrome_popups_dialogs_or_pointer_gone() -> TestResult {
+fn nav_mode_starts_only_over_canvas_or_nav_bar_not_over_chrome_popups_dialogs_or_pointer_gone() -> TestResult {
     let mut h = new_harness(app_with_nav_keys()?);
     enter_new_schematic(&mut h);
 
@@ -272,7 +272,7 @@ fn starts_only_over_canvas_or_nav_bar_not_over_chrome_popups_dialogs_or_pointer_
 }
 
 #[test]
-fn continues_across_chrome_yields_to_clicks_and_stops_after_exit() -> TestResult {
+fn nav_mode_continues_across_chrome_yields_to_clicks_and_stops_after_exit() -> TestResult {
     let mut h = new_harness(app_with_nav_keys()?);
     enter_new_schematic(&mut h);
 
@@ -350,7 +350,8 @@ fn continues_across_chrome_yields_to_clicks_and_stops_after_exit() -> TestResult
 
 fn verify_2d_canvas_nav_modes(h: &mut Harness<'_, PcbApp>, canvas_label: &str) {
     let rev_before = h.state().session().revision();
-    let can_undo_before = h.state().session().can_undo();
+    let snapshot_before = h.state().session().snapshot();
+    let undo_before = h.state().session().next_undo_is_authored();
     let rect = h.get_by_label(canvas_label).rect();
     let start = rect.center() + Vec2::new(40.0, -25.0);
 
@@ -444,11 +445,14 @@ fn verify_2d_canvas_nav_modes(h: &mut Harness<'_, PcbApp>, canvas_label: &str) {
 
     // Zero project or undo mutation.
     assert_eq!(h.state().session().revision(), rev_before, "{canvas_label}: navigation must not mutate project");
-    assert_eq!(h.state().session().can_undo(), can_undo_before, "{canvas_label}: navigation must not push undo");
+    assert_eq!(h.state().session().next_undo_is_authored(), undo_before, "{canvas_label}: navigation must not push undo");
+    if let (Some(before), Some(after)) = (snapshot_before, h.state().session().snapshot()) {
+        assert!(std::sync::Arc::ptr_eq(&before, &after), "{canvas_label}: navigation must not clone or mutate project");
+    }
 }
 
 #[test]
-fn two_d_canvases_schematic_board_and_library_editor_nav_modes() -> TestResult {
+fn nav_mode_two_d_canvases_schematic_board_and_library_editor() -> TestResult {
     // Schematic
     let mut h = new_harness(app_with_nav_keys()?);
     enter_new_schematic(&mut h);
@@ -469,7 +473,7 @@ fn two_d_canvases_schematic_board_and_library_editor_nav_modes() -> TestResult {
 }
 
 #[test]
-fn three_d_render_pan_orbit_and_zoom() -> TestResult {
+fn nav_mode_three_d_render_pan_orbit_and_zoom() -> TestResult {
     let mut h = new_harness(app_with_nav_keys()?);
     enter_new_board(&mut h);
     switch_workspace(&mut h, "3D Render");
@@ -540,7 +544,7 @@ fn three_d_render_pan_orbit_and_zoom() -> TestResult {
 }
 
 #[test]
-fn window_commands_and_ctrl_k_command_search() -> TestResult {
+fn nav_mode_window_commands_and_ctrl_k_command_search() -> TestResult {
     let mut h = new_harness(app_with_nav_keys()?);
     enter_new_schematic(&mut h);
 
