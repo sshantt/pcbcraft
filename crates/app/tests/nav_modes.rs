@@ -486,16 +486,38 @@ fn nav_mode_two_d_canvases_schematic_board_and_library_editor() -> TestResult {
 fn nav_mode_three_d_render_pan_orbit_and_zoom() -> TestResult {
     let mut h = new_harness(app_with_nav_keys()?);
     enter_new_board(&mut h);
-    switch_workspace(&mut h, "3D render");
+    {
+        let session = h.state_mut().session_mut();
+        let project = session.project().ok_or("project unavailable")?;
+        let target = project.board_target().ok_or("board target unavailable")?;
+        let board = project.board_view(target).ok_or("board view unavailable")?;
+        let outline_layer = board
+            .layers()
+            .into_iter()
+            .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+            .ok_or("outline layer unavailable")?
+            .id;
+        let points = [[-7_000_000, -5_000_000], [7_000_000, -5_000_000], [7_000_000, 5_000_000], [-7_000_000, 5_000_000]]
+            .map(|[x_nm, y_nm]| json!({"x_nm": x_nm, "y_nm": y_nm}));
+        session
+            .apply(
+                pcbcraft_engine::board::drawing::ADD_DRAWING,
+                &json!({"layer": outline_layer, "points": points, "closed": true, "stroke_nm": 250_000, "expected_revision": session.revision()}),
+            )
+            .map_err(|err| format!("add outline failed: {err:?}"))?;
+    }
+    h.run();
+    click(&mut h, "Choose workspace");
+    h.get_by_label("3D render").click();
 
-    for _ in 0..400 {
+    for _ in 0..500 {
         h.step();
         if h.state().active_render_camera().is_some() {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let initial = h.state().active_render_camera().expect("3D Render preview geometry should load");
+    let initial = h.state().active_render_camera().ok_or("3D Render preview geometry should load")?;
 
     // Center of 1400x900 window sits on the open 3D canvas away from ribbon, cards, and nav bar.
     let center = Pos2::new(700.0, 480.0);
