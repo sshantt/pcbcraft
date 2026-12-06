@@ -212,8 +212,9 @@ impl Regeneration {
             if record.width_change.is_some()
                 && let Ok((a, b)) = record.width_change_tracks(board)
             {
-                let locked_vias =
-                    self.locked_vias.get_or_insert_with(|| board.vias().iter().filter(|via| via.locked).map(|via| (via.at.x_nm, via.at.y_nm)).collect());
+                let locked_vias = self.locked_vias.get_or_insert_with(|| {
+                    board.vias().iter().filter(|via| via.locked).map(|via| (via.at.x_nm, via.at.y_nm)).collect()
+                });
                 let via_locked = [a.start, a.end]
                     .into_iter()
                     .any(|point| [b.start, b.end].contains(&point) && locked_vias.contains(&(point.x_nm, point.y_nm)));

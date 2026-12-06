@@ -3008,7 +3008,7 @@ mod copper_tests {
             app.poll_remote_copper(&ctx);
         }
         assert_eq!(reply.try_recv().unwrap()["result"], expected_preview);
-        assert_eq!(*preview_auth.0.lock().unwrap(), RequestDecision::Pending);
+        assert_eq!(*preview_auth.decision.lock().unwrap(), RequestDecision::Pending);
         assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
         assert_eq!(app.session.revision(), revision);
 
@@ -3049,7 +3049,7 @@ mod copper_tests {
         assert_eq!(applied["teardrops"]["dry_run"], json!(false));
         assert_eq!(applied["teardrops"]["added"], expected_preview["teardrops"]["added"]);
         assert_eq!(applied["teardrops"]["copper"], expected_preview["teardrops"]["copper"]);
-        assert_eq!(*apply_auth.0.lock().unwrap(), RequestDecision::Committing);
+        assert_eq!(*apply_auth.decision.lock().unwrap(), RequestDecision::Committing);
         assert_eq!(app.session.revision(), cur_rev + 1);
         assert_eq!(app.session.project().unwrap().board_view(target).unwrap().teardrops().len(), 1);
 

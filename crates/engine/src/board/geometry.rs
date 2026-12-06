@@ -59,7 +59,16 @@ impl Contour {
     /// Use an already validated pad outline and its optional round stroke.
     pub(crate) fn polygon(points: Arc<[Point]>, stroke_nm: i64) -> Self {
         let concave = stroke_nm == 0 && !polygon::strictly_convex(&points);
-        Self { core: [points[0]; 4], radius: stroke_nm as f64 / 2., polygon: Some(points), concave, arc: None, regions: None, taper: None, teardrop: false }
+        Self {
+            core: [points[0]; 4],
+            radius: stroke_nm as f64 / 2.,
+            polygon: Some(points),
+            concave,
+            arc: None,
+            regions: None,
+            taper: None,
+            teardrop: false,
+        }
     }
 
     /// Resolve a non-arc conductor to exact planar material in the caller's coordinate frame.

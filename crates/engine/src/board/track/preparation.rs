@@ -616,8 +616,13 @@ impl CopperEditJob {
             self.work = 0;
             return Ok(true);
         };
-        let (next, highest) =
-            Session::prepare_change_before_regeneration(Some(&source.snapshot), self.context.defer_net_reconciliation, self.relation_stage, next, true)?;
+        let (next, highest) = Session::prepare_change_before_regeneration(
+            Some(&source.snapshot),
+            self.context.defer_net_reconciliation,
+            self.relation_stage,
+            next,
+            true,
+        )?;
         let final_check = if Session::needs_board_size_check(Some(&source.snapshot), &next) {
             FinalCheck::Size(Box::new(crate::persistence::BoardSizeCheck::new(false)))
         } else {
