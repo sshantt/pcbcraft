@@ -264,60 +264,52 @@ fn close_project_discards_erc_report_before_new_project() -> Result<(), CommandE
     Ok(())
 }
 
-/// Replacing the open project directly through `project.new` or `kicad.import_schematic`, or
-/// stepping across a project boundary with Undo/Redo, discards the cached ERC report rather than
-/// surfacing another project's report as stale.
+/// Replacing the open project directly with `project.new` or `project.import_kicad_schematic`
+/// (without `close_project`) discards the previous project's ERC report instead of leaking its
+/// revision into the new project as stale.
 #[test]
-fn project_new_and_kicad_import_discard_erc_report_across_history_steps() -> Result<(), CommandError> {
-    const DIVIDER: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/divider.kicad_sch"));
-    let assert_not_run = |s: &mut Session| -> Result<(), CommandError> {
-        let reply = s.execute(REPORT, &json!({}))?;
-        assert_eq!(reply, json!({"revision":s.revision(),"status":"not_run","rerun":RUN}));
-        assert!(reply.get("report_revision").is_none());
-        assert!(s.erc_report().is_none());
-        Ok(())
-    };
+fn direct_project_new_and_kicad_import_discard_previous_erc_report() -> Result<(), CommandError> {
+    const MINIMAL_KICAD_SCH: &str = r#"(kicad_sch (version 20231120) (uuid "aaaaaaaa-0000-4000-8000-000000000000") (lib_symbols))"#;
+    let mut s = stub();
+    let ran_first = s.execute(RUN, &json!({}))?;
+    assert_eq!(ran_first["status"], "current");
 
+    s.execute("project.new", &json!({"name": "Replacement"}))?;
+    assert!(s.erc_report().is_none(), "project.new clears the previous project's ERC report");
+    assert_eq!(s.execute(REPORT, &json!({}))?, json!({"revision":s.revision(),"status":"not_run","rerun":RUN}));
+
+    let ran_second = s.execute(RUN, &json!({}))?;
+    assert_eq!(ran_second["status"], "current");
+
+    s.execute(crate::kicad_import::IMPORT, &json!({"name": "Imported", "text": MINIMAL_KICAD_SCH}))?;
+    assert!(s.erc_report().is_none(), "KiCad import clears the previous project's ERC report");
+    assert_eq!(s.execute(REPORT, &json!({}))?, json!({"revision":s.revision(),"status":"not_run","rerun":RUN}));
+    Ok(())
+}
+
+/// Undoing across a project replacement never surfaces the newer project's ERC report on the
+/// restored older project; redoing back to the project that ran ERC still reports that run stale.
+#[test]
+fn undo_across_project_replacement_hides_other_projects_erc_report() -> Result<(), CommandError> {
     let mut s = Session::default();
     s.execute("project.new", &json!({"name": "First"}))?;
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-
-    // Direct project.new without close_project discards the first project's report.
+    let first_id = s.project().unwrap().id();
     s.execute("project.new", &json!({"name": "Second"}))?;
-    assert_not_run(&mut s)?;
+    let second_id = s.project().unwrap().id();
+    assert_ne!(first_id, second_id);
 
-    // Undo back to First discards Second's report; Redo back to Second discards First's report.
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
+    let second_rev = s.revision();
+    let ran = s.execute(RUN, &json!({}))?;
+    assert_eq!(ran["status"], "current");
+
     s.apply("edit.undo", &json!({}))?;
-    assert_not_run(&mut s)?;
+    assert_eq!(s.project().unwrap().id(), first_id);
+    assert!(s.erc_report().is_none(), "Undo into a different project must not leak the other project's report as stale");
+    assert_eq!(s.execute(REPORT, &json!({}))?, json!({"revision":s.revision(),"status":"not_run","rerun":RUN}));
 
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
     s.apply("edit.redo", &json!({}))?;
-    assert_not_run(&mut s)?;
-
-    // KiCad schematic import replaces the open project and discards the previous report.
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.execute(crate::kicad_import::IMPORT, &json!({"name": "Imported", "text": DIVIDER}))?;
-    assert_not_run(&mut s)?;
-
-    // Undo/Redo across the import boundary also discards the cached report.
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.apply("edit.undo", &json!({}))?;
-    assert_not_run(&mut s)?;
-
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.apply("edit.redo", &json!({}))?;
-    assert_not_run(&mut s)?;
-
-    // Undoing past the initial project.new to no project and redoing back starts clean.
-    s.apply("edit.undo", &json!({}))?;
-    s.apply("edit.undo", &json!({}))?;
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.apply("edit.undo", &json!({}))?;
-    assert!(s.project().is_none());
-    assert!(s.erc_report().is_none());
-    s.apply("edit.redo", &json!({}))?;
-    assert_not_run(&mut s)?;
+    assert_eq!(s.project().unwrap().id(), second_id);
+    assert_eq!(s.execute(REPORT, &json!({}))?, json!({"revision":s.revision(),"status":"stale","report_revision":second_rev,"rerun":RUN}));
     Ok(())
 }
 

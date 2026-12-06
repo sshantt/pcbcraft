@@ -340,6 +340,8 @@ fn role(record: &str) -> Result<LayerRole, String> {
         ["Soldermask", "Bot"] => LayerRole::BottomMask,
         ["Paste", "Top"] => LayerRole::TopPaste,
         ["Paste", "Bot"] => LayerRole::BottomPaste,
+        ["Glue", "Top"] => LayerRole::TopAdhesive,
+        ["Glue", "Bot"] => LayerRole::BottomAdhesive,
         ["Legend", "Top"] => LayerRole::TopSilkscreen,
         ["Legend", "Bot"] => LayerRole::BottomSilkscreen,
         ["Profile", "NP"] => LayerRole::Profile,
@@ -391,7 +393,8 @@ fn macro_primitive(record: &str, polygon_pad: bool) -> Result<Mark, String> {
             if !(3..=32).contains(&count) || coordinates.len() != 2 * (count + 1) {
                 return Err("Invalid polygon aperture vertex count".into());
             }
-            let mut vertices = coordinates.chunks_exact(2).map(|xy| at(xy[0], xy[1])).collect::<Result<Vec<_>, _>>()?;
+            let (pairs, _) = coordinates.as_chunks::<2>();
+            let mut vertices = pairs.iter().map(|[x, y]| at(x, y)).collect::<Result<Vec<_>, _>>()?;
             if vertices.pop() != vertices.first().copied() || !crate::board::definition::PadShape::valid_polygon(&vertices, 0) {
                 return Err("Invalid aperture macro polygon".into());
             }

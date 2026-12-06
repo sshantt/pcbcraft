@@ -220,7 +220,7 @@ impl PinConnectivity {
     /// Collect placed symbol locations and wired groups in a single pass over placed units.
     pub(crate) fn collect(project: &Project) -> Self {
         let mut connectivity = Self::prepare(project);
-        for ((component, unit_id), &symbol_ordinal) in &project.units {
+        for ((component, unit_id), &symbol_ordinal) in project.units.iter() {
             connectivity.index_unit(project, *component, unit_id, symbol_ordinal);
         }
         connectivity
