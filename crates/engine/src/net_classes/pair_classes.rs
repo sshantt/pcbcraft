@@ -679,21 +679,47 @@ impl Session {
     /// # Errors
     /// A read-only scope returns `OutOfScope`; an edit prepared from another session or obsolete snapshot returns `StaleRevision`.
     pub fn complete_pair_class_edit(&mut self, prepared: PreparedPairClassEdit, inspect: bool) -> Result<Value, CommandError> {
+        self.complete_pair_class_edit_with_reply_check(prepared, inspect, |_| Ok(()))
+    }
+
+    /// Complete a prepared pair-class edit as [`Self::complete_pair_class_edit`] does, but hand the
+    /// complete reply (the preview, the project inspection, or only the revision when `inspect` is
+    /// false) to `check_reply` first. A refusal returns its error and leaves the project, revision,
+    /// Undo/Redo and the edit observer untouched.
+    ///
+    /// # Errors
+    /// As [`Self::complete_pair_class_edit`], plus any refusal from `check_reply`.
+    pub fn complete_pair_class_edit_with_reply_check<E: From<CommandError>>(
+        &mut self,
+        prepared: PreparedPairClassEdit,
+        inspect: bool,
+        check_reply: impl FnOnce(&Value) -> Result<(), E>,
+    ) -> Result<Value, E> {
         self.authorize_command(prepared.command)?;
         if !prepared.source.is_current(self) {
-            return Err(CommandError::StaleRevision { current: self.revision() });
+            return Err(CommandError::StaleRevision { current: self.revision() }.into());
         }
         if prepared.params["dry_run"].as_bool() == Some(true) {
+            check_reply(&prepared.preview)?;
             return Ok(prepared.preview);
         }
         let revision = self.revision();
+        let mut reply = None;
+        let check = |session: &Self| -> Result<(), E> {
+            let value = if inspect { session.inspect() } else { json!({"revision":session.revision()}) };
+            check_reply(&value)?;
+            reply = Some(value);
+            Ok(())
+        };
         if let Some((candidate, highest)) = prepared.replacement {
-            self.publish_validated_snapshot(candidate, highest);
+            self.publish_change_checked(candidate, highest, check)?;
+        } else {
+            check(self)?;
         }
         if self.revision() != revision {
             self.report_committed(prepared.command, &prepared.params);
         }
-        Ok(if inspect { self.inspect() } else { json!({"revision":self.revision()}) })
+        reply.ok_or_else(|| CommandError::Unavailable("The pair-class edit produced no reply.".into()).into())
     }
 
     /// Validate and describe a pair-class edit through the exact same path as apply, without publishing.

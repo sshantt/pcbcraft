@@ -153,7 +153,13 @@ impl ClassEdit {
         let mut discard = false;
         let preparing = self.preparation.busy();
         let dirty = self.changed(project);
-        let action = catalog::settings_form(ctx, "Differential pair classes", "Save pair class", current && !preparing && dirty, |ui| {
+        let action = catalog::settings_form(
+            ctx,
+            crate::dialog_target!("differential_pairs"),
+            "Differential pair classes",
+            "Save pair class",
+            current && !preparing && dirty,
+            |ui| {
             if !current {
                 ui.label(shell::error("The project or view changed. Close and reopen Differential pairs."));
             }
