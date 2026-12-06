@@ -607,6 +607,8 @@ mod tests {
                 assert_ne!(noop["isError"], true, "{noop}");
                 assert_eq!(project_bytes(&path), before, "{encoding:?} edit_sheet={edit_sheet}");
                 assert!(!pcbcraft_storage::in_place::open(&path).unwrap().0.saves_object_ids());
+                let revision =
+                    serde_json::from_str::<serde_json::Value>(noop["content"][0]["text"].as_str().unwrap()).unwrap()["revision"].as_u64().unwrap();
 
                 if edit_sheet {
                     let moved = pcbcraft_mcp::call_tool(
@@ -614,7 +616,13 @@ mod tests {
                         "execute",
                         &serde_json::json!({
                             "command": pcbcraft_engine::MOVE_SYMBOL,
-                            "params": {"sheet": first_sheet, "symbol": symbol, "x_nm": 1_270_000, "y_nm": 0},
+                            "params": {
+                                "sheet": first_sheet,
+                                "symbol": symbol,
+                                "x_nm": 1_270_000,
+                                "y_nm": 0,
+                                "expected_revision": revision
+                            },
                             "inspect": false
                         }),
                     );
