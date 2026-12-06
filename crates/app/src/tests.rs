@@ -93,6 +93,32 @@ pub(crate) fn assert_same_content(expected: &Arc<pcbcraft_engine::Project>, actu
     assert_eq!(actual, expected);
 }
 
+/// Compare independently opened copies of a legacy project whose authored content matches while
+/// each open allocates its own random schematic object UUIDs.
+pub(crate) fn assert_same_content_without_object_uuids(expected: &Arc<pcbcraft_engine::Project>, actual: &Arc<pcbcraft_engine::Project>) {
+    assert!(expected.saves_object_ids() && actual.saves_object_ids());
+    let mut expected = pcbcraft_engine::persistence::encode_documents(expected.clone()).unwrap();
+    let mut actual = pcbcraft_engine::persistence::encode_documents(actual.clone()).unwrap();
+    let normalize = |documents: &mut pcbcraft_engine::persistence::Documents| {
+        let mut watermark = 0;
+        for (path, bytes) in documents.iter_mut() {
+            if path == "project.json" || path.starts_with("sheets/") {
+                let mut value: Value = serde_json::from_slice(bytes).unwrap();
+                if path == "project.json" {
+                    watermark = value.as_object_mut().unwrap().remove("numeric_id_high_water").and_then(|v| v.as_u64()).unwrap_or(0);
+                }
+                clear_object_uuids(&mut value);
+                *bytes = serde_json::to_vec(&value).unwrap();
+            }
+        }
+        watermark
+    };
+    let previous_watermark = normalize(&mut expected);
+    let current_watermark = normalize(&mut actual);
+    assert!(current_watermark >= previous_watermark);
+    assert_eq!(actual, expected);
+}
+
 /// Start editor-control fixtures in explicit one-shot placement without the filter overlay.
 /// Tool-mode tests exercise shipped repeating defaults separately.
 /// Filter tests opt in explicitly; startup tests exercise the real constructor and visible defaults.

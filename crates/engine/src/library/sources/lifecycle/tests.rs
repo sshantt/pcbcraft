@@ -277,7 +277,8 @@ fn codecs_refuse_wrong_versions_unknown_fields_and_limits() {
 #[test]
 fn lifecycle_file_is_optional_under_the_current_header_and_refused_under_older_ones() {
     let (mut session, _, draft, _) = placed();
-    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let before_snapshot = session.snapshot().unwrap();
+    let before = encode_documents(before_snapshot.clone()).unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&before["project.json"]).unwrap()["format"], CURRENT);
     session.apply(ADOPT, &params(&session, &draft)).unwrap();
     let after = encode_documents(session.snapshot().unwrap()).unwrap();
@@ -293,9 +294,11 @@ fn lifecycle_file_is_optional_under_the_current_header_and_refused_under_older_o
     let overlay = edit_project_header(&after, |header| header["content_format"] = json!("pcbcraft-project/16"));
     assert!(decode_documents(&overlay).unwrap_err().contains("unknown field `content_format`"));
     // Unshipped numbers are not board-folder formats, so the board-folder registry refuses
-    // this project's layout_root before the envelope check names the format.
+    // this project's layout_root before the envelope check names the format (without UUIDs,
+    // which otherwise require the current header first).
+    let before_without_ids = encode_documents(before_snapshot.without_held_ids()).unwrap();
     for unshipped in ["pcbcraft-project/58", "pcbcraft-project/64"] {
-        let header = edit_project_header(&before, |header| header["format"] = json!(unshipped));
+        let header = edit_project_header(&before_without_ids, |header| header["format"] = json!(unshipped));
         let error = decode_documents(&header).unwrap_err();
         assert!(error.contains("layout_root requires a supported board-folder project format"), "{unshipped}: {error}");
     }
