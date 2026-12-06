@@ -70,11 +70,9 @@ fn copy_operand(kernel: &mut Kernel, regions: &Regions) -> crate::Result<Option<
 }
 
 /// PCB model units are millimetres, so configure the B-rep/intersection defaults as well as
-/// the profile reader. Passing a loop tolerance alone leaves the default 10 nm body tolerance,
-/// and `Kernel::new` leaves `kernel.context`'s own zone tolerance at 10 nm until its model size
-/// estimate is set into the 0.1 nm (`1e-7 mm`) bucket.
+/// the profile reader. Passing a loop tolerance alone leaves the default 10 nm body tolerance.
 pub(super) fn context() -> Kernel {
-    let mut kernel = Kernel::new(&KernelOptions {
+    Kernel::new(&KernelOptions {
         tolerances: Tolerances {
             zone_tol_3d: TOLERANCE_MM,
             xsect_tol_3d: 2. * TOLERANCE_MM,
@@ -82,7 +80,13 @@ pub(super) fn context() -> Kernel {
             ..Tolerances::default()
         },
         ..KernelOptions::default()
-    });
+    })
+}
+
+/// A kernel context whose internal `this_zone_tol_3d` matches `TOLERANCE_MM` (0.1 nm), for
+/// offsetting sub-10 nm cores that SolidCore's default 10 nm context rejects or collapses.
+pub(super) fn fine_context() -> Kernel {
+    let mut kernel = context();
     kernel.context.set_this_model_size_estimate(0.001);
     kernel
 }

@@ -1790,6 +1790,12 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::board::zones::ADD_ZONE | crate::board::zones::SET_ZONE => {
                 assert!(props["options"]["properties"].as_object_mut().unwrap().remove("min_neck_width_nm").is_some());
             }
+            crate::board::arc::SET_ARCS => {
+                let item_props = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
+                for field in ["connected_to_pad", "geometry_error", "net", "net_id", "net_status"] {
+                    assert!(item_props.remove(field).is_some());
+                }
+            }
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");

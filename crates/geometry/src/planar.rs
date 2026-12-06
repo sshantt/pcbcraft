@@ -708,8 +708,8 @@ impl Regions {
                 format!("planar offset operand has {segments} boundary segments, more than the {} one profile may hold", profile::MAX_SEGMENTS),
             ));
         }
-        let primary = guard("planar offset", || {
-            let mut kernel = kernel::context();
+        let run_offset = |fine: bool| {
+            let mut kernel = if fine { kernel::fine_context() } else { kernel::context() };
             let frame = solidcore_convert::plane(&Plane::XY);
             let mut regions = Vec::new();
             // Offset each material region, then union the results: expanded islands can merge.
@@ -730,7 +730,17 @@ impl Regions {
             }
             let expanded = checked(regions)?;
             kernel::union(&mut kernel, &expanded.regions)
-        });
+        };
+        let primary = if has_sub_zone_tol_segment(&self.regions) {
+            guard("planar offset", || run_offset(true))
+        } else {
+            guard("planar offset", || run_offset(false)).or_else(|error| {
+                if error.code() != ErrorCode::OperationFailed {
+                    return Err(error);
+                }
+                guard("planar offset", || run_offset(true)).map_err(|_| error)
+            })
+        };
         primary.or_else(|error| {
             if error.code() != ErrorCode::OperationFailed || self.assembled || segments > 1_024 {
                 return Err(error);
@@ -811,6 +821,19 @@ fn oriented_loop(record: &Loop2, positive: bool) -> Result<Option<Loop2>> {
 /// Round envelopes outward when moving from kernel millimetres to board nanometres.
 fn envelope_nm(b: bounds::Bounds) -> [f64; 4] {
     [(b[0] * 1e6).floor(), (b[1] * 1e6).floor(), (b[2] * 1e6).ceil(), (b[3] * 1e6).ceil()]
+}
+
+/// Whether any line or arc segment is shorter than SolidCore's default 10 nm zone tolerance.
+/// Thin cores produced by eroding near half-width need the fine 0.1 nm context so SolidCore
+/// keeps their short boundary segments distinct during offsetting.
+fn has_sub_zone_tol_segment(regions: &[Region2]) -> bool {
+    use solidcore_record::Seg2;
+    const DEFAULT_ZONE_TOL_MM: f64 = 1e-5;
+    regions.iter().flat_map(Region2::loops).flat_map(|lp| &lp.segs).any(|seg| match *seg {
+        Seg2::Line { a, b } => (b.x - a.x).hypot(b.y - a.y) < DEFAULT_ZONE_TOL_MM,
+        Seg2::Arc { radius, sweep, .. } => (radius * sweep).abs() < DEFAULT_ZONE_TOL_MM,
+        _ => false,
+    })
 }
 
 /// Check the complete kernel result before publication; no output bypasses the kernel's

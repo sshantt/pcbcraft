@@ -1811,16 +1811,15 @@ fn standalone_narrow_sliver_islands_are_removed_without_failing_the_fill() {
 /// narrower than the width are removed, and they are reported with their area.
 #[test]
 fn a_neck_width_equal_to_the_spoke_width_keeps_every_thermal_connection() {
-    let plain = fixture(Connection::Thermal, 0);
-    let v = view(&plain);
+    let mut s = fixture(Connection::Thermal, 0);
+    let v = view(&s);
     let plain_fill = compute(v).unwrap();
     let without = v.ratsnest_with_copper(&plain_fill.copper).unwrap().lines;
     assert!(without.len() < v.ratsnest().unwrap().lines.len());
     let touched = |fill: &Fill| fill.zones[0].islands.iter().flat_map(|island| island.contacts.iter().copied()).collect::<BTreeSet<_>>();
     let area = |fill: &Fill| fill.zones[0].islands.iter().map(|island| island.region.area().unwrap().value_nm2).sum::<f64>();
 
-    let mut s = fixture(Connection::Thermal, 0);
-    let zone = view(&s).zones()[0].clone();
+    let zone = v.zones()[0].clone();
     let spoke = zone.options.spoke_width_nm;
     let options = Options { min_neck_width_nm: Some(spoke), ..zone.options };
     s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).unwrap();
