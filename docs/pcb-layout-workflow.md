@@ -125,8 +125,8 @@ footprints.
 ### Check the board
 
 Choose **Analyze → DRC**. The DRC card lists findings and the canvas shows where
-they occur. Select a finding to center it, then run the check again after
-editing. The removed track from the routing exercise produces the unrouted
+they occur. Select a finding to select and frame its objects, then run the
+check again after editing; an out-of-date finding does not navigate. The removed track from the routing exercise produces the unrouted
 connection in this example.
 
 [![DRC reports one unrouted connection on the LED flasher and marks it on the board.](book/images/drc-unrouted.png)](book/images/drc-unrouted.png)
@@ -227,13 +227,14 @@ use the open board geometry, including edits before Save.
 | Zone connection styles per object kind | [board/78](formats/native-project-storage.md#zone-connection-styles-per-object-kind) | Optional via, SMD or through-hole connection style |
 
 Current saves select the board format required by the board's records in
-precedence order: board/78 for per-kind zone connection styles, board/67 for
+precedence order: board/78 for per-kind zone connection styles, board/68 for
+via protection, board/67 for
 windowed paste openings in a pad override, board/66 for a local net table, board/65 for
 standalone silkscreen text, board/64 for copper-pour keepouts, board/63 for
 zone holes, board/62 for filled drawings, board/61 for board-only footprints,
 board/60 for pad overrides, and board/59 otherwise.
 Board/43 and earlier supported boards load with unconnected island removal off
-and adopt board/59 on Save unless a later optional record requires 60–67 or 78. Subsequent no-op saves preserve current bytes. See the
+and adopt board/59 on Save unless a later optional record requires 60–68 or 78. Subsequent no-op saves preserve current bytes. See the
 [native board format](formats/native-project-storage.md#current-board-records).
 
 Standalone vias can retain an explicit net through placement and Properties; see

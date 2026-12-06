@@ -1551,7 +1551,9 @@ fn a_relieved_via_reached_by_one_spoke_is_reported_at_the_drc_boundary() {
 #[test]
 fn styled_zone_and_filled_silkscreen_round_trip_together() {
     use super::super::zones::{DELETE_ZONES, SET_ZONE};
-    use crate::persistence::{BOARD_TEXT_FORMAT, STYLE_BOARD_FORMAT, decode_documents, encode_documents, test_board_path};
+    use crate::persistence::{
+        BOARD_TEXT_FORMAT, STYLE_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, decode_documents, encode_documents, test_board_path,
+    };
     let mut s = object_kinds(Options { via_connection: Some(Connection::None), ..Options::default() });
     let zone = view(&s).zones()[0].id;
     let layer = view(&s).zones()[0].layer;
@@ -1624,6 +1626,27 @@ fn styled_zone_and_filled_silkscreen_round_trip_together() {
     let styled_with_text_board: serde_json::Value = serde_json::from_slice(&styled_with_text[&path]).unwrap();
     assert_eq!(styled_with_text_board["format"], STYLE_BOARD_FORMAT);
     assert_eq!(encode_documents(decode_documents(&styled_with_text).unwrap()).unwrap(), styled_with_text);
+
+    // Via protection coexists with styled zones in format 78 and falls back to format 68 when
+    // per-kind zone styles are cleared.
+    let mut protected_session = Session::default();
+    protected_session.open_snapshot(decode_documents(&styled_with_text).unwrap());
+    let board_id = protected_session.project().unwrap().board_target().unwrap().board;
+    protected_session
+        .apply(
+            crate::board::via_protection::SET_VIA_PROTECTION,
+            &json!({"board":board_id,"board_default":true,"protection":"plugged","expected_revision":protected_session.revision()}),
+        )
+        .unwrap();
+    let styled_with_protection = encode_documents(protected_session.snapshot().unwrap()).unwrap();
+    let styled_with_protection_board: serde_json::Value = serde_json::from_slice(&styled_with_protection[&path]).unwrap();
+    assert_eq!(styled_with_protection_board["format"], STYLE_BOARD_FORMAT);
+    assert_eq!(encode_documents(decode_documents(&styled_with_protection).unwrap()).unwrap(), styled_with_protection);
+    protected_session.apply(SET_ZONE, &json!({"zone":zone,"options":Options::default(),"expected_revision":protected_session.revision()})).unwrap();
+    let protection_only = encode_documents(protected_session.snapshot().unwrap()).unwrap();
+    let protection_only_board: serde_json::Value = serde_json::from_slice(&protection_only[&path]).unwrap();
+    assert_eq!(protection_only_board["format"], VIA_PROTECTION_BOARD_FORMAT);
+    assert_eq!(encode_documents(decode_documents(&protection_only).unwrap()).unwrap(), protection_only);
 
     text_session.apply(SET_ZONE, &json!({"zone":zone,"options":Options::default(),"expected_revision":text_session.revision()})).unwrap();
     let text_only = encode_documents(text_session.snapshot().unwrap()).unwrap();

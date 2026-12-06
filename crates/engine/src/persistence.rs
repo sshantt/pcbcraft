@@ -20,7 +20,7 @@ pub(crate) mod assets;
 pub use archive::ArchiveEncoder;
 mod documents;
 #[cfg(test)]
-pub(crate) use documents::{BOARD_TEXT_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, historical_documents, take_board_record_writes};
+pub(crate) use documents::{BOARD_TEXT_FORMAT, VIA_PROTECTION_BOARD_FORMAT, historical_documents, take_board_record_writes};
 pub(crate) use documents::{BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, check_board_document_size, document_row_framing_bytes};
 pub mod layout;
 mod part_group_storage;
@@ -36,7 +36,9 @@ pub use packed::{
     PackedEncoder, PackedProject, decode_legacy_packed, decode_packed, encode_deflated_packed_documents, encode_packed, encode_packed_documents,
 };
 pub use power_migration::migrate_power_markers;
+mod retention;
 pub(crate) use power_migration::reject_duplicate_json_keys;
+pub use retention::retain_unchanged_documents;
 
 /// Prepare an opened native project for current bundled addresses without touching source bytes.
 /// Raw codecs remain byte-preserving for journal validation and other migrations. Hosts retain
