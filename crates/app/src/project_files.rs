@@ -19,6 +19,10 @@ pub(super) enum SaveFormat {
     #[default]
     Folder,
     Archive,
+    #[cfg(not(target_arch = "wasm32"))]
+    ArchiveFolder {
+        trash_source: bool,
+    },
 }
 
 mod abandon;
@@ -31,6 +35,12 @@ mod native;
 mod stand_in;
 #[cfg(target_arch = "wasm32")]
 mod web;
+
+/// Check the cancellation flag immediately before starting a native import dialog.
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_if_import_active(cancelled: &std::sync::atomic::AtomicBool, pick: impl FnOnce() -> Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) { None } else { pick() }
+}
 
 /// Suggest a file name, without extension, for a project's first desktop save or a browser
 /// download. Characters that can't appear in a file name on common desktops become `-`; a name
@@ -54,11 +64,22 @@ pub(super) fn warn_before_leaving(unsaved: bool) {
     web::set_unsaved(unsaved);
 }
 
+/// Native import either selects sources interactively or receives explicit paths from live MCP.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) enum KiCadInput {
+    Picker,
+    Paths { source: std::path::PathBuf, board: Option<std::path::PathBuf> },
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ProjectFiles {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) recent: crate::recent_projects::RecentProjects,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) open_picker_directory: Option<std::path::PathBuf>,
     saved: Option<Saved>,
+    /// Clean initial content of a bundled example that has no user-selected location.
+    example_baseline: Option<Arc<Project>>,
     job: Option<Job>,
     /// How the last file operation ended, for editor inspection.
     last: Option<Finished>,
@@ -67,12 +88,20 @@ pub(super) struct ProjectFiles {
     completed: u64,
     /// Workers of abandoned opens that may still be running.
     stalled: abandon::Stalled,
+    #[cfg(not(target_arch = "wasm32"))]
+    import_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// In tests, saves wait here for the test to finish them instead of opening a native picker.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     stand_in: Option<StandIn>,
     /// In tests, the next open fails before a worker starts, without taking a job.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) open_setup_fault: Option<String>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) open_project_source: Option<std::path::PathBuf>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) kicad_import_source: Option<std::path::PathBuf>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) kicad_import_schematic: Option<std::path::PathBuf>,
 }
 
 /// A save waiting for a test to say how the person answered the picker.
@@ -108,6 +137,8 @@ struct Saved {
     #[cfg(target_arch = "wasm32")]
     needs_manifest: bool,
     #[cfg(target_arch = "wasm32")]
+    needs_project_upgrade: bool,
+    #[cfg(target_arch = "wasm32")]
     documents: Option<Arc<pcbcraft_engine::persistence::Documents>>,
 }
 
@@ -129,7 +160,7 @@ impl Saved {
 struct Upgrades {
     /// Bundled library references moved to their current addresses.
     libraries: bool,
-    /// Sheets from before paper got paper around their drawing.
+    /// Sheets without paper got paper around their drawing.
     paper: bool,
 }
 
@@ -162,6 +193,13 @@ struct Job {
 enum Outcome {
     Cancelled,
     Opened(Saved),
+    /// A fresh copy of a bundled example, adopted without a saved location.
+    Example(Arc<Project>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Imported {
+        data: pcbcraft_engine::kicad_import::Imported,
+        standalone_board: bool,
+    },
     /// A completed desktop save and its captured snapshot. Even when the saved snapshot is
     /// unchanged, the capture lets the session adopt its saved metadata into older history.
     #[cfg(not(target_arch = "wasm32"))]
@@ -172,11 +210,36 @@ enum Outcome {
 
 pub(super) enum Update {
     Opened,
+    /// A bundled example opened as an unsaved copy with no location.
+    OpenedExample,
+    #[cfg(not(target_arch = "wasm32"))]
+    Imported {
+        report: pcbcraft_engine::kicad_import::Report,
+        standalone_board: bool,
+    },
     Message(String),
     Error(String),
 }
 
 impl ProjectFiles {
+    /// The read-only folder/archive path of the open project, for display only. `None` for an
+    /// untitled project or when the open snapshot belongs to a different document than the last
+    /// open/save. The check compares document identity, so unsaved edits and renames keep it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn location(&self, session: &Session) -> Option<String> {
+        let saved = self.saved.as_ref().filter(|saved| session.project().is_some_and(|project| saved.snapshot.same_document(project)))?;
+        Some(saved.target.shown_path().display().to_string())
+    }
+
+    /// Return the current working folder only when it belongs to the open project.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn archive_source(&self, session: &Session) -> Option<&std::path::Path> {
+        self.saved
+            .as_ref()
+            .filter(|saved| saved.target.format() == "folder" && session.project().is_some_and(|project| saved.snapshot.same_document(project)))
+            .map(|saved| saved.target.path())
+    }
+
     /// Supply a local-copy discriminator only after a project has a successfully adopted file.
     pub(super) fn arrangement_location(&self, session: &Session) -> Option<String> {
         let saved = self.saved.as_ref().filter(|saved| session.project().is_some_and(|project| saved.snapshot.same_document(project)))?;
@@ -191,10 +254,44 @@ impl ProjectFiles {
         }
     }
 
-    /// Restore desktop history from app storage without reading any project files at startup.
+    /// Folder containing this opening's project files, or the parent of its packed archive.
+    /// No directory lookup is needed on the editor thread.
+    pub(super) fn project_directory(&self, session: &Session) -> Option<&std::path::Path> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let saved = self.saved.as_ref().filter(|saved| session.project().is_some_and(|project| saved.snapshot.same_document(project)))?;
+            saved.target.project_directory()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = session;
+            None
+        }
+    }
+
+    /// A short default output name from the successfully opened folder or packed archive.
+    pub(super) fn project_file_name(&self, session: &Session) -> Option<&str> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let saved = self.saved.as_ref().filter(|saved| session.project().is_some_and(|project| saved.snapshot.same_document(project)))?;
+            let path = saved.target.path();
+            if saved.target.format() == "folder" { path.file_name()?.to_str() } else { path.file_stem()?.to_str() }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = session;
+            None
+        }
+    }
+
+    /// Restore desktop history and the Open Project directory without reading project files.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn with_recent(text: Option<&str>) -> Self {
-        Self { recent: text.map(crate::recent_projects::RecentProjects::parse).unwrap_or_default(), ..Self::default() }
+    pub(super) fn with_desktop_history(recent: Option<&str>, open_directory: Option<String>) -> Self {
+        Self {
+            recent: recent.map(crate::recent_projects::RecentProjects::parse).unwrap_or_default(),
+            open_picker_directory: open_directory.map(std::path::PathBuf::from).filter(|path| path.is_absolute()),
+            ..Self::default()
+        }
     }
 
     /// Reopen a recent path through the ordinary native worker and revision check. No picker
@@ -229,8 +326,15 @@ impl ProjectFiles {
         std::thread::Builder::new()
             .name("pcbcraft-open-recent".to_owned())
             .spawn(move || {
-                let path = if resolve { std::fs::canonicalize(&path).unwrap_or(path) } else { path };
-                let result = native::load(&path).map(Outcome::Opened).map_err(|error| format!("Could not open {}: {error}", path.display()));
+                // Load the resolved path, so a drive remapped after this lookup can't swap the share;
+                // the shown spelling is for display only.
+                let result = match resolve.then(|| pcbcraft_storage::canonical_path(&path).ok()).flatten() {
+                    Some((resolved, shown)) => {
+                        native::load_as(&resolved, &shown).map_err(|error| format!("Could not open {}: {error}", shown.display()))
+                    }
+                    None => native::load(&path).map_err(|error| format!("Could not open {}: {error}", path.display())),
+                }
+                .map(Outcome::Opened);
                 let _ = send.send(result);
                 ctx.request_repaint();
             })
@@ -244,12 +348,19 @@ impl ProjectFiles {
         self.job.is_some()
     }
 
+    /// Release the closed project's save baseline and location, retaining recent files and job IDs.
+    pub(super) fn release_project(&mut self) {
+        self.saved = None;
+        self.example_baseline = None;
+    }
+
     /// Whether replacing the current project would discard edits since its last known saved snapshot.
     pub(super) fn dirty(&self, session: &Session) -> bool {
         session.snapshot().is_some_and(|project| {
-            !self.saved.as_ref().is_some_and(|saved| {
-                Arc::ptr_eq(&saved.snapshot, &project) || saved.opened.as_ref().is_some_and(|opened| Arc::ptr_eq(opened, &project))
-            })
+            !self.example_baseline.as_ref().is_some_and(|baseline| Arc::ptr_eq(baseline, &project))
+                && !self.saved.as_ref().is_some_and(|saved| {
+                    Arc::ptr_eq(&saved.snapshot, &project) || saved.opened.as_ref().is_some_and(|opened| Arc::ptr_eq(opened, &project))
+                })
         })
     }
 
@@ -273,21 +384,34 @@ impl ProjectFiles {
         })
     }
 
-    /// Start opening a file. The completed result is ignored if the editor changes in the meantime.
-    pub(super) fn open(&mut self, revision: u64, ctx: &egui::Context, folder: bool) -> Result<(), String> {
+    /// Start the project picker, preferring the current local project directory on desktop.
+    /// The completed result is ignored if the editor changes in the meantime.
+    pub(super) fn open(&mut self, session: &Session, ctx: &egui::Context) -> Result<(), String> {
+        if self.busy() {
+            return Err("A project file operation is already running".to_owned());
+        }
         let (send, receive) = mpsc::channel();
         let ctx = ctx.clone();
         #[cfg(not(target_arch = "wasm32"))]
-        std::thread::Builder::new()
-            .name("pcbcraft-open".to_owned())
-            .spawn(move || {
-                let _ = send.send(native::open(folder));
-                ctx.request_repaint();
-            })
-            .map_err(|error| format!("Could not start opening the project: {error}"))?;
+        {
+            let active = self.project_directory(session).map(std::path::Path::to_owned);
+            let remembered = self.open_picker_directory.clone();
+            #[cfg(test)]
+            let picked = self.open_project_source.take();
+            std::thread::Builder::new()
+                .name("pcbcraft-open".to_owned())
+                .spawn(move || {
+                    #[cfg(not(test))]
+                    let pick = native::pick_project_file;
+                    #[cfg(test)]
+                    let pick = |_: Option<&std::path::Path>| picked;
+                    let _ = send.send(native::open([active.as_deref(), remembered.as_deref()], pick));
+                    ctx.request_repaint();
+                })
+                .map_err(|error| format!("Could not start opening the project: {error}"))?;
+        }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = folder;
             let file = web::pick_file();
             wasm_bindgen_futures::spawn_local(async move {
                 let _ = send.send(web::open(file).await);
@@ -296,7 +420,7 @@ impl ProjectFiles {
         }
         self.job = Some(Job {
             receiver: receive,
-            revision,
+            revision: session.revision(),
             operation: "open",
             destination: None,
             #[cfg(target_arch = "wasm32")]
@@ -305,9 +429,121 @@ impl ProjectFiles {
         Ok(())
     }
 
+    /// Open a fresh copy of a bundled example through the ordinary job and revision check. The
+    /// copy is decoded from the compiled-in archive (on a worker on desktop, at once in the
+    /// browser) and adopted with no saved location, so the first Save asks for a destination and
+    /// the bundled bytes are never written. Refused while another file operation runs.
+    pub(super) fn open_example(
+        &mut self,
+        example: &'static crate::example_projects::Example,
+        revision: u64,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
+        if self.busy() {
+            return Err("A project file operation is already running".to_owned());
+        }
+        let (send, receiver) = mpsc::channel();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ctx = ctx.clone();
+            std::thread::Builder::new()
+                .name("pcbcraft-open-example".to_owned())
+                .spawn(move || {
+                    let _ = send.send(example.decode().map(Outcome::Example));
+                    ctx.request_repaint();
+                })
+                .map_err(|error| format!("Could not start opening the example: {error}"))?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = send.send(example.decode().map(Outcome::Example));
+            ctx.request_repaint();
+        }
+        self.job = Some(Job {
+            receiver,
+            revision,
+            operation: "open_example",
+            destination: Some(format!("example:{}", example.id)),
+            #[cfg(target_arch = "wasm32")]
+            download: None,
+        });
+        Ok(())
+    }
+
+    /// Pick and convert a KiCad hierarchy on a worker. The result can be adopted only at the
+    /// captured revision, and the caller can abandon the job without writing any file.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn import_kicad(&mut self, input: KiCadInput, revision: u64, ctx: &egui::Context) -> Result<(), String> {
+        if self.busy() {
+            return Err("A project file operation is already running".to_owned());
+        }
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (send, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::clone(&cancel);
+        let ctx = ctx.clone();
+        let destination = match &input {
+            KiCadInput::Picker => None,
+            KiCadInput::Paths { source, .. } => Some(source.display().to_string()),
+        };
+        #[cfg(test)]
+        let picked = (self.kicad_import_source.take(), self.kicad_import_schematic.take());
+        std::thread::Builder::new()
+            .name("pcbcraft-import-kicad".to_owned())
+            .spawn(move || {
+                let result = (|| {
+                    use pcbcraft_storage::kicad;
+                    let (path, board, root) = match input {
+                        KiCadInput::Paths { source, board } => (source, board, None),
+                        KiCadInput::Picker => {
+                            #[cfg(not(test))]
+                            let pick = native::pick_kicad_source;
+                            #[cfg(test)]
+                            let pick = || picked.0;
+                            let path = pick_if_import_active(&cancelled, pick);
+                            let Some(path) = path.filter(|_| !cancelled.load(Ordering::Relaxed)) else {
+                                return Ok(Outcome::Cancelled);
+                            };
+                            let root = if kicad::is_project_file(&path)
+                                && !path.with_extension("kicad_sch").try_exists().map_err(|error| format!("{}: {error}", path.display()))?
+                            {
+                                #[cfg(not(test))]
+                                let pick = || native::pick_kicad_schematic(&path);
+                                #[cfg(test)]
+                                let pick = || picked.1;
+                                let root = pick_if_import_active(&cancelled, pick);
+                                let Some(root) = root else {
+                                    return Ok(Outcome::Cancelled);
+                                };
+                                Some(root)
+                            } else {
+                                None
+                            };
+                            (path, None, root)
+                        }
+                    };
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Ok(Outcome::Cancelled);
+                    }
+                    kicad::import_project_with_schematic(&path, board.as_deref(), root.as_deref())
+                        .map(|data| Outcome::Imported { data, standalone_board: kicad::is_board_file(&path) })
+                        .map_err(|error| format!("Could not import {}: {error}", path.display()))
+                })();
+                let _ = send.send(result);
+                ctx.request_repaint();
+            })
+            .map_err(|error| format!("Could not start the KiCad import: {error}"))?;
+        self.import_cancel = Some(cancel);
+        self.job = Some(Job { receiver, revision, operation: "import_kicad", destination });
+        Ok(())
+    }
+
     /// Capture an immutable snapshot. An explicit encoding starts a Save As or browser download.
     /// Browser exports of migrated files encode the current schema instead of reusing old bytes.
     pub(super) fn save(&mut self, session: &Session, encoding: Option<SaveFormat>, ctx: &egui::Context) -> Result<(), String> {
+        if self.busy() {
+            return Err("A project file operation is already running".to_owned());
+        }
         let snapshot = session.snapshot().ok_or("no project open")?;
         let (send, receive) = mpsc::channel();
         #[cfg(target_arch = "wasm32")]
@@ -315,7 +551,7 @@ impl ProjectFiles {
         #[cfg(not(target_arch = "wasm32"))]
         let previous = self.previous(&snapshot);
         #[cfg(not(target_arch = "wasm32"))]
-        let destination = previous.as_ref().filter(|_| encoding.is_none()).map(|(_, target)| target.path().display().to_string());
+        let destination = previous.as_ref().filter(|_| encoding.is_none()).map(|(_, target)| target.shown_path().display().to_string());
         #[cfg(not(target_arch = "wasm32"))]
         {
             #[cfg(test)]
@@ -346,10 +582,13 @@ impl ProjectFiles {
             let unchanged = self
                 .saved
                 .as_ref()
-                .filter(|saved| saved.encoding == encoding && Arc::ptr_eq(&saved.snapshot, &snapshot) && !saved.needs_manifest)
+                .filter(|saved| {
+                    saved.encoding == encoding && Arc::ptr_eq(&saved.snapshot, &snapshot) && !saved.needs_manifest && !saved.needs_project_upgrade
+                })
                 .map(|saved| Arc::clone(&saved.bytes));
-            let original =
-                self.saved.as_ref().and_then(|saved| download::Original::for_project(saved.snapshot.clone(), saved.documents.clone()?, &snapshot));
+            let original = self.saved.as_ref().and_then(|saved| {
+                download::Original::for_project(saved.snapshot.clone(), saved.documents.clone()?, !saved.needs_project_upgrade, &snapshot)
+            });
             web::Download::new(snapshot, unchanged, original, send)?
         };
         self.job = Some(Job {
@@ -434,6 +673,10 @@ impl ProjectFiles {
             Err(TryRecvError::Disconnected) => Err("file operation ended unexpectedly".to_owned()),
         };
         let Job { operation, destination, .. } = self.job.take()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if operation == "import_kicad" {
+            self.import_cancel = None;
+        }
         let mut finished = Finished { operation, status: "succeeded", path: destination, error: None };
         let update = match result {
             Ok(Outcome::Cancelled) => {
@@ -444,32 +687,76 @@ impl ProjectFiles {
                 let opened = saved.opened.as_ref().unwrap_or(&saved.snapshot);
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    self.recent.remember_project(Arc::clone(opened), saved.target.path().to_owned());
-                    finished.path = Some(saved.target.path().display().to_string());
+                    // The interactive Open is the only open job without a path up front.
+                    if operation == "open"
+                        && finished.path.is_none()
+                        && let Some(directory) = saved.target.project_directory().filter(|path| path.to_str().is_some())
+                    {
+                        self.open_picker_directory = Some(directory.to_owned());
+                    }
+                    self.recent.remember_project(Arc::clone(opened), saved.target.shown_path().to_owned());
+                    finished.path = Some(saved.target.shown_path().display().to_string());
                 }
                 session.open_snapshot(Arc::clone(opened));
+                self.example_baseline = None;
                 self.saved = Some(saved);
                 Some(Update::Opened)
             }
             Ok(Outcome::Opened(_)) => {
                 Some(Update::Error("Project changed while opening the file. Open it again to replace the current project.".to_owned()))
             }
+            // Keep a clean exploration baseline while explicit Save still asks for a location.
+            Ok(Outcome::Example(project)) if session.revision() == revision => {
+                self.release_project();
+                self.example_baseline = Some(Arc::clone(&project));
+                session.open_snapshot(project);
+                Some(Update::OpenedExample)
+            }
+            Ok(Outcome::Example(_)) => {
+                Some(Update::Error("The current project changed while the example was opening. Open the example again to replace it.".to_owned()))
+            }
             #[cfg(not(target_arch = "wasm32"))]
-            Ok(Outcome::Saved(saved, original)) => {
+            Ok(Outcome::Imported { data, standalone_board }) if session.revision() == revision => {
+                session.open_snapshot(data.project);
+                self.release_project();
+                Some(Update::Imported { report: data.report, standalone_board })
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(Outcome::Imported { .. }) => {
+                Some(Update::Error("The current project changed during import. Import the file again to open it.".to_owned()))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(Outcome::Saved(mut saved, original)) => {
                 session.adopt_saved_metadata(&original, &saved.snapshot);
-                self.recent.remember_project(Arc::clone(&saved.snapshot), saved.target.path().to_owned());
-                finished.path = Some(saved.target.path().display().to_string());
+                self.recent.remember_project(Arc::clone(&saved.snapshot), saved.target.shown_path().to_owned());
+                finished.path = Some(saved.target.shown_path().display().to_string());
                 let current = session.snapshot().is_some_and(|project| Arc::ptr_eq(&project, &saved.snapshot));
                 let added_manifest = saved.target.added_manifest();
+                let cleanup = saved.target.take_archive_cleanup();
+                self.example_baseline = None;
                 self.saved = Some(saved);
-                let text = if !current {
-                    "Earlier version saved. Current edits are unsaved."
+                let text = if let Some(cleanup) = cleanup {
+                    let notice = match cleanup {
+                        Ok(source) => {
+                            self.recent.remove(&source);
+                            "Project archived. Original folder moved to Trash.".to_owned()
+                        }
+                        Err(error) => {
+                            let notice = format!("Archive saved. Original folder kept. {error}");
+                            finished.status = "failed";
+                            finished.error = Some(notice.clone());
+                            notice
+                        }
+                    };
+                    if current { notice } else { notice + " Current edits are unsaved." }
+                } else if !current {
+                    "Earlier version saved. Current edits are unsaved.".to_owned()
                 } else if added_manifest {
-                    "Project saved with a verified manifest"
+                    "Project saved with a verified manifest".to_owned()
                 } else {
-                    "Project saved"
+                    "Project saved".to_owned()
                 };
-                Some(Update::Message(text.to_owned()))
+                Some(Update::Message(text))
             }
             #[cfg(target_arch = "wasm32")]
             Ok(Outcome::Downloaded) => Some(Update::Message("Project download requested".to_owned())),
@@ -496,5 +783,19 @@ mod name_tests {
         assert_eq!(download_file_name("Dual LED demo"), "Dual LED demo.pc");
         assert_eq!(download_file_name("Power: 5V/3V3"), "Power- 5V-3V3.pc");
         assert_eq!(download_file_name(" .. "), "project.pc");
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod picker_tests {
+    /// Cancellation between the two decisions prevents the companion dialog from opening.
+    #[test]
+    fn abandoned_import_skips_the_followup_picker() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cancelled = AtomicBool::new(false);
+        let project = std::path::PathBuf::from("Example.kicad_pro");
+        assert_eq!(super::pick_if_import_active(&cancelled, || Some(project.clone())), Some(project));
+        cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(super::pick_if_import_active(&cancelled, || panic!("canceled import opened a picker")), None);
     }
 }

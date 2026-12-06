@@ -1,11 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
-use crate::authoring::{Action, Item, Kind as ItemKind, Primitive, Session as AuthoringSession, publishing::new_library};
+use crate::authoring::{Item, Kind as ItemKind, Primitive, Session as AuthoringSession, publishing::new_library};
 use crate::erc::{REPORT, RUN, run};
 use crate::library::sources;
 use crate::persistence::encode_documents;
-use crate::schematic::{ElectricalType, Point, Terminal};
+use crate::schematic::{ElectricalType, Terminal};
 use crate::{CONNECT_PINS, PLACE_SYMBOL, Session};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -31,7 +31,8 @@ fn pin_of(session: &Session, index: usize, number: &str) -> Terminal {
 }
 
 /// Join two terminals with one wire through the shared command.
-fn connect(session: &mut Session, from: Terminal, to: Terminal) {
+fn connect(session: &mut Session, from: (usize, &str), to: (usize, &str)) {
+    let (from, to) = (pin_of(session, from.0, from.1), pin_of(session, to.0, to.1));
     apply(session, CONNECT_PINS, json!({"from": from.inspect(), "to": to.inspect()}));
 }
 
@@ -59,25 +60,13 @@ fn place_regulator(session: &mut Session, x_nm: i64) {
     let mut symbol = Item::new(ItemKind::Symbol).unwrap();
     symbol.id = "regulator".into();
     symbol.name = "Synthetic regulator".into();
-    let Some(Primitive::Pin { name, electrical_type, .. }) = symbol.objects.get_mut(&1) else { panic!("fixture needs a pin") };
+    let Some(Primitive::Pin { name, electrical_type, .. }) = symbol.objects.get_mut(&1) else { panic!("fixture needs pin 1") };
     *name = Some("VIN".into());
     *electrical_type = ElectricalType::PowerIn;
-    let mut editor = AuthoringSession::new(symbol, false).unwrap();
-    editor
-        .execute(
-            editor.revision(),
-            Action::Insert {
-                primitive: Primitive::Pin {
-                    number: "2".into(),
-                    name: Some("VOUT".into()),
-                    electrical_type: ElectricalType::PowerOut,
-                    alternates: Vec::new(),
-                    at: Point { x_nm: 5_080_000, y_nm: 0 },
-                    appearance: None,
-                },
-            },
-        )
-        .unwrap();
+    let Some(Primitive::Pin { name, electrical_type, .. }) = symbol.objects.get_mut(&3) else { panic!("fixture needs pin 2") };
+    *name = Some("VOUT".into());
+    *electrical_type = ElectricalType::PowerOut;
+    let editor = AuthoringSession::new(symbol, false).unwrap();
     let prepared = session.execute(sources::PREPARE_PUBLICATION, &json!({"item":editor.snapshot().as_ref(),"documents":&documents})).unwrap();
     documents.extend(serde_json::from_value::<sources::Documents>(prepared["documents"].clone()).unwrap());
     let loaded = session.execute(sources::LOAD, &json!({"source":LIBRARY,"documents":documents})).unwrap();
@@ -104,7 +93,7 @@ fn power_input_on_passive_net_is_error_until_a_regulator_drives_it() {
     let mut session = project();
     place(&mut session, "op-amp", 0);
     place(&mut session, "resistor", 50_800_000);
-    connect(&mut session, pin_of(&session, 0, "V+"), pin_of(&session, 1, "1"));
+    connect(&mut session, (0, "V+"), (1, "1"));
 
     let undriven = report(&session);
     assert_eq!(undriven.nets_checked, 1, "V- is on no net and is left to the no-connect rule");
@@ -127,7 +116,7 @@ fn power_input_on_passive_net_is_error_until_a_regulator_drives_it() {
     assert!(finding.key.starts_with("power_nets/power_input_not_driven/"), "{}", finding.key);
 
     place_regulator(&mut session, 101_600_000);
-    connect(&mut session, pin_of(&session, 2, "2"), pin_of(&session, 0, "V+"));
+    connect(&mut session, (2, "2"), (0, "V+"));
     let driven = report(&session);
     assert_eq!(driven.nets_checked, 1);
     assert_eq!(driven.total_findings, 0);
@@ -141,14 +130,14 @@ fn power_symbol_supplies_its_net() {
     let mut session = project();
     place(&mut session, "resistor", 0);
     place_power(&mut session, "gnd", "GND", 25_400_000);
-    connect(&mut session, pin_of(&session, 1, "1"), pin_of(&session, 0, "2"));
+    connect(&mut session, (1, "1"), (0, "2"));
     let alone = report(&session);
     assert_eq!((alone.nets_checked, alone.total_findings), (0, 0), "a power symbol's own terminal is not a consumer");
 
     place(&mut session, "op-amp", 50_800_000);
     place_power(&mut session, "3v3", "+3V3", 76_200_000);
-    connect(&mut session, pin_of(&session, 3, "1"), pin_of(&session, 2, "V+"));
-    connect(&mut session, pin_of(&session, 1, "1"), pin_of(&session, 2, "V-"));
+    connect(&mut session, (3, "1"), (2, "V+"));
+    connect(&mut session, (1, "1"), (2, "V-"));
     let supplied = report(&session);
     assert_eq!((supplied.nets_checked, supplied.total_findings), (2, 0));
 }
@@ -160,7 +149,7 @@ fn power_inputs_without_any_source_are_one_finding() {
     let mut session = project();
     place(&mut session, "op-amp", 0);
     place(&mut session, "op-amp", 50_800_000);
-    connect(&mut session, pin_of(&session, 0, "V+"), pin_of(&session, 1, "V+"));
+    connect(&mut session, (0, "V+"), (1, "V+"));
     let first = report(&session);
     assert_eq!((first.nets_checked, first.total_findings), (1, 1));
     let finding = &first.findings[0];
@@ -180,7 +169,7 @@ fn erc_run_leaves_revision_and_undo_untouched() {
     let mut session = project();
     place(&mut session, "op-amp", 0);
     place(&mut session, "resistor", 50_800_000);
-    connect(&mut session, pin_of(&session, 0, "V+"), pin_of(&session, 1, "1"));
+    connect(&mut session, (0, "V+"), (1, "1"));
 
     let before = session.snapshot().unwrap();
     let bytes = encode_documents(before.clone()).unwrap();

@@ -1,0 +1,441 @@
+# MCP board and connectivity commands
+
+## Creating a board
+
+`pcb.create_board` adds the project's first board. Without `setup` the board has
+only its Board Outline layer and no copper. Initialize the setup before adding
+tracks, zones or footprints that require a stackup. Simple footprints can be
+placed before initialization. The reply carries `next`:
+`{"command":"pcb.initialize_board_setup","board":"<board uuid>","reason":"..."}`,
+also when `inspect: false` reduces the reply to the revision. Call
+`pcb.initialize_board_setup` with an even `copper_layers` count from 2 through 64
+and the current `expected_revision` next. A board created with `setup` already has
+its layers and its reply has no `next`.
+
+When `setup` is omitted, initializing keeps the IDs of the technical layers the
+board already reports, including the Board Outline layer, so outline drawings stay
+on it and an ID read before initializing still addresses the same layer. A
+complete `setup` supplied by the caller is adopted as given: keep those layer IDs
+in it to preserve them. Only the board document changes.
+
+## Placement origin
+
+`pcb.set_placement_origin` requires an explicit `board`, `expected_revision` and
+`origin`: `{"kind":"board_zero"}`, `{"kind":"outline_lower_left"}` (the lower-left
+corner of the Board Outline's bounds, following later outline edits), or
+`{"kind":"point","x_nm":...,"y_nm":...}` in board coordinates. `null` removes the saved
+origin. It is one undo step, keeps the origin's UUID while its anchor changes, and
+ignores a repeat of the current value. Board inspection reports `placement_origin`
+with the `authored` record and the `effective` origin outputs use, which is null when
+an outline-attached origin has no outline yet.
+
+Fabrication outputs shift every coordinate to this origin and write Y up, as seen
+from the top; rotations are unchanged. The export result's `fabrication.origin` names
+the `anchor`, its `source` (`{"kind":"builtin"}` without a saved origin, otherwise
+`{"kind":"board","origin":"<uuid>"}`), the resolved `at` point in board coordinates, and `axes: "x_right_y_up"`. Without a saved origin, outputs
+are measured from board zero. Gerber writes exact nanometres; Excellon rounds each
+millimetre value to three decimals from integer nanometres with halves going up, so
+moving the origin by whole micrometres shifts every written value by exactly that amount.
+
+## Assembly output profiles
+
+`pcb.set_assembly_profile` pins immutable project-owned content. It requires
+`expected_revision` and `content`. Omit `profile` to create a UUID, or supply an
+existing or portable profile UUID. Content has a positive 32-bit `revision`, a
+`name`, and `provenance: {"kind":"authored"}` or
+`{"kind":"imported","source":"<human source hint>"}`. The optional `vendor` is
+metadata, never a behaviour selector. Names, source hints and vendor metadata
+have 1–64 characters without surrounding whitespace or controls; available
+profiles have unique names. `bottom_side` defaults to `viewed_from_top`, or is
+`viewed_from_bottom`. The schema version (`pcbcraft-assembly-profile/1`) is
+independent of content revisions. The command currently requires a project with a
+board; it is unavailable in schematic-only projects even though the catalog is
+project-owned.
+
+Optional `corrections` has one entry per `library` and footprint `definition`,
+with a `rotation` (0–359 whole degrees, counterclockwise from the component side)
+and/or a nonzero `centroid` (`x_nm`, `y_nm` in library footprint coordinates, Y
+down, each within 100 mm). Each entry must change something. Commands sort entries
+and omit zero rotation; an empty array is refused. Integer-valued numbers already
+parsed by serde_json are accepted without further rounding. Digits beyond what
+the JSON parser keeps are not preserved. Corrections apply across definition revisions; legacy
+markers never match. See [placement conventions](../libraries/footprint-schema.md#placement-output-conventions).
+
+An existing ID and content revision is a no-op only for identical content;
+different content is a conflict. New content must exceed that identity's revision
+watermark. `content: null` retires the named identity without changing existing
+adoptions. Reusing an already cleaned revision is refused, even with identical
+content; choose a greater revision instead. Undo/Redo also retain issued revision watermarks. An undone pin whose payload is no longer present cannot reuse that revision, even after Save/Open; a higher revision is required. This reservation is local to the saved project lineage, not a global registry across independently edited copies.
+
+`pcb.preview_assembly_profile` requires `board`, `expected_revision`, `profile`
+and `revision` (a pinned content revision, or null to clear that board's adoption).
+It returns the old/new adoption, changed corrections, bottom convention and actual
+affected placement rows before and after, plus an `acceptance` digest. It edits
+nothing. `pcb.adopt_assembly_profile` accepts the same parameters and that digest,
+recomputing the preview atomically. A stale revision or altered review is refused.
+Pinning is not adoption; only explicit adoption changes which profile revision the
+board's rows use.
+Each edit is one undo step and repeated unchanged adoptions are no-ops. Pinning on
+a supported older project adopts the folder, occurrence and allocation metadata
+required by the catalog's saved format in that same undo step; existing project,
+board and object identities and registered storage roots are preserved. Undo restores profile choices but keeps revision reservations and the storage metadata needed to save them.
+
+Inspection exposes project `assembly_profiles` (identity watermarks and pinned
+revisions) and board `assembly_profiles` (explicit revision adoptions), sorted by
+identity. Limits are 64 identities including retired and watermark-only ones, 128 retained revisions
+and 4096 corrections across retained revisions. Cleanup on edits releases only
+unadopted superseded or retired payloads; adopted revisions survive retirement,
+offline save/reopen and Undo/Redo. Undo shares immutable payloads. Profiles change
+no board geometry or fabrication output. No placement exporter, import/export
+wrapper or profile-management UI is provided here.
+
+## Assembly orientation check
+
+`pcb.check_assembly` checks the addressed board, or the only board when `board` is
+omitted, without editing it; `execute` returns `assembly_check` with the `board`
+target and `findings`. It is a query, so a read-only [headless session](headless-mcp.md)
+can run it. There is one warning per polarized package revision placed on
+the board that shows no pin 1 or polarity mark and states no zero orientation (see
+[assembly orientation](../libraries/footprint-schema.md#assembly-orientation)). Packages without an
+orientation statement, unpolarized ones and legacy marker footprints are not reported.
+The check is about the library package; adopting an [assembly output profile](#assembly-output-profiles)
+can change output coordinates and rotation but does not declare or prove package orientation.
+Each finding has a `key` that depends only on the check and the package identity, a
+`fingerprint` of the definition and placement IDs and references, `check_kind`
+(`assembly.orientation`), `rule_id`, `rule_source` (IPC-7351 sections 7.3.1 and 16),
+`severity` (`warning`), `objects` (each placement as `{"id","kind":"footprint","role":"placement","reference"}`
+in board order), the `package` (`library`, `id`, `revision`, `name`), `locations`
+(one `point` per placement and one `bounds` box) and a `message`. Keys and
+fingerprints are the first 128 bits of a SHA-256 digest, in hex. These findings are
+not part of `pcb.check_design` yet and cannot be waived.
+
+## Test-point marks
+
+Use `pcb.set_test_point` with the board UUID and `expected_revision` from
+inspection. Set `target` to `{"kind":"pad","footprint":"footprint-7","pad":"1"}`
+or `{"kind":"via","via":"<via-uuid>"}` using IDs from that board. Set `purpose`
+to `assembly` or `fabrication` and `sides` to `top`, `bottom`, `both`, or `null`
+to clear that purpose. A pad or via can carry both purposes. The face is relative
+to the board, not the footprint's orientation.
+
+Each change is one undo step, and repeating the same mark does not advance the
+revision. A marked pad must be a real land, not a legacy placeholder. Like other
+`pcb.*` edits, `pcb.set_test_point` is currently refused on boards with stored
+circular copper (`arcs`) or stored straight via teardrops (`teardrops`). Inspection
+includes `test_point` on marked pads and vias, and native save/reopen preserves
+it. To relocate a marked object, use Move, not Cut. This records intent only: it does not check probe access
+or generate a fixture report. On a board with relations, changing test-point marks
+is a metadata-only edit and is never refused as `affected_short`.
+[Native storage](../formats/native-project-storage.md#test-point-records)
+describes the saved records and compatibility.
+
+## Via protection
+
+Use `pcb.set_via_protection` with the board UUID, `expected_revision`, a
+`protection` of `open`, `tented_top`, `tented_bottom`, `tented`, `plugged`,
+`filled`, `filled_capped` or `null`, and either `vias` or `board_default: true`.
+It is one undo step, a repeat does not advance the revision, and locked vias
+accept it. Like other `pcb.*` edits it is refused on boards with stored `arcs` or
+`teardrops`. See [via protection](../pcb/via-protection.md) for the mask openings,
+the `-Via-Protection.csv` fabrication schedule and storage.
+
+## Saved board defaults
+
+`pcb.set_rules` requires an explicit `board`, `expected_revision` and complete
+`rules` values, or `rules: null` to restore built-in defaults. Board inspection
+reports authored records and effective values with stable rule IDs and per-field
+provenance. DRC resolves saved limits; request overrides can tighten authored
+minimums/maximums but cannot weaken them or persist a change. It also reports via
+diameter and drill bounds. Omitted dimensions on track/via creation use the same
+preferred sizes as the GUI. See [board-rules.md](../pcb/board-rules.md) for the full
+property, precedence, compatibility and undo contract.
+
+## Overlapping symbols
+
+`schematic.check_overlaps` takes no parameters and returns a read-only,
+revision-qualified `overlap_check`, also with `inspect:false` and in read-only
+sessions. Its `sheets` array lists only sheets with overlaps; each entry names
+the `sheet`, its `name` and `groups`, and each group lists its `symbols` (stable
+`symbol` ID and displayed `reference`) with the `bounds` covering them in
+nanometres. `total_groups` and `total_symbols` count every group. A symbol's body
+is its own drawing after rotation, mirror and position; pin leads, fields and
+wires are excluded, and bodies that only touch do not overlap. Text inside the
+drawing counts by its anchor point only. This is the rule behind the editor's
+[overlap badge](../editor-guide.md#overlapping-symbols); free text, labels and pin
+names are not checked yet.
+
+## Intentional no-connect targets
+
+`schematic.set_no_connect` uses `target: {"part":"component-N","terminal":"1"}`
+for a logical pin, or `target: {"junction":"junction-N"}` for a physical open
+wire end, plus `marked` and `expected_revision`. Both forms use the same edits
+as Q and the Capture tool. `schematic.check_no_connects` returns a read-only,
+revision-qualified report even with `inspect:false`; its `markers`/`findings`
+arrays describe pins and `wire_markers`/`wire_findings` describe wire ends.
+Totals and truncation cover both. These markers record intent without changing
+the real netlist or physical DRC. See the [contract](../schematic/no-connect-markers.md).
+
+Schematic selections may include an optional `no_connects` array of the same
+pin/wire target objects. `view.select` exposes marker selection and
+`view.set_selection_filters` accepts `no_connects`. Passing these targets to
+`schematic.delete_items` removes only the selected markers, or combines them
+with ordinary owner deletion in one undoable transaction. Target validation is
+sheet-scoped and revision-checked. Copy/group-move selections must include each selected marker's owner; standalone
+marker geometry is not persisted. A direct wire-end X drag uses the existing
+`schematic.move_junction` command and preserves marker identity.
+
+A placed no-connect mark blocks new wire attachments at that point. Shared
+wire drawing, pin connection and endpoint attachment commands reject the edit
+atomically with “Remove the no-connect marker before connecting a wire.” This
+also covers coordinate and wire/at aliases. Remove the mark through the same
+commands or Delete before connecting; saved conflicts from older projects are
+preserved and remain reportable.
+
+## Electrical rules check
+
+`schematic.run_erc` runs every rule in the ERC registry in a fixed order and
+keeps the result as the session's ERC report. Both ERC commands require an
+open project, take no parameters, work with `inspect:false` and do not change
+project data, revision or undo history. A successful run returns `revision`,
+`status` (set to `"current"`) and `erc_report`.
+
+The `erc_report` object contains `project`, the `revision` it ran on,
+`total_findings` and a `rules` array. Each entry has a stable `rule` id,
+`title`, `total_findings`, `truncated` and a `result` keyed by result kind.
+Registered rules so far:
+
+- `no_connect`: `result.no_connect_check` matches what
+  `schematic.check_no_connects` returns under that key.
+- `power_nets`: `result.power_nets_check` reports `power_input_not_driven`
+  findings for nets with `power_in` pins and no `power_out` pin or power symbol
+  ([ERC power and ground nets](../schematic/erc-power-nets.md)).
+
+Two runs on one revision return identical bytes.
+
+`schematic.erc_report` reads the cached report without running anything.
+Before the first run it returns `status: "not_run"`. After an edit, Undo or
+Redo it returns `status: "stale"` and `report_revision`, with no findings.
+In both cases `rerun` names the command to run next. Closing, opening,
+creating or importing a project discards the previous project's report. The
+ERC dialog shows the same report and allows live MCP to read it while the
+dialog is open; edits remain blocked by the dialog.
+
+## Differential pairs
+
+`nets.create_pair`, `nets.update_pair` and `nets.remove_pair` take
+`expected_revision` and a `pair` UUID. Encode the revision as an unsigned
+64-bit JSON integer token without a fraction or exponent: for instance, `1`,
+not `1.0` or `1e0`. JSON Schema's `integer` type checks the numeric value, not
+its original token. Use a fresh UUID to create a pair, or read its saved UUID
+from `project.inspect` (`project.net_registry.pairs`) for updates and removal.
+Create and update also take `name`, `positive` and `negative`. A name must be
+trimmed, control-free, and contain 1–200 Unicode code points. UUIDs are non-nil
+hyphenated strings; the engine compares parsed identities regardless of letter
+case. The two members must be distinct persistent net UUIDs in the open
+project's registry and cannot belong to another pair; new pairs and changed
+endpoints require active (live) net members. Display names do not
+identify pairs or nets. Remove takes only the pair UUID and revision and leaves
+both member nets in place. Update preserves the pair UUID; renaming without
+changing endpoints keeps stored review state, while changing an endpoint or
+passing `reviewed: true` clears `NeedsReview` back to `Active` once both
+resulting member nets are active (passing `reviewed: true` when either member
+is inactive returns `invalid_params`). Identical edits do not advance the
+revision. All three commands
+require an edit-scoped session; read-only sessions return `out_of_scope` on both
+direct and prepared edit entry points.
+
+Set `dry_run: true` on any of the three commands to validate it and return a
+`pair_change` with `changed`, `before` and `after`, even with `inspect: false`.
+A missing record on either side is `null`. Dry runs do not publish state or add
+history. To apply the proposed edit, send the same parameters without `dry_run`.
+These commands honor the caller's command API version pin, including dry runs.
+For live MCP and Assistant requests, cancellation before the commit grant
+leaves the document and history unchanged. Previews and identical updates do
+not consume the grant.
+A stale revision returns `stale_revision`; a missing pair on update or removal
+returns `not_found`; exceeding the pair count, registry byte limit, or native
+per-file or project byte budget returns `cap_exceeded`. Each applied change has
+one Undo step, and none alters
+connectivity or copper. See the
+[native relationship contract](../formats/net-registry-storage.md#differential-pair-records).
+
+## Explicit net-class rules
+
+`net_classes.create`, `net_classes.update` and `net_classes.remove` author the
+project catalog with `expected_revision`, without creating a physical board.
+`net_classes.inspect` reads that catalog, while `net_classes.resolve` combines
+explicit `classes` and optional `other_classes` UUID sets with built-ins or an
+explicitly addressed `board`. Both queries return their data with `inspect: false`.
+See the [property, conflict and storage contract](../formats/net-classes.md) for examples
+and precedence. `nets.inspect_classes` discovers current typed targets without
+promotion; with a target it returns bindings, origins and conflicts.
+`nets.set_classes` replaces the full class set with revision checking and promotes
+an eligible derived target in the same history step. The assignment query retains
+its payload with `inspect: false`. See the [assignment contract](../formats/net-class-assignments.md)
+for target shapes and protected removal/rebind. `pcb.route_rules` inspects effective
+sizes, clearance and conflicts at an addressed copper contact without mutation,
+including with `inspect: false`. Omitted routing sizes use that contact's class
+preferences; explicit changed copper must satisfy applicable hard dimensions.
+Queries and DRC retain per-object class IDs, revisions and assignment origins.
+See the [consumer contract](../formats/net-class-consumers.md) for parameters, provenance,
+stale authority and operation-specific conflict behavior.
+
+Standalone via net intent uses `pcb.add_via` with optional `target`, or
+`pcb.set_via_net` with `vias` and either `target` or `automatic: true`. Both share
+revision-checked GUI transactions. See [via net assignments](../pcb/via-net-assignments.md)
+for target qualification, inspection and unresolved-state behavior.
+
+## Resolved nets of routed copper
+
+Tracks carry no net of their own: their net follows from the copper they touch.
+Board inspection reports it on every record in `tracks`, `arcs` and `vias`,
+from the same copper islands that resolve via nets, computed once per board:
+
+- `net`: the island's display net name, or null.
+- `net_id`: the UUID of the active persistent net behind that same name, for
+  persistent targets and `nets.*` commands. It comes from the membership that
+  named `net`, and must have the same registry name. It is null when `net` is
+  null, when the net has no single active persistent identity (see
+  `net_registry`), and for board-local nets such as those from KiCad import,
+  which have none; it never names a different net.
+- `net_status`: `resolved` when `net` is set; `none` when the island reaches no
+  net (floating copper, or pads without a net); `conflict` when the island's pads,
+  board assignments or via targets name two or more nets (a short, which
+  `pcb.check_design` reports in full); `unresolved` when an explicit
+  [via net assignment](../pcb/via-net-assignments.md) on the island targets a
+  net that is not active; `geometry_error` when the board's copper cannot be
+  resolved yet, such as with saved teardrops, with the reason in `geometry_error`.
+  Only `resolved` sets `net`; the inspection never picks one net for a conflict.
+- `connected_to_pad`: whether the island reaches a pad, or null with a
+  `geometry_error`.
+
+These fields are derived and read-only. `pcb.set_arc_tracks` accepts and
+ignores `net`, `net_id`, `net_status`, `connected_to_pad` and `geometry_error`
+on its records, so inspected arcs can be sent back unchanged; any other unknown
+field is still refused. Saved records never contain them.
+
+## Footprint moves and dragged tracks
+
+`pcb.set_footprint_transform` and `pcb.align_footprints` carry the ends of tracks
+that sit on a moved pad on the track's layer; the rest of each track stretches
+(see [align to a reference footprint](../pcb/align-to-reference-footprint.md)).
+Their result names those tracks in `dragged_tracks`, taken from the same pass
+that moves them:
+
+```json
+{"revision": 12, "dragged_tracks": {
+  "board": "<board uuid>", "count": 1, "truncated": false,
+  "tracks": [{"id": "<track uuid>", "layer": "<layer uuid>", "width_nm": 250000, "locked": false,
+              "start": {"x_nm": 1000000, "y_nm": 1000000}, "end": {"x_nm": 0, "y_nm": 2000000},
+              "length_nm": 1414214}]}}
+```
+
+Each entry gives the track's committed fields and its `length_nm` in track-ID
+order. Length is measured from start to end and rounded to the nanometre.
+Identity, layer and width stay the same. Read the board back for the
+[resolved net](#resolved-nets-of-routed-copper), or use
+[`pcb.measure_routes`](../pcb/route-length.md) for a net's routed length.
+`count` is the total
+number of dragged tracks. The list stops at 256 entries (`truncated: true` when
+more moved); read the board back for the rest. A move that drags nothing, or an
+unchanged transform that makes no edit, reports `count: 0` and an empty list.
+
+With the default `inspect: true`, `dragged_tracks` is added beside the project
+inspection. With `inspect: false` the result is only `revision` and
+`dragged_tracks`. Undo restores the tracks with the footprints in one step.
+In an open editor, a move whose complete reply (the inspection with
+`dragged_tracks`) would exceed the 16 MiB live reply limit is refused with
+`cap_exceeded` before anything changes; retry it with `inspect: false`.
+Set-pitch distribution (`pitch_nm`) runs as a prepared copper edit and does not
+report its dragged tracks yet, and neither does `pcb.move_items`.
+
+## Route planning and connected drags
+
+`pcb.plan_route` reads the current board and returns points, a planning outcome,
+and any proposed copper displacements. In `highlight` mode it tests the preferred
+path and returns blocked geometry for display. `shove` can move eligible tracks,
+and `shove_vias` can move eligible through vias with their attached track ends.
+Submit a reached plan's `replacements` and `via_moves` with the route and its
+captured revision.
+
+`pcb.reshape_tracks` accepts the same explicit modes and `expected_revision` for
+up to 256 directly dragged segments. A track row can include intermediate `bends`
+when rerouting between fixed contacts. Highlight validates the requested geometry,
+Walkaround can add detour legs, and Shove can also move eligible neighboring copper.
+On boards with enabled pours, connected drags support Highlight and both Shove modes. See the
+[route planning and drag contract](../pcb/route-planning.md#through-vias-and-connected-segment-drags).
+
+## Region inspection
+
+`pcb.inspect_region` lists what lies in one rectangle of one board, so an agent
+planning or checking a local edit can read the copper there instead of the whole
+project inspection. It is a read: the revision, Undo history and saved files do
+not change. It works headless and in a live editor, is admitted by read-only
+sessions, and keeps its result with `inspect: false`.
+
+Send `bounds` as `{"min":{"x_nm":…,"y_nm":…},"max":{"x_nm":…,"y_nm":…}}` in
+integer nanometres, edges included; `min` may not exceed `max` on either axis.
+Optional parameters:
+
+- `board`: the board UUID. Omitting it uses the single-board compatibility
+  default, and an unknown ID is refused with `not_found`.
+- `layer`: one copper layer UUID of that board. Other layers are refused.
+  Tracks, arcs and zones must be on the layer and pads must have copper on it.
+  Through vias span every layer and are always included. A footprint is
+  included when the box around its pads' copper on that layer meets the
+  rectangle, so a region between two of its pads still lists it.
+- `kinds`: a nonempty list from `footprints`, `pads`, `tracks`, `arcs`, `vias`
+  and `zones`. Omit it for all of them.
+- `limit`: at most this many records per page, 1 to 1000, default 200.
+- `max_bytes`: at most this many bytes of serialized records per page, 16000 to
+  1000000, default 32000. A page always holds at least one record while any
+  remain, and the rest of the reply adds less than 1 KiB, so a default page stays
+  well below 50,000 characters and far below the live editor's 16 MiB reply
+  limit.
+- `offset` and `expected_revision`: continue from a previous page.
+
+The reply is `{"revision":…, "region":{…}}`. `region` carries `version` (1),
+`board`, the echoed `bounds`, `layer` and `kinds`, the `total` number of
+matching records, this page's `offset`, `returned`, `returned_by_kind` and
+`bytes`, the `objects`, and `next`. `next` is null on the last page. Otherwise
+it is `{"offset":…, "expected_revision":…}`: copy both fields into the request
+for the next page. A nonzero `offset` without `expected_revision` is refused
+with `invalid_params`. If the project has changed since the first page, the
+continuation is refused with `stale_revision` and the current revision; start
+again from offset 0.
+
+Records are ordered by kind (footprints, pads, tracks, arcs, vias, zones), then
+in board order: footprints in placement order, pads by footprint and pad, and
+tracks, arcs, vias and zones in their stored order. All pages read at one revision
+together give the full result once each. Every record has a `kind` and a
+`relation`: `inside` when its copper bounds lie wholly in the rectangle,
+otherwise `crossing`.
+
+- `footprint`: `id`, `component`, `reference`, `value`, `definition`,
+  `position`, `rotation`, `bottom`, `locked`, `pad_count` and `copper_bounds`.
+- `pad`: `footprint`, `reference`, `pad` (the pad number; with `footprint` it
+  is the pad address edit commands accept), `center`, `corners`, `size_nm`,
+  `shape`, `corner_radius_nm`, `layers`, `through_hole`, `drill_nm` and `net`.
+  With `layer`, the geometry is the pad's effective land on that layer. Without
+  it, the geometry is the default land, and a pad whose pad stack overrides
+  copper adds `copper_overrides`: one `{layer, land}` per overridden layer, with
+  `land` null where the override omits copper.
+- `track` and `arc`: the corresponding geometry and identity fields from
+  project inspection, plus the resolved `net`.
+- `via`: its ID, position, diameter, drill, lock state and resolved `net`.
+  The record includes authored net assignment, test-point markings and
+  protection when present. Full project inspection reports the effective
+  protection and pad connectivity.
+- `zone`: the stored zone with `net_state`, as in project inspection.
+
+Straight tracks and vias are selected only when their round-ended copper
+reaches the rectangle. Footprints, pads, arcs and zones are selected when their
+copper bounding box meets it, which can include an object that only comes near
+a corner. A pad's box covers its effective copper: the land on `layer`, or
+every land when no layer is given, including pad-stack overrides and pad-owned
+copper artwork joined to a land. A layer
+whose override omits copper contributes nothing, so the pad is not listed for
+that layer. A footprint's `copper_bounds` is the union of its pads' boxes.
+Net names are the snapshot-local connectivity labels that project inspection
+reports. Like the other copper reads, the command refuses a board with active
+teardrops with `unavailable` before listing anything.

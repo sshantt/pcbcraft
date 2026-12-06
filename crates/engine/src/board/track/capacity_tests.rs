@@ -24,12 +24,12 @@ fn at(x_nm: i64, y_nm: i64) -> Point {
 fn exhaustive(mut builder: IslandBuilder, end: usize) -> IslandBuilder {
     for i in builder.node..end {
         for j in 0..i {
-            let layers = match (builder.layers.get(i), builder.layers.get(j)) {
+            let layers = match (builder.layers.get(i).and_then(Option::as_ref), builder.layers.get(j).and_then(Option::as_ref)) {
                 (Some(a), Some(b)) => a.iter().any(|layer| b.contains(layer)),
                 (None, Some(b)) => !b.is_empty(),
                 _ => true,
             };
-            if layers && builder.contours[i].touches(&builder.contours[j]) {
+            if layers && builder.shapes[i].touches(&builder.shapes[j]) {
                 join(&mut builder.parent, i, j);
             }
         }
@@ -41,6 +41,7 @@ fn exhaustive(mut builder: IslandBuilder, end: usize) -> IslandBuilder {
 /// Square pads, front-only and through, tracks of mixed widths on both layers and vias, packed
 /// closely enough that many touch. Rows one millimetre apart carry 1 mm tracks, so those rows
 /// meet exactly at their edges.
+/// Generate dense mixed-layer contacts for the island traversal.
 fn crowded(tracks: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>, [Uuid; 2]) {
     let layers = [Uuid::from_u128(1), Uuid::from_u128(2)];
     let lands = (0..tracks / 10)
@@ -51,9 +52,13 @@ fn crowded(tracks: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>, [Uuid; 2]) {
                 corners: [at(x, y), at(x + 800_000, y), at(x + 800_000, y + 800_000), at(x, y + 800_000)],
                 layers: if k % 3 == 0 { layers.to_vec() } else { vec![layers[k % 2]] },
                 net: None,
+                role_membership: None,
                 plated_slot: None,
+                group: 0,
+                asymmetric_drill: None,
                 center: at(x + 400_000, y + 400_000),
                 shape: if k % 4 == 0 { PadShape::Circle } else { PadShape::Rectangle },
+                analytic: None,
                 corner_radius_nm: 0,
                 size_nm: (800_000, 800_000),
             }
@@ -74,9 +79,11 @@ fn crowded(tracks: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>, [Uuid; 2]) {
         .collect();
     let vias = (0..tracks.len() / 8)
         .map(|k| Via {
+            test_points: Default::default(),
             id: Uuid::from_u128(100_000 + k as u128),
             locked: false,
             net_assignment: None,
+            protection: None,
             at: at((k as i64 * 3_300_000) % (20 * MM), (k as i64 * 7 % 20) * MM + 500_000),
             diameter_nm: 600_000,
             drill_nm: 300_000,
@@ -113,6 +120,7 @@ fn indexed_islands_match_exhaustive_pairs() {
 
 /// Exactly `items` pads, tracks and vias from the crowded pattern, with a via on a track end
 /// and two overlapping pads isolated from the other copper, to distinguish the contact phases.
+/// Place isolated overlapping pad pairs to exercise independent contact islands.
 fn crossing(items: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>) {
     let (mut lands, mut tracks, mut vias, layers) = crowded(2 * items);
     lands.truncate(items / 10);
@@ -123,9 +131,13 @@ fn crossing(items: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>) {
             corners: [at(x, y), at(x + 800_000, y), at(x + 800_000, y + 800_000), at(x, y + 800_000)],
             layers: vec![layers[0]],
             net: None,
+            role_membership: None,
             plated_slot: None,
+            group: 0,
+            asymmetric_drill: None,
             center: at(x + 400_000, y + 400_000),
             shape: PadShape::Rectangle,
+            analytic: None,
             corner_radius_nm: 0,
             size_nm: (800_000, 800_000),
         });
@@ -137,7 +149,8 @@ fn crossing(items: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>) {
 }
 
 /// Both island paths give the exhaustive eligible-pair result below, at and above the switch
-/// size, preserving separate legacy pad roots until the pad-contact phase, at sampled budgets.
+/// size. Native pad sweeping and the reused builder preserve the separate routed-only groups
+/// and match the resumable pad-contact merge at sampled budgets.
 #[test]
 fn pairwise_and_indexed_islands_agree_around_the_switch_size() {
     for items in [PAIRWISE_BELOW - 1, PAIRWISE_BELOW, PAIRWISE_BELOW + 1] {
@@ -146,6 +159,11 @@ fn pairwise_and_indexed_islands_agree_around_the_switch_size() {
         assert_eq!(compares_every_pair(items), items < PAIRWISE_BELOW, "{items} items");
         let expected = exhaustive(IslandBuilder::new(&lands, &tracks, &vias), items).finish(&lands, &tracks, &vias);
         let pads = exhaustive(IslandBuilder::pad_contacts(&lands, &tracks, &vias, &expected.1), lands.len()).finish(&lands, &tracks, &vias);
+        let copper_items = CopperItems { lands: &lands, tracks: &tracks, vias: &vias, arcs: &[] };
+        assert_eq!(build_islands(copper_items, None), Ok(expected.clone()));
+        assert_eq!(build_islands(copper_items, Some(&DirectPadTies::default())), Ok(pads.clone()));
+        assert_eq!(IslandBuilder::complete(&lands, &tracks, &vias, None).finish(&lands, &tracks, &vias), expected);
+        assert_eq!(IslandBuilder::complete(&lands, &tracks, &vias, Some(&DirectPadTies::default())).finish(&lands, &tracks, &vias), pads);
         for pairwise in [true, false] {
             for budget in [1, 7, usize::MAX] {
                 let mut builder = IslandBuilder::new(&lands, &tracks, &vias).on_path(pairwise);
@@ -185,9 +203,11 @@ fn board_validation_names_the_track_and_via_limits() {
         end: at(MM, k as i64 * MM),
     };
     let via = |k: usize| Via {
+        test_points: Default::default(),
         id: Uuid::from_u128(1 << 64 | k as u128),
         locked: false,
         net_assignment: None,
+        protection: None,
         at: at(0, k as i64 * MM),
         diameter_nm: 600_000,
         drill_nm: 300_000,
@@ -449,12 +469,14 @@ fn classified_capacity_board(track_count: usize) -> (Project, Value, Point, [Uui
         Track { id: Uuid::from_u128(i as u128 + 1), locked: false, layer: front, width_nm: 200_000, start, end: at(start.x_nm + 200_000, start.y_nm) }
     }));
     board.vias.extend((0..MAX_VIAS - 1).map(|i| Via {
+        test_points: Default::default(),
         id: Uuid::from_u128((MAX_TRACKS + i + 1) as u128),
         locked: false,
         at: sparse_point(i, -500),
         diameter_nm: DEFAULT_VIA_DIAMETER_NM,
         drill_nm: DEFAULT_VIA_DRILL_NM,
         net_assignment: None,
+        protection: None,
     }));
     board.vias.sort_by_key(|via| via.id);
     (project, target, source, [front, back])
@@ -553,6 +575,52 @@ fn board_document_budget_refuses_addition_locking_and_via_assignment_atomically(
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
 }
 
+/// A pad mark must fit before publication even when the board has no routed copper.
+#[test]
+fn board_document_budget_refuses_pad_mark_on_unrouted_board_atomically() {
+    let mut s = routed_fixture();
+    let mut project = s.project().unwrap().clone();
+    let path = project.board_document_path().unwrap();
+    assert!(project.board.tracks.is_empty() && project.board.vias.is_empty() && project.board.arcs.is_empty());
+    let bytes = encode_documents(Arc::new(project.clone())).unwrap()[&path].len();
+    let pad = view(&s).footprints().next().unwrap().id;
+    let board = project.board_target().unwrap().board;
+
+    // Fill the document with bounded historical labels, not route geometry. Two accepted
+    // multi-terminal nets share the load so neither exceeds its per-net label limit.
+    let baseline = Arc::make_mut(Arc::make_mut(&mut project.board).baseline.as_mut().unwrap());
+    let nets: Vec<_> = baseline.nets.iter_mut().filter(|net| net.terminals.len() >= 2).take(2).collect();
+    let mut nets: [&mut crate::board::update::NetState; 2] = nets.try_into().unwrap();
+    let suffix = "🟦".repeat(185);
+    let mut remaining = MAX_DOCUMENT_BYTES - bytes - 32;
+    for i in 0.. {
+        let net = &mut nets[i % 2];
+        let name = format!("budget-{i:05}-{suffix}");
+        let framing = if net.names.is_empty() { 2 } else { 3 }; // quotes and optional comma
+        if remaining < name.len() + framing {
+            if remaining >= 4 {
+                let len = remaining - framing - 1;
+                net.names.push(format!("z{}{}", "🟦".repeat(len / 4), "x".repeat(len % 4)));
+            }
+            break;
+        }
+        remaining -= name.len() + framing;
+        net.names.push(name);
+    }
+    let saved = encode_documents(Arc::new(project)).unwrap();
+    assert!((32..36).contains(&(MAX_DOCUMENT_BYTES - saved[&path].len())));
+    s.open_snapshot(decode_documents(&saved).unwrap());
+    check_atomic_refusals(
+        &mut s,
+        &[(
+            crate::board::test_points::SET_TEST_POINT,
+            json!({"board":board,"target":{"kind":"pad","footprint":pad,"pad":"1"},"purpose":"assembly","sides":"top"}),
+            "board document exceeds the 16 MiB limit".to_owned(),
+        )],
+    );
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+}
+
 /// A valid, reopened board with only a few bytes left must reject the same teardrop draft
 /// and edit, without replacing the snapshot, revising history or notifying observers.
 #[test]
@@ -637,6 +705,8 @@ fn teardrop_preview_and_apply_share_the_native_board_budget() {
     assert_eq!(session.undo.len(), undo + 1);
     let edited = encode_documents(session.snapshot().unwrap()).unwrap();
     assert!(fits[&path].len() < edited[&path].len() && edited[&path].len() <= MAX_DOCUMENT_BYTES);
+    let reopened = decode_documents(&edited).unwrap();
+    assert_eq!(reopened.board_view(target).unwrap().teardrops(), &[intent]);
     session.execute("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), fits);
 }

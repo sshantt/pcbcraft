@@ -153,6 +153,40 @@ fn designator_lock_preview_and_apply_share_mcp_dispatch() {
     assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
+/// A bus-label preview survives inspect:false and edits nothing; applying the same call places
+/// the bus label. A scoped query lists its members, and one Undo removes it.
+#[test]
+fn bus_label_preview_and_apply_share_mcp_dispatch() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let revision = session.revision();
+    let before = session.snapshot().unwrap();
+    let mut params = json!({"command":pcbcraft_engine::net_labels::ADD,"params":{"name":"D[0..3]","style":"bus","x_nm":0,"y_nm":0,"dry_run":true,"expected_revision":revision},"inspect":false});
+    let preview = crate::backend::call_session(&mut session, "engine.execute", &params).unwrap();
+    assert_eq!(preview["revision"], revision);
+    assert_eq!(preview["provisional"], true);
+    assert!(preview["changes"].as_array().unwrap().iter().any(|change| change["after"].as_str().unwrap().contains("D[0..3]")));
+    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    params["params"]["dry_run"] = json!(false);
+    let applied = crate::backend::call_session(&mut session, "engine.execute", &params).unwrap();
+    assert_eq!(applied, json!({"revision": session.revision()}));
+    assert!(session.revision() > revision);
+    let inspected = session.project().unwrap().inspect_schematic();
+    let label = &inspected["net_labels"][0];
+    assert_eq!(label["style"], "bus");
+    assert!(label.get("members").is_none());
+    let query = json!({"command":pcbcraft_engine::net_labels::bus::INSPECT,"params":{"id":label["id"]},"inspect":false});
+    let reply = crate::backend::call_session(&mut session, "engine.execute", &query).unwrap();
+    assert_eq!(reply["members"], json!([{"name":"D0","net":null},{"name":"D1","net":null},{"name":"D2","net":null},{"name":"D3","net":null}]));
+    assert!(label.get("endpoint").is_none());
+    params["params"]["name"] = json!("D[0..64]");
+    params["params"]["expected_revision"] = json!(session.revision());
+    let refused = crate::backend::call_session(&mut session, "engine.execute", &params).unwrap_err();
+    assert_eq!(refused.code(), "invalid_params");
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert!(session.project().unwrap().net_labels().is_empty());
+}
+
 /// An opt-in package dry run returns its report even when broad project inspection is suppressed.
 #[test]
 fn package_completion_report_survives_inspect_false() {
@@ -173,7 +207,50 @@ fn package_completion_report_survives_inspect_false() {
     assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
-/// Annotation previews stay identical across headless and live dispatch with inspection omitted.
+/// A bulk component edit returns its change list with inspection suppressed, as a dry run and
+/// when applied as one undo step.
+#[test]
+fn component_field_changes_survive_inspect_false() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let revision = session.revision();
+    let part = session.inspect()["project"]["components"][0].clone();
+    let changes = json!([{"component":part["id"],"reference":part["reference"],"field":"value","old":part["value"],"new":"10k"}]);
+    for (dry_run, after) in [(true, revision), (false, revision + 1)] {
+        let result = crate::backend::call_session(
+            &mut session,
+            "engine.execute",
+            &json!({
+                "command":pcbcraft_engine::part_instances::SET_FIELDS,"inspect":false,
+                "params":{"edits":[{"component":part["id"],"value":"10k"}],"dry_run":dry_run,"expected_revision":revision}
+            }),
+        )
+        .unwrap();
+        assert_eq!(result, json!({"revision":after,"changes":changes}));
+    }
+}
+
+/// The component table's rows come back with inspection suppressed, so an agent reads the same
+/// table the GUI shows.
+#[test]
+fn component_table_rows_survive_inspect_false() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let result = crate::backend::call_session(
+        &mut session,
+        "engine.execute",
+        &json!({"command":pcbcraft_engine::part_instances::INSPECT_FIELDS,"inspect":false,"params":{}}),
+    )
+    .unwrap();
+    assert_eq!(result["revision"], json!(session.revision()));
+    assert_eq!(result["components"], json!(session.project().unwrap().component_rows()));
+    assert_eq!(result["components"][0]["reference"], "R1");
+}
+
+/// Annotation previews stay identical with inspection omitted; their distinct session-local
+/// tokens authorize only the originating session and apply one edit on either dispatcher.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn annotation_preview_survives_suppressed_inspection_in_live_and_headless_mcp() {
@@ -224,6 +301,142 @@ fn annotation_preview_survives_suppressed_inspection_in_live_and_headless_mcp() 
     assert!(report.get("project").is_none());
     assert_eq!(editor.0.inspect(), before);
     assert!(std::sync::Arc::ptr_eq(&snapshot, &editor.0.snapshot().unwrap()));
+    let apply = |token: &Value| json!({"command":pcbcraft_engine::annotation::APPLY,"params":{"token":token},"inspect":false});
+    let foreign = headless.call("engine.execute", apply(&live["token"])).unwrap_err();
+    assert_eq!(foreign.code(), "unavailable");
+    assert!(foreign.message().contains("unknown or replaced"));
+    let result = call_editor(&mut editor, &json!({"method":"engine.execute","params":apply(&live["token"])})).unwrap();
+    assert_eq!(result, json!({"revision":before["revision"].as_u64().unwrap() + 1}));
+    assert_eq!(headless.call("engine.execute", apply(&report["token"])).unwrap(), json!({"revision":revision.as_u64().unwrap() + 1}));
+    assert_eq!(headless.call("project.inspect", json!({})).unwrap()["project"], editor.0.inspect()["project"]);
+}
+
+/// The split preview returns the same review data through live and headless dispatch with
+/// inspection omitted, and neither path changes the project or its revision.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn split_preview_survives_suppressed_inspection_in_live_and_headless_mcp() {
+    use crate::{
+        Backend, Failure,
+        live::{Editor, call_editor},
+    };
+    use pcbcraft_engine::sheet_split::PREVIEW;
+
+    struct OpenEditor(Session);
+    impl Editor for OpenEditor {
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        fn refusal(&self, _command: &str) -> Option<String> {
+            None
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        fn inspect(&self) -> Value {
+            Value::Null
+        }
+        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), Failure> {
+            Err("not a window command".into())
+        }
+    }
+
+    let mut editor = OpenEditor(Session::default());
+    editor.0.apply("project.new", &json!({})).unwrap();
+    for x in [0, 50_800_000] {
+        editor.0.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":editor.0.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = editor.0.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    let (from, to) = (json!({"symbol":symbols[0],"terminal":"2"}), json!({"symbol":symbols[1],"terminal":"1"}));
+    editor.0.apply(CONNECT_PINS, &json!({"from":from,"to":to,"expected_revision":editor.0.revision()})).unwrap();
+    let snapshot = editor.0.snapshot().unwrap();
+    editor.0.open_snapshot(snapshot.clone());
+    let mut headless = Headless::with_project(snapshot.clone());
+    let revision = headless.call("project.inspect", json!({})).unwrap()["revision"].clone();
+    let request = json!({"command":PREVIEW,"params":{"items":{"symbols":[symbols[0]],"wires":[]},"name":"Split"},"inspect":false});
+    let before = editor.0.inspect();
+    let live = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
+    let report = headless.call("engine.execute", request).unwrap();
+    assert_eq!(report["split_preview"], live["split_preview"]);
+    let ports = report["split_preview"]["ports"].as_array().unwrap();
+    assert_eq!(ports.len(), 1);
+    assert_eq!(ports[0]["inside"], json!([from]));
+    assert_eq!(ports[0]["outside"], json!([to]));
+    assert_eq!(report["split_preview"]["cut_wires"].as_array().unwrap().len(), 1);
+    assert_eq!(report["revision"], revision);
+    assert_eq!(live["revision"], before["revision"]);
+    assert!(report.get("project").is_none());
+    assert_eq!(editor.0.inspect(), before);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &editor.0.snapshot().unwrap()));
+}
+
+/// The split runs through MCP as one edit at the previewed revision: the moved symbol is on
+/// the new sheet, one undo restores the project, and a repeated sheet name is refused.
+#[test]
+fn split_sheet_applies_through_mcp_as_one_undo_step() {
+    use pcbcraft_engine::sheet_split::{PREVIEW, SPLIT};
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    for x in [0, 50_800_000] {
+        session.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    let (from, to) = (json!({"symbol":symbols[0],"terminal":"2"}), json!({"symbol":symbols[1],"terminal":"1"}));
+    session.apply(CONNECT_PINS, &json!({"from":from,"to":to,"expected_revision":session.revision()})).unwrap();
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let items = json!({"symbols":[symbols[0]],"wires":[]});
+    let preview = json!({"command":PREVIEW,"params":{"items":items,"name":"Split","expected_revision":revision},"inspect":false});
+    let report = crate::backend::call_session(&mut session, "engine.execute", &preview).unwrap();
+    assert_eq!(report["split_preview"]["ports"].as_array().unwrap().len(), 1);
+
+    let split = json!({"command":SPLIT,"params":{"items":items,"name":"Split","expected_revision":revision},"inspect":false});
+    let done = crate::backend::call_session(&mut session, "engine.execute", &split).unwrap();
+    assert_eq!(done["revision"], json!(session.revision()));
+    let project = session.project().unwrap();
+    let child = project.sheets().find(|sheet| sheet.name == "Split").unwrap().target;
+    assert_eq!(project.for_sheet(child).unwrap().symbols().iter().map(|symbol| symbol.id()).collect::<Vec<_>>(), [symbols[0].clone()]);
+    assert_eq!(project.for_sheet(child).unwrap().hierarchical_labels().len(), 1);
+
+    let again = json!({"command":PREVIEW,"params":{"sheet":before.sheet_target().id(),"items":{"symbols":[symbols[1]],"wires":[]},"name":"split"},"inspect":false});
+    let refused = crate::backend::call_session(&mut session, "engine.execute", &again).unwrap_err();
+    assert_eq!(refused.code(), "invalid_params");
+    assert!(refused.message().contains("already exists"), "{}", refused.message());
+    let stale = crate::backend::call_session(&mut session, "engine.execute", &split).unwrap_err();
+    assert_eq!(stale.code(), "stale_revision");
+
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(session.project().unwrap().sheets().len(), before.sheets().len());
+    assert_eq!(session.project().unwrap().symbols().len(), 2);
+}
+
+/// Sheet text commands run through MCP like the canvas: inspection shows the note, an edit and
+/// a delete are single undo steps, and invalid text comes back as invalid_params.
+#[test]
+fn sheet_text_commands_are_shared_with_mcp() {
+    use pcbcraft_engine::sheet_text::{ADD, DELETE, SET};
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let sheet = session.project().unwrap().sheet_target().id();
+    let place =
+        json!({"command":ADD,"params":{"sheet":sheet,"text":"Test point","x_nm":0,"y_nm":0,"expected_revision":session.revision()},"inspect":false});
+    crate::backend::call_session(&mut session, "engine.execute", &place).unwrap();
+    let text = session.project().unwrap().inspect_schematic()["texts"][0].clone();
+    assert_eq!(text["text"], "Test point");
+    let id = text["id"].as_str().unwrap().to_owned();
+    let edit = json!({"command":SET,"params":{"sheet":sheet,"id":id,"text":"TP1","x_nm":0,"y_nm":0,"rotation":90,"expected_revision":session.revision()},"inspect":false});
+    let done = crate::backend::call_session(&mut session, "engine.execute", &edit).unwrap();
+    assert_eq!(done["revision"], json!(session.revision()));
+    assert_eq!(session.project().unwrap().texts()[0].rotation, 90);
+    let empty = json!({"command":SET,"params":{"sheet":sheet,"id":id,"text":" ","x_nm":0,"y_nm":0,"expected_revision":session.revision()}});
+    assert_eq!(crate::backend::call_session(&mut session, "engine.execute", &empty).unwrap_err().code(), "invalid_params");
+    let delete = json!({"command":DELETE,"params":{"sheet":sheet,"id":id,"expected_revision":session.revision()},"inspect":false});
+    crate::backend::call_session(&mut session, "engine.execute", &delete).unwrap();
+    assert!(session.project().unwrap().texts().is_empty());
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(session.project().unwrap().texts()[0].text, "TP1");
 }
 
 /// Shared MCP dispatch preserves focused query data with inspect:false and uses the same edit.
@@ -278,6 +491,29 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert_eq!(ran["erc_report"]["rules"][0]["result"]["no_connect_check"], call(&mut s, no_connect::CHECK)["no_connect_check"]);
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":"project.rename","params":{"name":"Changed"},"inspect":false})).unwrap();
     assert_eq!(call(&mut s, erc::REPORT), json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
+}
+
+/// Replacing the open project over MCP via `project.new` or `project.import_kicad_schematic`
+/// discards the previous project's ERC report so `schematic.erc_report` returns `not_run`.
+#[test]
+fn mcp_project_replacement_discards_previous_erc_report() {
+    use pcbcraft_engine::{erc, kicad_import};
+    const MINIMAL_KICAD_SCH: &str = r#"(kicad_sch (version 20231120) (uuid "aaaaaaaa-0000-4000-8000-000000000000") (lib_symbols))"#;
+    let mut s = Session::default();
+    let exec = |s: &mut Session, command: &str, params: Value| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command":command,"params":params,"inspect":false})).unwrap()
+    };
+
+    exec(&mut s, "project.new", json!({"name":"First"}));
+    assert_eq!(exec(&mut s, erc::RUN, json!({}))["status"], "current");
+
+    exec(&mut s, "project.new", json!({"name":"Second"}));
+    assert_eq!(exec(&mut s, erc::REPORT, json!({})), json!({"revision":s.revision(),"status":"not_run","rerun":erc::RUN}));
+
+    assert_eq!(exec(&mut s, erc::RUN, json!({}))["status"], "current");
+
+    exec(&mut s, kicad_import::IMPORT, json!({"name":"Imported","text":MINIMAL_KICAD_SCH}));
+    assert_eq!(exec(&mut s, erc::REPORT, json!({})), json!({"revision":s.revision(),"status":"not_run","rerun":erc::RUN}));
 }
 
 /// The same public command accepts wire-end identity and returns termination findings even
@@ -820,14 +1056,20 @@ fn native_source_search_and_placement_share_the_mcp_session() {
     let commands = body(&call(&mut s, "list_commands", json!({"filter":"library."})));
     let commands = commands.as_array().expect("library command list");
     for id in [
+        "library.apply_adoption",
         "library.available_revisions",
+        "library.check",
+        pcbcraft_engine::library::sources::lifecycle::LOOKUP,
         "library.list_sources",
         "library.load_source",
         "library.parse_quantity",
         "library.prepare_part_publication",
         "library.prepare_publication",
+        "library.preview_adoption",
         "library.preview_footprint_revision",
         "library.preview_pin_remap",
+        "library.preview_pin_table",
+        "library.read_symbol",
         "library.remove_source",
         "library.resolve_part",
         "library.search",
@@ -991,18 +1233,37 @@ fn list_commands_filters() {
 }
 
 /// `list_commands` reports the command API version, the revision of the whole catalog (the same
-/// with or without a filter, and equal to `catalog_revision` of the unfiltered list) and the
-/// capabilities. `describe_command` and the catalog resource agree with the list, and the listed
-/// contracts match the committed snapshot.
+/// with or without a filter, and equal to `catalog_revision` of the unfiltered detailed list) and the
+/// capabilities. `describe_command` and the catalog resource agree with the detailed list, the
+/// listed contracts match the committed snapshot, and the opt-in compact list keeps each
+/// command's id and first summary sentence.
 #[test]
 fn discovery_reports_the_api_version_and_catalog_revision() {
     use pcbcraft_engine::command_api::{CAPABILITIES, COMMAND_API_VERSION, catalog_revision, check_snapshot};
     let mut s = server();
     body(&call(&mut s, "execute", json!({"command": "project.new"})));
     let listed = call(&mut s, "list_commands", json!({}));
+    assert_eq!(listed, call(&mut s, "list_commands", json!({"detail": true})));
     let commands = body(&listed);
+    let compact = call(&mut s, "list_commands", json!({"detail": false}));
+    let without_commands = |result: &Value| {
+        let mut structured = result["structuredContent"].clone();
+        structured.as_object_mut().unwrap().remove("commands");
+        structured
+    };
+    assert_eq!(without_commands(&compact), without_commands(&listed));
+    assert_eq!(compact["structuredContent"]["commands"], body(&compact));
+    let compact = body(&compact);
+    assert_eq!(compact.as_array().unwrap().len(), commands.as_array().unwrap().len());
+    for (brief, full) in compact.as_array().unwrap().iter().zip(commands.as_array().unwrap()) {
+        let summary = brief["summary"].as_str().unwrap();
+        assert_eq!((&brief["id"], &brief["scope"]), (&full["id"], &full["scope"]));
+        assert!(brief.get("params").is_none() && brief.get("title").is_none(), "{brief}");
+        assert!(full["summary"].as_str().unwrap().starts_with(summary) && summary.ends_with('.') && !summary.contains(". "), "{brief}");
+    }
     let about: Value = serde_json::from_str(listed["content"][1]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(about, listed["structuredContent"]);
+    assert_eq!(about, without_commands(&listed));
+    assert_eq!(listed["structuredContent"]["commands"], commands);
     let revision = catalog_revision(commands.as_array().unwrap());
     assert_eq!(
         about,
@@ -1016,7 +1277,8 @@ fn discovery_reports_the_api_version_and_catalog_revision() {
         assert!(command.get("version").is_none(), "{command}");
         let described = call(&mut s, "describe_command", json!({"command": command["id"]}));
         assert_eq!(&body(&described), command);
-        assert_eq!(described["structuredContent"], json!({"scope":"edit"}));
+        assert_eq!(described["structuredContent"], json!({"command": command, "scope":"edit"}));
+        assert_eq!(described["content"][1]["text"], json!({"scope":"edit"}).to_string());
     }
     let snapshot: Value = serde_json::from_str(include_str!("../../../docs/schemas/command-contracts.json")).unwrap();
     assert_eq!(check_snapshot(&snapshot, "commands", commands.as_array().unwrap(), COMMAND_API_VERSION), Ok(()));
@@ -1028,6 +1290,83 @@ fn discovery_reports_the_api_version_and_catalog_revision() {
     assert_eq!(failed["structuredContent"]["error"]["code"], "unknown_command");
 }
 
+/// Net appearance commands are backward-compatible catalog additions: discovery keeps API version
+/// 1, publishes their full patch schema, and the catalog revision still changes when they are absent.
+#[test]
+fn net_appearance_commands_are_version_one_catalog_additions() {
+    use pcbcraft_engine::command_api::{COMMAND_API_VERSION, catalog_revision};
+    use pcbcraft_engine::nets::{INSPECT_APPEARANCE, MAX_PROPERTY_TARGETS, SET_APPEARANCE, SET_PROPERTIES};
+
+    assert_eq!(COMMAND_API_VERSION, 1);
+    let mut s = server();
+    let listed = call(&mut s, "list_commands", json!({"detail": true}));
+    assert_eq!(listed["structuredContent"]["command_api_version"], json!(COMMAND_API_VERSION));
+    let commands = body(&listed);
+    let commands = commands.as_array().unwrap();
+    let found = |id: &str| commands.iter().find(|command| command["id"] == id).cloned().unwrap();
+    let inspect = found(INSPECT_APPEARANCE);
+    let set = found(SET_APPEARANCE);
+    let batch = found(SET_PROPERTIES);
+    assert_eq!(batch["params"]["properties"]["targets"]["maxItems"], json!(MAX_PROPERTY_TARGETS));
+    assert_eq!(inspect["id"], json!(INSPECT_APPEARANCE));
+    assert_eq!(set["id"], json!(SET_APPEARANCE));
+    let clear = &set["params"]["properties"]["appearance"]["oneOf"][1]["properties"]["clear"];
+    assert_eq!(clear["items"]["enum"], json!(["color", "width_cp"]));
+
+    let without: Vec<Value> = commands
+        .iter()
+        .filter(|command| ![INSPECT_APPEARANCE, SET_APPEARANCE, SET_PROPERTIES].iter().any(|id| command["id"] == *id))
+        .cloned()
+        .collect();
+    assert_eq!(commands.len(), without.len() + 3);
+    assert_ne!(catalog_revision(&without), catalog_revision(commands));
+}
+
+/// Discovery marks exactly the commands the session's scope refuses with `"allowed": false`
+/// (#874), in the detailed and compact lists and in `describe_command`, and `allowed_only`
+/// leaves them out. A read-only session refuses `pcb.refill_zones` and admits a netlist export;
+/// an edit session marks neither, so its descriptors stay identical to the catalog.
+#[test]
+fn discovery_marks_commands_the_session_scope_refuses() {
+    use pcbcraft_engine::{REFILL_ZONES, SessionScope};
+    let read = "project.export_netlist";
+    for scope in [SessionScope::ReadOnly, SessionScope::Edit] {
+        let mut editor = Session::default();
+        editor.apply("project.new", &json!({"name":"Scope fixture"})).unwrap();
+        let mut s = Server::new(Box::new(Headless::with_scope(scope, editor.snapshot())));
+        let refused = scope == SessionScope::ReadOnly;
+        for detail in [true, false] {
+            let listed = call(&mut s, "list_commands", json!({"detail":detail}));
+            assert_eq!(listed["structuredContent"]["scope"], scope.as_str());
+            let commands = body(&listed);
+            assert_eq!(listed["structuredContent"]["commands"], commands);
+            let commands = commands.as_array().unwrap();
+            let find = |id: &str| commands.iter().find(|command| command["id"] == id).unwrap().clone();
+            assert_eq!(find(REFILL_ZONES).get("allowed"), refused.then_some(&json!(false)), "detail {detail}");
+            assert!(find(read).get("allowed").is_none(), "detail {detail}");
+            for command in commands {
+                let admitted = scope.admits(command["id"].as_str().unwrap());
+                assert_eq!(command.get("allowed").is_none(), admitted, "{command}");
+            }
+            let allowed_reply = call(&mut s, "list_commands", json!({"detail":detail,"allowed_only":true}));
+            let allowed = body(&allowed_reply);
+            assert_eq!(allowed_reply["structuredContent"]["commands"], allowed);
+            let allowed = allowed.as_array().unwrap();
+            assert!(allowed.iter().all(|command| command.get("allowed").is_none()));
+            assert_eq!(allowed.len(), commands.iter().filter(|command| command.get("allowed").is_none()).count());
+            assert_eq!(allowed.iter().any(|command| command["id"] == REFILL_ZONES), !refused);
+            assert!(allowed.iter().any(|command| command["id"] == read));
+        }
+        let described = call(&mut s, "describe_command", json!({"command":REFILL_ZONES}));
+        let command = body(&described);
+        assert_eq!(command.get("allowed"), refused.then_some(&json!(false)));
+        assert_eq!(described["structuredContent"], json!({"command": command, "scope": scope.as_str()}));
+        assert!(body(&call(&mut s, "describe_command", json!({"command":read}))).get("allowed").is_none());
+        let executed = call(&mut s, "execute", json!({"command":REFILL_ZONES,"params":{}}));
+        assert_eq!(executed["structuredContent"]["error"]["code"] == "out_of_scope", refused, "{executed}");
+    }
+}
+
 /// Discovery and inspection expose the same immutable scope. Both return modes refuse the
 /// edit as a coded tool failure, and the same connection remains able to read afterwards.
 #[test]
@@ -1035,12 +1374,12 @@ fn headless_read_only_reports_scope_and_refuses_edits_in_both_modes() {
     let mut editor = Session::default();
     editor.apply("project.new", &json!({"name":"Review fixture"})).unwrap();
     let mut s = Server::new(Box::new(Headless::with_scope(pcbcraft_engine::SessionScope::ReadOnly, editor.snapshot())));
-    let listed = call(&mut s, "list_commands", json!({"filter":"project.rename"}));
+    let listed = call(&mut s, "list_commands", json!({"filter":"project.rename","detail":true}));
     assert_eq!(listed["structuredContent"]["scope"], "read_only");
     let described = call(&mut s, "describe_command", json!({"command":"project.rename"}));
     assert_eq!(body(&described), body(&listed)[0]);
     let scope = json!({"scope":"read_only"});
-    assert_eq!(described["structuredContent"], scope);
+    assert_eq!(described["structuredContent"], json!({"command": body(&listed)[0], "scope":"read_only"}));
     assert_eq!(described["content"][1]["text"], scope.to_string());
     let before = body(&call(&mut s, "inspect_project", json!({})));
     assert_eq!(before["scope"], "read_only");
@@ -1063,6 +1402,100 @@ fn headless_read_only_reports_scope_and_refuses_edits_in_both_modes() {
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
 }
 
+/// A read-only headless session reports an adopted assessment offline and admits the exact
+/// source lookup, while adoption is refused in both return modes. Project and history stay unchanged.
+#[test]
+fn headless_read_only_runs_lifecycle_reads_and_refuses_adoption() {
+    use pcbcraft_engine::library::{
+        parts::Reference,
+        sources::{
+            Key, Kind, LOAD,
+            lifecycle::{ADOPT, Assertion, FORMAT, INSPECT, LOOKUP, Policy, Provenance},
+        },
+    };
+    let assertion = Assertion {
+        format: FORMAT.into(),
+        address: Reference { library: "parts-demo".into(), id: "resistor-assessment".into(), revision: 1 },
+        target: Key { library: "parts-demo".into(), kind: Kind::Symbol, id: "resistor".into(), revision: 1 },
+        scheme: Policy::standard().scheme,
+        state: "released".into(),
+        reason: "Drawing review completed".into(),
+        provenance: Provenance { publisher: "Native Parts Demo".into() },
+    };
+    let documents = json!({
+        "library.json":include_str!("../../../examples/native-parts/library.json"),
+        "symbols/resistor.json":include_str!("../../../examples/native-parts/symbols/resistor.json"),
+        "footprints/resistor-0603.json":include_str!("../../../examples/native-parts/footprints/resistor-0603.json"),
+        "categories/resistor.json":include_str!("../../../examples/native-parts/categories/resistor.json"),
+        "parts/resistor.json":include_str!("../../../examples/native-parts/parts/resistor.json"),
+        "lifecycle-assertions/resistor-assessment.r1.json":assertion.encode().unwrap()
+    });
+    let address = json!({"library":"parts-demo","assertion":"resistor-assessment","assertion_revision":1});
+    let mut editor = Session::default();
+    editor.apply("project.new", &json!({"name":"Review fixture"})).unwrap();
+    editor.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+    let mut adopt = address.clone();
+    adopt["digest"] = json!(assertion.digest().unwrap());
+    adopt["expected_revision"] = json!(editor.revision());
+    editor.apply(ADOPT, &adopt).unwrap();
+    let mut s = Server::new(Box::new(Headless::with_scope(pcbcraft_engine::SessionScope::ReadOnly, editor.snapshot())));
+    let before = body(&call(&mut s, "inspect_project", json!({})));
+    assert_eq!(before["scope"], "read_only");
+    let inspected = body(&call(&mut s, "execute", json!({"command":INSPECT,"inspect":false,"params":{}})));
+    assert_eq!(inspected["revision"], before["revision"]);
+    assert_eq!(inspected["assessments"], json!([{"assertion":assertion,"disposition":"released"}]));
+    // This host loaded no publisher source, so the admitted lookup reports the absent revision.
+    let lookup = call(&mut s, "execute", json!({"command":LOOKUP,"inspect":false,"params":address}));
+    assert_eq!(lookup["isError"], true);
+    assert_eq!(lookup["structuredContent"]["error"]["code"], "invalid_params");
+    adopt["expected_revision"] = before["revision"].clone();
+    for inspect in [true, false] {
+        let refused = call(&mut s, "execute", json!({"command":ADOPT,"params":adopt,"inspect":inspect}));
+        assert_eq!(refused["isError"], true);
+        assert_eq!(refused["structuredContent"]["error"]["code"], "out_of_scope");
+        assert_eq!(refused["structuredContent"]["error"]["details"], json!({"command":ADOPT,"scope":"read_only"}));
+    }
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
+    // The same MCP session dispatch returns the exact content when the read-only host holds the source.
+    let mut reader = Session::with_scope(pcbcraft_engine::SessionScope::ReadOnly);
+    reader.open_snapshot(editor.snapshot().unwrap());
+    let source = pcbcraft_engine::library::sources::NativeSource::load(&serde_json::from_value(documents).unwrap()).unwrap();
+    reader.install_library_source("demo", std::sync::Arc::new(source)).unwrap();
+    let inspected = reader.inspect();
+    let request = json!({"command":LOOKUP,"params":address,"inspect":false});
+    let found = crate::backend::call_session(&mut reader, "engine.execute", &request).unwrap();
+    assert_eq!(found, json!({"assertion":assertion,"digest":assertion.digest().unwrap()}));
+    assert_eq!(reader.inspect(), inspected);
+}
+
+/// A read-only headless session admits the assembly orientation check in both return modes,
+/// with the same report as an editing session, and leaves the project, revision and undo and
+/// redo history unchanged.
+#[test]
+fn headless_read_only_runs_the_assembly_check_without_changing_anything() {
+    use pcbcraft_engine::{CHECK_ASSEMBLY, SessionScope};
+    let mut editor = Session::default();
+    editor.apply("project.new", &json!({"name":"Review fixture","create_board":true})).unwrap();
+    let mut control = Server::new(Box::new(Headless::with_scope(SessionScope::Edit, editor.snapshot())));
+    let mut s = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, editor.snapshot())));
+    let before = body(&call(&mut s, "inspect_project", json!({})));
+    assert_eq!(before["scope"], "read_only");
+    assert_eq!(before["can_undo"], false);
+    assert_eq!(before["can_redo"], false);
+    let board = before["project"]["boards"][0]["id"].clone();
+    assert!(board.is_string(), "{before}");
+    for (params, inspect) in [(json!({}), false), (json!({"board":board}), false), (json!({"board":board}), true)] {
+        let args = json!({"command":CHECK_ASSEMBLY,"params":params,"inspect":inspect});
+        let response = call(&mut s, "execute", args.clone());
+        assert_ne!(response["isError"], true, "{response}");
+        let result = body(&response);
+        assert_eq!(result["revision"], before["revision"]);
+        assert_eq!(result["assembly_check"]["board"], json!({"project":before["project"]["id"],"board":board}));
+        assert_eq!(result["assembly_check"], body(&call(&mut control, "execute", args))["assembly_check"]);
+        assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
+    }
+}
+
 /// A read-only headless session runs the layer-group query without changing the revision,
 /// the project or its Undo history.
 #[test]
@@ -1079,6 +1512,45 @@ fn headless_read_only_inspects_layer_groups() {
     assert_eq!(query["revision"], before["revision"]);
     assert_eq!(query["layer_groups"]["outer"].as_array().unwrap().len(), 2);
     assert_eq!(query["layer_groups"]["inner"].as_array().unwrap().len(), 2);
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
+}
+
+/// A read-only MCP session runs the library check in both return modes. The report is the
+/// engine checker's report for the same capture, and the project is unchanged afterwards.
+#[test]
+fn library_check_is_read_only_and_matches_engine_report() {
+    use pcbcraft_engine::library::{
+        check::{self, Capture},
+        parts::{Package, Reference},
+        sources::{Catalog, Documents},
+    };
+    let mut editor = Session::default();
+    editor.apply("project.new", &json!({"name":"Review fixture"})).unwrap();
+    let mut s = Server::new(Box::new(Headless::with_scope(pcbcraft_engine::SessionScope::ReadOnly, editor.snapshot())));
+    let reference = |id: &str, revision| Reference { library: "basic-components".into(), id: id.into(), revision };
+    let mut record = pcbcraft_engine::part_authoring::Record::new_part(reference("connector", 4)).unwrap();
+    if let pcbcraft_engine::part_authoring::Record::Part(part) = &mut record {
+        part.packages.insert(
+            "header".into(),
+            Package {
+                name: "Header".into(),
+                footprint: reference("header-1x02-254", 3),
+                mapping: [("1".into(), vec!["1".into()])].into(),
+                unconnected_pads: Vec::new(),
+            },
+        );
+    }
+    let manifest = pcbcraft_engine::authoring::publishing::new_library("check-workshop", "Check workshop", "MIT OR Apache-2.0").unwrap();
+    let documents = Documents::from([("library.json".into(), manifest)]);
+    let expected = check::check(&Capture::from_part_record(&record, &documents, &Catalog::bundled()).unwrap());
+    assert_eq!(expected.findings().len(), 2, "terminal 2 is unmapped and pad 2 is unaccounted");
+    let before = body(&call(&mut s, "inspect_project", json!({})));
+    for inspect in [false, true] {
+        let params = json!({"documents":documents,"record":record});
+        let result = call(&mut s, "execute", json!({"command":check::CHECK,"params":params,"inspect":inspect}));
+        assert_ne!(result["isError"], true, "{result}");
+        assert_eq!(body(&result), serde_json::to_value(&expected).unwrap(), "inspect {inspect}");
+    }
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
 }
 
@@ -1180,6 +1652,132 @@ fn describe_command_distinguishes_live_typos_from_headless_refusals() {
     for id in ["view.fit", "view.no_such_command"] {
         expect_refusal(&mut headless, id, "needs_live_editor", "acts on an open PCBCraft editor window");
     }
+}
+
+/// A host-supplied writer gives headless sessions `file.save_as`: it receives the snapshot, the
+/// destination (an archive name gains `.pc`) and the encoding, and is never reached by invalid
+/// params, a read-only session or a session without a project. Without a writer it stays refused.
+#[test]
+fn headless_save_as_reaches_only_the_host_writer() {
+    use pcbcraft_engine::{SessionScope, persistence::Encoding};
+    use std::sync::{Arc, Mutex};
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let writer = |scope: SessionScope, project: Option<Arc<pcbcraft_engine::Project>>| {
+        let written = Arc::clone(&written);
+        let save_as = crate::SaveAs::new(move |project: Arc<pcbcraft_engine::Project>, path, encoding| {
+            written.lock().unwrap().push((project.name.clone(), path, encoding));
+            Ok(())
+        });
+        Server::new(Box::new(Headless::with_scope(scope, project).with_save_as(save_as)))
+    };
+    let mut editor = Session::default();
+    editor.execute("project.new", &json!({"name": "Headless copy"})).unwrap();
+    let base = std::env::temp_dir().join("headless-copy");
+    let save = |server: &mut Server, params: Value| call(server, "execute", json!({"command": "file.save_as", "params": params}));
+
+    let mut edit = writer(SessionScope::Edit, editor.snapshot());
+    let reply = body(&save(&mut edit, json!({"path": base, "format": "archive"})));
+    let archive = base.with_file_name("headless-copy.pc");
+    assert_eq!((&reply["path"], &reply["format"]), (&json!(archive.display().to_string()), &json!("archive")));
+    assert!(reply["revision"].is_u64(), "{reply}");
+    body(&save(&mut edit, json!({"path": base, "format": "folder"})));
+    for bad in [
+        json!({"path": "relative", "format": "folder"}),
+        json!({"path": base, "format": "zip"}),
+        json!({"path": base}),
+        json!({"path": base, "format": "folder", "x": 1}),
+    ] {
+        assert_eq!(save(&mut edit, bad.clone())["structuredContent"]["error"]["code"], "invalid_params", "{bad}");
+    }
+    // A call pinned to another command API version is refused before the writer runs.
+    let version = pcbcraft_engine::command_api::COMMAND_API_VERSION;
+    let pinned = call(&mut edit, "execute", json!({"command": "file.save_as", "version": version + 1, "params": {"path": base, "format": "folder"}}));
+    assert_eq!(pinned["structuredContent"]["error"]["code"], "version_mismatch", "{pinned}");
+    let described = call(&mut edit, "describe_command", json!({"command": "file.save_as"}));
+    assert_eq!(body(&described)["params"]["required"], json!(["path", "format"]));
+    let refused = save(&mut writer(SessionScope::ReadOnly, editor.snapshot()), json!({"path": base, "format": "folder"}));
+    assert_eq!(refused["structuredContent"]["error"]["code"], "out_of_scope", "{refused}");
+    let empty = save(&mut writer(SessionScope::Edit, None), json!({"path": base, "format": "folder"}));
+    assert_eq!(empty["structuredContent"]["error"]["code"], "unavailable", "{empty}");
+    assert_eq!(
+        *written.lock().unwrap(),
+        [("Headless copy".to_owned(), archive, Encoding::Zip), ("Headless copy".to_owned(), base.clone(), Encoding::Json)]
+    );
+    let plain = save(&mut server(), json!({"path": base, "format": "folder"}));
+    assert_eq!(plain["structuredContent"]["error"]["code"], "needs_live_editor", "{plain}");
+}
+
+/// A host-supplied in-place writer gives headless sessions `file.save`: it receives the current
+/// snapshot, and the session adopts what was written without a new revision. Parameters, a
+/// read-only session and a session without a project are refused before the writer; a writer's
+/// refusal reaches the agent with its code. Without a writer `file.save` stays refused.
+#[test]
+fn headless_save_reaches_only_the_host_writer() {
+    use pcbcraft_engine::{SessionScope, persistence::Encoding};
+    use std::sync::{Arc, Mutex};
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let path = std::env::temp_dir().join("headless-save");
+    let writer = |scope: SessionScope, project: Option<Arc<pcbcraft_engine::Project>>, refuse: bool| {
+        let (written, path) = (Arc::clone(&written), path.clone());
+        let save = crate::Save::new(move |project: Arc<pcbcraft_engine::Project>| {
+            if refuse {
+                return Err(crate::Failure::new(pcbcraft_engine::error_codes::ErrorCode::Unavailable, "changed on disk"));
+            }
+            written.lock().unwrap().push(project.name.clone());
+            Ok(crate::SavedProject { snapshot: project, path: path.clone(), encoding: Encoding::Zip })
+        });
+        Server::new(Box::new(Headless::with_scope(scope, project).with_save(save)))
+    };
+    let mut editor = Session::default();
+    editor.execute("project.new", &json!({"name": "Headless save"})).unwrap();
+    let save = |server: &mut Server, params: Value| call(server, "execute", json!({"command": "file.save", "params": params}));
+
+    let mut edit = writer(SessionScope::Edit, editor.snapshot(), false);
+    let listed = body(&call(&mut edit, "list_commands", json!({"filter": "file.save"})));
+    assert!(listed.as_array().unwrap().iter().any(|command| command["id"] == crate::SAVE), "{listed}");
+    for request in [json!({"command": "file.save", "params": {}}), json!({"command": "file.save"})] {
+        let reply = body(&call(&mut edit, "execute", request));
+        assert_eq!((&reply["path"], &reply["format"]), (&json!(path.display().to_string()), &json!("archive")));
+        assert!(reply["revision"].is_u64(), "{reply}");
+    }
+    let extra = save(&mut edit, json!({"path": "/tmp/x"}));
+    assert_eq!(extra["structuredContent"]["error"]["code"], "invalid_params", "{extra}");
+    let refused = save(&mut writer(SessionScope::ReadOnly, editor.snapshot(), false), json!({}));
+    assert_eq!(refused["structuredContent"]["error"]["code"], "out_of_scope", "{refused}");
+    let empty = save(&mut writer(SessionScope::Edit, None, false), json!({}));
+    assert_eq!(empty["structuredContent"]["error"]["code"], "unavailable", "{empty}");
+    let stale = save(&mut writer(SessionScope::Edit, editor.snapshot(), true), json!({}));
+    assert_eq!(stale["structuredContent"]["error"]["code"], "unavailable", "{stale}");
+    assert_eq!(*written.lock().unwrap(), ["Headless save".to_owned(), "Headless save".to_owned()]);
+    let plain = save(&mut server(), json!({}));
+    assert_eq!(plain["structuredContent"]["error"]["code"], "needs_live_editor", "{plain}");
+}
+
+/// `ui.screenshot` reaches the agent as MCP image content, followed by what the picture shows
+/// without the base64 text; a headless session refuses it as needing a live editor.
+#[test]
+fn a_screenshot_is_returned_as_image_content() {
+    struct LiveWindow;
+    impl crate::Backend for LiveWindow {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, crate::Failure> {
+            assert_eq!((method, &params["command"]), ("engine.execute", &json!("ui.screenshot")));
+            Ok(json!({"schema":"pcbcraft-ui/1","window":0,"width":2,"height":1,"view":null,"mime_type":"image/png","png_base64":"iVBORw0KGgo="}))
+        }
+        fn has_live_editor(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            "a live window fixture".into()
+        }
+    }
+    let mut live = Server::new(Box::new(LiveWindow));
+    let shot = call(&mut live, "execute", json!({"command":"ui.screenshot","params":{"window":0}}));
+    assert_eq!(shot["content"][0], json!({"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}), "{shot}");
+    let about: Value = serde_json::from_str(shot["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(about, json!({"schema":"pcbcraft-ui/1","window":0,"width":2,"height":1,"view":null}));
+    assert_eq!(shot["structuredContent"], about);
+    let refused = call(&mut server(), "execute", json!({"command":"ui.screenshot","params":{"window":0}}));
+    assert_eq!(refused["structuredContent"]["error"]["code"], "needs_live_editor", "{refused}");
 }
 
 /// MCP omission reaches the direct empty-map convention; explicit null fails tool validation.
@@ -1418,6 +2016,30 @@ fn execute_can_return_only_the_new_revision() {
     let result = call(&mut server, "execute", json!({"command":"project.new", "params":{"name":"Lean"}, "inspect":false}));
     assert_eq!(body(&result), json!({"revision":1}));
     assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["project"]["name"], "Lean");
+}
+
+/// Catalog, template and parameter queries answer with their own data when inspection is
+/// suppressed, exactly as they do with the default inspection. Cancelling a board-update
+/// preview is also a read command, but it still answers with only the revision.
+#[test]
+fn queries_keep_their_results_when_inspection_is_suppressed() {
+    let mut server = server();
+    body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true},"inspect":false})));
+    for (command, params) in [
+        ("library.list_sources", json!({})),
+        ("library.search", json!({"kind":"footprint","query":"sot23"})),
+        ("template.list", json!({})),
+        ("parameter.list", json!({"scope":"project"})),
+        ("parameter.resolve", json!({"text":"Sheet ${#}"})),
+    ] {
+        let inspected = body(&call(&mut server, "execute", json!({"command":command,"params":params})));
+        let lean = body(&call(&mut server, "execute", json!({"command":command,"params":params,"inspect":false})));
+        assert_eq!(lean, inspected, "{command} lost its result with inspect:false");
+    }
+    let preview = body(&call(&mut server, "execute", json!({"command":"pcb.preview_update","params":{"expected_revision":1}})));
+    let token = preview["board_update_preview"]["plan_token"].clone();
+    let cancelled = body(&call(&mut server, "execute", json!({"command":"pcb.cancel_update","params":{"plan_token":token},"inspect":false})));
+    assert_eq!(cancelled, json!({"revision":1}));
 }
 
 /// Cross-probing follows the saved pin mapping in either direction.
@@ -1704,6 +2326,31 @@ fn mcp_can_disable_automatic_healing_and_heal_later() {
     assert_eq!(undone["project"], looped["project"]);
 }
 
+/// MCP previews a wire cleanup without editing, applies the same routes and undoes them in
+/// one step.
+#[test]
+fn mcp_previews_and_applies_wire_cleanup() {
+    let mut server = server();
+    let (preview, clean) = (pcbcraft_engine::wire::cleanup::PREVIEW, pcbcraft_engine::wire::cleanup::CLEAN_UP);
+    assert_eq!(body(&call(&mut server, "describe_command", json!({"command":preview})))["params"]["required"], json!(["items"]));
+    assert_eq!(body(&call(&mut server, "describe_command", json!({"command":clean})))["params"]["required"], json!(["items", "expected_revision"]));
+    let start = body(&call(&mut server, "execute", json!({"command":"project.new","params":{"name":"Cleanup"}})));
+    let p = |x: i64, y: i64| json!({"x_nm":x*1_270_000,"y_nm":y*1_270_000});
+    let params = json!({"from":p(0,0),"to":p(10,0),"bends":[p(4,0),p(4,2),p(6,2),p(6,0)],"auto_heal":false,"expected_revision":start["revision"]});
+    let drawn = body(&call(&mut server, "execute", json!({"command":pcbcraft_engine::DRAW_WIRE,"params":params})));
+    let items = json!({"symbols":[],"wires":[drawn["project"]["schematic"]["wires"][0]["id"]]});
+    let report = body(&call(&mut server, "execute", json!({"command":preview,"params":{"items":items},"inspect":false})));
+    assert_eq!(report["revision"], drawn["revision"]);
+    assert_eq!(report["wire_cleanup"]["before"]["bends"], 4);
+    assert_eq!(report["wire_cleanup"]["after"], json!({"bends":0,"crossings":0,"length_nm":12_700_000}));
+    assert_eq!(report["wire_cleanup"]["wires"][0]["after"], json!([p(0, 0), p(10, 0)]));
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["project"], drawn["project"]);
+    let cleaned = body(&call(&mut server, "execute", json!({"command":clean,"params":{"items":items,"expected_revision":drawn["revision"]}})));
+    assert_eq!(cleaned["project"]["schematic"]["wires"][0]["bends"], json!([]));
+    let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
+    assert_eq!(undone["project"], drawn["project"]);
+}
+
 /// MCP discovers the wire slice, break and segment deletion through the shared catalog and runs
 /// them: a slice keeps the route connected through a new junction, and deleting a leg leaves
 /// free ends.
@@ -1744,6 +2391,47 @@ fn mcp_slices_wires_and_deletes_segments() {
         json!({"command":pcbcraft_engine::DELETE_WIRE_SEGMENT,"params":{"wire":wire,"at":point(0, 0),"expected_revision":cut["revision"]}}),
     );
     assert_eq!(refused["isError"], true);
+}
+
+/// MCP discovers the crossing join through the shared catalog. A dry run with inspection off
+/// keeps its report and edits nothing, Apply joins the two wires at their crossing as one undo
+/// step, and a stale preview revision is refused.
+#[test]
+fn mcp_joins_crossing_wires_after_a_preview() {
+    let mut server = server();
+    let described = body(&call(&mut server, "describe_command", json!({"command":pcbcraft_engine::JOIN_WIRES})));
+    assert_eq!(described["params"]["required"], json!(["wire", "other", "expected_revision"]));
+    body(&call(&mut server, "execute", json!({"command":"project.new","params":{"name":"demo-join"}})));
+    let point = |x: i64, y: i64| json!({"x_nm":x * 1_270_000,"y_nm":y * 1_270_000});
+    let mut state = Value::Null;
+    for (from, to) in [(point(-8, 0), point(8, 0)), (point(0, -8), point(0, 8)), (point(4, -8), point(4, 8))] {
+        let revision = if state.is_null() { json!(1) } else { state["revision"].clone() };
+        state = body(&call(
+            &mut server,
+            "execute",
+            json!({"command":pcbcraft_engine::DRAW_WIRE,"params":{"from":from,"to":to,"bends":[],"expected_revision":revision}}),
+        ));
+    }
+    let wires: Vec<_> = state["project"]["schematic"]["wires"].as_array().unwrap().iter().map(|wire| wire["id"].clone()).collect();
+    let nets = |state: &Value| state["project"]["schematic"]["netlist"]["nets"].as_array().unwrap().len();
+    let params = json!({"wire":wires[0],"other":wires[1],"expected_revision":state["revision"]});
+    let mut preview_params = params.clone();
+    preview_params["dry_run"] = json!(true);
+    let preview = body(&call(&mut server, "execute", json!({"command":pcbcraft_engine::JOIN_WIRES,"inspect":false,"params":preview_params})));
+    assert_eq!(preview["at"], point(0, 0));
+    assert_eq!(preview["revision"], state["revision"]);
+    let unchanged = body(&call(&mut server, "inspect_project", json!({})));
+    assert_eq!(unchanged["project"], state["project"], "a preview edits nothing");
+    let applied = body(&call(&mut server, "execute", json!({"command":pcbcraft_engine::JOIN_WIRES,"inspect":false,"params":params})));
+    assert_eq!(applied["at"], preview["at"]);
+    assert_eq!(applied["junction"]["junction"].as_str().map(|id| id.starts_with("junction-")), Some(true));
+    let joined = body(&call(&mut server, "inspect_project", json!({})));
+    assert_eq!(nets(&joined), nets(&state) - 1, "only the chosen pair joins; the other crossing stays separate");
+    let stale = call(&mut server, "execute", json!({"command":pcbcraft_engine::JOIN_WIRES,"params":params}));
+    assert_eq!(stale["isError"], true);
+    let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
+    assert_eq!(undone["project"]["schematic"]["netlist"], state["project"]["schematic"]["netlist"]);
+    assert_eq!(undone["project"]["schematic"]["wires"], state["project"]["schematic"]["wires"]);
 }
 
 /// Agents reshape wires with the same three commands the canvas drags use: slide a segment,
@@ -1875,6 +2563,31 @@ fn a_token_file_is_read_trimmed_and_bounded() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+#[test]
+fn a_connection_file_requires_a_valid_port_and_keeps_contents_out_of_errors() {
+    let dir = std::env::temp_dir().join(format!("pcbcraft-mcp-connection-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("editor.json");
+    let read = || crate::live::Remote::from_connection_file(&file);
+    let token = "0123456789abcdef0123456789abcdef";
+    std::fs::write(&file, json!({"port": 41234, "token": token}).to_string()).unwrap();
+    assert!(read().is_ok());
+    for bad in [
+        json!({"port": 0, "token": token}),
+        json!({"port": 65536, "token": token}),
+        json!({"token": token}),
+        json!({"port": 41234, "token": "invalid-sensitive-value"}),
+    ] {
+        std::fs::write(&file, bad.to_string()).unwrap();
+        let error = read().err().unwrap();
+        assert!(error.contains("invalid editor connection file"), "{error}");
+        assert!(!error.contains(token) && !error.contains("invalid-sensitive-value"));
+    }
+    std::fs::write(&file, "a".repeat(4097)).unwrap();
+    assert!(read().err().unwrap().contains("too large"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Headless clients discover exact package metadata, assign without copper and place later
 /// through the same revision-checked transactions, preserving explicit swapped mappings.
 #[test]
@@ -1933,10 +2646,39 @@ fn optional_board_creation_is_discoverable_revision_checked_and_undoable() {
     ));
     assert_eq!(created["project"]["boards"][0]["name"], "Controller");
     let board = created["project"]["boards"][0]["id"].clone();
+    assert_eq!(created["next"]["command"], pcbcraft_engine::INITIALIZE_BOARD_SETUP);
+    assert_eq!(created["next"]["board"], board);
     let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
     assert_eq!(undone["project"]["boards"], json!([]));
     let redone = body(&call(&mut server, "execute", json!({"command":"edit.redo","params":{}})));
     assert_eq!(redone["project"]["boards"][0]["id"], board);
+}
+
+/// A board created without a setup names the setup command as its next step, also when
+/// inspection is suppressed; a board created with a setup does not.
+#[test]
+fn board_creation_without_setup_names_the_setup_step() {
+    let create = |setup: Option<Value>, inspect: bool| {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let mut params = json!({"expected_revision":session.revision()});
+        if let Some(setup) = setup {
+            params["setup"] = setup;
+        }
+        let result =
+            crate::backend::call_session(&mut session, "engine.execute", &json!({"command":"pcb.create_board","inspect":inspect,"params":params}))
+                .unwrap();
+        (result, session.project().unwrap().board_target().unwrap().board)
+    };
+    for inspect in [false, true] {
+        let (result, board) = create(None, inspect);
+        assert_eq!(result["next"]["command"], pcbcraft_engine::INITIALIZE_BOARD_SETUP);
+        assert_eq!(result["next"]["board"], json!(board));
+        assert!(result["next"]["reason"].as_str().unwrap().contains("copper"));
+        let setup = pcbcraft_engine::board::setup::BoardSetup::new_board_draft(2).unwrap();
+        let (result, _) = create(Some(json!(setup)), inspect);
+        assert!(result.get("next").is_none(), "{result}");
+    }
 }
 
 /// Opt-in accepted history retains the physical object through the same headless commands.
@@ -2018,6 +2760,44 @@ fn populated_setup_and_footprint_deletion_are_discoverable_shared_commands() {
     assert_eq!(execute(&mut s, "edit.undo", json!({}))["project"], configured["project"]);
 }
 
+/// A footprint move adds its `dragged_tracks` report to the project inspection, and keeps it
+/// as the whole answer, beside the revision, when inspection is suppressed.
+#[test]
+fn footprint_moves_report_dragged_tracks_with_and_without_inspection() {
+    use pcbcraft_engine::{PLACE_FOOTPRINT, SET_FOOTPRINT_TRANSFORM};
+    let mut s = server();
+    let execute = |s: &mut Server, command: &str, params: Value, inspect: bool| {
+        body(&call(s, "execute", json!({"command":command,"params":params,"inspect":inspect})))
+    };
+    let created = execute(&mut s, "project.new", json!({"create_board":true}), true);
+    let placed_symbol = execute(&mut s, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0,"expected_revision":created["revision"]}), true);
+    let symbol = placed_symbol["project"]["schematic"]["symbols"][0]["id"].clone();
+    let placed = execute(
+        &mut s,
+        PLACE_FOOTPRINT,
+        json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":0,"y_nm":0,"expected_revision":placed_symbol["revision"]}),
+        true,
+    );
+    let board = placed["project"]["board"]["id"].clone();
+    let footprint = placed["project"]["board"]["footprints"][0]["id"].clone();
+    let none = json!({"board":board,"count":0,"truncated":false,"tracks":[]});
+    let moved = execute(
+        &mut s,
+        SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint":footprint,"x_nm":1_000_000,"y_nm":0,"rotation":0,"expected_revision":placed["revision"]}),
+        true,
+    );
+    assert!(moved["project"].is_object());
+    assert_eq!(moved["dragged_tracks"], none);
+    let turned = execute(
+        &mut s,
+        SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint":footprint,"x_nm":1_000_000,"y_nm":0,"rotation":90,"expected_revision":moved["revision"]}),
+        false,
+    );
+    assert_eq!(turned, json!({"revision":moved["revision"].as_u64().unwrap() + 1,"dragged_tracks":none}));
+}
+
 /// The shared dispatcher retains clipboard payloads with inspect:false, while paste remains
 /// a single ordinary revision-checked edit.
 #[test]
@@ -2064,6 +2844,37 @@ fn design_check_report_survives_suppressed_project_inspection() {
     let result = body(&response);
     assert_eq!(result["revision"], created["revision"]);
     assert_eq!(result["design_check"]["rules"]["clearance_nm"], 250_000);
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
+/// The read-only assembly orientation report also survives suppressed project inspection.
+#[test]
+fn assembly_check_report_survives_suppressed_project_inspection() {
+    let mut server = server();
+    let created = body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true}})));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let response = call(&mut server, "execute", json!({"command":pcbcraft_engine::CHECK_ASSEMBLY,"params":{},"inspect":false}));
+    assert_ne!(response["isError"], true, "{response}");
+    let result = body(&response);
+    assert_eq!(result["revision"], created["revision"]);
+    assert_eq!(result["assembly_check"]["findings"], json!([]));
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
+/// An explicit unknown board returns the published error code instead of falling back.
+#[test]
+fn assembly_check_unknown_board_keeps_typed_error() {
+    let mut server = server();
+    let _ = call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true}}));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let response = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::CHECK_ASSEMBLY,"params":{"board":"00000000-0000-0000-0000-000000000000"},"inspect":false}),
+    );
+    assert_eq!(response["isError"], true, "{response}");
+    assert_eq!(response["structuredContent"]["error"]["code"], "not_found");
+    assert_eq!(response["structuredContent"]["error"]["message"], "unknown board ID");
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
@@ -2345,6 +3156,145 @@ fn pcb_clipboard_payloads_and_component_reuse_share_the_dispatcher() {
     assert_eq!(state["project"]["board"]["footprints"][0]["x_nm"], 7_000_000);
 }
 
+fn relation_fixture() -> (std::sync::Arc<pcbcraft_engine::Project>, Value) {
+    use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT};
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+    let component = setup.inspect()["project"]["components"][0]["id"].clone();
+    let definition = setup.project().unwrap().footprint_catalog().into_iter().find(|d| d.id == "resistor-0402").unwrap();
+    setup
+        .apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":component,"library":definition.library,"definition":definition.id,
+        "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    setup
+        .apply(
+            PLACE_ASSIGNED_FOOTPRINT,
+            &json!({"component":component,"x_nm":3_000_000,"y_nm":2_000_000,
+        "expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    (setup.snapshot().unwrap(), setup.inspect()["project"]["board"]["footprints"][0]["id"].clone())
+}
+
+fn lean_execute(server: &mut Server, command: &str, params: Value) -> Value {
+    call(server, "execute", json!({"command":command,"inspect":false,"params":params}))
+}
+
+fn lean_relation_result(server: &mut Server, command: &str, params: Value) -> Value {
+    let reply = lean_execute(server, command, params);
+    assert_ne!(reply["isError"], true, "{reply}");
+    let result = body(&reply);
+    assert!(result.get("project").is_none(), "{result}");
+    result
+}
+
+fn add_lean_relation(server: &mut Server, footprint: &Value) -> Value {
+    let before = body(&call(server, "inspect_project", json!({})));
+    let features = lean_relation_result(server, "pcb.feature_catalog", json!({"fp":footprint}));
+    assert_eq!(features["revision"], before["revision"]);
+    assert_eq!(features["features"], body(&call(server, "execute", json!({"command":"pcb.feature_catalog","params":{"fp":footprint}})))["features"]);
+    let origin = &features["features"].as_array().unwrap().iter().find(|item| item["reference"]["tag"] == "fp.origin").unwrap()["reference"];
+    assert!(origin["fp"].is_u64());
+    assert_eq!(body(&call(server, "inspect_project", json!({}))), before);
+    let added = lean_relation_result(
+        server,
+        "pcb.add_relation",
+        json!({"relation":{"kind":"horizontal","refs":[{"tag":"board.origin"},origin]},
+        "expected_revision":features["revision"]}),
+    );
+    assert!(added["id"].is_string());
+    assert!(added["revision"].as_u64().unwrap() > before["revision"].as_u64().unwrap());
+    added
+}
+
+/// Headless MCP keeps focused relation queries and CRUD replies without project inspection.
+#[test]
+fn headless_lean_relation_queries_and_crud_keep_typed_results() {
+    let (snapshot, footprint) = relation_fixture();
+    let mut server = Server::new(Box::new(Headless::with_project(snapshot)));
+    let added = add_lean_relation(&mut server, &footprint);
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let listed = lean_relation_result(&mut server, "pcb.relations", json!({}));
+    assert_eq!(listed["revision"], added["revision"]);
+    assert_eq!(listed["relations"][0]["id"], added["id"]);
+    assert_eq!(listed["relations"][0]["status"], "reference");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+    let edited = lean_relation_result(
+        &mut server,
+        "pcb.edit_relation",
+        json!({"id":added["id"],"edit":{"suppressed":true},"expected_revision":listed["revision"]}),
+    );
+    assert_eq!(edited["id"], added["id"]);
+    assert_eq!(lean_relation_result(&mut server, "pcb.relations", json!({}))["relations"][0]["status"], "suppressed");
+    let deleted = lean_relation_result(&mut server, "pcb.delete_relations", json!({"ids":[edited["id"]],"expected_revision":edited["revision"]}));
+    assert_eq!(deleted.get("id"), Some(&Value::Null));
+    assert_eq!(lean_relation_result(&mut server, "pcb.relations", json!({})), json!({"revision":deleted["revision"],"relations":[]}));
+}
+
+/// Lean dispatch still requires exactly the disclosed loss and a current one-use capability;
+/// only the successful apply returns the captured Cut payload.
+#[test]
+fn headless_lean_checked_cut_keeps_preview_and_clipboard() {
+    use pcbcraft_engine::{
+        SessionScope,
+        board::clipboard::{BoardFragment, CUT},
+    };
+    let (snapshot, footprint) = relation_fixture();
+    let mut read_only = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, Some(snapshot.clone()))));
+    let mut server = Server::new(Box::new(Headless::with_project(snapshot)));
+    let added = add_lean_relation(&mut server, &footprint);
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let items = json!({"footprints":[footprint]});
+    let cut = lean_execute(&mut server, CUT, json!({"items":items,"expected_revision":before["revision"]}));
+    assert_eq!(cut["isError"], true, "{cut}");
+    assert_eq!(cut["structuredContent"]["error"]["details"]["reason"], "would_lose");
+    let preview_params = json!({"intent":{"command":CUT,"params":{"items":items}},"expected_revision":before["revision"]});
+    let preview = lean_relation_result(&mut server, "pcb.preview_relation", preview_params.clone());
+    assert_eq!(preview["revision"], before["revision"]);
+    assert!(preview.get("clipboard").is_none());
+    let review = &preview["relation_preview"];
+    assert!(review["token"].is_string());
+    let losses = review["disclosure"]["losses"].as_array().unwrap();
+    assert_eq!(losses.len(), 1);
+    assert_eq!(losses[0]["id"], added["id"]);
+    assert_eq!(review["disclosure"]["remaps"], json!([]));
+    let mut decision = json!({"token":review["token"],"accept_loss":[],"confirm_remaps":[],"expected_revision":before["revision"]});
+    let denied = lean_execute(&mut server, "pcb.apply_relation_preview", decision.clone());
+    assert_eq!(denied["isError"], true, "{denied}");
+    assert_eq!(denied["structuredContent"]["error"]["code"], "invalid_params");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+    decision["accept_loss"] = json!([losses[0]["id"]]);
+    // Relation reads are reviewed read commands: a read-only session lists its own snapshot's
+    // relations and the same native features, but cannot preview or apply.
+    assert_eq!(lean_relation_result(&mut read_only, "pcb.relations", json!({}))["relations"], json!([]));
+    assert_eq!(
+        lean_relation_result(&mut read_only, "pcb.feature_catalog", json!({"fp":footprint}))["features"],
+        lean_relation_result(&mut server, "pcb.feature_catalog", json!({"fp":footprint}))["features"]
+    );
+    for (id, args) in [("pcb.preview_relation", preview_params), ("pcb.apply_relation_preview", decision.clone())] {
+        let refused = lean_execute(&mut read_only, id, args);
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert_eq!(refused["structuredContent"]["error"]["code"], "out_of_scope");
+    }
+    let applied = lean_relation_result(&mut server, "pcb.apply_relation_preview", decision.clone());
+    assert_eq!(applied["candidate_digest"], review["candidate_digest"]);
+    assert_eq!(applied["intent_digest"], review["intent_digest"]);
+    assert!(BoardFragment::from_text(applied["clipboard"].as_str().unwrap()).is_ok());
+    assert_eq!(applied["clipboard_notice"], json!({"kind":"relations_not_carried","count":1}));
+    let after = body(&call(&mut server, "inspect_project", json!({})));
+    assert_eq!(after["revision"], applied["revision"]);
+    assert!(after["project"]["board"]["footprints"].as_array().unwrap().is_empty());
+    decision["expected_revision"] = applied["revision"].clone();
+    let replay = lean_execute(&mut server, "pcb.apply_relation_preview", decision);
+    assert_eq!(replay["isError"], true, "{replay}");
+    assert_eq!(replay["structuredContent"]["error"]["details"]["reason"], "stale_preview");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), after);
+}
+
 /// Text preparation returns the portable payload when inspection is suppressed; a client can
 /// review/relay it without editing a project or invoking the OS clipboard.
 #[test]
@@ -2474,6 +3424,60 @@ fn native_part_selection_and_compatibility_are_available_through_mcp() {
     assert_eq!(stale["isError"], true);
 }
 
+/// MCP answers a track merge with its full diff, previews it without an edit on a dry run,
+/// and applies it as one undo step.
+#[test]
+fn merging_tracks_over_mcp_returns_the_diff() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap();
+    let layer = setup
+        .project()
+        .unwrap()
+        .board_view(board)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
+    setup
+        .apply(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board":board.board,"layer":layer,"width_nm":250_000,
+        "points":[{"x_nm":0,"y_nm":0},{"x_nm":2_000_000,"y_nm":0},{"x_nm":5_000_000,"y_nm":0}],"expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    let tracks: Vec<_> = setup.project().unwrap().board_view(board).unwrap().tracks().iter().map(|track| track.id).collect();
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let params = json!({"board":board.board,"tracks":tracks,"dry_run":true,"expected_revision":before["revision"]});
+    let preview = call(&mut server, "execute", json!({"command":pcbcraft_engine::MERGE_TRACKS,"params":params}));
+    assert_ne!(preview["isError"], true, "{preview}");
+    let preview = body(&preview);
+    assert_eq!(preview["revision"], before["revision"]);
+    assert_eq!(preview["merge_tracks"]["removed"], json!([tracks[1]]));
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+    let mut params = params;
+    params["dry_run"] = json!(false);
+    let merged = body(&call(&mut server, "execute", json!({"command":pcbcraft_engine::MERGE_TRACKS,"params":params})));
+    assert_eq!(merged["merge_tracks"]["after"][0]["end"], json!({"x_nm":5_000_000,"y_nm":0}));
+    let after = body(&call(&mut server, "inspect_project", json!({})));
+    assert_eq!(after["revision"], merged["revision"]);
+    assert_eq!(after["project"]["boards"][0]["tracks"].as_array().unwrap().len(), 1);
+    let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
+    assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
+}
+
+/// The largest merge report the engine accepts still fits the live editor's reply frame with
+/// its wrapper, so a merge is never published and then refused by the transport.
+#[test]
+fn the_merge_report_budget_fits_the_live_reply_limit() {
+    let wrapper = serde_json::to_vec(&json!({"result":{"revision":u64::MAX,"merge_tracks":null}})).unwrap().len() - "null".len();
+    assert!(pcbcraft_engine::board::track::MERGE_REPORT_MAX_BYTES + wrapper <= crate::live::MAX_REPLY_BYTES);
+}
+
 /// MCP exposes explicit board lock intent and the same atomic protection as the editor.
 #[test]
 fn copper_lock_commands_and_protected_edits_share_mcp_inspection() {
@@ -2592,4 +3596,172 @@ fn unroute_preview_returns_its_diff_with_inspection_disabled() {
     assert_eq!(error["structuredContent"]["error"]["code"], "stale_revision");
     assert_eq!(error["structuredContent"]["error"]["details"], json!({"current_revision":before["revision"]}));
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
+const DIVIDER: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/divider.kicad_sch"));
+
+/// The KiCad import is headless-only: an open editor leaves it out of its catalog and refuses
+/// it before any work, so the project and its revision stay as they were.
+#[test]
+fn an_open_editor_neither_lists_nor_runs_the_kicad_import() {
+    use crate::{
+        Failure,
+        live::{Editor, call_editor},
+    };
+    use pcbcraft_engine::kicad_import::IMPORT;
+
+    // An editor that would refuse everything for a state reason, such as an open dialog: the
+    // headless-only answer comes first, since no change of state lets the import run here.
+    struct BusyEditor(Session);
+    impl Editor for BusyEditor {
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        fn refusal(&self, _command: &str) -> Option<String> {
+            Some("Finish the current dialog".to_owned())
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        fn inspect(&self) -> Value {
+            Value::Null
+        }
+        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), Failure> {
+            Err("not a window command".into())
+        }
+    }
+
+    let mut editor = BusyEditor(Session::default());
+    editor.0.apply("project.new", &json!({})).unwrap();
+    let before = editor.0.inspect();
+    let catalog = call_editor(&mut editor, &json!({"method":"engine.commands","params":{}})).unwrap();
+    let ids: Vec<&str> = catalog.as_array().unwrap().iter().filter_map(|command| command["id"].as_str()).collect();
+    assert!(ids.contains(&"project.new") && !ids.contains(&IMPORT));
+    for method in ["engine.execute", "engine.execute_versioned"] {
+        let mut request = json!({"method":method,"params":{"command":IMPORT,"params":{"text":DIVIDER},"version":pcbcraft_engine::command_api::COMMAND_API_VERSION}});
+        crate::live::normalize_request(&mut request).unwrap();
+        let error = call_editor(&mut editor, &request).unwrap_err();
+        assert_eq!(error.code(), "unavailable");
+        assert!(error.message().contains("headless"), "{error}");
+    }
+    assert_eq!(editor.0.inspect(), before);
+
+    // The same request imports in a session of its own.
+    let mut s = server();
+    let imported = body(&call(&mut s, "execute", json!({"command":IMPORT,"params":{"text":DIVIDER},"inspect":false})));
+    assert!(imported["report"].is_array(), "{imported}");
+}
+
+/// A schematic at the import's 8 MiB text limit fits headless stdio's 16 MiB request line and
+/// imports. The padding is spaces, which JSON doesn't escape; the guide says that text which
+/// escapes heavily can exceed the line.
+#[test]
+fn a_kicad_schematic_at_the_text_limit_imports_through_headless_stdio() {
+    use pcbcraft_engine::kicad_import::{IMPORT, MAX_TEXT_BYTES};
+
+    let open = DIVIDER.trim_end().strip_suffix(')').unwrap();
+    let text = format!("{open}{})", " ".repeat(MAX_TEXT_BYTES - open.len() - 1));
+    assert_eq!(text.len(), MAX_TEXT_BYTES);
+    let line = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"execute","arguments":{
+        "command":IMPORT,"params":{"text":text},"inspect":false}}})
+    .to_string();
+    let mut output = Vec::new();
+    server().serve(Cursor::new(format!("{line}\n")), &mut output).unwrap();
+    let reply: Value = serde_json::from_slice(&output).unwrap();
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    assert!(body(&reply["result"])["report"].is_array(), "{reply}");
+}
+
+/// The client in front of an open editor refuses a headless-only command itself, with the
+/// editor's answer, instead of sending a request the live transport would drop unanswered.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn the_live_client_refuses_the_kicad_import_without_connecting() {
+    use crate::Backend;
+
+    // Nothing listens on this port; a request that reached the network would fail to connect.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let mut remote = crate::live::Remote::new(port, &"a".repeat(64)).unwrap();
+    let request = json!({"command":pcbcraft_engine::kicad_import::IMPORT,"params":{"text":DIVIDER.repeat(64)}});
+    let refused = remote.execute(request).unwrap_err();
+    assert_eq!(refused.code(), "unavailable", "{refused}");
+    assert!(refused.message().contains("headless"), "{refused}");
+}
+
+/// MCP runs the editor's shove-aware connected drag: one revision-checked reshape stretches the
+/// connected pair, pushes the neighboring rail exactly as the engine command does, refuses a
+/// stale retry without a change, and undoes as one step.
+#[test]
+fn connected_shove_drag_over_mcp_matches_the_editor_command() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap();
+    let layer = setup
+        .project()
+        .unwrap()
+        .board_view(board)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
+    let p = |x: i64, y: i64| json!({"x_nm":x * 100_000,"y_nm":y * 100_000});
+    let mut add = |points: Value, width: i64| {
+        let old: Vec<_> = setup.project().unwrap().board_view(board).unwrap().tracks().iter().map(|t| t.id).collect();
+        setup
+            .apply(
+                pcbcraft_engine::ADD_TRACKS,
+                &json!({"board":board.board,"layer":layer,"width_nm":width,"points":points,"expected_revision":setup.revision()}),
+            )
+            .unwrap();
+        setup.project().unwrap().board_view(board).unwrap().tracks().iter().map(|t| t.id).find(|id| !old.contains(id)).unwrap()
+    };
+    let a = add(json!([p(20, 20), p(80, 20)]), 250_000);
+    let b = add(json!([p(20, 40), p(20, 20)]), 250_000);
+    let rail = add(json!([p(0, 0), p(100, 0)]), 500_000);
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let params = json!({"board":board.board,"tracks":[{"track":a,"start":p(20,1),"end":p(80,1)},{"track":b,"start":p(20,40),"end":p(20,1)}],
+        "mode":"shove","expected_revision":before["revision"]});
+
+    let dragged = call(&mut server, "execute", json!({"command":pcbcraft_engine::RESHAPE_TRACKS,"params":params}));
+    assert_ne!(dragged["isError"], true, "{dragged}");
+    let dragged = body(&dragged);
+    assert_eq!(dragged["revision"], before["revision"].as_u64().unwrap() + 1);
+    let tracks = dragged["project"]["boards"][0]["tracks"].as_array().unwrap();
+    let track = |id: Value| tracks.iter().find(|t| t["id"] == id).unwrap();
+    assert_eq!((&track(json!(a))["start"], &track(json!(a))["end"]), (&p(20, 1), &p(80, 1)));
+    assert_eq!(track(json!(b))["end"], p(20, 1));
+    assert_ne!(track(json!(rail))["end"], p(100, 0), "the rail is pushed away");
+
+    let mut editor_params = params.clone();
+    editor_params["expected_revision"] = json!(setup.revision());
+    setup.apply(pcbcraft_engine::RESHAPE_TRACKS, &editor_params).unwrap();
+    // New displaced segments get fresh IDs; compare their geometry and every retained ID.
+    let kept = [json!(a), json!(b), json!(rail)];
+    let shape = |tracks: Vec<Value>| {
+        let mut shapes: Vec<_> = tracks
+            .into_iter()
+            .map(|mut t| {
+                if !kept.contains(&t["id"]) {
+                    t["id"] = Value::Null;
+                }
+                t.to_string()
+            })
+            .collect();
+        shapes.sort();
+        shapes
+    };
+    let editor = setup.project().unwrap().board_view(board).unwrap().tracks().iter().map(|t| t.inspect()).collect();
+    assert_eq!(shape(tracks.clone()), shape(editor));
+
+    let stale = call(&mut server, "execute", json!({"command":pcbcraft_engine::RESHAPE_TRACKS,"params":params}));
+    assert_eq!(stale["isError"], true);
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), dragged);
+    let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
+    assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
 }

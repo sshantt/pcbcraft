@@ -324,7 +324,7 @@ impl TryFrom<Record> for Page {
 }
 
 impl SchematicSheet {
-    /// This sheet's paper. `None` only on a sheet decoded from a format older than sheet/9 that
+    /// This sheet's paper. `None` on a raw sheet without a page record that
     /// has not been through [`adopt`] yet.
     pub fn page(&self) -> Option<Page> {
         self.page
@@ -340,8 +340,8 @@ impl Project {
     }
 
     /// The top-left and bottom-right corners of everything drawn on the current sheet: symbol
-    /// pins and strokes after their pose, wire routes, net and hierarchical labels and sheet
-    /// symbols. Text that extends past its anchor is not measured. `None` for an empty sheet.
+    /// pins and strokes after their pose, wire routes, net and hierarchical labels, text notes
+    /// and sheet symbols. Text that extends past its anchor is not measured. `None` for an empty sheet.
     pub fn drawing_bounds(&self) -> Option<[Point; 2]> {
         let mut bounds: Option<[Point; 2]> = None;
         let mut add = |p: Point| {
@@ -372,6 +372,7 @@ impl Project {
             self.wire_path(wire).into_iter().for_each(&mut add);
         }
         self.net_labels().iter().map(|label| label.at).chain(self.hierarchical_labels().iter().map(|label| label.at)).for_each(&mut add);
+        self.texts().iter().map(|text| text.at).for_each(&mut add);
         for block in self.sheet_symbols() {
             let size = self.sheet_symbol_size(block);
             add(block.at);
@@ -383,7 +384,7 @@ impl Project {
 
 /// Give every sheet without paper the smallest paper around its drawing (see [`Page::around`]).
 /// Nothing moves and no history is recorded; the host keeps the original snapshot as its save
-/// baseline, so the next save writes sheet/9. Returns the same `Arc` when every sheet already
+/// baseline, so the next save writes the adopted paper. Returns the same `Arc` when every sheet already
 /// has paper.
 pub(crate) fn adopt(mut project: Arc<Project>) -> Arc<Project> {
     if project.sheets.iter().all(|sheet| sheet.page.is_some()) {
@@ -395,9 +396,13 @@ pub(crate) fn adopt(mut project: Arc<Project>) -> Arc<Project> {
         .zip(project.sheets())
         .map(|(sheet, info)| sheet.page.unwrap_or_else(|| Page::around(project.for_sheet(info.target).and_then(|sheet| sheet.drawing_bounds()))))
         .collect();
+    let before = (!project.net_registry.records.is_empty()).then(|| project.clone());
     let candidate = Arc::make_mut(&mut project);
     for (sheet, page) in Arc::make_mut(&mut candidate.sheets).iter_mut().zip(pages) {
         sheet.page = Some(page);
+    }
+    if let Some(before) = before {
+        candidate.carry_net_proof_after_paper_adoption(&before);
     }
     project
 }

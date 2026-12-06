@@ -1,0 +1,40 @@
+# Fabrication drill files
+
+**Manufacture › Fabrication › Output Setup** and `pcb.export_fabrication` keep
+plated pad drills and through vias in `-PTH.drl`. When drill output is
+selected and the board contains circular non-plated footprint holes or
+non-plated slots, `-NPTH.drl` contains just those and the fabrication archive's
+manifest lists both files. A board with neither has no `-NPTH.drl` member, and an
+output configuration without drill output writes neither drill file. Non-plated
+openings create no copper or paste features, and no mask opening unless the
+footprint's pad stack asks for one on that side (`mounting_mask` or
+`opposite_mask`).
+
+Both files measure from the selected placement origin, with Y reversed from
+board coordinates and lengths written in millimeters to three decimal places.
+The non-plated tool size is the finished diameter, with no plating allowance.
+A non-plated diameter that rounds to zero stops export instead of writing a
+zero-size tool. This is a file precision limit, not a fabrication rule.
+
+Each drill file's header names its content with Gerber X2 file attributes in
+XNC standard comments (`; #@! TF.…`): `FileFunction,Plated,1,N,PTH` or
+`FileFunction,NonPlated,1,N,NPTH`, where N is the board's copper layer count,
+plus `GenerationSoftware` and a deterministic `SameCoordinates` GUID derived
+from the resolved export frame (origin, axis convention and unit), matching the
+Gerber layers of that export. Readers that ignore attributes see ordinary
+comments. Tool and hole attributes are not written yet.
+
+Straight plated and non-plated slots are written in their drill file as routed
+slots (Ucamco XNC 2021.11 §§3.6–3.12): the tool for the slot's finished width,
+then `G00` to one end, `M15`, `G01` to the other end, `M16` and `G05` to return
+to drill mode. Plated slots use the width after plating, like plated holes. A slot
+whose length equals its width has one cap centre and is written as an ordinary
+drill hit. Export stops instead of writing a slot whose width rounds to zero, a
+longer slot whose cap centres fall on the same board grid point (possible at
+rotations other than quarter turns), or one whose distinct cap centres round to
+the same 0.001 mm output point. Curved or general rout paths are not written.
+
+Vias with a stated [via protection](../pcb/via-protection.md#fabrication-output)
+stay in `-PTH.drl` under their ordinary tool. The package lists them, with their
+IPC-4761 type, in `-Via-Protection.csv` at the same positions and drill sizes,
+and the Manufacturing review refuses a schedule row without a matching plated hit.

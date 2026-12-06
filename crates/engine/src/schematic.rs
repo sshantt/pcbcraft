@@ -1,10 +1,13 @@
 //! In-memory schematic placement. Positions are nanometers in schematic space.
 
 #[cfg(test)]
+mod capacity_tests;
+#[cfg(test)]
 mod designator_tests;
 pub(crate) mod wiring;
 
 pub mod fields;
+pub mod overlaps;
 pub mod pins;
 pub use pins::{PinAppearance, PinOrientation, PinStyle};
 
@@ -19,8 +22,15 @@ pub const GRID_NM: i64 = 1_270_000;
 pub const PIN_OFFSET_NM: i64 = 5 * GRID_NM;
 /// How far a library pin may sit from its symbol's center on either axis.
 pub const MAX_PIN_OFFSET_NM: i64 = 2 * PIN_OFFSET_NM;
-/// Symbol centers stay this far inside the sheet edge, so every library pin stays on the sheet.
-pub const MAX_CENTER_NM: i64 = 1_000_000_000 - MAX_PIN_OFFSET_NM;
+
+/// Whether a pin can be stored by the original grid-constrained symbol formats.
+pub(crate) fn legacy_pin_offset(x_nm: i64, y_nm: i64) -> bool {
+    [x_nm, y_nm].into_iter().all(|nm| nm.unsigned_abs() <= MAX_PIN_OFFSET_NM as u64 && nm % GRID_NM == 0)
+}
+/// The fixed sheet boundary that symbol terminal positions must stay within.
+pub(crate) const SHEET_EDGE_NM: i64 = 1_000_000_000;
+/// Symbol centers leave room for every legacy pin between the center and the sheet edge.
+pub const MAX_CENTER_NM: i64 = SHEET_EDGE_NM - MAX_PIN_OFFSET_NM;
 pub(crate) const MAX_SYMBOLS: usize = 4096;
 
 /// Format the symbol ID used by inspection and command endpoints.
@@ -156,6 +166,9 @@ pub struct SymbolDefinition {
     pub defaults: Option<crate::library::Defaults>,
     /// Explicit default category for symbol-only workflows; never inferred from names or drawings.
     pub category: Option<crate::library::parts::CategoryBinding>,
+    /// Where the drawing came from, such as a datasheet or another library. Only
+    /// `pcbcraft-symbol/9` carries it; it is descriptive and never fetched.
+    pub source: Option<crate::board::definition::Source>,
     pub(crate) reference_prefix: String,
     pub(crate) value: String,
     /// Logical terminals in native terminal order; geometry is the first appearance only.
@@ -224,6 +237,10 @@ impl SymbolDefinition {
     /// Native schema retained when pinning or exporting an unchanged definition.
     pub fn format(&self) -> &'static str {
         match self.format_version {
+            9 => crate::library::SYMBOL_FORMAT_V9,
+            8 => crate::library::SYMBOL_FORMAT_V8,
+            7 => crate::library::SYMBOL_FORMAT_V7,
+            6 => crate::library::SYMBOL_FORMAT_V6,
             5 => crate::library::SYMBOL_FORMAT_V5,
             4 => crate::library::SYMBOL_FORMAT_V4,
             3 => crate::library::SYMBOL_FORMAT_V3,
@@ -399,9 +416,10 @@ impl PartInstance {
     }
 
     /// Publish component-owned fields independently of schematic placement geometry.
+    /// `value` is the stored text; `display_value` is the presentation text from [`Self::display_value`].
     pub(crate) fn inspect(&self) -> Value {
         let mut value = json!({"id": self.id(), "definition": self.definition.id, "definition_revision": self.definition.revision(),
-            "reference": self.reference, "value": self.value, "designator_locked": self.designator_locked, "metadata": self.metadata});
+            "reference": self.reference, "value": self.value, "display_value": self.display_value(),"designator_locked": self.designator_locked, "metadata": self.metadata});
         if let Some(part) = &self.part {
             value["part"] = part.inspect();
         }
@@ -532,6 +550,15 @@ impl SymbolPlacement {
     /// Return the terminal references in the same order as the pin positions.
     pub fn terminals(&self) -> Vec<Terminal> {
         Terminal::for_symbol(self.ordinal, self.unit_definition())
+    }
+
+    /// Legacy pins always fit at a valid center. Exact pins may need more room at the edges, up
+    /// to the reach their definition's format allows.
+    pub(crate) fn pins_fit_sheet(&self) -> bool {
+        let inner_edge = (SHEET_EDGE_NM - crate::library::symbol_reach_nm(self.definition.format_version)).unsigned_abs();
+        self.definition.format_version < 6
+            || self.position.x_nm.unsigned_abs().max(self.position.y_nm.unsigned_abs()) <= inner_edge
+            || self.pins().iter().all(|pin| pin.x_nm.unsigned_abs().max(pin.y_nm.unsigned_abs()) <= SHEET_EDGE_NM as u64)
     }
 
     /// Return every pin in absolute schematic coordinates, turned with the symbol, in the

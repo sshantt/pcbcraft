@@ -8,6 +8,8 @@ The [two-transistor LED flasher](flasher.md) remains available as a second demo.
 Open [`sensor-node/project.json`](sensor-node/project.json) on desktop, or upload
 [`sensor-node.pc`](sensor-node.pc) in the browser. Both forms carry exact native
 symbol and footprint copies, so they open offline. Save a copy before editing.
+Both demos are also built into the app: choose them under **Example projects**
+on Home to open a fresh, unsaved copy that the first Save stores elsewhere.
 
 | References | Role | Package |
 | --- | --- | --- |
@@ -45,7 +47,9 @@ assignments and dimensions were checked against Microchip's
 (June 2024, p. 3, address table and DRL0006A package/land drawings 4223266/F,
 November 2024). Manufacturer drawings and PDFs are referenced, not bundled.
 The existing passive/LED/header package notices are described in the
-[footprint library](../docs/footprint-library.md).
+[footprint library](../docs/libraries/footprint-library.md).
+The demo pins SOT-563 revision 2, whose silkscreen pin-one mark clears the
+solder-mask opening.
 
 ## Regenerate and verify
 

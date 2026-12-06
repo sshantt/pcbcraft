@@ -8,15 +8,12 @@
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
 //! `schematic.check_no_connects` response stay as they were.
 
+pub mod power_nets;
+
 use crate::{CommandError, Project, Session, no_connect};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
-
-pub mod conflict_table;
-pub mod pin_conflict;
-pub mod power_nets;
-pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
 pub const RUN: &str = "schematic.run_erc";
@@ -41,14 +38,12 @@ impl Rule {
 
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
 pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", evaluate: no_connect_rule };
-/// The per-net pin-type and hierarchical-interface conflict rule.
-pub const PIN_CONFLICT: Rule = Rule { id: pin_conflict::RULE_ID, title: "Pin-type and interface conflicts", evaluate: pin_conflict_rule };
 
-/// The power and ground net checks, starting with power inputs that nothing drives.
+/// The power and ground nets rule: checks that nets with `power_in` pins are supplied.
 pub const POWER_NETS: Rule = Rule { id: power_nets::RULE_ID, title: "Power and ground nets", evaluate: power_nets_rule };
 
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, PIN_CONFLICT, POWER_NETS];
+static RULES: &[Rule] = &[NO_CONNECT, POWER_NETS];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -60,12 +55,7 @@ fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::NoConnectCheck(project.check_no_connects(revision))
 }
 
-/// Evaluate per-net pin-type and hierarchical-interface conflicts against the default table.
-fn pin_conflict_rule(project: &Project, revision: u64) -> RuleResult {
-    RuleResult::PinConflictCheck(project.check_pin_conflicts(revision))
-}
-
-/// Evaluate the power and ground net checks.
+/// Check every net carrying a `power_in` pin for a declared supply.
 fn power_nets_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::PowerNetsCheck(project.check_power_nets(revision))
 }
@@ -76,9 +66,7 @@ fn power_nets_rule(project: &Project, revision: u64) -> RuleResult {
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
     NoConnectCheck(no_connect::Report),
-    /// The per-net pin-type and hierarchical-interface conflict report.
-    PinConflictCheck(pin_conflict::Report),
-    /// The power and ground net report.
+    /// Undriven power-input net findings, keyed by net identity or first logical pin.
     PowerNetsCheck(power_nets::Report),
 }
 
@@ -87,7 +75,6 @@ impl RuleResult {
     pub fn total_findings(&self) -> usize {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
-            Self::PinConflictCheck(report) => report.total_findings,
             Self::PowerNetsCheck(report) => report.total_findings,
         }
     }
@@ -96,7 +83,6 @@ impl RuleResult {
     pub fn truncated(&self) -> bool {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
-            Self::PinConflictCheck(report) => report.truncated,
             Self::PowerNetsCheck(report) => report.truncated,
         }
     }
@@ -105,23 +91,15 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::PinConflictCheck(_) | Self::PowerNetsCheck(_) => None,
+            Self::PowerNetsCheck(_) => None,
         }
     }
 
-    /// This result as the pin-conflict report, when it is the pin-conflict rule's result.
-    pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
-        match self {
-            Self::PinConflictCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::PowerNetsCheck(_) => None,
-        }
-    }
-
-    /// This result as the power-net report, when it is the power-net rule's result.
+    /// This result as the power-nets report, when it is the power-nets rule's result.
     pub fn power_nets(&self) -> Option<&power_nets::Report> {
         match self {
             Self::PowerNetsCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::PinConflictCheck(_) => None,
+            Self::NoConnectCheck(_) => None,
         }
     }
 }
@@ -158,7 +136,7 @@ pub enum Status {
 
 impl Report {
     /// Current only for the same project at the same revision. Session revisions never repeat,
-    /// so an edit, Undo or Redo after the run always makes it stale.
+    /// so a project edit, or an Undo or Redo of one, after the run always makes it stale.
     pub fn status(&self, project: uuid::Uuid, revision: u64) -> Status {
         if self.project == project && self.revision == revision { Status::Current } else { Status::Stale }
     }
@@ -168,12 +146,7 @@ impl Report {
         self.rules.iter().find_map(|run| run.result.no_connect())
     }
 
-    /// The pin-conflict rule's report.
-    pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
-        self.rules.iter().find_map(|run| run.result.pin_conflict())
-    }
-
-    /// The power-net rule's report.
+    /// The power-nets rule's report, when present in this run.
     pub fn power_nets(&self) -> Option<&power_nets::Report> {
         self.rules.iter().find_map(|run| run.result.power_nets())
     }
@@ -193,11 +166,15 @@ pub fn run(project: &Project, revision: u64) -> Report {
 }
 
 impl Session {
-    /// The latest report of this opening and its status against the current project, if any.
-    /// Opening a project discards the previous opening's report; edits keep it, as stale.
+    /// The latest report of this project and its status against the current revision, if any.
+    /// Opening, creating, importing or undoing into another project hides any other project's
+    /// report as not run; edits to the same project keep its last run as stale.
     pub fn erc_report(&self) -> Option<(Arc<Report>, Status)> {
         let report = self.erc.clone()?;
         let project = self.project()?;
+        if report.project != project.id() {
+            return None;
+        }
         let status = report.status(project.id(), self.revision());
         Some((report, status))
     }
