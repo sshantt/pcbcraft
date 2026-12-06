@@ -773,7 +773,7 @@ pub(crate) fn without_object_uuids(mut value: Value) -> Value {
 /// Collect `schema` and, through `anyOf` and `oneOf`, every alternative it allows.
 fn alternatives_of<'a>(schema: &'a Value, into: &mut Vec<&'a Value>) {
     into.push(schema);
-    for key in ["anyOf", "oneOf"] {
+    for key in ["anyOf", "oneOf", "allOf"] {
         for alternative in schema.get(key).and_then(Value::as_array).into_iter().flatten() {
             alternatives_of(alternative, into);
         }

@@ -596,6 +596,7 @@ mod regeneration {
                     at,
                     diameter_nm: 500_000,
                     drill_nm: 300_000,
+                    protection: None,
                     test_points: Default::default(),
                 });
                 board_data.tracks.push(Track {
@@ -746,6 +747,7 @@ mod regeneration {
                     at,
                     diameter_nm: 500_000,
                     drill_nm: 300_000,
+                    protection: None,
                     test_points: Default::default(),
                 });
                 board_data.tracks.push(Track {
@@ -1042,6 +1044,7 @@ mod regeneration {
                     at,
                     diameter_nm: 500_000,
                     drill_nm: 300_000,
+                    protection: None,
                     test_points: Default::default(),
                 });
                 board_data.tracks.push(Track {
@@ -1260,6 +1263,7 @@ mod regeneration {
                     at,
                     diameter_nm: 500_000,
                     drill_nm: 300_000,
+                    protection: None,
                     test_points: Default::default(),
                 });
                 board_data.tracks.push(Track {
@@ -1536,6 +1540,7 @@ mod regeneration {
                 at,
                 diameter_nm: 500_000,
                 drill_nm: 300_000,
+                protection: None,
                 test_points: Default::default(),
             });
             board_data.tracks.push(Track {
@@ -1918,7 +1923,8 @@ mod regeneration {
         let (mut session, intent) = checked_site();
         let source = session.project().unwrap();
         let nets = source.inspect_net_registry().unwrap();
-        let (mut project, address) = source.with_via_target(&json!({"kind":"derived","anchor":nets["nets"][0]["anchor"]})).unwrap();
+        let local = crate::nets::ClassTarget::from_command_value(source, &json!({"kind":"derived","anchor":nets["nets"][0]["anchor"]})).unwrap();
+        let (mut project, address) = source.with_via_target(&json!(local)).unwrap();
         let retired =
             State::Retired { snapshot: crate::board::update::capture_source(&project).unwrap(), reason: Retirement::Removed, successors: Vec::new() };
         let registry = Arc::make_mut(&mut project.net_registry);

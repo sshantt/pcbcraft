@@ -660,6 +660,7 @@ fn adoption_of_one_instance_keeps_the_other_on_its_original_revision() {
     let before = session.snapshot().unwrap();
     let original = encode_documents(before.clone()).unwrap();
     let ids: Vec<_> = before.components().map(|component| component.id()).collect();
+    let uuids: Vec<_> = before.components().map(|c| before.object_uuid(crate::identity::Kind::PartInstance, c.ordinal).unwrap()).collect();
     let mut params = json!({"instances":[ids[0]],"expected_revision":session.revision()});
     let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
     assert_eq!(preview["changes"].as_array().unwrap().len(), 1);
@@ -668,7 +669,7 @@ fn adoption_of_one_instance_keeps_the_other_on_its_original_revision() {
     let revisions = |project: &Project| project.components().map(|component| component.definition.revision()).collect::<Vec<_>>();
     assert_eq!(revisions(&session.snapshot().unwrap()), [2, 1]);
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
-    assert_eq!(report["outdated_instances"], json!([ids[1]]));
+    assert_eq!(report["outdated_instances"], json!([uuids[1]]));
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let mut reopened = Session::default();
     reopened.open_snapshot(decode_documents(&saved).unwrap());
@@ -687,9 +688,11 @@ fn adoption_refuses_a_generic_part_whose_dependencies_change() {
     documents.insert("parts/owned-r2.json".into(), part.encode().unwrap());
     session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
     let before = session.snapshot().unwrap();
-    let instance = before.components().next().unwrap().id();
+    let first = before.components().next().unwrap();
+    let instance = first.id();
+    let instance_uuid = before.object_uuid(crate::identity::Kind::PartInstance, first.ordinal).unwrap().to_string();
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
-    assert_eq!(report["outdated_instances"], json!([instance]));
+    assert_eq!(report["outdated_instances"], json!([instance_uuid]));
     let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":session.revision()})).unwrap_err();
     assert!(error.to_string().contains("changes part semantics or exact dependencies"), "{error}");
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
@@ -742,9 +745,10 @@ fn adoption_refuses_an_instance_with_a_manufacturer_selection() {
     let before = session.snapshot().unwrap();
     let instance = before.components().next().unwrap();
     assert!(instance.part.as_ref().unwrap().manufacturer.is_some());
+    let instance_uuid = before.object_uuid(crate::identity::Kind::PartInstance, instance.ordinal).unwrap().to_string();
     let instance = instance.id();
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
-    assert_eq!(report["outdated_instances"], json!([instance]));
+    assert_eq!(report["outdated_instances"], json!([instance_uuid]));
     let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":session.revision()})).unwrap_err();
     assert!(error.to_string().contains("orderable selection names the old exact generic part revision"), "{error}");
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));

@@ -920,14 +920,14 @@ fn malformed_saved_object_ids_are_refused() {
     repeated.insert(sheet.clone(), text.replacen(field, &format!("{field},{field}"), 1).into_bytes());
     assert!(decode_documents(&repeated).unwrap_err().contains("duplicate field `uuid`"));
     // Component UUIDs require the current project format.
-    let error = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/25"));
+    let error = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/63"));
     let component_requirement = format!("component uuids require {}", persistence::CURRENT_PROJECT_FORMAT);
     assert!(error.contains(&component_requirement), "{error}");
     let project_id = project.id.to_string();
     assert!(edit(&sheet, &|value| value["symbols"][0]["uuid"] = json!(project_id)).contains("an object uuid repeats a project or sheet id"));
     let component = serde_json::from_slice::<Value>(&valid[ENTRY_POINT]).unwrap()["components"][0]["uuid"].clone();
     assert!(edit(&sheet, &|value| value["symbols"][0]["uuid"] = component.clone()).contains("not unique"), "ids are unique across documents");
-    assert!(edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/23")).contains(&component_requirement));
+    assert!(edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/24")).contains(&component_requirement));
     assert!(edit(ENTRY_POINT, &|value| _ = value["components"][0].as_object_mut().unwrap().remove("uuid")).contains(ALL_OR_NONE));
 
     // Removing every component uuid leaves sheets that have them: all or none across the project.
@@ -1194,7 +1194,7 @@ fn published_uuid_spelling_corpus_matches_runtime() {
 /// one that holds no schema, so no handle can sit where the walk does not look.
 #[test]
 fn the_handle_walk_follows_every_schema_keyword_the_catalogue_uses() {
-    const FOLLOWED: &[&str] = &["properties", "additionalProperties", "items", "anyOf", "oneOf"];
+    const FOLLOWED: &[&str] = &["properties", "additionalProperties", "items", "anyOf", "oneOf", "allOf"];
     const NO_SCHEMA: &[&str] = &[
         "type",
         "description",
@@ -1205,6 +1205,7 @@ fn the_handle_walk_follows_every_schema_keyword_the_catalogue_uses() {
         "const",
         "required",
         "default",
+        "examples",
         "minimum",
         "maximum",
         "exclusiveMinimum",
@@ -1218,9 +1219,10 @@ fn the_handle_walk_follows_every_schema_keyword_the_catalogue_uses() {
         "minProperties",
         "maxProperties",
     ];
-    // Keywords whose contents cannot place a value: `not` only excludes values and
-    // `dependentRequired` lists parameter names.
-    const NO_HANDLE: &[&str] = &["not", "dependentRequired"];
+    // Keywords whose contents cannot place a value: `not` only excludes values,
+    // `dependentRequired` lists parameter names, `propertyNames` constrains map keys,
+    // and `if`/`then` express cross-field predicates on declared properties.
+    const NO_HANDLE: &[&str] = &["not", "dependentRequired", "propertyNames", "if", "then"];
     /// Collect the keywords of `schema` and of every schema nested in it.
     fn keywords(schema: &Value, into: &mut BTreeSet<String>) {
         let Value::Object(object) = schema else { return };
@@ -1234,7 +1236,7 @@ fn the_handle_walk_follows_every_schema_keyword_the_catalogue_uses() {
                         continue;
                     }
                 }
-                ("enum" | "const" | "required" | "default", _) => {}
+                ("enum" | "const" | "required" | "default" | "examples", _) => {}
                 (key, _) if NO_HANDLE.contains(&key) => {}
                 _ => keywords(value, into),
             }

@@ -225,8 +225,6 @@ fn no_project_uuid_and_net_anchor_commands_return_unavailable() {
 
     let uuid = Uuid::from_u128(1).to_string();
     let project_id = Uuid::from_u128(2).to_string();
-    let scope_id = Uuid::from_u128(3).to_string();
-    let occurrence_id = Uuid::from_u128(4).to_string();
     let anchor = |object: serde_json::Value| {
         json!({
             "target": {
@@ -234,8 +232,8 @@ fn no_project_uuid_and_net_anchor_commands_return_unavailable() {
                 "anchor": {
                     "kind": "terminal",
                     "project": project_id,
-                    "scope": {"kind": "schematic", "id": scope_id},
-                    "occurrence": occurrence_id,
+                    "scope": {"kind": "schematic", "id": project_id},
+                    "occurrence": Uuid::nil().to_string(),
                     "object": object,
                     "terminal": "1"
                 }

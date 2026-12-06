@@ -387,7 +387,7 @@ fn placed_part_accepts_complete_package_change_and_names_mapping_errors() {
     session.apply(ASSIGN_FOOTPRINT, &change(&session, json!({"1":"1","2":"2"}))).unwrap();
     assert_eq!(session.revision(), revision + 1);
     let project = session.project().unwrap();
-    let id: u64 = components[0].strip_prefix("component-").unwrap().parse().unwrap();
+    let (_, id) = project.resolve_object_uuid(uuid::Uuid::parse_str(&components[0]).unwrap()).unwrap();
     let assignment = &project.board.assignments[&id];
     assert_eq!(assignment.key(), other.key());
     assert!(assignment.pending_update(project));
