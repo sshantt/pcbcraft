@@ -46,6 +46,7 @@ struct GatedCheck {
 
 impl Work for GatedCheck {
     type Output = Report;
+    type Source = CheckSource;
     fn source(&self) -> &CheckSource {
         self.job.source()
     }

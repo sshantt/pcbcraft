@@ -16,6 +16,7 @@ use crate::board::{
     arc::geometry::ArcGeometry,
     pair_index::{PairStep, PairWalk},
     track::{Copper, CopperItems, IslandBuilder, lands_from_footprints},
+    view::BoardTarget,
 };
 
 pub use super::super::work::{Progress as CheckProgress, Source as CheckSource};
@@ -31,12 +32,16 @@ pub struct CheckJob {
     copper: Copper,
     members: Vec<Vec<usize>>,
     geometry: Option<BoardGeometry>,
+    outline: Option<Outline>,
+    keepouts: Option<Result<CopperKeepouts, String>>,
     class_rules: Option<super::super::class_rules::Context>,
     clearance_walk: Option<PairWalk>,
     cursor: (usize, usize),
     work: usize,
     found: Findings,
     courtyards: Vec<super::courtyard::Courtyard>,
+    silk: Option<silkscreen::Capture>,
+    silk_check: Option<silkscreen::Check>,
     report: Option<Report>,
     canceled: Arc<AtomicBool>,
     zone_worker: Option<fill::FillJob>,
@@ -51,13 +56,24 @@ impl Session {
     pub fn design_check_job(&self, params: &Value) -> Result<CheckJob, CommandError> {
         self.validate_project_command(CHECK_DESIGN, params)?;
         let (view, effective) = self.design_check_inputs(params)?;
-        let target = view.target;
-        let zone_worker = if view.zones().is_empty() || !view.zone_fill_enabled() { None } else { Some(self.prepare_zone_fill(target, false)?) };
-        let canceled = zone_worker.as_ref().map_or_else(Arc::default, fill::FillJob::cancellation);
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
-        Ok(CheckJob {
+        let fill = self.capture_checker_fill(view, &snapshot);
+        Ok(self.design_check_from_capture(view.target, effective, snapshot, fill))
+    }
+
+    /// Build the report job using the exact suppression decision or slot from capture.
+    fn design_check_from_capture(
+        &self,
+        target: BoardTarget,
+        effective: super::super::rules::Effective,
+        snapshot: std::sync::Arc<crate::Project>,
+        fill: super::super::fill::CheckerFill,
+    ) -> CheckJob {
+        let canceled = fill.worker.as_ref().map_or_else(Arc::default, fill::FillJob::cancellation);
+        CheckJob {
             source: CheckSource {
-                fill_authority: snapshot.fill_authority(),
+                fill_authority: fill.authority,
+                fill_slot_stamp: fill.stamp,
                 snapshot,
                 session: self.clearance_identity.clone(),
                 opening: self.history_root_revision(),
@@ -72,19 +88,23 @@ impl Session {
             copper: Copper::default(),
             members: Vec::new(),
             geometry: None,
+            outline: None,
+            keepouts: None,
             class_rules: None,
             clearance_walk: None,
             cursor: (0, 1),
             work: 0,
             found: Findings::default(),
             courtyards: Vec::new(),
+            silk: None,
+            silk_check: None,
             report: None,
             canceled,
-            zone_worker,
+            zone_worker: fill.worker,
             zone_problems: None,
-            zone_fill: None,
+            zone_fill: fill.ready,
             zone_diagnostics: None,
-        })
+        }
     }
 }
 
@@ -137,6 +157,7 @@ impl CheckJob {
             "Unrouted connections",
             "Board outline",
             "Courtyards",
+            "Silkscreen",
             "Finishing report",
             "Complete",
         ];
@@ -163,7 +184,9 @@ impl CheckJob {
     /// Advance at most `budget` pair/outline or zone diagnostic units, yielding at phase
     /// boundaries. Footprint projection uses ranges of at most 32 placements. A single
     /// kernel call cannot be interrupted, but zone work samples cancellation between calls.
-    /// A zero budget does no work. Completion returns no partial findings; take the report once.
+    /// Zone diagnostics consume material from this check's captured slot, or the isolated
+    /// worker on web. A zero budget does no work. Completion returns no partial findings;
+    /// take the report once.
     pub fn step(&mut self, budget: usize) -> bool {
         self.step_reporting(budget, &mut |_| {})
     }
@@ -180,11 +203,11 @@ impl CheckJob {
 
     fn step_inner(&mut self, budget: usize, report: &mut dyn FnMut(CheckProgress)) -> bool {
         if self.canceled.load(Ordering::Acquire) {
-            self.phase = 10;
+            self.phase = 11;
             self.report = None;
             return true;
         }
-        if self.phase == 10 {
+        if self.phase == 11 {
             return true;
         }
         if budget == 0 {
@@ -199,17 +222,25 @@ impl CheckJob {
             0 => {
                 let footprints: Vec<_> = view.footprints_range(self.work, budget.min(32)).collect();
                 self.courtyards.extend(footprints.iter().filter_map(super::courtyard::Courtyard::capture));
+                let silk = self.silk.get_or_insert_with(|| silkscreen::Capture::new(view));
+                for footprint in &footprints {
+                    silk.footprint(view, footprint);
+                }
                 self.lands.extend(lands_from_footprints(footprints.into_iter()));
                 self.work = self.work.saturating_add(budget.min(32));
                 if self.work < self.source.snapshot.board.footprints.len() {
                     return false;
                 }
-                let arcs = view.arc_tracks().iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>();
+                let arcs = self
+                    .lands
+                    .iter()
+                    .try_for_each(Land::validate_material)
+                    .and_then(|()| view.arc_tracks().iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>());
                 match arcs {
                     Ok(arcs) => self.arcs = arcs,
                     Err(message) => {
                         self.report = Some(view.unsupported_geometry(&self.source.effective, message));
-                        self.phase = 10;
+                        self.phase = 11;
                         return true;
                     }
                 }
@@ -228,11 +259,13 @@ impl CheckJob {
                 if let Some(builder) = self.builder.take() {
                     let items = CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
                     (self.copper, self.members) = builder.finish_with_arcs(items);
-                    self.builder = Some(if self.arcs.is_empty() {
+                    let builder = if self.arcs.is_empty() {
                         IslandBuilder::pad_contacts(items.lands, items.tracks, items.vias, &self.members)
                     } else {
                         IslandBuilder::with_arc_geometries(items, &self.arcs).resume_pad_contacts(&self.members)
-                    });
+                    };
+                    let ties = crate::board::pad_groups::DirectPadTies::capture(view);
+                    self.builder = Some(builder.with_direct_pad_ties(items.lands, &ties));
                 }
             }
             2 => {
@@ -264,7 +297,8 @@ impl CheckJob {
                     return false;
                 }
                 if self.canceled.load(Ordering::Acquire) {
-                    self.phase = 10;
+                    self.phase = 11;
+                    self.report = None;
                     return true;
                 }
                 // Preserve original finding order; never add findings from a pending cursor.
@@ -314,32 +348,25 @@ impl CheckJob {
             6 => {
                 let copper = self.zone_fill.as_ref().map_or(&self.copper, |fill| &fill.copper);
                 if let Ok(r) = view.ratsnest_with_copper(copper) {
-                    for l in r.lines {
-                        self.found.push(Violation {
-                            kind: Kind::Unconnected,
-                            message: "Unrouted connection".into(),
-                            at: midpoint(l.from.position, l.to.position),
-                            items: vec![
-                                format!("{}:{}", l.from.footprint, l.from.pad.number.as_str()),
-                                format!("{}:{}", l.to.footprint, l.to.pad.number.as_str()),
-                            ],
-                            nets: Vec::new(),
-                        });
-                    }
+                    let baseline = view.project().board.baseline.as_deref();
+                    super::push_unrouted(baseline, &r.lines, &mut self.found);
                 }
             }
             7 => {
                 if let Some(g) = &self.geometry {
                     let end = self.work.saturating_add(budget).min(g.items.len());
-                    view.check_outline(&g.items[self.work..end], rules, self.class_rules.as_ref(), &mut self.found);
+                    let outline = self.outline.get_or_insert_with(|| view.outline_edges());
+                    BoardView::check_outline(outline, &g.items[self.work..end], rules, self.class_rules.as_ref(), &mut self.found);
+                    match self.keepouts.get_or_insert_with(|| CopperKeepouts::new(view)) {
+                        Ok(keepouts) => BoardView::check_copper_keepouts(keepouts, &g.items[self.work..end], &mut self.found),
+                        Err(message) if self.work == 0 => BoardView::rule_area_error(message.clone(), &mut self.found),
+                        Err(_) => {}
+                    }
                     self.work = end;
                     if end < g.items.len() {
                         return false;
                     }
-                    // Empty boards still check authored outlines.
-                    if g.items.is_empty() {
-                        view.check_outline(&[], rules, self.class_rules.as_ref(), &mut self.found);
-                    }
+                    self.outline = None;
                 }
                 self.cursor = (0, 1);
             }
@@ -348,6 +375,11 @@ impl CheckJob {
                     let (i, j) = self.cursor;
                     if i >= self.courtyards.len() {
                         break;
+                    }
+                    if j == i + 1
+                        && let Some(Ok(keepouts)) = &self.keepouts
+                    {
+                        self.courtyards[i].check_rule_areas(view, keepouts, &mut self.found);
                     }
                     if j >= self.courtyards.len() {
                         self.cursor = (i + 1, i + 2);
@@ -364,6 +396,18 @@ impl CheckJob {
                 }
             }
             9 => {
+                if let Some(silk) = self.silk.take() {
+                    self.silk_check = Some(silk.finish(view, &mut self.found));
+                    return false;
+                }
+                if let Some(silk) = &mut self.silk_check
+                    && !silk.step(budget, &mut self.found)
+                {
+                    return false;
+                }
+                self.silk_check = None;
+            }
+            10 => {
                 let mut report = std::mem::take(&mut self.found).finish(rules, self.source.effective.sources.clone());
                 report.class_rules = self.class_rules.take();
                 self.report = Some(report);
@@ -372,11 +416,11 @@ impl CheckJob {
         }
         self.phase += 1;
         self.work = 0;
-        self.phase == 10
+        self.phase == 11
     }
     fn step_zones(&mut self, view: BoardView<'_>, budget: usize, report: &mut dyn FnMut(CheckProgress)) -> bool {
         if view.zones().is_empty() {
-            self.zone_fill = view.filled_zones().and_then(Result::ok);
+            self.zone_problems = Some(Vec::new());
             return true;
         }
         if self.zone_diagnostics.is_none() {
@@ -391,8 +435,9 @@ impl CheckJob {
             let fill = match worker.take_result() {
                 Ok(Some(fill)) => fill,
                 Ok(None) => {
-                    // Fill returned no output only after cancellation or lost source authority.
-                    self.canceled.store(true, Ordering::Release);
+                    if !self.canceled.load(Ordering::Acquire) {
+                        self.zone_problems = Some(fill::unavailable(view, "Copper fill changed during design check.".into()));
+                    }
                     return true;
                 }
                 Err(message) => {
@@ -490,6 +535,62 @@ mod tests {
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         assert_eq!(revision, session.revision());
         assert_eq!(bytes, encode_documents(session.snapshot().unwrap()).unwrap());
+    }
+
+    /// A peer repour between the cache decision and construction of the report job must not
+    /// give a suppressed DRC check the new pour's authority. No timing or thread scheduling.
+    #[test]
+    fn suppressed_capture_cannot_borrow_peer_repours_authority() {
+        use crate::board::{
+            fill::{REFILL_ZONES, UNFILL_ZONES, tests::fixture},
+            zones::Connection,
+        };
+
+        let mut checker = fixture(Connection::Solid, 0);
+        let snapshot = checker.snapshot().unwrap();
+        let bytes = encode_documents(snapshot.clone()).unwrap();
+        let board = view(&checker).target;
+        let params = json!({"board":board.board});
+        let revision = checker.revision();
+        let opening = checker.history_root_revision();
+        let mut peer = Session::default();
+        peer.open_snapshot(snapshot.clone());
+        assert!(Arc::ptr_eq(&snapshot, &peer.snapshot().unwrap()));
+        checker.execute(UNFILL_ZONES, &params).unwrap();
+        let mut stable = checker.design_check_job(&params).unwrap();
+        assert!(stable.browser_zone_request().is_none());
+        while !stable.step(7) {}
+        assert!(stable.source().is_current(&checker));
+        let suppressed = stable.take_report().unwrap();
+        assert!(suppressed.counts[&Kind::ZoneFillUnavailable] > 0);
+        let before = view(&checker).ratsnest().unwrap().lines.len();
+
+        let (board_view, effective) = checker.design_check_inputs(&params).unwrap();
+        let captured = checker.capture_checker_fill(board_view, &snapshot);
+        assert!(captured.worker.is_none() && captured.ready.is_none() && captured.stamp.is_none());
+        assert_eq!(peer.execute(REFILL_ZONES, &params).unwrap()["zone_fill"]["result"]["state"], "ready");
+        let (generation, fill) = view(&checker).completed_zone_fill().unwrap();
+        let mut obsolete = checker.design_check_from_capture(board, effective, snapshot.clone(), captured);
+        assert!(!obsolete.source().is_current(&checker), "a suppressed observation must not borrow the new pour's authority");
+        while !obsolete.step(7) {}
+        assert_eq!(json!(obsolete.take_report().unwrap()), json!(suppressed));
+        assert!(!obsolete.source().is_current(&checker));
+        let (current_generation, current_fill) = view(&checker).completed_zone_fill().unwrap();
+        assert_eq!(current_generation, generation);
+        assert!(Arc::ptr_eq(&current_fill, &fill));
+        assert_eq!(checker.revision(), revision);
+        assert_eq!(checker.history_root_revision(), opening);
+        assert!(view(&checker).ratsnest().unwrap().lines.len() < before);
+
+        let mut next = checker.design_check_job(&params).unwrap();
+        while !next.step(7) {}
+        assert!(next.source().is_current(&checker));
+        let restored = next.take_report().unwrap();
+        assert!(!restored.counts.contains_key(&Kind::ZoneFillUnavailable));
+        assert_eq!(json!(restored), checker.check_design(&params).unwrap());
+        peer.execute(UNFILL_ZONES, &params).unwrap();
+        assert!(!next.source().is_current(&checker), "peer unfill revokes enabled job authority");
+        assert_eq!(encode_documents(checker.snapshot().unwrap()).unwrap(), bytes);
     }
 
     /// Reopening the identical document or editing/undoing cannot revive old report authority.
