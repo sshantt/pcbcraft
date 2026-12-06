@@ -2479,6 +2479,7 @@ fn named_pad_properties_keep_layer_fields_scoped_until_apply() {
 /// applies explicit per-pad process overrides via the shared command, and supports undo.
 #[test]
 fn named_pad_properties_dialog_edits_mask_and_paste_expansion() {
+    use pcbcraft_engine::{board::Pad, persistence::encode_documents};
     let mut h = crate::tests::fill_harness();
     h.set_size(egui::vec2(1600., 1050.));
     let ctx = h.ctx.clone();

@@ -932,7 +932,23 @@ fn shared_command_pad_process_gerber_mask_plus_50um_and_paste_minus_50um() {
         .unwrap();
     let mask_after = fab_file(&mut session, "-Mask_Top.gbr");
     let paste_after = fab_file(&mut session, "-Paste_Top.gbr");
-    assert!(mask_after.contains("1.100000X1.100000"), "expected +50 um/edge mask aperture in:\n{mask_after}");
+    let placed_pad = &view(&session).footprints().next().unwrap().pads[0];
+    assert_eq!(
+        placed_pad.aperture_override(crate::board::Side::Front, false).flatten().unwrap().size_nm,
+        (1_100_000, 1_100_000),
+        "+50 um/edge mask expansion on 1.0 mm pad must resolve to 1.1 mm"
+    );
+    assert_eq!(
+        placed_pad.aperture_override(crate::board::Side::Front, true).flatten().unwrap().size_nm,
+        (900_000, 900_000),
+        "-50 um/edge paste contraction on 1.0 mm pad must resolve to 0.9 mm"
+    );
+    // Outward +50 um offset of a sharp 1.0 mm square emits a RoundRect macro with 0.100000 mm
+    // corner stroke around [-0.500000, +0.500000] (1.100000 mm overall); -50 um paste emits 0.900000X0.900000.
+    assert!(
+        mask_after.contains("0.100000,-0.500000,0.500000,0.500000,0.500000"),
+        "expected +50 um/edge mask aperture in:\n{mask_after}"
+    );
     assert!(mask_after.contains("1.000000X1.000000"), "pad 2 should remain nominal in:\n{mask_after}");
     assert!(paste_after.contains("0.900000X0.900000"), "expected -50 um/edge paste aperture in:\n{paste_after}");
     assert!(paste_after.contains("1.000000X1.000000"), "pad 2 should remain nominal in:\n{paste_after}");
@@ -975,6 +991,7 @@ fn per_side_pad_process_and_board_aperture_rules_distinguish_from_rule_from_zero
 
     // 1. SMD board: prove board-rule (+60 um mask, -30 um paste) differs from explicit 0 nm.
     let mut smd = basic_components("resistor-0402").unwrap().as_ref().clone();
+    smd.format = crate::board::definition::CURRENT_FORMAT.into();
     for pad in &mut smd.pads {
         pad.shape = PadShape::Rectangle;
         pad.width_nm = 1_000_000;
@@ -1024,9 +1041,14 @@ fn per_side_pad_process_and_board_aperture_rules_distinguish_from_rule_from_zero
 
     let mask = fab_file(&mut session, "-Mask_Top.gbr");
     let paste = fab_file(&mut session, "-Paste_Top.gbr");
-    // Pad 2 (from rule): +60 um/edge -> 1.120000 mm mask, -30 um/edge -> 0.940000 mm paste.
+    // Pad 2 (from rule): +60 um/edge -> 1.120000 mm RoundRect mask (0.120000 stroke on ±0.5 mm), -30 um/edge -> 0.940000 mm paste.
     // Pad 1 (explicit 0 nm): exact 1.000000 mm mask and paste.
-    assert!(mask.contains("1.120000X1.120000"), "from-rule pad should use +60 um board mask rule:\n{mask}");
+    let placed_pads = &view(&session).footprints().next().unwrap().pads;
+    assert_eq!(placed_pads[1].aperture_override(crate::board::Side::Front, false).flatten().unwrap().size_nm, (1_120_000, 1_120_000));
+    assert_eq!(placed_pads[1].aperture_override(crate::board::Side::Front, true).flatten().unwrap().size_nm, (940_000, 940_000));
+    assert!(placed_pads[0].aperture_override(crate::board::Side::Front, false).is_none());
+    assert!(placed_pads[0].aperture_override(crate::board::Side::Front, true).is_none());
+    assert!(mask.contains("0.120000,-0.500000,0.500000,0.500000,0.500000"), "from-rule pad should use +60 um board mask rule:\n{mask}");
     assert!(mask.contains("1.000000X1.000000"), "explicit 0 nm pad should override board mask rule:\n{mask}");
     assert!(paste.contains("0.940000X0.940000"), "from-rule pad should use -30 um board paste rule:\n{paste}");
     assert!(paste.contains("1.000000X1.000000"), "explicit 0 nm pad should override board paste rule:\n{paste}");

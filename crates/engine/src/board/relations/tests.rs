@@ -1790,6 +1790,12 @@ fn a_eco_compat_exact_base_command_contracts() {
             board::padstack::SET_PAD_PROPERTIES => {
                 assert!(props.remove("dry_run").is_some());
             }
+            board::arc::SET_ARCS => {
+                let item_props = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
+                for field in ["connected_to_pad", "geometry_error", "net", "net_id", "net_status"] {
+                    assert!(item_props.remove(field).is_some());
+                }
+            }
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");

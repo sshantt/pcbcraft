@@ -954,11 +954,11 @@ mod assembly_label_form_tests {
     /// round-trips them through native footprint export, and supports undo.
     #[test]
     fn pad_form_authors_mask_paste_expansion_and_per_side_overrides() {
-        use pcbcraft_engine::authoring::Primitive;
+        use pcbcraft_engine::authoring::{Action, Primitive};
         use pcbcraft_engine::board::pad_process::Process;
 
         let mut session = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
-        let pad_id = session.snapshot().objects.iter().find(|object| matches!(object.primitive, Primitive::Pad { .. })).unwrap().id;
+        let pad_id = *session.snapshot().objects.iter().find(|(_, primitive)| matches!(primitive, Primitive::Pad { .. })).unwrap().0;
         let mut draft = Draft::new(&session.snapshot(), Some(pad_id), session.revision());
         let mut pad = draft.pad_for_stack().unwrap();
         assert_eq!(pad.process, None);
@@ -974,10 +974,7 @@ mod assembly_label_form_tests {
         draft.value["pad"].as_object_mut().unwrap().insert("process".into(), json!(pad.process));
         session.execute(session.revision(), draft.action().unwrap()).unwrap();
 
-        let saved_pad = match &session.snapshot().objects.iter().find(|o| o.id == pad_id).unwrap().primitive {
-            Primitive::Pad { pad } => pad.clone(),
-            _ => panic!("expected pad"),
-        };
+        let saved_pad = draft_pad(&session, pad_id);
         assert_eq!(saved_pad.process, Some(authored));
         let exported = session.snapshot().export_native().unwrap();
         let exported_pad = exported["pads"].as_array().unwrap().iter().find(|p| p["number"] == saved_pad.number).unwrap();
@@ -992,14 +989,14 @@ mod assembly_label_form_tests {
         session.execute(session.revision(), draft2.action().unwrap()).unwrap();
         assert_eq!(draft_pad(&session, pad_id).process, Some(per_side));
 
-        session.undo().unwrap();
+        session.execute(session.revision(), Action::Undo).unwrap();
         assert_eq!(draft_pad(&session, pad_id).process, Some(authored));
-        session.undo().unwrap();
+        session.execute(session.revision(), Action::Undo).unwrap();
         assert_eq!(draft_pad(&session, pad_id).process, None);
     }
 
     fn draft_pad(session: &Session, id: u64) -> pcbcraft_engine::board::definition::RectPad {
-        match &session.snapshot().objects.iter().find(|o| o.id == id).unwrap().primitive {
+        match &session.snapshot().objects[&id] {
             pcbcraft_engine::authoring::Primitive::Pad { pad } => pad.clone(),
             _ => panic!("expected pad"),
         }
