@@ -1038,6 +1038,7 @@ fn a_eco_compat_lazy_checked_and_target() {
                     "plan_token":plan_token,"revision":revision,"project":target.project,"board":target.board,
                     "source":{"capture_id":capture_id,"content_digest":content_digest},
                     "changes":{"components":[{"kind":"removed","component":component}],"removed_nets":[],"added_nets":[],"blockers":[]},
+                    "change_choices":[{"id":1}],
                     "can_apply":true,
                     "component_details":{(format!("component-{component}")):{
                         "accepted":{"library":"basic-components","definition":"resistor","revision":3,"reference":"R3","value":"R",

@@ -299,10 +299,14 @@ impl Session {
                 Some(selected) if selected != plan.proposed => {
                     Disclosure::default().consent(params, true)?;
                     let next = apply_selected_candidate(&plan.base.snapshot, &plan.accepted, &selected).map_err(CommandError::InvalidParams)?;
-                    #[cfg(test)]
-                    relations::probes::hit(relations::probes::Op::CandidateEncode);
-                    crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
-                    self.change(next)?;
+                    let prepared = self.prepare_with_board_check(next, &RelationInput::default(), false)?;
+                    prepared.disclosure.require_no_decisions()?;
+                    if prepared.digest.is_none() {
+                        #[cfg(test)]
+                        relations::probes::hit(relations::probes::Op::CandidateEncode);
+                        crate::persistence::encode_documents(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
+                    }
+                    self.publish(prepared);
                     return Ok(());
                 }
                 Some(_) => {}
