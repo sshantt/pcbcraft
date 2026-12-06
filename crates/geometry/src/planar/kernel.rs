@@ -70,9 +70,11 @@ fn copy_operand(kernel: &mut Kernel, regions: &Regions) -> crate::Result<Option<
 }
 
 /// PCB model units are millimetres, so configure the B-rep/intersection defaults as well as
-/// the profile reader. Passing a loop tolerance alone leaves the default 10 nm body tolerance.
+/// the profile reader. Passing a loop tolerance alone leaves the default 10 nm body tolerance,
+/// and `Kernel::new` leaves `kernel.context`'s own zone tolerance at 10 nm until its model size
+/// estimate is set into the 0.1 nm (`1e-7 mm`) bucket.
 pub(super) fn context() -> Kernel {
-    Kernel::new(&KernelOptions {
+    let mut kernel = Kernel::new(&KernelOptions {
         tolerances: Tolerances {
             zone_tol_3d: TOLERANCE_MM,
             xsect_tol_3d: 2. * TOLERANCE_MM,
@@ -80,7 +82,9 @@ pub(super) fn context() -> Kernel {
             ..Tolerances::default()
         },
         ..KernelOptions::default()
-    })
+    });
+    kernel.context.set_this_model_size_estimate(0.001);
+    kernel
 }
 
 /// Clip material using a fresh kernel and propagate every error before returning any result.

@@ -606,6 +606,30 @@ impl Regions {
             kernel::check_operand_health(self)?;
             let envelope = window.profile_bounds()[0][0];
             let overlaps = |profile| bounds::near(envelope, profile, BOX_RESERVE_MM);
+            let strictly_inside = |profile: bounds::Bounds| {
+                profile[0] > envelope[0] + BOX_RESERVE_MM
+                    && profile[1] > envelope[1] + BOX_RESERVE_MM
+                    && profile[2] < envelope[2] - BOX_RESERVE_MM
+                    && profile[3] < envelope[3] - BOX_RESERVE_MM
+            };
+            let guaranteed_segments: usize = self
+                .regions
+                .iter()
+                .zip(self.profile_bounds())
+                .filter(|(_, profiles)| overlaps(profiles[0]))
+                .flat_map(|(region, profiles)| {
+                    region.holes.iter().zip(&profiles[1..]).filter(|(_, profile)| strictly_inside(**profile)).map(|(hole, _)| hole.segs.len())
+                })
+                .sum();
+            if guaranteed_segments > profile::MAX_SEGMENTS {
+                return Err(GeometryError::new(
+                    ErrorCode::OperationFailed,
+                    format!(
+                        "planar window keeps at least {guaranteed_segments} interior hole segments, more than the {} one profile may hold",
+                        profile::MAX_SEGMENTS
+                    ),
+                ));
+            }
             let regions = self
                 .regions
                 .iter()
@@ -677,6 +701,13 @@ impl Regions {
         if self.is_empty() || distance_nm == 0. {
             return Ok(self.clone());
         }
+        let segments: usize = self.regions.iter().flat_map(Region2::loops).map(|lp| lp.segs.len()).sum();
+        if segments > profile::MAX_SEGMENTS {
+            return Err(GeometryError::new(
+                ErrorCode::OperationFailed,
+                format!("planar offset operand has {segments} boundary segments, more than the {} one profile may hold", profile::MAX_SEGMENTS),
+            ));
+        }
         let primary = guard("planar offset", || {
             let mut kernel = kernel::context();
             let frame = solidcore_convert::plane(&Plane::XY);
@@ -701,7 +732,6 @@ impl Regions {
             kernel::union(&mut kernel, &expanded.regions)
         });
         primary.or_else(|error| {
-            let segments = self.regions.iter().flat_map(Region2::loops).map(|lp| lp.segs.len()).sum::<usize>();
             if error.code() != ErrorCode::OperationFailed || self.assembled || segments > 1_024 {
                 return Err(error);
             }
