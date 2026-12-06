@@ -290,23 +290,15 @@ fn retirement_preserves_active_board_pin_and_cleans_up_when_unpinned() {
 fn pinning_does_not_mutate_board_data_and_coexists_with_existing_features() {
     let (mut session, board) = project_with_board();
     session.apply(INITIALIZE_BOARD_SETUP, &json!({"board": board, "copper_layers": 2, "expected_revision": session.revision()})).unwrap();
-    session
-        .apply(
-            SET_RULES,
-            &json!({
-                "board": board,
-                "expected_revision": session.revision(),
-                "rules": {
-                    "min_track_width_nm": 150_000,
-                    "min_clearance_nm": 150_000,
-                    "min_via_diameter_nm": 600_000,
-                    "min_via_drill_nm": 300_000,
-                    "min_silkscreen_width_nm": 150_000
-                }
-            }),
-        )
-        .unwrap();
-    let copper_id = session.project().unwrap().board_setup().unwrap().layers()[0].id;
+    let rules = crate::board::rules::Values {
+        clearance_nm: 150_000,
+        min_track_width_nm: 150_000,
+        min_via_diameter_nm: 600_000,
+        min_via_drill_nm: 300_000,
+        ..Default::default()
+    };
+    session.apply(SET_RULES, &json!({"board": board, "expected_revision": session.revision(), "rules": rules})).unwrap();
+    let copper_id = board_view(&session).layers().into_iter().find(|l| l.purpose == crate::board::setup::LayerPurpose::Copper).unwrap().id;
     let mut with_keepout = Project::clone(session.project().unwrap());
     Arc::make_mut(&mut with_keepout.board).pour_keepouts.push(PourKeepout {
         name: "Antenna Keepout".into(),

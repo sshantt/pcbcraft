@@ -1783,6 +1783,12 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::CHECK_DESIGN => {
                 assert!(props.remove("fabrication_profile").is_some());
             }
+            crate::board::arc::SET_ARCS => {
+                let items = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
+                for field in ["connected_to_pad", "geometry_error", "net", "net_id", "net_status"] {
+                    assert!(items.remove(field).is_some(), "missing {field}");
+                }
+            }
             update::PREVIEW_UPDATE => {
                 assert!(props.remove("remap_choices").is_some());
             }
