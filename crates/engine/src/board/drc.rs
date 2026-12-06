@@ -49,7 +49,7 @@ pub enum Kind {
     ZoneNetUnavailable,
     /// Minimum-area removal detached pads from a filled island.
     ZoneDisconnected,
-    /// A thermal-relief pad reaches its zone's fill with fewer spokes than the required
+    /// A thermal-relief pad or via reaches its zone's fill with fewer spokes than the required
     /// minimum. Its copper still joins the zone; the message gives both counts.
     ThermalSpokes,
     /// Current zone geometry could not be calculated or validated completely.

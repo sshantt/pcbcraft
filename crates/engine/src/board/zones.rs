@@ -86,7 +86,7 @@ pub enum ObjectKind {
     SmdPad,
     ThroughHolePad,
 }
-/// Omission inherits the zone default; explicit stored null is refused.
+/// Omission uses the kind's default (`Solid` for vias, `zone.connection` for pads); explicit stored null is refused.
 fn style<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Connection>, D::Error> {
     Connection::deserialize(de).map(Some)
 }

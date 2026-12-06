@@ -84,8 +84,9 @@ most 1000 findings. For pads, tracks, vias and holes, a `clearance` finding's `a
 middle of the gap between the nearest copper of its two objects, an `outside_board`
 finding's is a point of the copper that is off the board, and an `edge_clearance`
 finding's is the middle of the gap to the nearest board edge, or where the copper crosses
-it. Findings about a filled zone use the zone's first outline point, or the other
-object's reference point for a zone-to-object clearance. A `zone_fabrication`
+it. Findings about a filled zone use the zone's first outline point, except a
+zone-to-object clearance (which uses the other object's reference point) and
+`thermal_spokes` (which uses the affected pad's or via's position). A `zone_fabrication`
 finding reports a Gerber conversion refusal in the placement origin's frame.
 The location is the offending feature when available or the centre of the
 island's bounds. Saved board defaults apply unless a request supplies a
@@ -104,10 +105,11 @@ without terminals and names it in the message. When the via's net index cannot b
 the finding has no `nets` entry; when the index resolves but its name does not, the `nets`
 entry has an empty `name`. In both cases the message names no net.
 With a ready zone fill, `thermal_spokes` reports a thermal-relief pad or via
-reached by exactly one of the two required spokes. The message gives both
-counts. The first entry in `items` is the zone UUID. The last entry is
-`footprint-<footprint UUID>:<pad number>` for a pad or the bare via UUID for a
-via. An object reached by no spokes does not get this finding.
+reached by exactly one of the two required spokes, with `at` at that pad's or
+via's position. The message gives both counts. The first entry in `items` is
+the zone UUID. The last entry is `footprint-<placement ID>:<pad number>`
+(using the decimal placement ID, such as `footprint-7:1`) for a pad or the bare
+via UUID for a via. An object reached by no spokes does not get this finding.
 Closed Board Outline drawings whose boundaries cross, touch or share an edge are grouped into one
 union component and reported as `ambiguous_outline` (listing those drawings' UUIDs), while
 disjoint closed outlines still nest by even-odd parity so a cut-out away from an overlap remains

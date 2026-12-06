@@ -1384,11 +1384,15 @@ spans every copper layer and needs a setup with at least two; a board holds at m
 16,384 (2,048 in earlier releases), within the native board document size limit.
 Format 13 requires at least one via, and its `tracks` array is optional. Either
 array is omitted when empty, and formats before 12 reject both fields.
-Deleting the last track or via does not affect the save format: the writer
-keeps the format selected by the remaining [current board records](#current-board-records)
-(78 for per-kind zone styles, 64 for copper-pour keepouts, 63 for zone holes, 62
-for filled drawings, 61 for board-only footprints, 60 for pad overrides, or 59
-otherwise).
+Deleting the last track or via writes the format selected by the remaining
+[current board records](#current-board-records) (78 for per-kind zone styles,
+68 for via protection, 67 for windowed paste openings in a pad override, 66 for
+a local net table, 65 for standalone silkscreen text, 64 for copper-pour
+keepouts, 63 for zone holes, 62 for filled drawings, 61 for board-only
+footprints, 60 for pad overrides, or 59 otherwise)—for example, deleting the
+last via carrying per-via `protection` (with no board-level `via_protection`
+default or styled zone) drops from format 68, and deleting copper that removes
+the last `local_nets` entry can drop from format 66.
 Net membership is not stored; it is derived from copper geometry and the accepted nets.
 Legacy single-file export refuses tracks and vias.
 
@@ -1424,10 +1428,11 @@ explicit nulls are rejected. The format carries every field supported by format
 stroked graphic. Older formats reject the new field. Graphics reference existing
 non-copper layer UUIDs; conductive copper linework uses the existing track records
 and their connectivity/DRC/export rules. Removing the last stroked graphic
-keeps the format selected by the remaining [current board records](#current-board-records)
-(78 for per-kind zone styles, 64 for copper-pour keepouts, 63 for zone holes, 62
-for filled drawings, 61 for board-only footprints, 60 for pad overrides, or 59
-otherwise).
+writes the format selected by the remaining [current board records](#current-board-records)
+(78 for per-kind zone styles, 68 for via protection, 67 for windowed paste
+openings in a pad override, 66 for a local net table, 65 for standalone
+silkscreen text, 64 for copper-pour keepouts, 63 for zone holes, 62 for filled
+drawings, 61 for board-only footprints, 60 for pad overrides, or 59 otherwise).
 
 Board format 18 adds optional `locked: true` on track and via records and
 requires at least one authored lock. It is a superset of format 17, including

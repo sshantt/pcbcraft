@@ -105,7 +105,8 @@ A spoke counts only when one unbroken piece of it touches the pad or via
 and reaches past the thermal gap into copper that survives minimum-area removal.
 An object that one spoke reaches still joins the zone, and DRC reports it as
 `thermal_spokes` with the found and required counts. An object that no spoke
-reaches gets no copper from the zone, and its airwire stays. Minimum-area removal reports
+reaches gets no copper from that zone, and the ratsnest reflects whether
+another copper path still connects it to its net. Minimum-area removal reports
 affected pad islands in DRC. **Remove unconnected islands** in zone Properties
 also removes any island that touches no pad, via or track of the zone's net,
 whatever its size; it is off by default. Fill inspection lists every removed
