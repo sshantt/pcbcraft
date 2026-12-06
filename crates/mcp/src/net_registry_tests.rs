@@ -882,6 +882,7 @@ fn pair_class_commands_share_live_headless_and_read_only_mcp_behavior() {
     let after_set = editor.session.snapshot().unwrap();
     let after_set_rev = editor.session.revision();
     let mut read_only = Headless::with_scope(SessionScope::ReadOnly, Some(after_set.clone()));
+    let read_only_rev = read_only.call("project.inspect", json!({})).unwrap()["revision"].as_u64().unwrap();
     for inspect in [false, true] {
         let resolve = json!({
             "command": net_classes::RESOLVE_PAIR_CLASS,
@@ -890,9 +891,19 @@ fn pair_class_commands_share_live_headless_and_read_only_mcp_behavior() {
         });
         let live_res = call_editor(&mut editor, &json!({"method":"engine.execute","params":resolve})).unwrap();
         assert_eq!(live_res, headless.call("engine.execute", resolve.clone()).unwrap());
-        assert_eq!(live_res, read_only.call("engine.execute", resolve).unwrap());
+        let ro_resolve = json!({
+            "command": net_classes::RESOLVE_PAIR_CLASS,
+            "inspect": inspect,
+            "params": {"pair":pair,"expected_revision":read_only_rev}
+        });
+        let ro_res = read_only.call("engine.execute", ro_resolve).unwrap();
+        assert_eq!(live_res["revision"], after_set_rev);
+        assert_eq!(ro_res["revision"], read_only_rev);
+        let mut expected_ro = live_res["pair_class_resolution"].clone();
+        expected_ro["rule_revision"] = json!(read_only_rev);
+        assert_eq!(ro_res["pair_class_resolution"], expected_ro);
         assert_eq!(live_res["pair_class_resolution"]["gap_nm"]["value_nm"], 180_000);
-        assert_eq!(live_res["project"].is_object(), inspect);
+        assert!(live_res.get("project").is_none());
     }
 
     let remove_edit = json!({
