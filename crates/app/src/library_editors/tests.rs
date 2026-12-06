@@ -2575,6 +2575,7 @@ fn fork_and_apply_local_footprint_returns_to_layout_and_preserves_siblings() {
     }
     let view = app.views.active.id();
     app.run_window_command(&ctx, "view.set_workspace", &json!({"view":view.0,"workspace":"board"})).unwrap();
+    let view = app.views.active.id();
     let footprints: Vec<_> = {
         let project = app.session.project().unwrap();
         let target = project.board_target().unwrap();
@@ -2677,6 +2678,7 @@ fn apply_local_footprint_notice_uses_live_reference_after_rename() {
     app.run(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
     let view = app.views.active.id();
     app.run_window_command(&ctx, "view.set_workspace", &json!({"view":view.0,"workspace":"board"})).unwrap();
+    let view = app.views.active.id();
     let footprint_id = {
         let project = app.session.project().unwrap();
         let target = project.board_target().unwrap();
@@ -2767,6 +2769,7 @@ fn apply_local_footprint_in_detached_window_preserves_caller_host_and_panels() {
     assert_eq!(app.views.host, main_host);
 
     app.run_window_command(&ctx, "view.set_workspace", &json!({"view":detached_view.0,"workspace":"board"})).unwrap();
+    let detached_view = app.views.hosts[&detached_host].focused;
     let footprint_id = {
         let project = app.session.project().unwrap();
         let target = project.board_target().unwrap();
@@ -2903,6 +2906,7 @@ fn apply_local_footprint_restores_board_camera_and_hidden_layers_after_schematic
 
     let return_view = app.views.active.id();
     app.run_window_command(&ctx, "view.set_workspace", &json!({"view":return_view.0,"workspace":"board"})).unwrap();
+    let return_view = app.views.active.id();
     let hidden_layer = crate::editor_view::RATSNEST_KEY.to_owned();
     let board_center = pcbcraft_engine::schematic::Point { x_nm: 10_000_000, y_nm: -5_000_000 };
     let board_zoom = 2.5_f32;
@@ -2967,6 +2971,7 @@ fn apply_local_footprint_clears_auxiliary_overlays_on_return_view() {
 
     let return_view = app.views.active.id();
     app.run_window_command(&ctx, "view.set_workspace", &json!({"view":return_view.0,"workspace":"board"})).unwrap();
+    let return_view = app.views.active.id();
     let hidden_layer = crate::editor_view::RATSNEST_KEY.to_owned();
     app.views.active.board.hidden_layers.insert(hidden_layer.clone());
 
