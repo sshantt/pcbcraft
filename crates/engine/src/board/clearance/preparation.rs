@@ -70,7 +70,8 @@ impl Preparation {
                     self.failed = Some(message.clone());
                     return Err(CommandError::Unavailable(message));
                 }
-                self.builder = Some(IslandBuilder::new(&self.lands, view.tracks(), view.vias()));
+                let order = view.copper_order();
+                self.builder = Some(IslandBuilder::with_order(&self.lands, view.tracks(), view.vias(), &order));
             }
             1 => {
                 if !self.builder.as_mut().is_some_and(|builder| builder.step(budget)) {

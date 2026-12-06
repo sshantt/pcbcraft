@@ -96,6 +96,7 @@ pub(super) fn import<'a>(
                     drill_nm: *drill_nm,
                     pad_stack: None,
                     net_assignment: None,
+                    protection: None,
                     test_points: Default::default(),
                 };
                 via.validate().map_err(|why| bad(&why))?;

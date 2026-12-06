@@ -15,6 +15,12 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+/// A track merge has no relation review, so it cannot accept a relation loss or remap.
+pub(super) const WOULD_LOSE: &str = "This track merge would lose board relation references. \
+    Delete the relations listed in the details, merge the tracks, then add them again.";
+pub(super) const REMAP_REQUIRED: &str = "This track merge changes references that board relations pin. \
+    Delete the relations listed in the details, merge the tracks, then add them again.";
+
 /// Planned merge output ready for copper validation and publication.
 pub(super) struct PreparedMerge {
     /// Next project when applying a non-empty merge; `None` for dry runs and no-ops.
@@ -170,12 +176,9 @@ impl Obstacles {
         // Only items whose left edge lies within [x - radius - widest, x + radius] can reach.
         let reaches = |b: &[f64; 4]| b[0] <= x + radius && b[2] >= x - radius && b[1] <= y + radius && b[3] >= y - radius;
         let first = self.vias.partition_point(|v| v.0[0] < x - radius - self.via_width);
-        let via = self.vias[first..]
-            .iter()
-            .take_while(|(bounds, ..)| bounds[0] <= x + radius)
-            .any(|(bounds, contour, layers)| {
-                layers.as_ref().is_none_or(|layers| layers.contains(&layer)) && reaches(bounds) && contour.overlaps_segment(at, at, radius)
-            });
+        let via = self.vias[first..].iter().take_while(|(bounds, ..)| bounds[0] <= x + radius).any(|(bounds, contour, layers)| {
+            layers.as_ref().is_none_or(|layers| layers.contains(&layer)) && reaches(bounds) && contour.overlaps_segment(at, at, radius)
+        });
         let first = self.pads.partition_point(|p| p.0[0] < x - radius - self.pad_width);
         via || self.pads[first..]
             .iter()

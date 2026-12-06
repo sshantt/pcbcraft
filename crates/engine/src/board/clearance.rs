@@ -7,7 +7,7 @@ use super::{
     pad_groups::{DirectPadTies, allows_direct_pad_tie},
     pair_index::{PairStep, PairWalk},
     post_machining::NpthStack,
-    track::{Copper, Land, Via, islands, lands, lands_from_footprints, with_logical_pad_contacts},
+    track::{Copper, Land, Via, lands, lands_from_footprints, with_logical_pad_contacts},
     view::{BoardTarget, BoardView, FootprintView},
 };
 use crate::{CommandError, Project, Session, schematic::Point};
@@ -892,7 +892,9 @@ impl BoardGeometry {
         #[cfg(test)]
         assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity command started synchronous board geometry");
         let lands = load_lands();
-        let (copper, members) = islands(&lands, view.tracks(), view.vias());
+        let order = view.copper_order();
+        let items = super::track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: &[], copper_order: &order };
+        let (copper, members) = super::track::islands_with_arc_geoms(items, &[]);
         Self::from_islands(view, lands, copper, members)
     }
 
@@ -940,7 +942,8 @@ impl BoardGeometry {
     fn physical_islands_from_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
         let lands = Self::load_validated_lands(view, load_lands)?;
         let order = view.copper_order();
-        let items = super::track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks(), copper_order: &order };
+        let items =
+            super::track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks(), copper_order: &order };
         let arcs = items.arcs.iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
         let (copper, members) = super::track::islands_with_arc_geoms(items, &arcs);
         let merged = with_logical_pad_contacts(&lands, &copper, members.clone(), &DirectPadTies::capture(view));
@@ -1135,11 +1138,8 @@ impl BoardGeometry {
             let intended_nets = node_nets[lands.len() + view.tracks().len() + index].clone();
             let net = names[island].clone();
             let name = via.id.to_string();
-            let groups = if via.has_pad_stack() && !order.is_empty() {
-                via.conductive_layer_groups(&order)
-            } else {
-                vec![(via.diameter_nm, layers.clone())]
-            };
+            let groups =
+                if via.has_pad_stack() && !order.is_empty() { via.conductive_layer_groups(&order) } else { vec![(via.diameter_nm, layers.clone())] };
             let mut group_iter = groups.into_iter();
             let (first_diameter, first_layers) = group_iter.next().unwrap_or((via.diameter_nm, layers.clone()));
             items.push(Object {

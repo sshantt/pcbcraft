@@ -21,7 +21,8 @@ use crate::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const VIA_PADSTACK_BOARD_FORMAT: &str = "pcbcraft-board/68";
+const VIA_PADSTACK_BOARD_FORMAT: &str = "pcbcraft-board/69";
+const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
 const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
 const LOCAL_NETS_BOARD_FORMAT: &str = "pcbcraft-board/66";
 
@@ -44,10 +45,7 @@ fn four_layer_fixture() -> Session {
         )
         .unwrap();
     session
-        .apply(
-            INITIALIZE_BOARD_SETUP,
-            &json!({"copper_layers": 4, "resolve_existing_footprints": true, "expected_revision": session.revision()}),
-        )
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 4, "resolve_existing_footprints": true, "expected_revision": session.revision()}))
         .unwrap();
     session.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision": session.revision()})).unwrap();
     outline(&mut session);
@@ -76,9 +74,7 @@ fn uniform_via_keeps_legacy_format_and_tented_masks() {
     let mut session = four_layer_fixture();
     let [front, inner1, inner2, back] = four_copper(&session);
     let at = pt(20_000_000, 20_000_000);
-    session
-        .apply(ADD_VIA, &json!({"at": at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": session.revision()}))
-        .unwrap();
+    session.apply(ADD_VIA, &json!({"at": at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": session.revision()})).unwrap();
 
     let (saved, _, board) = save_board(&session);
     assert_eq!(board["format"], CURRENT_BOARD_FORMAT);
@@ -110,10 +106,10 @@ fn uniform_via_keeps_legacy_format_and_tented_masks() {
     assert!(!mask_bottom.contents.contains("X20000000Y-20000000D03*"), "tented via should not flash Mask_Bottom");
 }
 
-/// Format 68 activates lazily for via pad stacks, round-trips byte-for-byte, rejects older headers
-/// with a via pad stack and format 68 without one, and reverts when cleared back to uniform.
+/// Format 69 activates lazily for via pad stacks, round-trips byte-for-byte, rejects older headers
+/// with a via pad stack and format 69 without one, and reverts when cleared back to uniform.
 #[test]
-fn per_layer_via_pad_stack_format_68_round_trip_and_strict_gating() {
+fn per_layer_via_pad_stack_format_69_round_trip_and_strict_gating() {
     let mut session = four_layer_fixture();
     let [front, inner1, _inner2, back] = four_copper(&session);
     let at = pt(20_000_000, 20_000_000);
@@ -153,14 +149,14 @@ fn per_layer_via_pad_stack_format_68_round_trip_and_strict_gating() {
 
     // Older headers carrying a via pad stack must be refused.
     let text = String::from_utf8(saved[&path].clone()).unwrap();
-    for older in [WINDOWED_PASTE_BOARD_FORMAT, LOCAL_NETS_BOARD_FORMAT] {
+    for older in [VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, LOCAL_NETS_BOARD_FORMAT] {
         let mut downgraded = saved.clone();
         downgraded.insert(path.clone(), text.replacen(VIA_PADSTACK_BOARD_FORMAT, older, 1).into_bytes());
         let error = decode_documents(&downgraded).unwrap_err();
-        assert!(error.contains("require board format 68"), "unexpected error for {older}: {error}");
+        assert!(error.contains("require board format 69"), "unexpected error for {older}: {error}");
     }
 
-    // Clearing the via pad stack returns to CURRENT_BOARD_FORMAT, and format 68 alone is refused.
+    // Clearing the via pad stack returns to CURRENT_BOARD_FORMAT, and format 69 alone is refused.
     let via_id = view(&session).vias()[0].id;
     session.apply(SET_VIA_PAD_STACK, &json!({"vias": [via_id], "pad_stack": null, "expected_revision": session.revision()})).unwrap();
     let (plain, path, board) = save_board(&session);
@@ -168,7 +164,7 @@ fn per_layer_via_pad_stack_format_68_round_trip_and_strict_gating() {
     let plain_text = String::from_utf8(plain[&path].clone()).unwrap();
     let mut raised = plain.clone();
     raised.insert(path, plain_text.replacen(CURRENT_BOARD_FORMAT, VIA_PADSTACK_BOARD_FORMAT, 1).into_bytes());
-    assert!(decode_documents(&raised).unwrap_err().contains("format 68 requires one"));
+    assert!(decode_documents(&raised).unwrap_err().contains("format 69 requires one"));
 }
 
 /// Gerber export flashes each layer's resolved copper diameter, omits suppressed inner lands,
@@ -276,10 +272,7 @@ fn per_layer_via_connectivity_clearance_and_plated_barrel_on_omitted_layer() {
     let via_id = view(&session).vias()[0].id;
     // Connect via to Net A on Front.
     session
-        .apply(
-            ADD_TRACKS,
-            &json!({"layer": front, "width_nm": 200_000, "points": [net_a_pad, via_at], "expected_revision": session.revision()}),
-        )
+        .apply(ADD_TRACKS, &json!({"layer": front, "width_nm": 200_000, "points": [net_a_pad, via_at], "expected_revision": session.revision()}))
         .unwrap();
 
     // Probe track width = 0.2 mm (half = 0.1 mm):
@@ -378,7 +371,10 @@ fn per_layer_via_connectivity_clearance_and_plated_barrel_on_omitted_layer() {
     // On Inner2 (barrel radius 0.15 mm): gap = 0.30 mm >= 0.20 mm -> PASS!
     let feeder = pt(14_000_000, 20_550_000);
     clear_session
-        .apply(ADD_TRACKS, &json!({"layer": c_front, "width_nm": 200_000, "points": [net_b_pad, feeder], "expected_revision": clear_session.revision()}))
+        .apply(
+            ADD_TRACKS,
+            &json!({"layer": c_front, "width_nm": 200_000, "points": [net_b_pad, feeder], "expected_revision": clear_session.revision()}),
+        )
         .unwrap();
     clear_session
         .apply(ADD_VIA, &json!({"at": feeder, "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": clear_session.revision()}))
@@ -394,9 +390,8 @@ fn per_layer_via_connectivity_clearance_and_plated_barrel_on_omitted_layer() {
         )
         .unwrap();
     let rules = Rules { clearance_nm: 200_000, ..Rules::default() };
-    let clearance_violations = |s: &Session| -> usize {
-        view(s).check_design(rules).violations.into_iter().filter(|v| v.kind == Kind::Clearance).count()
-    };
+    let clearance_violations =
+        |s: &Session| -> usize { view(s).check_design(rules).violations.into_iter().filter(|v| v.kind == Kind::Clearance).count() };
     assert_eq!(clearance_violations(&clear_session), 0, "inner1 track at dy=0.55 mm clears 0.5 mm inner1 land by 0.20 mm");
 
     // Moving a Net B track on Inner2 to dy = 0.35 mm (near edge 0.25 mm -> 0.10 mm from 0.15 mm barrel) MUST trip Clearance!
@@ -418,12 +413,7 @@ fn per_layer_via_connectivity_clearance_and_plated_barrel_on_omitted_layer() {
 
     // Zone fill on Inner2 (omitted land) for Net B must keep out around the barrel without shorting.
     let net_b_target = view(&clear_session).net_class_target_for_copper(&feeder_via.to_string()).unwrap().unwrap();
-    let zone_points = vec![
-        pt(18_000_000, 18_000_000),
-        pt(22_000_000, 18_000_000),
-        pt(22_000_000, 22_000_000),
-        pt(18_000_000, 22_000_000),
-    ];
+    let zone_points = vec![pt(18_000_000, 18_000_000), pt(22_000_000, 18_000_000), pt(22_000_000, 22_000_000), pt(18_000_000, 22_000_000)];
     clear_session
         .apply(
             ADD_ZONE,
@@ -436,7 +426,7 @@ fn per_layer_via_connectivity_clearance_and_plated_barrel_on_omitted_layer() {
             }),
         )
         .unwrap();
-    clear_session.apply(REFILL_ZONES, &json!({"expected_revision": clear_session.revision()})).unwrap();
+    clear_session.apply(REFILL_ZONES, &json!({})).unwrap();
     let fill = view(&clear_session).filled_zones().unwrap().unwrap();
     assert_eq!(fill.zones.len(), 1);
     assert!(!fill.zones[0].islands.is_empty(), "zone on inner2 should pour around the via barrel");
@@ -449,7 +439,10 @@ fn per_layer_via_connectivity_clearance_and_plated_barrel_on_omitted_layer() {
         })
     };
     assert!(!contains(via_at.x_nm, via_at.y_nm), "zone must keep out of plated barrel on omitted layer");
-    assert!(contains(via_at.x_nm + 380_000, via_at.y_nm), "zone on omitted inner2 layer should pour past barrel clearance (inside front 0.8 mm footprint)");
+    assert!(
+        contains(via_at.x_nm + 380_000, via_at.y_nm),
+        "zone on omitted inner2 layer should pour past barrel clearance (inside front 0.8 mm footprint)"
+    );
 }
 
 /// DRC checks ViaDiameter and AnnularRing on every non-omitted copper land without false positives
@@ -458,9 +451,7 @@ fn per_layer_via_connectivity_clearance_and_plated_barrel_on_omitted_layer() {
 fn per_layer_via_drc_annular_ring_diameter_and_dirty_tracking() {
     let mut session = four_layer_fixture();
     let at = pt(20_000_000, 20_000_000);
-    session
-        .apply(ADD_VIA, &json!({"at": at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": session.revision()}))
-        .unwrap();
+    session.apply(ADD_VIA, &json!({"at": at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": session.revision()})).unwrap();
     let via_id = view(&session).vias()[0].id;
     let rules = Rules { min_via_diameter_nm: 500_000, min_annular_ring_nm: 100_000, min_via_drill_nm: 200_000, ..Rules::default() };
     let via_violations = |s: &Session| -> Vec<_> {
@@ -539,10 +530,7 @@ fn per_layer_via_drc_annular_ring_diameter_and_dirty_tracking() {
         .unwrap();
     let q_after_mask = session.clearance_query_with_rules(board, &json!({})).unwrap();
     let delta_mask = EditDelta::between_geometry_edits(&q_before_mask, &q_after_mask).unwrap();
-    assert!(
-        delta_mask.changes().iter().any(|change| change.change == ChangeKind::Modified),
-        "mask-only pad-stack edit must trigger EditDelta"
-    );
+    assert!(delta_mask.changes().iter().any(|change| change.change == ChangeKind::Modified), "mask-only pad-stack edit must trigger EditDelta");
 }
 
 /// Command validation, undo/redo, dry_run, no-op stability, lock/short/topology refusals,
@@ -552,9 +540,7 @@ fn via_pad_stack_commands_topology_clipboard_and_teardrop() {
     let mut session = four_layer_fixture();
     let [front, _inner1, inner2, _back] = four_copper(&session);
     let at = pt(20_000_000, 20_000_000);
-    session
-        .apply(ADD_VIA, &json!({"at": at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": session.revision()}))
-        .unwrap();
+    session.apply(ADD_VIA, &json!({"at": at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": session.revision()})).unwrap();
     let via_id = view(&session).vias()[0].id;
 
     let stack = json!({
@@ -567,14 +553,10 @@ fn via_pad_stack_commands_topology_clipboard_and_teardrop() {
 
     // Apply, then repeat as a no-op (revision stays unchanged), then undo/redo.
     let rev = session.revision();
-    session
-        .apply(SET_VIA_PAD_STACK, &json!({"vias": [via_id], "pad_stack": stack, "expected_revision": rev}))
-        .unwrap();
+    session.apply(SET_VIA_PAD_STACK, &json!({"vias": [via_id], "pad_stack": stack, "expected_revision": rev})).unwrap();
     let rev_set = session.revision();
     assert_eq!(rev_set, rev + 1);
-    session
-        .apply(SET_VIA_PAD_STACK, &json!({"vias": [via_id], "pad_stack": stack, "expected_revision": rev_set}))
-        .unwrap();
+    session.apply(SET_VIA_PAD_STACK, &json!({"vias": [via_id], "pad_stack": stack, "expected_revision": rev_set})).unwrap();
     assert_eq!(session.revision(), rev_set, "unchanged via pad_stack must be a no-op");
     session.apply("edit.undo", &Value::Null).unwrap();
     assert!(!view(&session).vias()[0].has_pad_stack());
@@ -609,21 +591,18 @@ fn via_pad_stack_commands_topology_clipboard_and_teardrop() {
     // SET_VIA_SIZE raising drill_nm >= an existing copper override (800_000) is refused.
     assert!(
         session
-            .apply(SET_VIA_SIZE, &json!({"vias": [via_id], "via_diameter_nm": 1_000_000, "via_drill_nm": 800_000, "expected_revision": session.revision()}))
+            .apply(
+                SET_VIA_SIZE,
+                &json!({"vias": [via_id], "via_diameter_nm": 1_000_000, "via_drill_nm": 800_000, "expected_revision": session.revision()})
+            )
             .is_err()
     );
 
     // Locked via is refused.
-    let board = view(&session).target;
-    session
-        .apply(SET_COPPER_LOCKED, &json!({"board": board, "vias": [via_id], "locked": true, "expected_revision": session.revision()}))
-        .unwrap();
-    assert!(
-        session.apply(SET_VIA_PAD_STACK, &json!({"vias": [via_id], "pad_stack": null, "expected_revision": session.revision()})).is_err()
-    );
-    session
-        .apply(SET_COPPER_LOCKED, &json!({"board": board, "vias": [via_id], "locked": false, "expected_revision": session.revision()}))
-        .unwrap();
+    let board = view(&session).target.board;
+    session.apply(SET_COPPER_LOCKED, &json!({"board": board, "vias": [via_id], "locked": true, "expected_revision": session.revision()})).unwrap();
+    assert!(session.apply(SET_VIA_PAD_STACK, &json!({"vias": [via_id], "pad_stack": null, "expected_revision": session.revision()})).is_err());
+    session.apply(SET_COPPER_LOCKED, &json!({"board": board, "vias": [via_id], "locked": false, "expected_revision": session.revision()})).unwrap();
 
     // Board setup topology change removing Inner2 (referenced by via pad_stack) is refused.
     let before_setup = view(&session).setup().unwrap();
@@ -634,23 +613,17 @@ fn via_pad_stack_commands_topology_clipboard_and_teardrop() {
     );
 
     // Clipboard format 14: copy preserves via pad_stack and pastes on 4-layer, refused on 2-layer.
-    let copied = session
-        .execute(COPY, &json!({"items": {"vias": [via_id]}, "expected_revision": session.revision()}))
-        .unwrap();
+    let copied = session.execute(COPY, &json!({"items": {"vias": [via_id]}, "expected_revision": session.revision()})).unwrap();
     let text = copied["clipboard"].as_str().unwrap().to_owned();
     assert!(text.contains("\"pcbcraft-clipboard/14\""), "clipboard with via pad_stack must use format 14: {text}");
-    session
-        .apply(PASTE, &json!({"text": text, "x_nm": 25_000_000, "y_nm": 20_000_000, "expected_revision": session.revision()}))
-        .unwrap();
+    session.apply(PASTE, &json!({"text": text, "x_nm": 25_000_000, "y_nm": 20_000_000, "expected_revision": session.revision()})).unwrap();
     assert_eq!(view(&session).vias().len(), 2);
     assert_eq!(view(&session).vias()[0].pad_stack, view(&session).vias()[1].pad_stack);
 
     // Pasting the same format-14 snippet (referencing inner 2) onto a 2-layer board is refused.
     let mut two_layer = crate::board::track::tests::routed_fixture();
     assert!(
-        two_layer
-            .apply(PASTE, &json!({"text": text, "x_nm": 25_000_000, "y_nm": 20_000_000, "expected_revision": two_layer.revision()}))
-            .is_err(),
+        two_layer.apply(PASTE, &json!({"text": text, "x_nm": 25_000_000, "y_nm": 20_000_000, "expected_revision": two_layer.revision()})).is_err(),
         "pasting inner-2 via pad_stack onto 2-layer board must be refused"
     );
 
@@ -669,9 +642,66 @@ fn via_pad_stack_commands_topology_clipboard_and_teardrop() {
         )
         .unwrap();
     let inner2_track = view(&session).tracks().iter().find(|t| t.layer == inner2 && (t.start == at || t.end == at)).unwrap().id;
-    let params = TeardropParams { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None };
+    let params = TeardropParams { length: Length::Percent(20), max_length_nm: None, width_pct: 90, max_width_nm: None };
     let td_front = ViaTeardrop { id: Uuid::from_u128(1), board: view(&session).target, via: via_id, track: front_track, parameters: params };
     let td_inner2 = ViaTeardrop { id: Uuid::from_u128(2), board: view(&session).target, via: via_id, track: inner2_track, parameters: params };
     assert!(td_front.derive(view(&session)).is_ok(), "teardrop on 0.8 mm front via land should derive");
-    assert!(td_inner2.derive(view(&session)).is_err(), "teardrop on omitted inner2 via layer should be refused");
+    assert_eq!(td_inner2.derive(view(&session)), Err(crate::board::teardrop::Error::NoTaper));
+}
+
+/// Format 69 carries both via pad stacks and via protection, clearing the pad stack returns to
+/// format 68 while protection remains, and explicit per-face mask overrides take precedence over
+/// via protection while unoverridden faces inherit effective protection.
+#[test]
+fn via_pad_stack_interacts_cleanly_with_via_protection() {
+    let mut session = four_layer_fixture();
+    let at = pt(20_000_000, 20_000_000);
+    let board_id = view(&session).target.board;
+    session.apply(ADD_VIA, &json!({"at": at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": session.revision()})).unwrap();
+    let via_id = view(&session).vias()[0].id;
+
+    // Set via protection to "open" (format 68): both faces open at via.diameter_nm (600_000).
+    session
+        .apply(
+            crate::SET_VIA_PROTECTION,
+            &json!({"board": board_id, "vias": [via_id], "protection": "open", "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    let (_, _, board_68) = save_board(&session);
+    assert_eq!(board_68["format"], VIA_PROTECTION_BOARD_FORMAT);
+    assert_eq!(
+        view(&session).inspect_vias()[0]["resolved_mask"],
+        json!({"front": {"shape": "circle", "diameter_nm": 600_000}, "back": {"shape": "circle", "diameter_nm": 600_000}})
+    );
+
+    // Add a pad stack overriding front_mask to omitted (tented) while leaving back_mask unset:
+    // front stays tented, back inherits "open" (600_000), and storage upgrades to format 69.
+    session
+        .apply(
+            SET_VIA_PAD_STACK,
+            &json!({
+                "vias": [via_id],
+                "pad_stack": {
+                    "copper": [{"layer": {"side": "front"}, "feature": {"kind": "circle", "diameter_nm": 800_000}}],
+                    "front_mask": {"kind": "omitted"}
+                },
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let (saved_69, _, board_69) = save_board(&session);
+    assert_eq!(board_69["format"], VIA_PADSTACK_BOARD_FORMAT);
+    let reopened = decode_documents(&saved_69).unwrap();
+    assert_eq!(encode_documents(reopened).unwrap(), saved_69);
+    assert_eq!(view(&session).inspect_vias()[0]["resolved_mask"], json!({"front": null, "back": {"shape": "circle", "diameter_nm": 600_000}}));
+    let outputs = view(&session).fabrication_outputs().unwrap();
+    let mask_top = outputs.iter().find(|o| o.name.ends_with("-Mask_Top.gbr")).unwrap();
+    let mask_bottom = outputs.iter().find(|o| o.name.ends_with("-Mask_Bottom.gbr")).unwrap();
+    assert!(!mask_top.contents.contains("X20000000Y-20000000D03*"), "front_mask omitted overrides open protection");
+    assert!(mask_bottom.contents.contains("X20000000Y-20000000D03*"), "unset back_mask inherits open protection");
+
+    // Clearing the pad stack drops back to format 68 because via protection is still present.
+    session.apply(SET_VIA_PAD_STACK, &json!({"vias": [via_id], "pad_stack": null, "expected_revision": session.revision()})).unwrap();
+    let (_, _, board_after) = save_board(&session);
+    assert_eq!(board_after["format"], VIA_PROTECTION_BOARD_FORMAT);
 }

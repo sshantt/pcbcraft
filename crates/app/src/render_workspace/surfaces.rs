@@ -82,7 +82,7 @@ pub(super) fn visit(
                 }
             }
             for via in board.vias() {
-                if let Some(diameter) = via.solder_mask_diameter_nm(side) {
+                if let Some(diameter) = board.via_solder_mask_diameter_nm(via, side) {
                     openings.push(Regions::circle(board1_xy(via.at), diameter)?);
                 }
             }
@@ -418,17 +418,8 @@ mod tests {
         session
             .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &serde_json::json!({"copper_layers": 2, "expected_revision": session.revision()}))
             .unwrap();
-        let outline_layer = session
-            .project()
-            .unwrap()
-            .boards()
-            .next()
-            .unwrap()
-            .layers()
-            .iter()
-            .find(|l| l.purpose == LayerPurpose::Outline)
-            .unwrap()
-            .id;
+        let outline_layer =
+            session.project().unwrap().boards().next().unwrap().layers().iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
         session
             .apply(
                 pcbcraft_engine::ADD_DRAWING,
@@ -471,12 +462,7 @@ mod tests {
             1_600_000,
             copper::RASTER_OFFSET_MM,
             Detail::STANDARD,
-            Selection {
-                layers: u128::MAX,
-                visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
-                fill: None,
-                artwork_only: false,
-            },
+            Selection { layers: u128::MAX, visibility: pcbcraft_chrome::render_workspace::Visibility::ALL, fill: None, artwork_only: false },
             |material, layer, points| {
                 if material == Material::Mask {
                     by_mask.entry(layer).or_default().push(points);

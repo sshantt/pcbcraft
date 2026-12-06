@@ -176,11 +176,19 @@ pub struct Track {
 }
 
 impl Track {
-    /// Inspection always exposes lock state, including the default false omitted from native files.
+    /// Inspection always exposes lock state, including the default false omitted from native files,
+    /// and the centerline length from start to end as `length_nm`, rounded to the nanometre.
+    /// Neither field is stored.
     pub fn inspect(&self) -> Value {
         let mut value = json!(self);
         value["locked"] = json!(self.locked);
+        value["length_nm"] = json!(self.length_nm());
         value
+    }
+
+    /// The centerline length from start to end, rounded to the nanometre.
+    pub fn length_nm(&self) -> i64 {
+        super::power::voltage_drop::graph::track_length_nm(self).round() as i64
     }
 
     /// Reject nil identities, out-of-range widths or coordinates, and zero-length segments.
@@ -212,6 +220,9 @@ pub struct Via {
     /// Lock intent travels with this via through native save and clipboard copies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
+    /// Authored fabrication protection; omission follows the board default. An explicit null is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::via_protection::stored")]
+    pub protection: Option<super::via_protection::ViaProtection>,
     pub at: Point,
     pub diameter_nm: i64,
     pub drill_nm: i64,
@@ -326,7 +337,9 @@ impl Via {
             ));
         }
         if self.pad_stack.as_ref().is_some_and(|stack| !stack.valid(self.drill_nm)) {
-            return Err("a via pad stack needs unique valid layer selectors, copper diameters larger than the drill, and bounded mask openings".into());
+            return Err(
+                "a via pad stack needs unique valid layer selectors, copper diameters larger than the drill, and bounded mask openings".into()
+            );
         }
         Ok(())
     }
@@ -439,11 +452,39 @@ pub struct CopperPresentation {
     pub net_memberships: Vec<Option<usize>>,
     /// Active persistent net per physical island. Unresolved or conflicting islands have no ID.
     pub net_ids: Vec<Option<Uuid>>,
+    /// Why a routed track, via or arc has no entry in `names` when its island reaches intent
+    /// that cannot name one net. Objects in islands that reach no net at all are absent.
+    pub net_gaps: BTreeMap<Uuid, NetGap>,
+    /// Intent membership index behind each routed object's entry in `names`, so a caller can
+    /// look up the persistent net of the same island without re-resolving it.
+    pub(crate) routed_members: BTreeMap<Uuid, usize>,
+    /// The membership table that indexed `routed_members` when it was the accepted persistent
+    /// memberships; `None` when board intent was empty and indices are raw net indices.
+    pub(crate) accepted_intent: Option<super::via_nets::Memberships>,
+}
+
+/// Why routed copper in a [`CopperPresentation`] has no single resolved display net.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetGap {
+    /// The island's pads, board assignments or via targets name two or more nets.
+    Conflict,
+    /// An explicit via assignment on the island targets a net that is not active.
+    Unresolved,
+}
+
+impl NetGap {
+    /// The stable inspection spelling reported as `net_status`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Conflict => "conflict",
+            Self::Unresolved => "unresolved",
+        }
+    }
 }
 
 /// Resolved pad geometry and net membership used by connectivity, DRC and footprint edits.
 #[derive(Clone)]
-pub(super) struct Land {
+pub(crate) struct Land {
     pub(super) key: (String, String),
     pub(super) corners: [Point; 4],
     pub(super) layers: Vec<Uuid>,
@@ -453,7 +494,7 @@ pub(super) struct Land {
     pub(super) role_membership: Option<usize>,
     pub(super) plated_slot: Option<super::slot::ResolvedPlatedSlot>,
     /// Physical layer group within one electrical pad.
-    group: usize,
+    pub(super) group: usize,
     pub(super) asymmetric_drill: Option<(Point, i64)>,
     pub(super) center: Point,
     shape: PadShape,
@@ -559,37 +600,56 @@ impl<'a> BoardView<'a> {
         let join_pads = vias.iter().any(|v| v.net_assignment.is_some());
         let physical_representatives = join_pads.then(|| members.iter().map(|nodes| nodes.first().copied()).collect::<Vec<_>>());
         let members = if join_pads { with_logical_pad_contacts(&lands, &copper, members, &DirectPadTies::capture(self)) } else { members };
+        let intent_is_accepted = include_ids || self.project().board_intent_is_accepted();
         let intent = if include_ids { self.project().accepted_net_memberships() } else { self.project().board_intent_memberships() };
         let intrinsic = super::via_nets::node_membership_with_arcs(self.project(), items, &intent);
+        let mut gaps = vec![None; members.len()];
         let island_net: Vec<_> = members
             .iter()
-            .map(|nodes| {
+            .zip(&mut gaps)
+            .map(|(nodes, gap)| {
                 let unresolved = nodes
                     .iter()
                     .filter_map(|n| n.checked_sub(lands.len() + tracks.len()).and_then(|i| vias.get(i)))
                     .any(|v| v.net_assignment.is_some_and(|a| self.project().via_net_state(a) != "active"));
                 let ids: BTreeSet<_> = nodes.iter().filter_map(|n| intrinsic[*n]).collect();
+                // Two named nets outrank an inactive target: the copper is shorted either way.
+                *gap = if ids.len() > 1 {
+                    Some(NetGap::Conflict)
+                } else if unresolved {
+                    Some(NetGap::Unresolved)
+                } else {
+                    None
+                };
                 if unresolved || ids.len() != 1 {
                     return None;
                 }
                 ids.first().copied()
             })
             .collect();
+        // Map a non-land node index back to the routed object's ID: tracks, then vias, then arcs.
+        let routed_id = |node: usize| {
+            let index = node.checked_sub(lands.len())?;
+            tracks
+                .get(index)
+                .map(|t| t.id)
+                .or_else(|| index.checked_sub(tracks.len()).and_then(|i| vias.get(i)).map(|v| v.id))
+                .or_else(|| index.checked_sub(tracks.len() + vias.len()).and_then(|i| arcs.get(i)).map(|a| a.id))
+        };
         let mut nets = BTreeMap::new();
-        for (nodes, &member) in members.iter().zip(&island_net) {
-            let name = member.and_then(|member| intent.names.get(&member).cloned().or_else(|| nodes.iter().find_map(|n| lands.get(*n)?.net.clone())));
+        let mut net_gaps = BTreeMap::new();
+        let mut routed_members = BTreeMap::new();
+        for ((nodes, &member), gap) in members.iter().zip(&island_net).zip(&gaps) {
+            if let Some(gap) = *gap {
+                net_gaps.extend(nodes.iter().filter_map(|&n| routed_id(n)).map(|id| (id, gap)));
+                continue;
+            }
+            let Some(member) = member else { continue };
+            let name = intent.names.get(&member).cloned().or_else(|| nodes.iter().find_map(|n| lands.get(*n)?.net.clone()));
             let Some(name) = name else { continue };
-            for node in nodes {
-                if let Some(index) = node.checked_sub(lands.len()) {
-                    let id = tracks
-                        .get(index)
-                        .map(|t| t.id)
-                        .or_else(|| index.checked_sub(tracks.len()).and_then(|i| vias.get(i)).map(|v| v.id))
-                        .or_else(|| index.checked_sub(tracks.len() + vias.len()).and_then(|i| arcs.get(i)).map(|a| a.id));
-                    if let Some(id) = id {
-                        nets.insert(id, name.clone());
-                    }
-                }
+            for id in nodes.iter().filter_map(|&n| routed_id(n)) {
+                nets.insert(id, name.clone());
+                routed_members.insert(id, member);
             }
         }
         let net_memberships = if let Some(representatives) = physical_representatives {
@@ -611,7 +671,8 @@ impl<'a> BoardView<'a> {
         } else {
             Vec::new()
         };
-        Ok(CopperPresentation { copper, names: nets, net_memberships, net_ids })
+        let accepted_intent = intent_is_accepted.then_some(intent);
+        Ok(CopperPresentation { copper, names: nets, net_memberships, net_ids, net_gaps, routed_members, accepted_intent })
     }
 }
 
@@ -760,6 +821,7 @@ pub(super) fn loses_contact(before: BoardView<'_>, after: BoardView<'_>, copper:
 
 /// Union-find over lands, then tracks, then vias. Returns islands plus each island's member
 /// node indices, numbered in that order.
+#[cfg(test)]
 pub(super) fn islands(lands: &[Land], tracks: &[Track], vias: &[Via]) -> (Copper, Vec<Vec<usize>>) {
     let items = CopperItems { lands, tracks, vias, arcs: &[], copper_order: &[] };
     build_islands(items, None).unwrap_or_default()
@@ -882,11 +944,7 @@ pub(super) fn via_touches_copper(view: BoardView<'_>, via: &Via) -> Result<bool,
 enum CopperShape {
     Linear(PadContour),
     Arc(ArcGeometry),
-    LayeredVia {
-        at: Point,
-        max_radius: f64,
-        groups: Vec<(PadContour, Vec<Uuid>)>,
-    },
+    LayeredVia { at: Point, max_radius: f64, groups: Vec<(PadContour, Vec<Uuid>)> },
 }
 
 impl CopperShape {
@@ -902,10 +960,8 @@ impl CopperShape {
             [(diameter, _)] => Self::Linear(PadContour::capsule(via.at, via.at, *diameter as f64 / 2.)),
             _ => {
                 let max_radius = groups.iter().map(|(diameter, _)| *diameter).max().unwrap_or(via.diameter_nm) as f64 / 2.;
-                let contours = groups
-                    .into_iter()
-                    .map(|(diameter, layers)| (PadContour::capsule(via.at, via.at, diameter as f64 / 2.), layers))
-                    .collect();
+                let contours =
+                    groups.into_iter().map(|(diameter, layers)| (PadContour::capsule(via.at, via.at, diameter as f64 / 2.), layers)).collect();
                 Self::LayeredVia { at: via.at, max_radius, groups: contours }
             }
         }
@@ -920,15 +976,15 @@ impl CopperShape {
             (None, None) => true,
         };
         match (self, other) {
-            (Self::LayeredVia { groups, .. }, Self::LayeredVia { groups: other_groups, .. }) => groups.iter().any(|(c1, l1)| {
-                other_groups.iter().any(|(c2, l2)| l1.iter().any(|layer| l2.contains(layer)) && c1.touches(c2))
-            }),
-            (Self::LayeredVia { groups, .. }, other_shape) => groups.iter().any(|(contour, layers)| {
-                shared(Some(layers.as_slice()), other_layers) && Self::Linear(contour.clone()).touches(other_shape)
-            }),
-            (other_shape, Self::LayeredVia { groups, .. }) => groups.iter().any(|(contour, layers)| {
-                shared(self_layers, Some(layers.as_slice())) && other_shape.touches(&Self::Linear(contour.clone()))
-            }),
+            (Self::LayeredVia { groups, .. }, Self::LayeredVia { groups: other_groups, .. }) => {
+                groups.iter().any(|(c1, l1)| other_groups.iter().any(|(c2, l2)| l1.iter().any(|layer| l2.contains(layer)) && c1.touches(c2)))
+            }
+            (Self::LayeredVia { groups, .. }, other_shape) => groups
+                .iter()
+                .any(|(contour, layers)| shared(Some(layers.as_slice()), other_layers) && Self::Linear(contour.clone()).touches(other_shape)),
+            (other_shape, Self::LayeredVia { groups, .. }) => groups
+                .iter()
+                .any(|(contour, layers)| shared(self_layers, Some(layers.as_slice())) && other_shape.touches(&Self::Linear(contour.clone()))),
             _ => shared(self_layers, other_layers) && self.touches(other),
         }
     }
@@ -1003,6 +1059,17 @@ pub(super) struct IslandBuilder {
     nearby: Nearby,
     /// Intentional pad edges to omit when a resumable logical contact pass is requested.
     direct_pad_ties: Vec<Option<(usize, usize)>>,
+    #[cfg(test)]
+    pub(super) walk_work: WalkWork,
+}
+
+/// Work in the current contact phase, excluding index construction and output grouping.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct WalkWork {
+    pub(super) units: usize,
+    pub(super) candidates: usize,
+    pub(super) contacts: usize,
 }
 
 /// The lower-numbered nodes still to test against the current node.
@@ -1100,7 +1167,38 @@ impl IslandBuilder {
             node: lands,
             nearby: Nearby::Lookup,
             direct_pad_ties: Vec::new(),
+            #[cfg(test)]
+            walk_work: WalkWork::default(),
         }
+    }
+
+    /// Finish native contact enumeration, reusing the same contour bounds, index and roots
+    /// for the optional direct pad pass instead of enumerating all pairs with X overlap.
+    /// With `pad_contacts`, direct pad pairs are joined except intentional edges of verified
+    /// placed net ties, as in the copper short checks. The caller still decides which groups
+    /// to check before publishing any edit.
+    #[cfg(test)]
+    pub(super) fn complete(lands: &[Land], tracks: &[Track], vias: &[Via], pad_contacts: Option<&DirectPadTies>) -> Self {
+        Self::complete_with_order(lands, tracks, vias, &[], pad_contacts)
+    }
+
+    /// Finish native contact enumeration using the board's copper layer order for per-layer
+    /// via pad stacks.
+    pub(super) fn complete_with_order(
+        lands: &[Land],
+        tracks: &[Track],
+        vias: &[Via],
+        copper_order: &[Uuid],
+        pad_contacts: Option<&DirectPadTies>,
+    ) -> Self {
+        let mut builder = Self::with_order(lands, tracks, vias, copper_order);
+        while !builder.step(usize::MAX) {}
+        if let Some(ties) = pad_contacts {
+            builder.begin_pad_contacts();
+            builder.install_direct_pad_ties(lands, ties);
+            while !builder.step_pads(lands.len(), usize::MAX) {}
+        }
+        builder
     }
 
     /// The same builder forced onto one path, to check that both give the same islands.
@@ -1116,10 +1214,16 @@ impl IslandBuilder {
     /// Install a captured tie policy for the logical pad pass. `lands` must use this
     /// builder's original pad order. Non-pad contacts never consult the policy.
     pub(super) fn with_direct_pad_ties(mut self, lands: &[Land], ties: &DirectPadTies) -> Self {
+        self.install_direct_pad_ties(lands, ties);
+        self
+    }
+
+    /// Install the tie policy on a builder whose routed pass is reused for the pad pass.
+    /// An empty policy leaves ordinary boards without a per-land map.
+    pub(super) fn install_direct_pad_ties(&mut self, lands: &[Land], ties: &DirectPadTies) {
         if !ties.is_empty() {
             self.direct_pad_ties = lands.iter().map(|land| ties.member(&land.key)).collect();
         }
-        self
     }
 
     /// Resume direct pad contacts from legacy roots, preserving the separate clearance map.
@@ -1140,14 +1244,20 @@ impl IslandBuilder {
         self
     }
 
-    /// Begin direct pad contacts on the existing roots and index after the track/via pass.
-    fn begin_pad_contacts(&mut self) {
+    /// Begin direct pad contacts on the existing roots and index after the track/via pass,
+    /// starting a separate walk at node zero. The next lookup resets the reusable cursor.
+    pub(super) fn begin_pad_contacts(&mut self) {
         self.node = 0;
         self.nearby = Nearby::Lookup;
+        #[cfg(test)]
+        {
+            self.walk_work = WalkWork::default();
+        }
     }
 
-    /// Evaluate at most `budget` work units of direct pad pairs, without rechecking track/via
-    /// contacts. Only pads, the first `pads` nodes, are joined.
+    /// Evaluate at most `budget` work units of direct pad pairs, without rechecking routed
+    /// contacts. Only pads, the first `pads` nodes, are joined. For linear pad contours,
+    /// `overlaps` (used by the native pad sweep) and `touches` are the same closed-contact test.
     pub(super) fn step_pads(&mut self, pads: usize, budget: usize) -> bool {
         self.advance(pads, budget)
     }
@@ -1166,6 +1276,12 @@ impl IslandBuilder {
             let i = self.node;
             if i >= end {
                 return true;
+            }
+            // In tests count the same work envelope as the scheduler's budget: lookup,
+            // every visited branch/leaf (including pruned visits), and end-of-source steps.
+            #[cfg(test)]
+            {
+                self.walk_work.units += 1;
             }
             let next = match (&mut self.nearby, &self.index) {
                 (Nearby::Lookup, index) => {
@@ -1187,17 +1303,25 @@ impl IslandBuilder {
                 self.nearby = Nearby::Lookup;
                 continue;
             };
+            #[cfg(test)]
+            {
+                self.walk_work.candidates += 1;
+            }
             if self.routed_contact(i, j)
                 && (i >= self.direct_pad_ties.len() || !allows_direct_pad_tie(self.direct_pad_ties[i], self.direct_pad_ties[j]))
             {
                 join(&mut self.parent, i, j);
+                #[cfg(test)]
+                {
+                    self.walk_work.contacts += 1;
+                }
             }
         }
         self.node >= end
     }
 
-    /// Test one routed pair in node order (`i > j`), with any via first. Pad-only pairs
-    /// are checked separately by callers that need direct land overlap.
+    /// Test one pair in node order (`i > j`). Through vias span all copper layers. The
+    /// caller selects whether to enumerate pad-only pairs apart from the routed walk.
     fn routed_contact(&self, i: usize, j: usize) -> bool {
         let (a, b) = (self.bounds[i], self.bounds[j]);
         a[0] <= b[2]
@@ -1217,6 +1341,45 @@ impl IslandBuilder {
         self.node = 0;
         while !self.step(usize::MAX) {}
         (0..self.parent.len()).map(|i| find(&mut self.parent, i)).collect()
+    }
+
+    /// Group completed roots without consuming the builder or allocating identity maps.
+    pub(super) fn members(&mut self) -> Vec<Vec<usize>> {
+        let parent = &mut self.parent;
+        let mut roots = BTreeMap::new();
+        let mut members: Vec<Vec<usize>> = Vec::new();
+        for node in 0..parent.len() {
+            let root = find(parent, node);
+            let next = roots.len();
+            let island = *roots.entry(root).or_insert(next);
+            if island == members.len() {
+                members.push(Vec::new());
+            }
+            members[island].push(node);
+        }
+        members
+    }
+
+    /// Consume the builder and return canonical island groups without identity maps.
+    pub(super) fn finish_members(mut self) -> Vec<Vec<usize>> {
+        self.members()
+    }
+
+    /// Populate pad/track/via island identity maps from already grouped members.
+    pub(super) fn copper_from_members(lands: &[Land], tracks: &[Track], vias: &[Via], members: &[Vec<usize>]) -> Copper {
+        let mut copper = Copper::default();
+        for (island, nodes) in members.iter().enumerate() {
+            for &node in nodes {
+                if let Some(land) = lands.get(node) {
+                    copper.pads.insert(land.key.clone(), island);
+                } else if let Some(track) = tracks.get(node - lands.len()) {
+                    copper.tracks.insert(track.id, island);
+                } else if let Some(via) = vias.get(node - lands.len() - tracks.len()) {
+                    copper.vias.insert(via.id, island);
+                }
+            }
+        }
+        copper
     }
 
     /// Canonicalize completed roots to the existing pad/track/via identity maps.
@@ -1396,20 +1559,31 @@ fn short_from_members_with_arcs(
     };
     let intent = project.board_intent_memberships();
     let intrinsic = super::via_nets::node_membership_with_arcs(project, items, &intent);
-    members.iter().filter(|island| island.iter().any(|node| is_added(*node))).find_map(|island| {
-        let mut nets = island.iter().filter_map(|node| intrinsic[*node]);
-        let first = nets.next()?;
-        let second = nets.find(|net| *net != first)?;
-        let name = |id| {
-            intent
-                .names
-                .get(&id)
-                .cloned()
-                .or_else(|| island.iter().find_map(|n| (intrinsic[*n] == Some(id)).then(|| lands.get(*n)?.net.clone()).flatten()))
-                .unwrap_or_else(|| format!("net {}", id + 1))
-        };
-        Some((name(first), name(second)))
-    })
+    members
+        .iter()
+        .filter(|island| island.iter().any(|node| is_added(*node)))
+        .find_map(|island| intrinsic_short(island, lands, &intent, |node| intrinsic[node]))
+}
+
+/// Name two different intrinsic nets on the same already-selected physical island.
+pub(super) fn intrinsic_short(
+    island: &[usize],
+    lands: &[Land],
+    intent: &super::via_nets::Memberships,
+    net: impl Fn(usize) -> Option<usize>,
+) -> Option<(String, String)> {
+    let mut nets = island.iter().filter_map(|&node| net(node));
+    let first = nets.next()?;
+    let second = nets.find(|net| *net != first)?;
+    let name = |id| {
+        intent
+            .names
+            .get(&id)
+            .cloned()
+            .or_else(|| island.iter().find_map(|&n| (net(n) == Some(id)).then(|| lands.get(n)?.net.clone()).flatten()))
+            .unwrap_or_else(|| format!("net {}", id + 1))
+    };
+    Some((name(first), name(second)))
 }
 
 /// Map `point` from one placement of a pad land to another, keeping its place relative to the
@@ -1936,7 +2110,17 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                 layer = change.layer;
                 let id = crate::fresh_id()?;
                 added.insert(id);
-                vias.push(Via { id, net_assignment: None, locked: false, at: pair[0], diameter_nm, drill_nm, pad_stack: None, test_points: Default::default() });
+                vias.push(Via {
+                    id,
+                    net_assignment: None,
+                    locked: false,
+                    protection: None,
+                    at: pair[0],
+                    diameter_nm,
+                    drill_nm,
+                    pad_stack: None,
+                    test_points: Default::default(),
+                });
             }
             let id = crate::fresh_id()?;
             added.insert(id);
@@ -1946,15 +2130,24 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         if let Some(change) = changes.next() {
             let id = crate::fresh_id()?;
             added.insert(id);
-            vias.push(Via { id, net_assignment: None, locked: false, at: points[change.at], diameter_nm, drill_nm, pad_stack: None, test_points: Default::default() });
+            vias.push(Via {
+                id,
+                net_assignment: None,
+                locked: false,
+                protection: None,
+                at: points[change.at],
+                diameter_nm,
+                drill_nm,
+                pad_stack: None,
+                test_points: Default::default(),
+            });
         }
     } else if let Some(at) = via_at {
         let id = crate::fresh_id()?;
         added.insert(id);
         let explicit_diameter = params.get("via_diameter_nm").map(|_| param(params, "via_diameter_nm")).transpose()?;
         let explicit_drill = params.get("via_drill_nm").map(|_| param(params, "via_drill_nm")).transpose()?;
-        let pad_stack: Option<super::padstack::ViaPadStack> =
-            if params.get("pad_stack").is_some() { param(params, "pad_stack")? } else { None };
+        let pad_stack: Option<super::padstack::ViaPadStack> = if params.get("pad_stack").is_some() { param(params, "pad_stack")? } else { None };
         let (diameter_nm, drill_nm) = match &policy {
             Some(policy) => policy.via_sizes(explicit_diameter, explicit_drill)?,
             None => (explicit_diameter.unwrap_or(effective.preferred_via_diameter_nm), explicit_drill.unwrap_or(effective.preferred_via_drill_nm)),
@@ -1963,6 +2156,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             id,
             net_assignment: promoted.as_ref().map(|(_, a)| *a),
             locked: false,
+            protection: None,
             at,
             diameter_nm,
             drill_nm,
