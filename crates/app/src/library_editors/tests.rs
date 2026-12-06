@@ -2941,17 +2941,22 @@ fn apply_local_footprint_restores_board_camera_and_hidden_layers_after_schematic
     app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":return_view.0})).unwrap();
     let doc_id = app.views.view(return_view).unwrap().definition.unwrap();
 
-    // Switch the return view to Schematic with a distinct camera while the forked draft stays open.
-    app.run_window_command(&ctx, "view.set_workspace", &json!({"view":return_view.0,"workspace":"schematic"})).unwrap();
-    assert_eq!(app.views.active.workspace, crate::Workspace::Schematic);
-    assert!(!app.views.active.auxiliary());
-    app.views.active.camera.set_zoom(0.5);
-    app.views.active.camera.center_on(pcbcraft_engine::schematic::Point { x_nm: -40_000_000, y_nm: 30_000_000 });
-    assert_ne!(app.views.active.camera.center(), saved_center);
+    // Switch the return view itself to Schematic with a distinct camera while the forked draft stays open.
+    app.views.switch_workspace(return_view, crate::Workspace::Schematic, &app.session);
+    {
+        let switched = app.views.view_mut(return_view).unwrap();
+        assert_eq!(switched.workspace, crate::Workspace::Schematic);
+        assert!(!switched.auxiliary());
+        switched.camera.set_zoom(0.5);
+        switched.camera.center_on(pcbcraft_engine::schematic::Point { x_nm: -40_000_000, y_nm: 30_000_000 });
+        assert_ne!(switched.camera.center(), saved_center);
+        assert_ne!(switched.camera.zoom().to_bits(), saved_zoom.to_bits());
+    }
 
     let doc_rev = app.library_editors.documents[&doc_id].session.revision();
     app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":doc_id,"expected_revision":doc_rev})).unwrap();
 
+    assert_eq!(app.views.active.id(), return_view);
     let returned = app.views.view(return_view).unwrap();
     assert_eq!(returned.workspace, crate::Workspace::Board);
     assert!(!returned.auxiliary());
