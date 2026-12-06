@@ -8,6 +8,7 @@ mod browser_capture;
 pub mod budget;
 pub mod checker;
 mod envelope;
+pub mod erc;
 mod fixture;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pointer;
@@ -935,6 +936,68 @@ mod tests {
         let mut unlabeled = environment();
         unlabeled.hardware.clear();
         assert!(run(&artifact, unlabeled, 1).is_err());
+    }
+
+    /// ERC diagnostics time cold and warm shared-registry runs over a saved artifact while
+    /// verifying deterministic output, exact totals and input validation outside the timers.
+    #[test]
+    fn erc_diagnostic_records_timings_and_preserves_exact_totals() {
+        let artifact = generate("reference-v1", "test").unwrap();
+        assert!(erc::run(&artifact, environment(), 0).is_err());
+        assert!(erc::run(&artifact, environment(), 1001).is_err());
+        let mut unlabeled = environment();
+        unlabeled.hardware.clear();
+        assert!(erc::run(&artifact, unlabeled, 1).is_err());
+
+        let report = erc::run(&artifact, environment(), 2).unwrap();
+        assert_eq!(report["schema"], "pcbcraft-erc-performance/1");
+        assert_eq!(report["iterations"], 2);
+        assert_eq!(report["recipe"], "reference-v1");
+        assert_eq!(report["geometry"]["sheets"], 1);
+        assert_eq!(report["geometry"]["symbols"], 8);
+        assert_eq!(report["geometry"]["components"], 8);
+        assert_eq!(report["geometry"]["max_net_pins"], 8);
+        assert_eq!(report["erc_summary"]["total_findings"], 8);
+        assert_eq!(report["erc_summary"]["error_count"], 0);
+        assert_eq!(report["erc_summary"]["truncated"], false);
+        let rules = report["erc_summary"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["rule"], "no_connect");
+        assert_eq!(rules[0]["total_findings"], 8);
+        assert_eq!(rules[0]["detailed_findings"], 8);
+        assert_eq!(rules[0]["truncated"], false);
+        for id in ["erc.decode_cold", "erc.run_cold", "erc.run_warm"] {
+            let metric = report["metrics"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap();
+            assert_eq!(metric["samples_ms"].as_array().unwrap().len(), 2);
+        }
+    }
+
+    /// ERC diagnostics exercise the 64-sheet, 4,096-symbol `schematic-limits-v1` workload with
+    /// one 4,096-pin global net, preserving exact totals and determinism across detail capping.
+    #[test]
+    fn erc_diagnostic_measures_schematic_limits_with_exact_totals_and_determinism() {
+        let artifact = generate("schematic-limits-v1", "test").unwrap();
+        let report = erc::run(&artifact, environment(), 5).unwrap();
+        assert_eq!(report["schema"], "pcbcraft-erc-performance/1");
+        assert_eq!(report["recipe"], "schematic-limits-v1");
+        assert_eq!(report["geometry"]["sheets"], 64);
+        assert_eq!(report["geometry"]["symbols"], 4096);
+        assert_eq!(report["geometry"]["components"], 4096);
+        assert_eq!(report["geometry"]["max_net_pins"], 4096);
+        assert_eq!(report["erc_summary"]["total_findings"], 4096);
+        assert_eq!(report["erc_summary"]["error_count"], 0);
+        assert_eq!(report["erc_summary"]["truncated"], true);
+        let rules = report["erc_summary"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["rule"], "no_connect");
+        assert_eq!(rules[0]["total_findings"], 4096);
+        assert_eq!(rules[0]["detailed_findings"], 256);
+        assert_eq!(rules[0]["truncated"], true);
+        for id in ["erc.decode_cold", "erc.run_cold", "erc.run_warm"] {
+            let metric = report["metrics"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap();
+            assert_eq!(metric["samples_ms"].as_array().unwrap().len(), 5);
+        }
+        eprintln!("ERC-TIMING {}", serde_json::to_string(&report["metrics"]).unwrap());
     }
 
     /// Deferred live `pcb.merge_tracks` on `envelope-v1` (65,536 tracks, 32,768 selected)
