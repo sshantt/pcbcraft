@@ -456,7 +456,7 @@ fn arc_only_board_preflights_native_16_mib_document_limit() {
     let mut remaining = MAX_DOCUMENT_BYTES - bytes - 32;
     for i in 0.. {
         let net = &mut nets[i % 2];
-        let name = format!("arc-budget-{i:05}-{suffix}");
+        let name = format!("budget-{i:05}-{suffix}");
         let framing = if net.names.is_empty() { 2 } else { 3 };
         if remaining < name.len() + framing {
             if remaining >= 4 {
