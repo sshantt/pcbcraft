@@ -299,7 +299,8 @@ It runs the desktop editor's File › Save through the same storage code, and
 returns when the write is done. Documents the session did not change keep their
 exact bytes, so saving an unedited project changes nothing and moving one part
 changes only that part's lines. Upgrades applied on opening, such as paper for a
-sheet without any, are written only with a later edit to that document. A
+sheet without any or permanent schematic object IDs, do not trigger a write on
+their own; they are written together once the session saves an edit. A
 project saved in an older format is rewritten in the current one by its first
 save, as the desktop editor's Save does. The reply gives the written `path`, its `format`
 (`folder` or `archive`; Save keeps the opened form) and the session `revision`;

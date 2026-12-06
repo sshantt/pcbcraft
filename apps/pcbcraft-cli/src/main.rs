@@ -133,11 +133,19 @@ fn headless_options(mut options: &[OsString]) -> Option<(SessionScope, Option<&P
     Some((scope, path))
 }
 
-/// A project opened for a headless session: the snapshot it serves and, in edit scope, that
-/// same snapshot with the storage baseline that `file.save` writes back against.
+/// The on-disk snapshot and storage baseline that `file.save` writes back against, together with
+/// the opening-upgraded snapshot served to the session when `prepare_opened` changed it.
+struct Saved {
+    on_disk: Arc<Project>,
+    opened: Option<Arc<Project>>,
+    baseline: Baseline,
+}
+
+/// A project opened for a headless session: the snapshot it serves and, in edit scope, its
+/// saved baseline for `file.save`.
 struct Opened {
     project: Arc<Project>,
-    saved: Option<(Arc<Project>, Baseline)>,
+    saved: Option<Saved>,
 }
 
 /// Validate a bounded native project before serving it. Read-only startup must not recover an
@@ -156,14 +164,16 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
 
 /// Open `path` (made absolute against the working folder) through the desktop's reader and
 /// serve the snapshot with the desktop's in-memory opening upgrades applied, such as paper for
-/// a sheet without any. The upgraded snapshot is what `file.save` compares against, so an
-/// upgrade alone writes nothing: a document keeps its bytes until the session edits it, and
-/// then it is written with the upgrade. The baseline's disk check still uses the bytes read.
+/// a sheet without any or permanent schematic object IDs. Keeping both the raw on-disk snapshot
+/// and the opening-upgraded one lets an unedited `file.save` write nothing on current-format
+/// files while any later edit publishes all opening upgrades atomically against the true
+/// on-disk baseline (never mixing UUID-bearing and UUID-less schematic documents).
 fn open_for_edit(path: &Path) -> Result<Opened, String> {
     let path = std::path::absolute(path).map_err(|error| error.to_string())?;
-    let (read, baseline) = pcbcraft_storage::in_place::open(&path)?;
-    let project = prepare_opened(read)?;
-    Ok(Opened { project: Arc::clone(&project), saved: Some((project, baseline)) })
+    let (on_disk, baseline) = pcbcraft_storage::in_place::open(&path)?;
+    let project = prepare_opened(Arc::clone(&on_disk))?;
+    let opened = (!Arc::ptr_eq(&project, &on_disk)).then(|| Arc::clone(&project));
+    Ok(Opened { project, saved: Some(Saved { on_disk, opened, baseline }) })
 }
 
 /// A headless session whose `file.save_as` writes new project copies through [`save_copy`] and
@@ -189,21 +199,29 @@ fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) 
 /// `saved` as they were: a different project than the one opened (after `project.new`, say), a
 /// project changed on disk since it was opened or last saved, a writer lock held by another
 /// saver (not waited for), or an I/O failure.
-fn save_in_place(saved: &mut Option<(Arc<Project>, Baseline)>, project: Arc<Project>) -> Result<SavedProject, Failure> {
-    let Some((previous, baseline)) = saved.as_ref() else {
+fn save_in_place(saved: &mut Option<Saved>, project: Arc<Project>) -> Result<SavedProject, Failure> {
+    let Some(current) = saved.as_ref() else {
         return Err(Failure::new(ErrorCode::Unavailable, "This session has no saved location; use file.save_as to write a new project."));
     };
-    if !previous.same_document(&project) {
+    if !current.on_disk.same_document(&project) {
         return Err(Failure::new(
             ErrorCode::Unavailable,
             "The open project is not the one this session opened; use file.save_as to write it as a new project.",
         ));
     }
-    let (written, next) = baseline
-        .save(project, Some(previous), &mut |_| Ok(()))
-        .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("could not save {}: {error}", baseline.path().display())))?;
-    let result = SavedProject { snapshot: Arc::clone(&written), path: next.path().to_owned(), encoding: next.encoding() };
-    *saved = Some((written, next));
+    let unedited_opening = !current.baseline.needs_upgrade() && current.opened.as_ref().is_some_and(|opened| Arc::ptr_eq(opened, &project));
+    let to_write = if unedited_opening { Arc::clone(&current.on_disk) } else { Arc::clone(&project) };
+    let (written, next) = current
+        .baseline
+        .save(to_write, Some(&current.on_disk), &mut |_| Ok(()))
+        .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("could not save {}: {error}", current.baseline.path().display())))?;
+    let (result_snapshot, next_saved) = if unedited_opening {
+        (project, Saved { on_disk: written, opened: current.opened.clone(), baseline: next })
+    } else {
+        (Arc::clone(&written), Saved { on_disk: written, opened: None, baseline: next })
+    };
+    let result = SavedProject { snapshot: result_snapshot, path: next_saved.baseline.path().to_owned(), encoding: next_saved.baseline.encoding() };
+    *saved = Some(next_saved);
     Ok(result)
 }
 
@@ -522,6 +540,116 @@ mod tests {
         let written = save(&mut session);
         assert_ne!(written["isError"], true, "{written}");
         assert_eq!(files(&path), before);
+    }
+
+    /// Build a multi-sheet current-format project without schematic object UUIDs, matching a
+    /// v0.2.0 folder or `.pc` archive before permanent object IDs were added.
+    fn pre_uuid_current_project(root: &Path, encoding: Encoding) -> PathBuf {
+        let mut s = pcbcraft_engine::Session::default();
+        s.apply("project.new", &serde_json::json!({"name": "Pre-UUID"})).unwrap();
+        let rev = s.revision();
+        s.apply(pcbcraft_engine::PLACE_RESISTOR, &serde_json::json!({"x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+        let rev = s.revision();
+        s.apply(pcbcraft_engine::sheets::CREATE_SHEET, &serde_json::json!({"name": "Second", "expected_revision": rev})).unwrap();
+        let second = s.project().unwrap().sheets().nth(1).unwrap().target.id();
+        let rev = s.revision();
+        s.apply(pcbcraft_engine::PLACE_RESISTOR, &serde_json::json!({"sheet": second, "x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+        let mut documents = pcbcraft_engine::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+        for (path, bytes) in &mut documents {
+            let lists: &[&str] = if path == ENTRY_POINT {
+                &["components"]
+            } else if path.starts_with("sheets/") {
+                &["symbols", "wires", "junctions", "net_labels", "labels", "subsheets"]
+            } else {
+                continue;
+            };
+            let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            for list in lists {
+                for record in value.get_mut(*list).and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
+                    record.as_object_mut().unwrap().remove("uuid");
+                }
+            }
+            *bytes = serde_json::to_vec_pretty(&value).unwrap();
+        }
+        let path = root.join(if encoding == Encoding::Zip { "pre-uuid.pc" } else { "pre-uuid" });
+        if encoding == Encoding::Zip {
+            std::fs::write(&path, pcbcraft_engine::persistence::encode_packed_documents(documents).unwrap()).unwrap();
+        } else {
+            pcbcraft_storage::save(&path, None, &documents, &mut |_| Ok(())).unwrap();
+        }
+        let (raw, baseline) = pcbcraft_storage::in_place::open(&path).unwrap();
+        assert!(!raw.saves_object_ids(), "fixture must start without schematic object UUIDs");
+        assert!(!baseline.needs_upgrade(), "fixture must already use current format headers");
+        path
+    }
+
+    /// Saving a single-document edit (`project.rename` or `schematic.move_symbol`) on a pre-UUID
+    /// current-format project upgrades all schematic documents atomically so the saved project
+    /// reopens cleanly with permanent object IDs, even after an earlier unedited `file.save`.
+    #[test]
+    fn headless_save_of_pre_uuid_current_project_writes_object_ids_consistently() {
+        for encoding in [Encoding::Json, Encoding::Zip] {
+            for edit_sheet in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = std::fs::canonicalize(dir.path()).unwrap();
+                let path = pre_uuid_current_project(&root, encoding);
+                let before = project_bytes(&path);
+                let opened = load_project(&path, SessionScope::Edit).unwrap();
+                let expected_uuids: Vec<_> =
+                    opened.project.object_keys().map(|key| (key, opened.project.object_uuid(key.0, key.1).unwrap())).collect();
+                assert!(!expected_uuids.is_empty());
+                let first_sheet = opened.project.sheet_target().id();
+                let symbol = opened.project.symbols[0].id();
+                let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(opened));
+
+                // An unedited save leaves the pre-UUID files untouched and keeps the true baseline.
+                let noop = save(&mut session);
+                assert_ne!(noop["isError"], true, "{noop}");
+                assert_eq!(project_bytes(&path), before, "{encoding:?} edit_sheet={edit_sheet}");
+                assert!(!pcbcraft_storage::in_place::open(&path).unwrap().0.saves_object_ids());
+
+                if edit_sheet {
+                    let moved = pcbcraft_mcp::call_tool(
+                        &mut session,
+                        "execute",
+                        &serde_json::json!({
+                            "command": pcbcraft_engine::MOVE_SYMBOL,
+                            "params": {"sheet": first_sheet, "symbol": symbol, "x_nm": 1_270_000, "y_nm": 0},
+                            "inspect": false
+                        }),
+                    );
+                    assert_ne!(moved["isError"], true, "{moved}");
+                } else {
+                    rename(&mut session, "Upgraded headless");
+                }
+
+                let written = save(&mut session);
+                assert_ne!(written["isError"], true, "{written}");
+                let (reopened_raw, _) = pcbcraft_storage::in_place::open(&path).unwrap();
+                assert!(reopened_raw.saves_object_ids(), "{encoding:?} edit_sheet={edit_sheet}");
+                let reopened = pcbcraft_storage::open(&path).unwrap();
+                assert!(reopened.saves_object_ids(), "{encoding:?} edit_sheet={edit_sheet}");
+                if edit_sheet {
+                    assert_eq!(reopened.symbols[0].position.x_nm, 1_270_000);
+                } else {
+                    assert_eq!(reopened.name, "Upgraded headless");
+                }
+                for (key, uuid) in &expected_uuids {
+                    assert_eq!(reopened.object_uuid(key.0, key.1), Some(*uuid), "{encoding:?} edit_sheet={edit_sheet}");
+                }
+
+                // A follow-up edit saves cleanly against the upgraded baseline and keeps every UUID.
+                rename(&mut session, "Saved again");
+                let second = save(&mut session);
+                assert_ne!(second["isError"], true, "{second}");
+                let reopened_again = pcbcraft_storage::open(&path).unwrap();
+                assert_eq!(reopened_again.name, "Saved again");
+                assert!(reopened_again.saves_object_ids());
+                for (key, uuid) in &expected_uuids {
+                    assert_eq!(reopened_again.object_uuid(key.0, key.1), Some(*uuid));
+                }
+            }
+        }
     }
 
     /// An editable session opened with `--project` writes its edits back with `file.save`; the
