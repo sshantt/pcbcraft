@@ -833,7 +833,8 @@ fn pair_class_commands_share_live_headless_and_read_only_mcp_behavior() {
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|net| net["id"].is_string().then(|| net["id"].clone()))
+        .filter(|net| net["id"].is_string())
+        .map(|net| net["id"].clone())
         .collect();
     assert_eq!(ids.len(), 2);
     let pair = nets::new_pair_id().unwrap();
