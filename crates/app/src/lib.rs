@@ -3600,7 +3600,7 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(render) = &active.render {
             return render.mesh_ready_rect().is_some_and(|canvas| canvas.contains(pos))
-                && !render.cards.iter().any(|card| card.is_positive() && card.contains(pos))
+                && !render.cards.into_iter().flatten().any(|card| card.is_positive() && card.contains(pos))
                 && !over_workspace_card
                 && background_layer;
         }

@@ -110,7 +110,7 @@ pub(crate) struct State {
     key: u64,
     camera: Camera,
     pub(crate) canvas_rect: Option<Rect>,
-    pub(crate) cards: [Rect; 4],
+    pub(crate) cards: Option<[Rect; 4]>,
     fit: bool,
     compass_drag: Drag,
     trace: LiveTrace,
@@ -885,12 +885,13 @@ impl PcbApp {
         solidcraft_viewport_egui::paint_background(&painter, canvas, tokens.canvas, tokens.board_canvas.lerp_to_gamma(tokens.canvas, 0.6));
         // The bar sits clear of the cards, the compass and what the window floats over the pane;
         // the view has no selection to frame. Fit and the notices keep above it.
-        state.cards = [browser, layers_panel, filters_panel, navigator];
-        let cards = [browser, layers_panel, filters_panel, navigator].into_iter().chain(covered.iter().copied()).collect::<Vec<_>>();
+        let card_rects = [browser, layers_panel, filters_panel, navigator];
+        state.cards = Some(card_rects);
+        let cards = card_rects.into_iter().chain(covered.iter().copied()).collect::<Vec<_>>();
         let bar = canvas_navigation::layout(workspace::catalog::uncovered(canvas, &cards), false);
         let clear = workspace::catalog::uncovered(canvas, &[bar.rect]);
         let dragging = if state.mesh.is_some() {
-            navigate(ui, canvas, state.cards, &mut state.camera, navigation, nav_toggle, focused && !blocked)
+            navigate(ui, canvas, card_rects, &mut state.camera, navigation, nav_toggle, focused && !blocked)
         } else {
             nav_toggle.reset_last_pos();
             false

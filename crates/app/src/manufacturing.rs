@@ -17,10 +17,10 @@ struct Opened {
 #[derive(Debug, Default)]
 pub(super) struct State {
     binding: Arc<()>,
-    opened: Option<Arc<Opened>>,
+    pub(super) opened: Option<Arc<Opened>>,
     failure: Option<String>,
     visible: Vec<bool>,
-    camera: Camera,
+    pub(super) camera: Camera,
     highlighted: Option<pcbcraft_engine::schematic::Point>,
     tab: usize,
 }

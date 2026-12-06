@@ -12,7 +12,7 @@ impl PcbApp {
     /// The navigation bar keeps clear of `covered`, what the window floats over the pane.
     pub(crate) fn manufacturing_pane(&mut self, ui: &mut Ui, id: ViewId, covered: &[Rect]) {
         let navigation = self.preferences.navigation;
-        let focused = self.views.active.id() == id;
+        let pane_focused = self.views.active.id() == id;
         let (name, blocked) = (self.canvas_name(id, "Fabrication canvas"), self.navigation_blocked());
         let Some(view) = self.views.view_mut(id) else { return };
         let (Some(state), nav_toggle) = (view.manufacturing.as_mut(), &mut view.nav_toggle) else { return };
@@ -116,7 +116,7 @@ impl PcbApp {
             state.camera.set_uncovered(canvas, pcbcraft_chrome::workspace::catalog::uncovered(canvas, &[bar.rect]));
             let (_, response) = ui.allocate_exact_size(canvas.size(), Sense::click_and_drag());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::GenericContainer, ui.is_enabled(), "Fabrication canvas"));
-            paint(ui, response, state, navigation, nav_toggle, focused && !blocked);
+            paint(ui, response, state, navigation, nav_toggle, pane_focused && !blocked);
             if let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, id, &bar, &name, false, false) {
                 state.camera.navigate_bar(command);
                 ui.ctx().request_repaint();
