@@ -584,7 +584,6 @@ fn decode_footprint(path: &str, text: &str) -> Result<FootprintDefinition, Check
     if !definition.has_valid_identity() {
         return Err(CheckError::Malformed { file: path.into(), reason: "invalid footprint identity".into() });
     }
-    check_flat_capture(&definition, path)?;
     // Leave oversized footprints to the existing capture limit instead of scanning their pads.
     if definition.pads.len() <= MAX_PADS
         && let Some(index) = definition.pads.iter().position(|pad| crate::schematic::PinNumber::new(&pad.number).is_none())
@@ -592,16 +591,6 @@ fn decode_footprint(path: &str, text: &str) -> Result<FootprintDefinition, Check
         return Err(CheckError::Malformed { file: path.into(), reason: format!("invalid footprint pad number at pads[{index}].number") });
     }
     Ok(definition)
-}
-
-/// The independent library-check capture iterates flat pad records. Refuse explicit stacks
-/// until the checker can retain all their findings instead of silently dropping pads.
-fn check_flat_capture(definition: &FootprintDefinition, file: &str) -> Result<(), CheckError> {
-    if definition.pad_stacks.is_empty() {
-        Ok(())
-    } else {
-        Err(CheckError::Malformed { file: file.into(), reason: "library.check does not yet capture explicit pad stacks".into() })
-    }
 }
 
 /// Decode a transported part with native format and header checks but without strict package-map validation.
@@ -619,13 +608,16 @@ fn decode_part(path: &str, text: &str) -> Result<PartDefinition, CheckError> {
 
 /// Preserve native content errors for transported definitions and typed drafts, while keeping
 /// the unsupported-format error for versions the native validator does not recognize.
+/// Fixed parameter values are checked too, so a value the catalog loader would refuse (such
+/// as a quantity written `"1.0"`) is reported as malformed with its parameter and rule.
 fn validate_part_format(file: &str, part: &PartDefinition) -> Result<(), CheckError> {
     part.validate_format().map_err(|error| match error {
         PartFormatError::Incompatible(_) if PartDefinition::supported_format(&part.format).is_none() => {
             CheckError::UnsupportedFormat { file: file.into(), format: part.format.clone() }
         }
         PartFormatError::Incompatible(reason) | PartFormatError::InvalidContent(reason) => CheckError::Malformed { file: file.into(), reason },
-    })
+    })?;
+    part.validate_fixed_parameters().map_err(|reason| CheckError::Malformed { file: file.into(), reason })
 }
 
 /// Keep every pad in authored order and number its same-number occurrences.
@@ -812,7 +804,6 @@ impl Capture {
                     let definition = catalog
                         .footprint(&target.library, &target.id, target.revision)
                         .ok_or_else(|| CheckError::Unresolved { kind: "footprint", reference: target.clone() })?;
-                    check_flat_capture(&definition, file)?;
                     let pads = definition.pads.iter().enumerate().map(|(index, pad)| (u64::try_from(index).unwrap_or(u64::MAX), pad));
                     let footprint = capture_footprint(target.clone(), CaptureSource::Catalog, pads, work)?;
                     entry.insert(footprint);
