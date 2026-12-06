@@ -573,7 +573,7 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.set_footprint_reference_text", Edit, json!({"footprint":footprint,"appearance":{"visible":false},"expected_revision":null})),
             (
                 "pcb.set_footprint_transform",
-                Edit,
+                Report("dragged_tracks"),
                 json!({"footprint":footprint,"x_nm":8_000_000,"y_nm":10_000_000,"rotation":90,"expected_revision":null}),
             ),
             (
@@ -627,7 +627,7 @@ fn placement_cases(coverage: &mut Coverage) {
     seed(&mut s, "pcb.place_assigned_footprint", json!({"component":component,"x_nm":0,"y_nm":0}));
     let state = seed(&mut s, "pcb.place_assigned_footprint", json!({"component":other,"x_nm":5_000_000,"y_nm":3_000_000}));
     let footprints: Vec<_> = state["project"]["board"]["footprints"].as_array().unwrap().iter().map(|footprint| &footprint["id"]).collect();
-    coverage.run(&s, &[("pcb.align_footprints", Edit, json!({"footprints":footprints,"mode":"top","expected_revision":null}))]);
+    coverage.run(&s, &[("pcb.align_footprints", Report("dragged_tracks"), json!({"footprints":footprints,"mode":"top","expected_revision":null}))]);
 }
 
 /// Compare pin-function selection on a placed dual amplifier with alternate functions.
@@ -755,7 +755,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ("no paired fixture with a net spanning sheets", &["nets.sheet_overview"]),
     ("no paired multi-component field update with per-component readback", &["part.set_fields"]),
     ("no paired polarized footprint with an orientation finding", &["pcb.check_assembly"]),
-    ("headless-only command: omitted from live discovery and refused by live editors", &["project.import_kicad_schematic"]),
+    ("headless-only command: omitted from live discovery and refused by live editors", &["library.check", "project.import_kicad_schematic"]),
     ("no paired group reflection with mirror-specific state assertions", &["schematic.mirror_items"]),
     (
         "added on main after this slice; not yet paired",
@@ -764,18 +764,51 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "electrical_intent.inspect",
             "electrical_intent.set",
             "library.apply_adoption",
+            "library.lifecycle_assertion",
             "library.preview_adoption",
             "library.preview_footprint_revision",
+            "library.read_symbol",
+            "nets.create_pair",
             "nets.inspect_appearance",
+            "nets.remove_pair",
             "nets.set_appearance",
             "nets.set_properties",
+            "nets.update_pair",
+            "part.inspect_fields",
+            "pcb.add_relation",
+            "pcb.analyze_track_capacity",
+            "pcb.analyze_voltage_drop",
             "pcb.apply_footprint_revision",
+            "pcb.apply_relation_preview",
+            "pcb.cancel_relation_preview",
+            "pcb.delete_relations",
+            "pcb.edit_relation",
             "pcb.edit_teardrops",
+            "pcb.feature_catalog",
+            "pcb.inspect_region",
+            "pcb.measure_routes",
             "pcb.merge_tracks",
+            "pcb.preview_relation",
+            "pcb.relations",
             "pcb.set_output_recipe",
+            "pcb.set_pad_properties",
             "pcb.set_test_point",
+            "pcb.set_via_protection",
+            "pcb.voltage_drop_context",
+            "project.adopt_lifecycle",
             "project.compare_netlist",
+            "project.inspect_lifecycle",
+            "schematic.check_overlaps",
+            "schematic.clean_up_wires",
+            "schematic.delete_text",
+            "schematic.erc_report",
+            "schematic.inspect_bus_members",
+            "schematic.join_wires",
+            "schematic.place_text",
             "schematic.preview_split_sheet",
+            "schematic.preview_wire_cleanup",
+            "schematic.run_erc",
+            "schematic.set_text",
             "schematic.split_sheet",
         ],
     ),

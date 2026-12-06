@@ -10,10 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{
-    CommandError, Project, Session,
-    board::track::{Track, Via},
-};
+use crate::{CommandError, Project, Session};
 
 /// Largest object count that may be requested for a page, before applying the byte budget.
 pub const MAX_PAGE_SIZE: usize = 5_000;
@@ -132,8 +129,14 @@ impl Session {
                 count,
                 |(sheet, symbol, pin)| json!({"sheet": sheet, "endpoint": {"symbol": symbol.id(), "terminal": pin}}),
             ),
-            Kind::Track => collect(project.board.tracks.iter(), position.offset, count, Track::inspect),
-            Kind::Via => collect(project.board.vias.iter(), position.offset, count, Via::inspect),
+            Kind::Track => {
+                let tracks = project.board_target().and_then(|board| project.board_view(board)).map(|board| board.inspect_routed().tracks);
+                collect(tracks.unwrap_or_default().into_iter(), position.offset, count, std::convert::identity)
+            }
+            Kind::Via => {
+                let vias = project.board_target().and_then(|board| project.board_view(board)).map(|board| board.inspect_routed().vias);
+                collect(vias.unwrap_or_default().into_iter(), position.offset, count, std::convert::identity)
+            }
         }?;
         result["items"] = json!(items);
         result["next_cursor"] = json!(next.map(|offset| Cursor { offset, ..position }));
