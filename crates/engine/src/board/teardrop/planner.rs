@@ -488,7 +488,7 @@ impl EditPlanner {
         }
 
         // Toggle auto-regeneration on retained width-change tapers before checking new proposals.
-        let mut locked_vias: Option<BTreeMap<Point, Vec<Uuid>>> = None;
+        let mut locked_vias: Option<BTreeMap<(i64, i64), Vec<Uuid>>> = None;
         if let Some(enabled) = self.width_auto_regen {
             let mut to_update = Vec::new();
             for (&id, &intent) in &retained {
@@ -501,7 +501,7 @@ impl EditPlanner {
                         .map_err(|error| CommandError::InvalidParams(format!("invalid width-change source: {error:?}")))?;
                     let vias_index = locked_vias.get_or_insert_with(|| index_locked_vias(board));
                     let joint = [a.start, a.end].into_iter().find(|point| *point == b.start || *point == b.end);
-                    let via_locked = joint.and_then(|point| vias_index.get(&point)).is_some();
+                    let via_locked = joint.and_then(|point| vias_index.get(&point_key(point))).is_some();
                     if a.locked || b.locked || via_locked {
                         return Err(CommandError::InvalidParams("unlock source tracks and joint vias before changing taper regeneration".into()));
                     }
@@ -905,12 +905,16 @@ fn discover_width_changes(scope: WidthScope, board: BoardView<'_>, geometry: &Bo
     Ok(out)
 }
 
+fn point_key(point: Point) -> (i64, i64) {
+    (point.x_nm, point.y_nm)
+}
+
 /// Index all locked vias by coordinate once per batch for O(log V) locked-copper checks.
-fn index_locked_vias(board: BoardView<'_>) -> BTreeMap<Point, Vec<Uuid>> {
-    let mut map: BTreeMap<Point, Vec<Uuid>> = BTreeMap::new();
+fn index_locked_vias(board: BoardView<'_>) -> BTreeMap<(i64, i64), Vec<Uuid>> {
+    let mut map: BTreeMap<(i64, i64), Vec<Uuid>> = BTreeMap::new();
     for via in board.vias() {
         if via.locked {
-            map.entry(via.at).or_default().push(via.id);
+            map.entry(point_key(via.at)).or_default().push(via.id);
         }
     }
     map
@@ -918,7 +922,7 @@ fn index_locked_vias(board: BoardView<'_>) -> BTreeMap<Point, Vec<Uuid>> {
 
 /// Index `(track_id, joint_point)` for every retained or proposed via and T-junction teardrop
 /// once per batch so existing-joint checks stay O(log R) instead of O(R) per proposal.
-fn index_occupied_track_joints<'a>(board: BoardView<'_>, intents: impl Iterator<Item = &'a Intent>) -> BTreeSet<(Uuid, Point)> {
+fn index_occupied_track_joints<'a>(board: BoardView<'_>, intents: impl Iterator<Item = &'a Intent>) -> BTreeSet<(Uuid, (i64, i64))> {
     let mut occupied = BTreeSet::new();
     let tracks = board.tracks();
     let vias = board.vias();
@@ -926,7 +930,7 @@ fn index_occupied_track_joints<'a>(board: BoardView<'_>, intents: impl Iterator<
         let record = intent.record;
         if let Some(via_id) = record.via {
             if let Ok(idx) = vias.binary_search_by_key(&via_id, |via| via.id) {
-                occupied.insert((record.track, vias[idx].at));
+                occupied.insert((record.track, point_key(vias[idx].at)));
             }
         } else if let Some(host_id) = record.host_track
             && let (Ok(stem_idx), Ok(host_idx)) =
@@ -938,8 +942,8 @@ fn index_occupied_track_joints<'a>(board: BoardView<'_>, intents: impl Iterator<
             let (lo_y, hi_y) = (host.start.y_nm.min(host.end.y_nm), host.start.y_nm.max(host.end.y_nm));
             for point in [stem.start, stem.end] {
                 if (lo_x..=hi_x).contains(&point.x_nm) && (lo_y..=hi_y).contains(&point.y_nm) {
-                    occupied.insert((stem.id, point));
-                    occupied.insert((host.id, point));
+                    occupied.insert((stem.id, point_key(point)));
+                    occupied.insert((host.id, point_key(point)));
                 }
             }
         }
@@ -953,8 +957,8 @@ fn resolve_width_add(
     request: WidthAdd,
     auto_regen: bool,
     sites: &BTreeSet<Site>,
-    occupied_joints: &BTreeSet<(Uuid, Point)>,
-    locked_vias: &BTreeMap<Point, Vec<Uuid>>,
+    occupied_joints: &BTreeSet<(Uuid, (i64, i64))>,
+    locked_vias: &BTreeMap<(i64, i64), Vec<Uuid>>,
     locked: &mut BTreeSet<Uuid>,
 ) -> Result<(Record, Site), ShapeError> {
     let mut record = Record {
@@ -975,7 +979,7 @@ fn resolve_width_add(
     if b.locked {
         locked_ids.push(b.id);
     }
-    if let Some(via_ids) = joint.and_then(|point| locked_vias.get(&point)) {
+    if let Some(via_ids) = joint.and_then(|point| locked_vias.get(&point_key(point))) {
         locked_ids.extend(via_ids.iter().copied());
     }
     if !locked_ids.is_empty() {
@@ -983,7 +987,10 @@ fn resolve_width_add(
         return Err(ShapeError::Locked);
     }
     let basis = WidthChangeBasis::from_tracks(a, b)?;
-    if sites.contains(&site) || occupied_joints.contains(&(a.id, basis.joint)) || occupied_joints.contains(&(b.id, basis.joint)) {
+    if sites.contains(&site)
+        || occupied_joints.contains(&(a.id, point_key(basis.joint)))
+        || occupied_joints.contains(&(b.id, point_key(basis.joint)))
+    {
         return Err(ShapeError::TeardropPresent);
     }
     record.parameters.length = Length::Nanometres(request.length_nm.unwrap_or_else(|| basis.default_length()));

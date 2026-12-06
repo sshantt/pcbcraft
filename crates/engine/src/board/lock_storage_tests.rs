@@ -527,7 +527,9 @@ fn a_format_f1_composes_with_teardrops() {
     let board = track::tests::view(&s);
     let record = Record {
         id: uuid::Uuid::from_u128(1),
-        via: board.vias().iter().find(|via| via.at.y_nm == 20_000_000).unwrap().id,
+        via: Some(board.vias().iter().find(|via| via.at.y_nm == 20_000_000).unwrap().id),
+        host_track: None,
+        width_change: None,
         track: board.tracks().iter().find(|track| track.start.y_nm == 20_000_000).unwrap().id,
         parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
     };

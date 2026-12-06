@@ -72,7 +72,7 @@ pub(in crate::board) struct Regeneration {
     records: usize,
     derive_next: usize,
     sites: BTreeSet<super::Site>,
-    locked_vias: Option<BTreeSet<Point>>,
+    locked_vias: Option<BTreeSet<(i64, i64)>>,
     retained: Vec<Addition>,
     kept: Vec<Record>,
     indexed: usize,
@@ -213,8 +213,11 @@ impl Regeneration {
             if record.width_change.is_some()
                 && let Ok((a, b)) = record.width_change_tracks(board)
             {
-                let locked_vias = self.locked_vias.get_or_insert_with(|| board.vias().iter().filter(|via| via.locked).map(|via| via.at).collect());
-                let via_locked = [a.start, a.end].into_iter().any(|point| [b.start, b.end].contains(&point) && locked_vias.contains(&point));
+                let locked_vias =
+                    self.locked_vias.get_or_insert_with(|| board.vias().iter().filter(|via| via.locked).map(|via| (via.at.x_nm, via.at.y_nm)).collect());
+                let via_locked = [a.start, a.end]
+                    .into_iter()
+                    .any(|point| [b.start, b.end].contains(&point) && locked_vias.contains(&(point.x_nm, point.y_nm)));
                 if (a.locked || b.locked || via_locked)
                     && let Some(before) = self.source.snapshot.board_view(self.source.target)
                     && intent.derive(before).is_ok_and(|previous| !result.as_ref().is_ok_and(|copper| copper == &previous))

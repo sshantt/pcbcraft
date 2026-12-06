@@ -355,7 +355,9 @@ fn refuses_a_board_with_teardrops() {
     let board = view(&session);
     let record = Record {
         id: Uuid::from_u128(1),
-        via: board.vias().iter().find(|via| via.at == at).unwrap().id,
+        via: Some(board.vias().iter().find(|via| via.at == at).unwrap().id),
+        host_track: None,
+        width_change: None,
         track,
         parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
     };

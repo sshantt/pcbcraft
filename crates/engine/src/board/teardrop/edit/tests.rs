@@ -670,6 +670,7 @@ fn prepared_teardrop_edit_scales_with_spatial_index_and_cancels_cleanly() {
             diameter_nm: 500_000,
             drill_nm: 300_000,
             net_assignment: None,
+            protection: None,
             test_points: Default::default(),
         });
         board.tracks.push(Track {

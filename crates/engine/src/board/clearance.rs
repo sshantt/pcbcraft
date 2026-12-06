@@ -1235,6 +1235,7 @@ impl BoardGeometry {
                 island: source.island,
                 intended_nets: source.intended_nets.clone(),
                 net: source.net.clone(),
+                local_clearance_nm: 0,
                 mechanical: false,
             });
         }

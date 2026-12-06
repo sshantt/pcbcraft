@@ -600,7 +600,10 @@ impl CopperEditJob {
         self.report = Some(report);
         let Some(next) = next_project else {
             self.result = Some(Ok(PreparedCopperEdit {
+                shove_landing: None,
+                stop_landing: None,
                 displacements: None,
+                clearance_collisions: BTreeSet::new(),
                 source: source.clone(),
                 candidate: None,
                 prepared_highest: None,
@@ -613,7 +616,8 @@ impl CopperEditJob {
             self.work = 0;
             return Ok(true);
         };
-        let (next, highest) = Session::prepare_change_before_regeneration(Some(&source.snapshot), self.context.defer_net_reconciliation, next, true)?;
+        let (next, highest) =
+            Session::prepare_change_before_regeneration(Some(&source.snapshot), self.context.defer_net_reconciliation, self.relation_stage, next, true)?;
         let final_check = if Session::needs_board_size_check(Some(&source.snapshot), &next) {
             FinalCheck::Size(Box::new(crate::persistence::BoardSizeCheck::new(false)))
         } else {
@@ -1563,7 +1567,7 @@ mod tests {
         s.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":100_000,"points":stub,"expected_revision":s.revision()})).unwrap();
         let (via, track) = (view(&s).vias()[0].id, view(&s).tracks()[0].id);
         let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None };
-        let record = Record { id: Uuid::from_u128(0x7ea4), via, track, parameters };
+        let record = Record { id: Uuid::from_u128(0x7ea4), via: Some(via), host_track: None, width_change: None, track, parameters };
         let edits = json!({"add":[record],"remove":[]});
         s.execute(EDIT_TEARDROPS, &json!({"board":board,"edits":edits,"expected_revision":s.revision()})).unwrap();
         assert_eq!(view(&s).teardrops(), &[record]);
@@ -1612,7 +1616,7 @@ mod tests {
         assert_eq!(view(&s).vias()[0].at, point(center.x_nm + dx, center.y_nm + dy));
         assert_eq!(view(&s).teardrops(), &[record]);
         let moved = record.on(target).derive(view(&s)).unwrap();
-        assert_eq!(moved.vertices, original.vertices.map(|p| point(p.x_nm + dx, p.y_nm + dy)));
+        assert_eq!(moved.contour.boundary(), original.contour.boundary().iter().map(|p| point(p.x_nm + dx, p.y_nm + dy)).collect::<Vec<_>>());
         s.apply("edit.undo", &Value::Null).unwrap();
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
         assert_eq!(record.on(target).derive(view(&s)), Ok(original));
@@ -1641,7 +1645,7 @@ mod tests {
         let track = add(&mut s, layer, [center, p(126, 250)], 100_000);
         let via = view(&s).vias().iter().find(|via| via.at == center).unwrap().id;
         let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None };
-        let record = Record { id: Uuid::from_u128(0x7ea6), via, track, parameters };
+        let record = Record { id: Uuid::from_u128(0x7ea6), via: Some(via), host_track: None, width_change: None, track, parameters };
         let edits = json!({"add":[record],"remove":[]});
         s.execute(EDIT_TEARDROPS, &json!({"board":board,"edits":edits,"expected_revision":s.revision()})).unwrap();
         assert_eq!(view(&s).teardrops(), &[record]);
@@ -1698,7 +1702,7 @@ mod tests {
         s.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":100_000,"points":stub,"expected_revision":s.revision()})).unwrap();
         let (via, track) = (view(&s).vias()[0].id, view(&s).tracks()[0].id);
         let parameters = Parameters { length: Length::Percent(50), max_length_nm: None, width_pct: 90, max_width_nm: None };
-        let record = Record { id: Uuid::from_u128(0x7ea5), via, track, parameters };
+        let record = Record { id: Uuid::from_u128(0x7ea5), via: Some(via), host_track: None, width_change: None, track, parameters };
         let add = |s: &mut Session| {
             let edits = json!({"add":[record],"remove":[]});
             s.execute(EDIT_TEARDROPS, &json!({"board":board,"edits":edits,"expected_revision":s.revision()})).unwrap()
@@ -1750,7 +1754,7 @@ mod tests {
         s.apply(MOVE_TRACKS, &json!({"tracks":[track],"vias":[via],"dx_nm":dx,"dy_nm":dy,"expected_revision":s.revision()})).unwrap();
         assert_eq!(view(&s).teardrops(), &[record]);
         let moved = record.on(target).derive(view(&s)).unwrap();
-        assert_eq!(moved.vertices, original.vertices.map(|p| point(p.x_nm + dx, p.y_nm + dy)));
+        assert_eq!(moved.contour.boundary(), original.contour.boundary().iter().map(|p| point(p.x_nm + dx, p.y_nm + dy)).collect::<Vec<_>>());
         s.apply("edit.undo", &Value::Null).unwrap();
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
         (s, other)
@@ -1776,7 +1780,7 @@ mod tests {
         }
 
         let (s, other) = regenerated_taper_spacing_matches_authoring(s);
-        let query = s.teardrop_base_query(view(&s).target).unwrap();
+        let query = s.clearance_query(view(&s).target).unwrap();
         let bridge = query.objects().iter().position(|object| object.name == other).unwrap();
         assert!(query.is_tie_bridge(bridge), "{other}");
     }
