@@ -695,8 +695,9 @@ fn full_capacity_footprint_insert_names_pad_limit_atomically() {
             },
         })
         .collect();
-    definition.non_plated_holes =
-        (0..128).map(|i| footprint::CircularNpth { center: p(i as i64 * 100_000, -10_000_000), diameter_nm: 1_000_000 }).collect();
+    definition.non_plated_holes = (0..128)
+        .map(|i| footprint::CircularNpth { center: p(i as i64 * 100_000, -10_000_000), diameter_nm: 1_000_000, machining: Vec::new() })
+        .collect();
     definition.graphics = (0..64)
         .map(|i| footprint::GraphicRect {
             purpose: footprint::GraphicPurpose::Fabrication,
@@ -740,9 +741,8 @@ fn full_capacity_footprint_insert_names_pad_limit_atomically() {
     }
 
     // Inserting a non-pad at 1,536 objects still enforces the primitive cap without blaming pads.
-    let extra_hole = Action::Insert {
-        primitive: Primitive::NonPlatedHole { hole: footprint::CircularNpth { center: p(0, -50_000_000), diameter_nm: 1_000_000 } },
-    };
+    let hole = footprint::CircularNpth { center: p(0, -50_000_000), diameter_nm: 1_000_000, machining: Vec::new() };
+    let extra_hole = Action::Insert { primitive: Primitive::NonPlatedHole { hole } };
     assert_eq!(full.preview(0, extra_hole.clone()).unwrap_err(), "Invalid or oversized native library item.");
     assert_eq!(full.execute(0, extra_hole).unwrap_err(), "Invalid or oversized native library item.");
     assert!(Arc::ptr_eq(&full.snapshot(), &before));
