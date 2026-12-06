@@ -15,7 +15,6 @@ use crate::{
         view::BoardView,
         work::Source,
     },
-    schematic::Point,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},

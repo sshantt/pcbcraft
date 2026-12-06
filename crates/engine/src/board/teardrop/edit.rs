@@ -16,6 +16,7 @@ pub const MAX_JUNCTIONS: usize = 128;
 
 /// One proposed edit to a board's teardrop intent list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Edit {
     Add(Intent),
     Remove(Uuid),

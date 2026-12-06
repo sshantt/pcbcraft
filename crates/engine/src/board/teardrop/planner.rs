@@ -352,7 +352,7 @@ impl EditPlanner {
                     return Ok(None);
                 }
                 let Stage::Contacts { lands, builder } = std::mem::replace(&mut self.stage, Stage::CheckProposals) else {
-                    unreachable!();
+                    return Ok(None);
                 };
                 let (copper, members) = builder.finish(&lands, board.tracks(), board.vias());
                 let pad_builder = IslandBuilder::pad_contacts(&lands, board.tracks(), board.vias(), &members);
@@ -364,7 +364,7 @@ impl EditPlanner {
                     return Ok(None);
                 }
                 let Stage::PadContacts { lands, copper, members, builder } = std::mem::replace(&mut self.stage, Stage::CheckProposals) else {
-                    unreachable!();
+                    return Ok(None);
                 };
                 let (_, merged) = builder.finish(&lands, board.tracks(), board.vias());
                 self.geometry = Some(BoardGeometry::from_contacts(board, lands, copper, members, merged));

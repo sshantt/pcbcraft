@@ -1780,7 +1780,7 @@ mod tests {
         }
 
         let (s, other) = regenerated_taper_spacing_matches_authoring(s);
-        let query = s.clearance_query(view(&s).target).unwrap();
+        let query = s.clearance_query_with_rules(view(&s).target, &json!({})).unwrap();
         let bridge = query.objects().iter().position(|object| object.name == other).unwrap();
         assert!(query.is_tie_bridge(bridge), "{other}");
     }

@@ -72,7 +72,7 @@ impl Basis {
 
     /// The default uses three times the width difference, with a 0.1 mm minimum.
     pub(super) fn default_length(self) -> i64 {
-        self.wide_nm.saturating_sub(self.narrow_nm).saturating_mul(3).max(100_000).min(MAX_CENTER_NM)
+        self.wide_nm.saturating_sub(self.narrow_nm).saturating_mul(3).clamp(100_000, MAX_CENTER_NM)
     }
 
     /// Derive a clockwise profile toward the narrow track. Chorded curved profiles
