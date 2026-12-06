@@ -149,16 +149,8 @@ fn hierarchical_port_pair_bridging_sheets_proposes_once() {
 #[test]
 fn custom_suffixes_and_contract_match_runtime_validation() {
     let stem_max = "S".repeat(MAX_PAIR_NAME_CHARS - 2);
-    let (mut session, ids) = named_nets(&[
-        "Data.POS",
-        "Data.NEG",
-        "CLK_P",
-        "CLK_N",
-        &format!("{stem_max}_P"),
-        &format!("{stem_max}_N"),
-        "BAD _P",
-        "BAD _N",
-    ]);
+    let (mut session, ids) =
+        named_nets(&["Data.POS", "Data.NEG", "CLK_P", "CLK_N", &format!("{stem_max}_P"), &format!("{stem_max}_N"), "BAD _P", "BAD _N"]);
     let (p, n) = (ids[0], ids[1]);
     let revision = session.revision();
 
