@@ -1024,8 +1024,8 @@ fn per_side_pad_process_and_board_aperture_rules_distinguish_from_rule_from_zero
     session
         .execute(SET_APERTURE_RULES, &json!({"expected_revision":rev,"rules":{"mask_margin_nm":60_000,"paste_margin_nm":-30_000}}))
         .unwrap();
-    assert_eq!(session.inspect()["project"]["board"]["aperture_rules"]["mask_margin_nm"], 60_000);
-    assert_eq!(session.inspect()["project"]["board"]["aperture_rules"]["paste_margin_nm"], -30_000);
+    assert_eq!(session.inspect()["project"]["boards"][0]["aperture_rules"]["mask_margin_nm"], 60_000);
+    assert_eq!(session.inspect()["project"]["boards"][0]["aperture_rules"]["paste_margin_nm"], -30_000);
 
     // Set pad "1" to explicit 0 nm while keeping its inherited zone_connection; pad "2" stays from-rule.
     let mut pad1_zero = view(&session).pad_properties(&footprint_id, "1").unwrap().effective.clone();
