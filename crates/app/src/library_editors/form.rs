@@ -202,7 +202,7 @@ impl Draft {
                 Unit::Mm,
                 None,
                 None,
-                expanded || authored.process.is_some(),
+                expanded || before.2.is_some(),
                 Some(&format!("{scope}:stack")),
             );
             if (&before.0, &before.1, &before.2) != (&authored.pad_stack, &authored.opposite_copper, &authored.process)
