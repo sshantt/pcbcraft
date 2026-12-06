@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use super::{CheckJob, CheckProgress, CheckSource, Queue, Report, Request, Work, native};
 use pcbcraft_engine::{
     Session,
