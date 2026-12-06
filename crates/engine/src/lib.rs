@@ -54,6 +54,7 @@ pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
 pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
+pub use board::pad_process::SET_APERTURE_RULES;
 pub use board::rules::SET_RULES;
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
@@ -61,7 +62,6 @@ pub use board::track::{
     UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
-pub use board::pad_process::SET_APERTURE_RULES;
 pub use board::via_protection::SET_VIA_PROTECTION;
 pub use session_scope::{SessionScope, is_read_command};
 

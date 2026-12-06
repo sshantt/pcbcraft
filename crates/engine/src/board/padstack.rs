@@ -522,11 +522,14 @@ impl<'a> super::view::BoardView<'a> {
         let definition = self.project().board.definition_for(placed)?;
         let default = definition.pads.iter().find(|candidate| candidate.number == pad)?;
         let local = placed.pad_overrides.get(pad);
-        let inherited_process = definition
-            .process
-            .unwrap_or_default()
-            .inherit(self.project().board.aperture_rules.unwrap_or_default().as_process());
-        Some(PlacedPadProperties { default, effective: local.unwrap_or(default), inherited_process, overridden: local.is_some(), locked: placed.locked })
+        let inherited_process = definition.process.unwrap_or_default().inherit(self.project().board.aperture_rules.unwrap_or_default().as_process());
+        Some(PlacedPadProperties {
+            default,
+            effective: local.unwrap_or(default),
+            inherited_process,
+            overridden: local.is_some(),
+            locked: placed.locked,
+        })
     }
 }
 
@@ -559,11 +562,8 @@ pub(crate) fn validate_footprint(
         }) {
             return Err(format!("Footprint {} has an invalid board override for pad {number}", footprint.id));
         }
-        let process = pad
-            .process
-            .unwrap_or_default()
-            .inherit(definition.and_then(|definition| definition.process).unwrap_or_default())
-            .inherit(board_process);
+        let process =
+            pad.process.unwrap_or_default().inherit(definition.and_then(|definition| definition.process).unwrap_or_default()).inherit(board_process);
         process.validate_apertures(pad).map_err(|why| format!("Footprint {} pad {number} process opening: {why}", footprint.id))?;
     }
     if board.aperture_rules.is_some() {

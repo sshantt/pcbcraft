@@ -40,7 +40,7 @@ pub(super) fn placed(
     ui.add_enabled_ui(enabled && !auth.locked, |ui| {
         egui::ScrollArea::vertical().id_salt(id).max_height(440.).show(ui, |ui| {
             default_fields(ui, id, &mut draft, unit, &handle);
-            stack_fields(ui, id.with("stack"), &mut draft, unit, Some(&layers), Some(auth.inherited_process), Some(&handle));
+            stack_fields(ui, id.with("stack"), &mut draft, unit, Some(&layers), Some(auth.inherited_process), true, Some(&handle));
         });
         ui.horizontal_wrapped(|ui| {
             let apply = ui.add_enabled_ui(draft != *auth.effective, |ui| controls::button(ui, "Apply")).inner;
@@ -113,6 +113,7 @@ pub(super) struct StackPreview {
 }
 
 /// Edit layer overrides and mask/paste expansion using either the placed board's named layers or reusable selectors.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn stack_fields(
     ui: &mut Ui,
     id: Id,
@@ -120,6 +121,7 @@ pub(super) fn stack_fields(
     unit: Unit,
     board_layers: Option<&[(CopperSelector, String)]>,
     inherited_process: Option<Process>,
+    show_process: bool,
     handle: Option<&str>,
 ) -> StackPreview {
     let default_layers = || {
@@ -207,7 +209,9 @@ pub(super) fn stack_fields(
         pad.opposite_copper = None;
         pad.pad_stack = (stack != PadStack::default()).then(|| Box::new(stack));
     }
-    process_fields(ui, id.with("process"), pad, unit, inherited_process, handle);
+    if show_process {
+        process_fields(ui, id.with("process"), pad, unit, inherited_process, handle);
+    }
     let surface = if opposite { CopperSelector::Opposite } else { CopperSelector::Mounting };
     let effective_process = pad.process.unwrap_or_default().inherit(inherited_process.unwrap_or_default());
     let opening = if opening_override.is_some() {
@@ -421,15 +425,7 @@ fn side_margin_fields(ui: &mut Ui, id: Id, label: &str, value: &mut Option<i32>,
 }
 
 /// Edit one face's optional solder-paste margin and ratio: either inherited ("From rule") or explicit.
-fn side_paste_fields(
-    ui: &mut Ui,
-    id: Id,
-    label: &str,
-    margin: &mut Option<i32>,
-    ratio: &mut Option<i32>,
-    unit: Unit,
-    handle: Option<&str>,
-) {
+fn side_paste_fields(ui: &mut Ui, id: Id, label: &str, margin: &mut Option<i32>, ratio: &mut Option<i32>, unit: Unit, handle: Option<&str>) {
     let mode = if margin.is_some() || ratio.is_some() { "explicit" } else { "from_rule" };
     let mut selected = mode.to_owned();
     choice(

@@ -31,7 +31,10 @@ pub(super) struct Edit {
 
 #[derive(Debug)]
 enum Fields {
-    Footprint { original: Pose, pose: Pose },
+    Footprint {
+        original: Pose,
+        pose: Pose,
+    },
     Pad {
         original: Box<RectPad>,
         default: Box<RectPad>,
@@ -162,7 +165,7 @@ impl PcbApp {
                                     *pad = (**default).clone();
                                 }
                                 pad_properties::default_fields(ui, id, pad, unit, &handle);
-                                pad_properties::stack_fields(ui, id.with("stack"), pad, unit, Some(&layers), Some(inherited), Some(&handle))
+                                pad_properties::stack_fields(ui, id.with("stack"), pad, unit, Some(&layers), Some(inherited), true, Some(&handle))
                             })
                             .inner
                         };

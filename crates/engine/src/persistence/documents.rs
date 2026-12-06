@@ -1195,8 +1195,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
     let supports_aperture_rules = board.format == APERTURE_RULES_BOARD_FORMAT;
-    let has_aperture_rules = board.aperture_rules.is_some()
-        || board.footprints.iter().any(|footprint| footprint.pad_overrides.values().any(|pad| pad.process.is_some()));
+    let has_aperture_rules =
+        board.aperture_rules.is_some() || board.footprints.iter().any(|footprint| footprint.pad_overrides.values().any(|pad| pad.process.is_some()));
     if supports_aperture_rules != has_aperture_rules {
         return Err("board.json: aperture rules or placed pad process overrides require board format 69, and format 69 requires one".into());
     }

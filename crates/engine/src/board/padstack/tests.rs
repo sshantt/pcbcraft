@@ -871,9 +871,9 @@ fn board_local_windowed_paste_override_needs_board_format_67() {
 /// `edit.undo`/`edit.redo`, and format-69 persistence round-trip).
 #[test]
 fn shared_command_pad_process_gerber_mask_plus_50um_and_paste_minus_50um() {
+    use crate::EXPORT_FABRICATION;
     use crate::board::{definition::basic_components, pad_process::Process, track::tests::view};
     use crate::persistence::{decode_documents, encode_documents};
-    use crate::EXPORT_FABRICATION;
     use serde_json::{Value, json};
     const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
     const APERTURE_RULES_BOARD_FORMAT: &str = "pcbcraft-board/69";
@@ -912,10 +912,7 @@ fn shared_command_pad_process_gerber_mask_plus_50um_and_paste_minus_50um() {
     let before_docs = encode_documents(session.snapshot().unwrap()).unwrap();
     let rev_before = session.revision();
     let dry = session
-        .execute(
-            SET_PAD_PROPERTIES,
-            &json!({"footprint":footprint_id,"pad":"1","properties":edited,"expected_revision":rev_before,"dry_run":true}),
-        )
+        .execute(SET_PAD_PROPERTIES, &json!({"footprint":footprint_id,"pad":"1","properties":edited,"expected_revision":rev_before,"dry_run":true}))
         .unwrap();
     assert_eq!(dry["provisional"], true);
     assert!(!dry["changes"].as_array().unwrap().is_empty());
@@ -924,12 +921,7 @@ fn shared_command_pad_process_gerber_mask_plus_50um_and_paste_minus_50um() {
 
     // Live apply through the shared command updates Gerber mask (+50 um/side -> 1.100000 mm)
     // and paste (-50 um/side -> 0.900000 mm) apertures while pad "2" stays 1.000000 mm.
-    session
-        .execute(
-            SET_PAD_PROPERTIES,
-            &json!({"footprint":footprint_id,"pad":"1","properties":edited,"expected_revision":rev_before}),
-        )
-        .unwrap();
+    session.execute(SET_PAD_PROPERTIES, &json!({"footprint":footprint_id,"pad":"1","properties":edited,"expected_revision":rev_before})).unwrap();
     let mask_after = fab_file(&mut session, "-Mask_Top.gbr");
     let paste_after = fab_file(&mut session, "-Paste_Top.gbr");
     let placed_pad = &view(&session).footprints().next().unwrap().pads[0];
@@ -945,10 +937,7 @@ fn shared_command_pad_process_gerber_mask_plus_50um_and_paste_minus_50um() {
     );
     // Outward +50 um offset of a sharp 1.0 mm square emits a RoundRect macro with 0.100000 mm
     // corner stroke around [-0.500000, +0.500000] (1.100000 mm overall); -50 um paste emits 0.900000X0.900000.
-    assert!(
-        mask_after.contains("0.100000,-0.500000,0.500000,0.500000,0.500000"),
-        "expected +50 um/edge mask aperture in:\n{mask_after}"
-    );
+    assert!(mask_after.contains("0.100000,-0.500000,0.500000,0.500000,0.500000"), "expected +50 um/edge mask aperture in:\n{mask_after}");
     assert!(mask_after.contains("1.000000X1.000000"), "pad 2 should remain nominal in:\n{mask_after}");
     assert!(paste_after.contains("0.900000X0.900000"), "expected -50 um/edge paste aperture in:\n{paste_after}");
     assert!(paste_after.contains("1.000000X1.000000"), "pad 2 should remain nominal in:\n{paste_after}");
@@ -1003,38 +992,26 @@ fn per_side_pad_process_and_board_aperture_rules_distinguish_from_rule_from_zero
     let fab_file = |session: &mut crate::Session, suffix: &str| -> String {
         let exported = session.execute(EXPORT_FABRICATION, &json!({})).unwrap();
         let files = exported["fabrication"]["files"].as_array().unwrap();
-        files.iter().find(|file| file["name"].as_str().is_some_and(|name| name.ends_with(suffix))).unwrap()["contents"]
-            .as_str()
-            .unwrap()
-            .to_owned()
+        files.iter().find(|file| file["name"].as_str().is_some_and(|name| name.ends_with(suffix))).unwrap()["contents"].as_str().unwrap().to_owned()
     };
 
     // Dry-run board aperture rules first.
     let rev = session.revision();
     let dry = session
-        .execute(
-            SET_APERTURE_RULES,
-            &json!({"expected_revision":rev,"rules":{"mask_margin_nm":60_000,"paste_margin_nm":-30_000},"dry_run":true}),
-        )
+        .execute(SET_APERTURE_RULES, &json!({"expected_revision":rev,"rules":{"mask_margin_nm":60_000,"paste_margin_nm":-30_000},"dry_run":true}))
         .unwrap();
     assert_eq!(dry["provisional"], true);
     assert_eq!(session.revision(), rev);
 
     // Live apply board aperture rules.
-    session
-        .execute(SET_APERTURE_RULES, &json!({"expected_revision":rev,"rules":{"mask_margin_nm":60_000,"paste_margin_nm":-30_000}}))
-        .unwrap();
+    session.execute(SET_APERTURE_RULES, &json!({"expected_revision":rev,"rules":{"mask_margin_nm":60_000,"paste_margin_nm":-30_000}})).unwrap();
     assert_eq!(session.inspect()["project"]["boards"][0]["aperture_rules"]["mask_margin_nm"], 60_000);
     assert_eq!(session.inspect()["project"]["boards"][0]["aperture_rules"]["paste_margin_nm"], -30_000);
 
     // Set pad "1" to explicit 0 nm while keeping its inherited zone_connection; pad "2" stays from-rule.
     let mut pad1_zero = view(&session).pad_properties(&footprint_id, "1").unwrap().effective.clone();
-    pad1_zero.process = Some(Process {
-        zone_connection: Some(Connection::Solid),
-        mask_margin_nm: Some(0),
-        paste_margin_nm: Some(0),
-        ..Process::default()
-    });
+    pad1_zero.process =
+        Some(Process { zone_connection: Some(Connection::Solid), mask_margin_nm: Some(0), paste_margin_nm: Some(0), ..Process::default() });
     session
         .execute(SET_PAD_PROPERTIES, &json!({"footprint":footprint_id,"pad":"1","properties":pad1_zero,"expected_revision":session.revision()}))
         .unwrap();
@@ -1063,7 +1040,9 @@ fn per_side_pad_process_and_board_aperture_rules_distinguish_from_rule_from_zero
     );
 
     // Clearing aperture rules and pad override restores earlier board format cleanly.
-    session.execute(SET_PAD_PROPERTIES, &json!({"footprint":footprint_id,"pad":"1","properties":null,"expected_revision":session.revision()})).unwrap();
+    session
+        .execute(SET_PAD_PROPERTIES, &json!({"footprint":footprint_id,"pad":"1","properties":null,"expected_revision":session.revision()}))
+        .unwrap();
     session.execute(SET_APERTURE_RULES, &json!({"expected_revision":session.revision(),"rules":null})).unwrap();
     let cleared = encode_documents(session.snapshot().unwrap()).unwrap();
     let path = cleared.keys().find(|name| name.starts_with("boards/") && name.ends_with(".json")).unwrap().clone();
@@ -1082,9 +1061,7 @@ fn per_side_pad_process_and_board_aperture_rules_distinguish_from_rule_from_zero
         pad.process = None;
     }
     let (mut tht_session, tht_id, origin) = place_windowed(tht);
-    tht_session
-        .execute(SET_APERTURE_RULES, &json!({"expected_revision":tht_session.revision(),"rules":{"mask_margin_nm":60_000}}))
-        .unwrap();
+    tht_session.execute(SET_APERTURE_RULES, &json!({"expected_revision":tht_session.revision(),"rules":{"mask_margin_nm":60_000}})).unwrap();
     let mut per_side = view(&tht_session).pad_properties(&tht_id, "1").unwrap().effective.clone();
     per_side.process = Some(Process { mounting_mask_margin_nm: Some(50_000), opposite_mask_margin_nm: Some(120_000), ..Process::default() });
     tht_session

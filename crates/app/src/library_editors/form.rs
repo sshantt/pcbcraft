@@ -202,6 +202,7 @@ impl Draft {
                 Unit::Mm,
                 None,
                 None,
+                expanded || authored.process.is_some(),
                 Some(&format!("{scope}:stack")),
             );
             if (&before.0, &before.1, &before.2) != (&authored.pad_stack, &authored.opposite_copper, &authored.process)
@@ -964,12 +965,8 @@ mod assembly_label_form_tests {
         assert_eq!(pad.process, None);
 
         // Set explicit +50 um mask, -50 um paste, and -10% paste ratio, then sync into draft.
-        let authored = Process {
-            mask_margin_nm: Some(50_000),
-            paste_margin_nm: Some(-50_000),
-            paste_ratio_ppm: Some(-100_000),
-            ..Process::default()
-        };
+        let authored =
+            Process { mask_margin_nm: Some(50_000), paste_margin_nm: Some(-50_000), paste_ratio_ppm: Some(-100_000), ..Process::default() };
         pad.process = Some(authored);
         draft.value["pad"].as_object_mut().unwrap().insert("process".into(), json!(pad.process));
         session.execute(session.revision(), draft.action().unwrap()).unwrap();
