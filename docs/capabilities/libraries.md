@@ -146,6 +146,12 @@ on one placed instance. It does not check standalone circular track ends or edit
 the project. A separate [reviewed Apply command](../libraries/native-library-sources.md#apply-a-reviewed-footprint-revision)
 requires a complete pad map, pins the exact replacement and leaves copper in
 place. Undo restores the old package in one step.
+[Update named pad-stack template users](../libraries/native-library-sources.md#update-named-pad-stack-template-users)
+reviews (`library.preview_pad_stack_update`) and updates
+(`library.apply_pad_stack_update`) every eligible footprint pad referencing a
+pinned named pad-stack template revision in one undoable edit, skipping locked
+footprints unless `include_locked: true` is passed and leaving local copies
+untouched.
 The shared read-only `library.check` command reports repeated footprint pad
 numbers and incomplete or inconsistent package maps in transported library
 documents, a footprint draft or a part draft. Each finding names its rule, exact

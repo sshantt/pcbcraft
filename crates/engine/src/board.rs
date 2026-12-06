@@ -688,6 +688,18 @@ impl Board {
         self.definitions.retain(|key, _| used.contains(key));
         Ok(())
     }
+
+    /// Rebind one existing placement to a derived project-owned footprint definition while
+    /// preserving its pose, lock state, terminal mapping and board-local pad overrides.
+    pub(crate) fn update_pad_stack_footprint(&mut self, footprint_id: u64, key: &definition::Key) -> Result<(), String> {
+        let Some(placed) = self.footprints.iter_mut().find(|fp| fp.id == footprint_id) else {
+            return Err(format!("Placed footprint footprint-{footprint_id} disappeared during preparation."));
+        };
+        placed.library = Some(key.0.clone());
+        placed.definition = key.1.clone();
+        placed.definition_revision = key.2;
+        Ok(())
+    }
     /// Append a placement after setup, identity, mapping shape and definition checks.
     pub(crate) fn append(&mut self, footprint: Footprint) -> Result<(), &'static str> {
         if self.setup.is_none() && self.definition_for(&footprint).is_some_and(definition::FootprintDefinition::has_padstacks) {

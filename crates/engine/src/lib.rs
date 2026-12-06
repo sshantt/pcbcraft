@@ -4457,6 +4457,8 @@ impl Session {
             | library::sources::AVAILABLE_REVISIONS
             | library::sources::PREVIEW_ADOPTION
             | library::sources::APPLY_ADOPTION
+            | library::sources::PREVIEW_PAD_STACK_UPDATE
+            | library::sources::APPLY_PAD_STACK_UPDATE
             | library::sources::WHERE_USED
             | library::sources::PREVIEW_FOOTPRINT_REVISION
             | library::sources::lifecycle::ADOPT

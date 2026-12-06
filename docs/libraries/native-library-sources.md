@@ -348,6 +348,37 @@ and changed package maps are not adopted by these commands. A conflict, unresolv
 candidate or ineligible selection refuses the entire batch; there is no fallback
 to a different revision.
 
+## Update named pad-stack template users
+
+`library.preview_pad_stack_update` reviews every project footprint placement and
+unplaced package assignment whose pads reference one pinned named pad-stack
+template revision (`library`, `definition`, `definition_revision`), targeting a
+newer loaded revision (`target_revision`, or the latest loaded revision when
+omitted) without editing the project. It is read-only and runs in read-only
+headless sessions as well as live and headless MCP with `inspect: false`.
+
+The preview lists each affected footprint, per-pad geometry changes, any loose
+straight-track ends or through vias on placed footprints, and a `preview`
+confirmation digest bound to the project revision, catalog generation, target
+template digest, `include_locked` setting and change set. Locked footprints are
+skipped by default (`status: "skipped_locked"`); set `include_locked: true` to
+include them in both preview and apply. Pads that were detached to a local copy
+— either on the footprint definition (`pad_stack_template` omitted) or as a
+board-local pad override — are never modified or re-linked to the template, even
+when their dimensions match the old template.
+
+Pass the returned `preview` digest and the same parameters to
+`library.apply_pad_stack_update`. It rechecks the preview, derives project-owned
+`project-pad-stack` footprint revisions (keeping external library addresses
+immutable and conflict-free), updates every eligible placement, package
+assignment, accepted baseline and generic native part without a bound
+manufacturer selection, prunes the old template when no users remain, and
+commits the whole update in one undoable transaction. Existing copper tracks and
+vias stay in place; run board design checks after applying. Stale previews,
+conflicting library addresses, pending package updates, bound manufacturer
+selections and active teardrops on affected boards are refused before mutating
+the project.
+
 ## Lifecycle assertions
 
 A publisher may supply separate `lifecycle-assertions/*.json` documents in a

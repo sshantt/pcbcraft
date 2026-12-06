@@ -490,6 +490,8 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::library::sources::AVAILABLE_REVISIONS
                         | pcbcraft_engine::library::sources::PREVIEW_ADOPTION
                         | pcbcraft_engine::library::sources::APPLY_ADOPTION
+                        | pcbcraft_engine::library::sources::PREVIEW_PAD_STACK_UPDATE
+                        | pcbcraft_engine::library::sources::APPLY_PAD_STACK_UPDATE
                         | pcbcraft_engine::library::sources::WHERE_USED
                         | pcbcraft_engine::library::sources::PREVIEW_FOOTPRINT_REVISION
                         | pcbcraft_engine::library::sources::lifecycle::ADOPT

@@ -120,6 +120,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::SEARCH
             | sources::AVAILABLE_REVISIONS
             | sources::PREVIEW_ADOPTION
+            | sources::PREVIEW_PAD_STACK_UPDATE
             | sources::WHERE_USED
             | sources::RESOLVE_PART
             | sources::RESOLVE_PAD_STACK

@@ -98,7 +98,7 @@ pub enum LayerFeature {
 
 impl LayerFeature {
     /// Project a feature that has geometry and keep a deliberate omission empty.
-    pub(super) fn place_on(&self, center: Point, footprint: &super::Footprint) -> Option<PadLand> {
+    pub(crate) fn place_on(&self, center: Point, footprint: &super::Footprint) -> Option<PadLand> {
         match self {
             Self::Shape { land } => land.place_on(center, footprint),
             Self::Omitted => None,
@@ -381,7 +381,7 @@ impl LandGeometry {
         self.place_with_pose(center, transform, 0, false)
     }
 
-    pub(super) fn place_on(&self, center: Point, footprint: &super::Footprint) -> PadLand {
+    pub(crate) fn place_on(&self, center: Point, footprint: &super::Footprint) -> PadLand {
         self.place_with_pose(center, &|point| footprint.point(point), footprint.rotation, footprint.bottom)
     }
 

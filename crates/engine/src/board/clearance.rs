@@ -17,7 +17,7 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(super) mod index;
+pub(crate) mod index;
 mod overlay;
 mod routing;
 pub(super) use routing::{RouteFragments, RouteObstacles};

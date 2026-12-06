@@ -46,6 +46,10 @@ pub const AVAILABLE_REVISIONS: &str = "library.available_revisions";
 pub const PREVIEW_ADOPTION: &str = "library.preview_adoption";
 /// Advance selected instances' immutable pins in one revision-checked edit.
 pub const APPLY_ADOPTION: &str = "library.apply_adoption";
+/// Preview updating every project user referencing one pinned named pad-stack template revision.
+pub const PREVIEW_PAD_STACK_UPDATE: &str = "library.preview_pad_stack_update";
+/// Apply a reviewed named pad-stack template update across eligible project users in one edit.
+pub const APPLY_PAD_STACK_UPDATE: &str = "library.apply_pad_stack_update";
 
 const ADOPTION_INSTANCES: Param =
     Param { name: "instances", summary: "Unique part instance IDs from available revisions", required: true, kind: ParamKind::PartIds };
@@ -103,7 +107,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 18] = [
+pub(crate) const COMMANDS: [Command; 20] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -248,6 +252,73 @@ pub(crate) const COMMANDS: [Command; 18] = [
             ADOPTION_INSTANCES,
             crate::EXPECTED_REVISION,
             Param { name: "preview", summary: "Confirmation from library.preview_adoption", required: true, kind: ParamKind::LibraryDigest },
+        ],
+    },
+    Command {
+        id: PREVIEW_PAD_STACK_UPDATE,
+        title: "Preview pad-stack template update",
+        summary: "Review every project user referencing a pinned named pad-stack template revision before updating; no project edit.",
+        params: &[
+            Param {
+                name: "library",
+                summary: "Exact library identity of the pinned pad-stack template",
+                required: true,
+                kind: ParamKind::LibrarySource,
+            },
+            Param { name: "definition", summary: "Exact pad-stack template identity", required: true, kind: ParamKind::LibrarySource },
+            Param {
+                name: "definition_revision",
+                summary: "Currently pinned pad-stack template revision to replace",
+                required: true,
+                kind: ParamKind::DefinitionRevision,
+            },
+            Param {
+                name: "target_revision",
+                summary: "Newer loaded pad-stack template revision to adopt; omit for the latest loaded revision",
+                required: false,
+                kind: ParamKind::DefinitionRevision,
+            },
+            Param {
+                name: "include_locked",
+                summary: "Include locked footprints in the update; default skips locked footprints",
+                required: false,
+                kind: ParamKind::Flag,
+            },
+            crate::EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: APPLY_PAD_STACK_UPDATE,
+        title: "Apply pad-stack template update",
+        summary: "Update every eligible project user referencing a pinned named pad-stack template in one undoable transaction.",
+        params: &[
+            Param {
+                name: "library",
+                summary: "Exact library identity of the pinned pad-stack template",
+                required: true,
+                kind: ParamKind::LibrarySource,
+            },
+            Param { name: "definition", summary: "Exact pad-stack template identity", required: true, kind: ParamKind::LibrarySource },
+            Param {
+                name: "definition_revision",
+                summary: "Currently pinned pad-stack template revision to replace",
+                required: true,
+                kind: ParamKind::DefinitionRevision,
+            },
+            Param {
+                name: "target_revision",
+                summary: "Newer loaded pad-stack template revision to adopt; omit for the latest loaded revision",
+                required: false,
+                kind: ParamKind::DefinitionRevision,
+            },
+            Param {
+                name: "include_locked",
+                summary: "Include locked footprints in the update; default skips locked footprints",
+                required: false,
+                kind: ParamKind::Flag,
+            },
+            crate::EXPECTED_REVISION,
+            Param { name: "preview", summary: "Confirmation from library.preview_pad_stack_update", required: true, kind: ParamKind::LibraryDigest },
         ],
     },
     Command {
@@ -1586,6 +1657,7 @@ impl Session {
                 updates::inspect(project, &self.libraries, self.revision()).map_err(CommandError::InvalidParams)
             }
             PREVIEW_ADOPTION | APPLY_ADOPTION => updates::adopt::run(self, params, id == APPLY_ADOPTION),
+            PREVIEW_PAD_STACK_UPDATE | APPLY_PAD_STACK_UPDATE => updates::pad_stack::run(self, params, id == APPLY_PAD_STACK_UPDATE),
             WHERE_USED => {
                 let kind = serde_json::from_value(params["kind"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
                 let key = Key {

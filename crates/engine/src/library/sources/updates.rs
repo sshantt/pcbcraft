@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) mod adopt;
 pub(super) mod adoption;
+pub(super) mod pad_stack;
+#[cfg(test)]
+mod pad_stack_tests;
 #[cfg(test)]
 mod preview_tests;
 #[cfg(test)]

@@ -15,7 +15,8 @@ use pcbcraft_engine::{
     library::{
         parts::Reference,
         sources::{
-            APPLY_ADOPTION, AVAILABLE_REVISIONS, Documents, Key, Kind as NativeKind, LOAD, PREVIEW_ADOPTION, PREVIEW_FOOTPRINT_REVISION, WHERE_USED,
+            APPLY_ADOPTION, APPLY_PAD_STACK_UPDATE, AVAILABLE_REVISIONS, Documents, Key, Kind as NativeKind, LOAD, PREVIEW_ADOPTION,
+            PREVIEW_FOOTPRINT_REVISION, PREVIEW_PAD_STACK_UPDATE, WHERE_USED,
             lifecycle::{self, Assertion, Policy, Provenance},
             symbol_digest,
         },
@@ -393,6 +394,120 @@ fn adoption_returns_the_same_preview_and_transaction_through_live_and_headless()
         let request = json!({"command":command,"params":{}});
         headless.call("engine.execute", request.clone()).unwrap();
         call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
+        assert_eq!(headless.call("project.inspect", json!({})).unwrap(), editor.session.inspect());
+    }
+}
+
+/// Live and headless MCP share pad-stack template update preview/apply (including `inspect: false`)
+/// and the same single-step Undo/Redo path.
+#[test]
+fn pad_stack_update_returns_the_same_preview_and_transaction_through_live_and_headless() {
+    let manifest = json!({
+        "format": "pcbcraft-library/1",
+        "id": "ps-mcp",
+        "name": "Pad-Stack MCP",
+        "license": "MIT OR Apache-2.0"
+    });
+    let ps = |rev: u32, drill_nm: i64| {
+        json!({
+            "format": "pcbcraft-pad-stack/1",
+            "library": "ps-mcp",
+            "id": "c200h120",
+            "revision": rev,
+            "name": format!("Pad r{rev}"),
+            "license": "MIT OR Apache-2.0",
+            "source": {"kind": "original", "reference": "ps-mcp", "locator": format!("pad-stacks/c200h120.r{rev}.json")},
+            "width_nm": 2_000_000,
+            "height_nm": 2_000_000,
+            "shape": "circle",
+            "copper": "all_copper",
+            "drill_nm": drill_nm
+        })
+    };
+    let pad = |number: &str, x_nm: i64| {
+        json!({
+            "number": number,
+            "center": {"x_nm": x_nm, "y_nm": 0},
+            "width_nm": 2_000_000,
+            "height_nm": 2_000_000,
+            "rotation": 0,
+            "shape": "circle",
+            "copper": "all_copper",
+            "drill_nm": 1_200_000,
+            "pad_stack_template": {"library": "ps-mcp", "id": "c200h120", "revision": 1}
+        })
+    };
+    let fp = json!({
+        "format": "pcbcraft-footprint/22",
+        "library": "ps-mcp",
+        "id": "hdr-2",
+        "revision": 1,
+        "name": "Header 2",
+        "license": "MIT OR Apache-2.0",
+        "source": {"kind": "original", "reference": "ps-mcp", "locator": "footprints/hdr-2.r1.json"},
+        "pads": [pad("1", 0), pad("2", 2_540_000)],
+        "graphics": [
+            {
+                "purpose": "fabrication",
+                "center": {"x_nm": 1_270_000, "y_nm": 0},
+                "width_nm": 5_000_000,
+                "height_nm": 2_400_000,
+                "rotation": 0
+            }
+        ]
+    });
+    let documents = Documents::from([
+        ("library.json".into(), format!("{}\n", serde_json::to_string_pretty(&manifest).unwrap())),
+        ("pad-stacks/c200h120.r1.json".into(), format!("{}\n", serde_json::to_string_pretty(&ps(1, 1_200_000)).unwrap())),
+        ("pad-stacks/c200h120.r2.json".into(), format!("{}\n", serde_json::to_string_pretty(&ps(2, 1_250_000)).unwrap())),
+        ("footprints/hdr-2.r1.json".into(), format!("{}\n", serde_json::to_string_pretty(&fp).unwrap())),
+    ]);
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board": true})).unwrap();
+    let rev = setup.revision();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
+    setup.execute(LOAD, &json!({"source": "ps-mcp", "documents": documents})).unwrap();
+    let rev = setup.revision();
+    setup.apply(PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+    let comp = setup.project().unwrap().components().next().unwrap().id();
+    let rev = setup.revision();
+    setup
+        .apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component": comp, "library": "ps-mcp", "definition": "hdr-2", "definition_revision": 1, "mapping": {"1": "1", "2": "2"}, "expected_revision": rev}),
+        )
+        .unwrap();
+    let rev = setup.revision();
+    setup.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component": comp, "x_nm": 10_000_000, "y_nm": 10_000_000, "expected_revision": rev})).unwrap();
+
+    let snapshot = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut live = Session::default();
+    live.open_snapshot(snapshot);
+    let mut editor = OpenEditor { session: live, blocked: false };
+    let load = json!({"command": LOAD, "params": {"source": "ps-mcp", "documents": documents}, "inspect": false});
+    headless.call("engine.execute", load.clone()).unwrap();
+    call_editor(&mut editor, &json!({"method": "engine.execute", "params": load})).unwrap();
+
+    let params = json!({"library": "ps-mcp", "definition": "c200h120", "definition_revision": 1, "expected_revision": editor.session.revision()});
+    let request = json!({"command": PREVIEW_PAD_STACK_UPDATE, "params": params, "inspect": false});
+    let preview = headless.call("engine.execute", request.clone()).unwrap();
+    assert_eq!(preview, call_editor(&mut editor, &json!({"method": "engine.execute", "params": request})).unwrap());
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["updated_count"], 1);
+
+    let mut apply_params = params;
+    apply_params["preview"] = preview["preview"].clone();
+    let request = json!({"command": APPLY_PAD_STACK_UPDATE, "params": apply_params, "inspect": false});
+    let result = headless.call("engine.execute", request.clone()).unwrap();
+    assert_eq!(result, call_editor(&mut editor, &json!({"method": "engine.execute", "params": request})).unwrap());
+    assert_eq!(result["applied"], true);
+    assert_eq!(result["to"]["revision"], 2);
+
+    for command in ["edit.undo", "edit.redo"] {
+        let request = json!({"command": command, "params": {}});
+        headless.call("engine.execute", request.clone()).unwrap();
+        call_editor(&mut editor, &json!({"method": "engine.execute", "params": request})).unwrap();
         assert_eq!(headless.call("project.inspect", json!({})).unwrap(), editor.session.inspect());
     }
 }
