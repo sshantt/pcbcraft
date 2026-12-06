@@ -60,8 +60,8 @@ fn taper_added_at_width_change_drc_clean_gerber_matches() -> TestResult {
     let origin = fabrication.origin.at;
     let mut expected: Vec<_> = vertices.iter().map(|p| Point { x_nm: p.x_nm - origin.x_nm, y_nm: origin.y_nm - p.y_nm }).collect();
     expected.push(*expected.first().ok_or("empty taper polygon")?);
-    assert_eq!(read_gerber(&fabrication.files, TOP_COPPER).regions, [expected]);
-    assert!(read_gerber(&fabrication.files, BOTTOM[0]).regions.is_empty());
+    assert_eq!(conductor_polygons(&read_gerber(&fabrication.files, TOP_COPPER)), [expected]);
+    assert!(conductor_polygons(&read_gerber(&fabrication.files, BOTTOM[0])).is_empty());
     Ok(())
 }
 
@@ -174,7 +174,8 @@ fn board_without_tapers_keeps_format() -> TestResult {
 #[test]
 fn taper_skips_locked_copper() -> TestResult {
     let (mut s, narrow, wide) = fixture(0)?;
-    s.apply(crate::SET_COPPER_LOCKED, &json!({"tracks":[narrow],"locked":true,"expected_revision":s.revision()}))?;
+    let board = view(&s).target.board;
+    s.apply(crate::SET_COPPER_LOCKED, &json!({"board":board,"tracks":[narrow],"locked":true,"expected_revision":s.revision()}))?;
     let before = encode_documents(s.snapshot().ok_or("missing snapshot")?)?;
     let report = edit(&mut s, request(narrow, wide))?;
     assert_eq!(report["width_changes"]["locked"], json!({"count":1,"ids":[narrow]}));
@@ -182,11 +183,11 @@ fn taper_skips_locked_copper() -> TestResult {
     assert_eq!(encode_documents(s.snapshot().ok_or("missing snapshot")?)?, before);
 
     // Unlock the track, place a locked via at the shared joint, and confirm the via lock also blocks tapering.
-    s.apply(crate::SET_COPPER_LOCKED, &json!({"tracks":[narrow],"locked":false,"expected_revision":s.revision()}))?;
+    s.apply(crate::SET_COPPER_LOCKED, &json!({"board":board,"tracks":[narrow],"locked":false,"expected_revision":s.revision()}))?;
     let joint = Point { x_nm: 8_000_000, y_nm: 4_000_000 };
     s.apply(crate::ADD_VIA, &json!({"at":joint,"via_diameter_nm":700_000,"via_drill_nm":300_000,"expected_revision":s.revision()}))?;
     let via = view(&s).vias()[0].id;
-    s.apply(crate::SET_COPPER_LOCKED, &json!({"vias":[via],"locked":true,"expected_revision":s.revision()}))?;
+    s.apply(crate::SET_COPPER_LOCKED, &json!({"board":board,"vias":[via],"locked":true,"expected_revision":s.revision()}))?;
     let before_via = encode_documents(s.snapshot().ok_or("missing snapshot")?)?;
     let report = edit(&mut s, request(narrow, wide))?;
     assert_eq!(report["width_changes"]["locked"], json!({"count":1,"ids":[via]}));
@@ -210,7 +211,7 @@ fn taper_curved_gentle_bend_and_equal_width_classification() -> TestResult {
     let origin = fabrication.origin.at;
     let mut expected: Vec<_> = vertices.iter().map(|p| Point { x_nm: p.x_nm - origin.x_nm, y_nm: origin.y_nm - p.y_nm }).collect();
     expected.push(*expected.first().ok_or("empty curved taper polygon")?);
-    assert_eq!(read_gerber(&fabrication.files, TOP_COPPER).regions, [expected]);
+    assert_eq!(conductor_polygons(&read_gerber(&fabrication.files, TOP_COPPER)), [expected]);
 
     // Gentle bend (~7.1 degrees <= 10 degrees) is accepted and DRC-clean.
     let (mut s, narrow, wide) = fixture(500_000)?;

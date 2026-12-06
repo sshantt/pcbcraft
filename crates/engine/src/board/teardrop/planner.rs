@@ -157,6 +157,7 @@ pub(in crate::board) struct EditPlanner {
     rules: Option<NetRules>,
     outline: Option<Outline>,
     clearance: i64,
+    margin: i64,
     probe: Option<Probe>,
     added: Vec<Addition>,
     rejected: Vec<Rejected>,
@@ -203,6 +204,7 @@ impl EditPlanner {
             rules: None,
             outline: None,
             clearance,
+            margin: clearance,
             probe: None,
             added: Vec::new(),
             rejected: Vec::new(),
@@ -392,6 +394,7 @@ impl EditPlanner {
                 let geometry = self.geometry.as_ref().ok_or_else(|| CommandError::Unavailable("missing teardrop clearance geometry".into()))?;
                 if let Some(item) = geometry.items.get(*indexed) {
                     self.index.insert(&item.contour, &item.layers, *indexed);
+                    self.margin = self.margin.max(item.local_clearance_nm);
                     let via_offset = geometry.lands.len() + board.tracks().len();
                     if let Some(address) = indexed.checked_sub(via_offset).and_then(|i| board.vias().get(i)).and_then(|via| via.net_assignment) {
                         assigned.push(address);
@@ -405,6 +408,7 @@ impl EditPlanner {
                 self.rules = NetRules::with_via_assignments(board, self.source.effective.clone(), via_assignments.into_iter())?;
                 if let Some(rules) = &self.rules {
                     self.clearance = rules.max_clearance();
+                    self.margin = self.margin.max(self.clearance);
                 }
                 let outline = board.outline_edges();
                 if outline.polygons.is_empty() {
@@ -676,7 +680,7 @@ impl EditPlanner {
                 return Ok(None);
             }
         }
-        let search = Search::new(&self.index, &addition.copper.contour, addition.copper.layer, self.clearance as f64);
+        let search = Search::new(&self.index, &addition.copper.contour, addition.copper.layer, self.margin as f64);
         self.probe = Some(Probe {
             intent: addition.intent,
             copper: addition.copper,
@@ -761,7 +765,9 @@ impl EditPlanner {
                     .items
                     .get(obstacle.source)
                     .ok_or_else(|| CommandError::Unavailable("missing teardrop obstacle source".into()))?;
-                let required_nm = self.rules.as_ref().map_or(probe.clearance, |rules| probe.clearance.max(rules.clearance(&item.intended_nets)));
+                let spacing = geometry.spacing_memberships(obstacle.source);
+                let required_nm =
+                    self.rules.as_ref().map_or(probe.clearance, |rules| probe.clearance.max(rules.clearance(spacing))).max(item.local_clearance_nm);
                 let block = |rule| RuleBlock {
                     rule,
                     other_object: obstacle.name.map_or_else(|| item.name.clone(), |id| id.to_string()),
@@ -772,7 +778,10 @@ impl EditPlanner {
                     return Ok(ProbeOutcome::Blocked(block(Rule::ConflictingContact)));
                 }
                 let same_net = probe.members.len() == 1 && probe.members == item.intended_nets;
-                if !same_net && gap < required_nm as f64 && probe.spacing.is_none() {
+                if !same_net
+                    && probe.copper.contour.clearance_gap(obstacle.contour, gap, required_nm as f64) < required_nm as f64
+                    && probe.spacing.is_none()
+                {
                     probe.spacing = Some(block(Rule::CopperClearance));
                 }
             } else if let Some(block) = probe.spacing.take() {

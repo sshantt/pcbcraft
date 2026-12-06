@@ -3184,8 +3184,24 @@ fn curved_t_junction_is_drc_clean_and_exports_the_same_polygon() {
     let origin = fabrication.origin.at;
     let mut expected: Vec<_> = vertices.iter().map(|&point| p(point.x_nm - origin.x_nm, origin.y_nm - point.y_nm)).collect();
     expected.push(expected[0]);
-    assert_eq!(read_gerber(&fabrication.files, TOP_COPPER).regions, [expected]);
-    assert!(read_gerber(&fabrication.files, BOTTOM[0]).regions.is_empty());
+    assert_eq!(conductor_polygons(&read_gerber(&fabrication.files, TOP_COPPER)), [expected]);
+    assert!(conductor_polygons(&read_gerber(&fabrication.files, BOTTOM[0])).is_empty());
+}
+
+/// Closed linear vertex rings of `Conductor` Gerber regions (teardrops and linear pours).
+fn conductor_polygons(read: &ReadGerber) -> Vec<Vec<Point>> {
+    read.pours
+        .iter()
+        .map(|contours| {
+            let [segments] = contours.as_slice() else { panic!("expected single-contour conductor region") };
+            assert!(segments.iter().all(|segment| segment.arc.is_none()), "expected linear conductor region");
+            let mut points: Vec<_> = segments.iter().map(|segment| segment.from).collect();
+            if let Some(last) = segments.last() {
+                points.push(last.to);
+            }
+            points
+        })
+        .collect()
 }
 
 /// The export command attaches only the stem's X2 net to either kind of region. Reassign and
@@ -3208,8 +3224,10 @@ fn gerber_teardrop_regions_inherit_stem_intent() {
         // their scope, refusing redefinition without a delete or a live field at EOF.
         let regions: Vec<_> = top.objects.into_iter().filter(|(kind, _)| *kind == Some("Conductor")).skip(3).collect();
         assert_eq!(regions, nets.map(|net| (Some("Conductor"), ReadObject { net: net.map(str::to_owned), ..ReadObject::default() })));
-        assert!(read_gerber(&files, BOTTOM[0]).regions.is_empty());
-        top.regions
+        assert!(conductor_polygons(&read_gerber(&files, BOTTOM[0])).is_empty());
+        let polygons = conductor_polygons(&top);
+        assert_eq!(polygons.len(), 2);
+        polygons
     };
 
     let polygons = read(&s, [Some(""); 2]);
@@ -3321,7 +3339,7 @@ fn junction_format_round_trips_both_attachments_and_undo_restores_the_region() {
     s.open_snapshot(decode_documents(&docs).unwrap());
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), docs);
     let outputs = s.export_fabrication(&json!({})).unwrap();
-    assert_eq!(read_gerber(&outputs, TOP_COPPER).regions.len(), 2);
+    assert_eq!(conductor_polygons(&read_gerber(&outputs, TOP_COPPER)).len(), 2);
 
     let mut corrupt = data;
     corrupt["format"] = json!("pcbcraft-board/59");
@@ -3336,7 +3354,7 @@ fn junction_format_round_trips_both_attachments_and_undo_restores_the_region() {
     let removed = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(read(&removed)["format"], "pcbcraft-board/59");
     assert_eq!(read(&removed)["teardrops"], json!([via_intent]));
-    assert_eq!(read_gerber(&s.export_fabrication(&json!({})).unwrap(), TOP_COPPER).regions.len(), 1);
+    assert_eq!(conductor_polygons(&read_gerber(&s.export_fabrication(&json!({})).unwrap(), TOP_COPPER)).len(), 1);
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(s.export_fabrication(&json!({})).unwrap(), outputs);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), docs);
