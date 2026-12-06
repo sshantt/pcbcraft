@@ -1,0 +1,1031 @@
+version: 2.1
+
+parameters:
+  mode:
+    type: enum
+    enum: ["full", "quick"]
+    default: "full"
+  target_sha:
+    type: string
+    default: ""
+  kind:
+    type: string
+    default: "full"
+  main_sha:
+    type: string
+    default: "none"
+  resource_class:
+    type: enum
+    enum: ["medium", "large", "xlarge"]
+    default: "large"
+  build_jobs:
+    type: integer
+    default: 3
+  plain_tests:
+    type: string
+    default: "pcbcraft-geometry::step_board"
+
+executors:
+  linux-vm:
+    parameters:
+      class:
+        type: enum
+        enum: ["medium", "large", "xlarge"]
+        default: "large"
+    machine:
+      image: ubuntu-2404:current
+    resource_class: << parameters.class >>
+
+commands:
+  prepare-machine:
+    parameters:
+      install_nextest:
+        type: boolean
+        default: true
+      install_build_deps:
+        type: boolean
+        default: true
+    steps:
+      - run:
+          name: Host info and 12G swap
+          command: |
+            set -euo pipefail
+            echo "=== Host ==="
+            uname -a
+            echo "nproc=$(nproc)"
+            free -h
+            df -h /
+            if [ ! -f /swapfile-wbpcb ]; then
+              sudo fallocate -l 12G /swapfile-wbpcb
+              sudo chmod 600 /swapfile-wbpcb
+              sudo mkswap /swapfile-wbpcb
+              sudo swapon /swapfile-wbpcb
+            fi
+            swapon --show
+      - checkout
+      - run:
+          name: Checkout exact target SHA
+          command: |
+            set -euo pipefail
+            TARGET="<< pipeline.parameters.target_sha >>"
+            if [ -n "$TARGET" ]; then
+              if ! git cat-file -e "$TARGET^{commit}" 2>/dev/null; then
+                git fetch --unshallow || git fetch origin "$TARGET"
+              fi
+              git checkout --detach "$TARGET"
+              ACTUAL="$(git rev-parse HEAD)"
+              if [ "$ACTUAL" != "$TARGET" ]; then
+                echo "HEAD $ACTUAL != expected $TARGET" >&2
+                exit 1
+              fi
+              echo "Checked out exact SHA: $ACTUAL"
+            else
+              echo "HEAD: $(git rev-parse HEAD)"
+            fi
+      - when:
+          condition: << parameters.install_build_deps >>
+          steps:
+            - run:
+                name: Install build deps, Rust toolchain, and cargo-nextest
+                command: |
+                  set -euo pipefail
+                  sudo apt-get update -qq
+                  sudo apt-get install -y -qq --no-install-recommends \
+                    pkg-config libdbus-1-dev libxkbcommon-dev libwayland-dev mold time
+                  export PATH="$HOME/.cargo/bin:$PATH"
+                  if ! command -v rustup >/dev/null 2>&1; then
+                    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --component rustfmt,clippy
+                  fi
+                  if [ -f rust-toolchain.toml ] || [ -f rust-toolchain ]; then
+                    rustup show
+                    rustup component add rustfmt clippy || true
+                  else
+                    rustup toolchain install stable --component rustfmt,clippy --no-self-update
+                    rustup default stable
+                  fi
+                  echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> "$BASH_ENV"
+                  rustc --version
+                  cargo --version
+                  mold --version
+                  if [ "<< parameters.install_nextest >>" = "true" ]; then
+                    if ! command -v cargo-nextest >/dev/null 2>&1; then
+                      curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin"
+                    fi
+                    cargo nextest --version
+                  fi
+      - unless:
+          condition: << parameters.install_build_deps >>
+          steps:
+            - run:
+                name: Ensure rustfmt toolchain
+                command: |
+                  set -euo pipefail
+                  export PATH="$HOME/.cargo/bin:$PATH"
+                  if ! command -v rustup >/dev/null 2>&1; then
+                    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --component rustfmt
+                  fi
+                  if [ -f rust-toolchain.toml ] || [ -f rust-toolchain ]; then
+                    rustup show
+                    rustup component add rustfmt || true
+                  else
+                    rustup toolchain install stable --component rustfmt --no-self-update
+                    rustup default stable
+                  fi
+                  echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> "$BASH_ENV"
+                  rustc --version
+
+  prepare-cache-keys:
+    parameters:
+      scope:
+        type: string
+    steps:
+      - run:
+          name: Compute toolchain and scope cache keys
+          environment:
+            WBPCB_SCOPE: << parameters.scope >>
+            WBPCB_KIND: << pipeline.parameters.kind >>
+            WBPCB_MAIN_SHA: << pipeline.parameters.main_sha >>
+          command: |
+            set -euo pipefail
+            { rustc --version; cargo --version; } > /tmp/wbpcb-rustc.txt
+            scope="$WBPCB_SCOPE"
+            if [ "$scope" = "quick-auto" ]; then
+              case "$WBPCB_KIND" in
+                lint)
+                  scope="quick-lint"
+                  ;;
+                test-crate:*)
+                  rest="${WBPCB_KIND#test-crate:}"
+                  pkg="${rest%%/*}"
+                  scope="quick-crate-${pkg}"
+                  ;;
+                *)
+                  scope="quick-${WBPCB_KIND}"
+                  ;;
+              esac
+            fi
+            printf '%s\n' "$scope" > /tmp/wbpcb-scope.txt
+            case "$scope" in
+              full-test|quick-crate-pcbcraft-app|quick-crate-pcbcraft-engine|quick-crate-pcbcraft-storage|quick-crate-pcbcraft-mcp)
+                cache_class="heavy-test"
+                ;;
+              full-lint|quick-lint)
+                cache_class="heavy-lint"
+                ;;
+              *)
+                cache_class="leaf"
+                ;;
+            esac
+            printf '%s\n' "$cache_class" > /tmp/wbpcb-class-save.txt
+            printf 'heavy-test\n' > /tmp/wbpcb-class-heavy-test.txt
+            printf 'heavy-lint\n' > /tmp/wbpcb-class-heavy-lint.txt
+            printf 'main\n' > /tmp/wbpcb-tier-main.txt
+            printf 'piece\n' > /tmp/wbpcb-tier-piece.txt
+            head12="$(git rev-parse --short=12 HEAD)"
+            main12="${WBPCB_MAIN_SHA:0:12}"
+            if [ -n "$main12" ] && [ "$main12" != "none" ] && [ "$head12" = "$main12" ]; then
+              printf 'main\n' > /tmp/wbpcb-tier-save.txt
+            else
+              printf 'piece\n' > /tmp/wbpcb-tier-save.txt
+            fi
+            echo "cache scope=$scope class=$cache_class main_sha=$WBPCB_MAIN_SHA tier=$(cat /tmp/wbpcb-tier-save.txt)"
+            cat /tmp/wbpcb-rustc.txt
+
+  reconcile-workspace-target:
+    steps:
+      - run:
+          name: Reconcile warm target/ci cache against tracked git blobs
+          command: |
+            set -euo pipefail
+            mkdir -p test-results/cache
+            if [ ! -d target/ci ]; then
+              echo "No target/ci directory (cold start)"
+              printf '<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="wbpcb.cache.reconcile" tests="1" skipped="1"><testcase classname="wbpcb.cache.reconcile" name="cold" time="0"><skipped message="no target/ci directory"/></testcase></testsuite></testsuites>\n' > test-results/cache/reconcile.xml
+              exit 0
+            fi
+            rm -rf target/ci/incremental
+            python3 -c '
+            import hashlib, json, os, shutil, subprocess, time
+            import xml.etree.ElementTree as ET
+
+            MANIFEST = "target/ci/.wbpcb-cache-manifest.json"
+            REPORT_XML = "test-results/cache/reconcile.xml"
+
+            def write_reconcile_xml(outcome, reason=""):
+                os.makedirs(os.path.dirname(REPORT_XML), exist_ok=True)
+                label = outcome if not reason else f"{outcome}: {reason[:160]}"
+                root = ET.Element("testsuites")
+                suite = ET.SubElement(root, "testsuite", {"name": "wbpcb.cache.reconcile", "tests": "1", "skipped": "1"})
+                tc = ET.SubElement(suite, "testcase", {"classname": "wbpcb.cache.reconcile", "name": label, "time": "0"})
+                ET.SubElement(tc, "skipped", {"message": reason[:300]})
+                ET.ElementTree(root).write(REPORT_XML, encoding="utf-8", xml_declaration=True)
+
+            def is_non_build_non_crate_file(rel_path):
+                if rel_path.startswith(("docs/", "scripts/", ".github/", ".circleci/")):
+                    return True
+                return rel_path in (
+                    "README.md",
+                    "CHANGELOG.md",
+                    "AGENTS.md",
+                    "CONTRIBUTING.md",
+                    "VISION.md",
+                    "ATTRIBUTION.md",
+                    "LICENSE-APACHE",
+                    "LICENSE-MIT",
+                    ".coderabbit.yaml",
+                    ".gitignore",
+                    ".gitattributes",
+                    "PKGBUILD",
+                    "pcbcraft.install",
+                )
+
+            def is_workspace_build_file(rel_path):
+                base = os.path.basename(rel_path)
+                return (
+                    rel_path in (
+                        "Cargo.toml",
+                        "Cargo.lock",
+                        "rust-toolchain.toml",
+                        "rust-toolchain",
+                        "clippy.toml",
+                        ".clippy.toml",
+                        "rustfmt.toml",
+                        ".rustfmt.toml",
+                        "deny.toml",
+                    )
+                    or rel_path.startswith((".cargo/", "vendor/"))
+                    or base == "build.rs"
+                )
+
+            def load_meta():
+                try:
+                    raw = subprocess.check_output(
+                        ["cargo", "metadata", "--format-version", "1", "--locked", "--offline"],
+                        stderr=subprocess.DEVNULL,
+                    )
+                except subprocess.CalledProcessError:
+                    raw = subprocess.check_output(
+                        ["cargo", "metadata", "--no-deps", "--format-version", "1"]
+                    )
+                return json.loads(raw)
+
+            def workspace_packages(meta):
+                pkgs = {}
+                for pkg in meta.get("packages", []):
+                    if pkg.get("source") is not None:
+                        continue
+                    pkgs[pkg["name"]] = pkg
+                return pkgs
+
+            def target_to_pkg_map(pkgs):
+                mapping = {}
+                for pname, pkg in pkgs.items():
+                    for n in (pkg["name"], pkg["name"].replace("-", "_"), pkg["name"].replace("_", "-")):
+                        mapping[n] = pname
+                    for tgt in pkg.get("targets", []):
+                        tn = tgt["name"]
+                        for n in (tn, tn.replace("-", "_"), tn.replace("_", "-")):
+                            mapping.setdefault(n, pname)
+                return mapping
+
+            def depinfo_dirty_packages(pkgs, touched_rel_paths):
+                if not touched_rel_paths:
+                    return set()
+                t2p = target_to_pkg_map(pkgs)
+                raw_cwd = os.getcwd()
+                real_cwd = os.path.realpath(raw_cwd)
+                touched_norm = set()
+                for rp in touched_rel_paths:
+                    touched_norm.add(os.path.normpath(rp))
+                    touched_norm.add(os.path.normpath(os.path.join(raw_cwd, rp)))
+                    touched_norm.add(os.path.normpath(os.path.join(real_cwd, rp)))
+                extra = set()
+                scan_dirs = [d for d in ("target/ci/deps", "target/ci/build") if os.path.isdir(d)]
+                for sdir in scan_dirs:
+                    for root, _, files in os.walk(sdir):
+                        for fn in files:
+                            if not fn.endswith(".d"):
+                                continue
+                            stem = fn[:-2]
+                            if stem.startswith("lib"):
+                                stem = stem[3:]
+                            prefix = stem.rsplit("-", 1)[0]
+                            owner = t2p.get(stem) or t2p.get(prefix)
+                            if not owner:
+                                rel_root = os.path.relpath(root, sdir).split(os.sep)[0]
+                                owner = t2p.get(rel_root) or t2p.get(rel_root.rsplit("-", 1)[0])
+                            if not owner:
+                                continue
+                            dp = os.path.join(root, fn)
+                            try:
+                                with open(dp, "r", encoding="utf-8", errors="ignore") as df:
+                                    txt = df.read()
+                            except OSError:
+                                extra.add(owner)
+                                continue
+                            # Parse Makefile-style .d dependency tokens (handles "\ " spaces and "../" segments).
+                            for line in txt.splitlines():
+                                if ":" not in line:
+                                    continue
+                                rhs = line.split(":", 1)[1]
+                                tokens = []
+                                cur_tok = []
+                                esc = False
+                                for ch in rhs:
+                                    if esc:
+                                        cur_tok.append(ch)
+                                        esc = False
+                                    elif ch == "\\":
+                                        esc = True
+                                    elif ch.isspace():
+                                        if cur_tok:
+                                            tokens.append("".join(cur_tok))
+                                            cur_tok = []
+                                    else:
+                                        cur_tok.append(ch)
+                                if cur_tok:
+                                    tokens.append("".join(cur_tok))
+                                hit = False
+                                for tok in tokens:
+                                    nt = os.path.normpath(tok)
+                                    if nt in touched_norm:
+                                        hit = True
+                                        break
+                                    if not os.path.isabs(nt):
+                                        if os.path.normpath(os.path.join(real_cwd, nt)) in touched_norm:
+                                            hit = True
+                                            break
+                                if hit:
+                                    extra.add(owner)
+                                    break
+                return extra
+
+            def purge_packages(pkgs, target_pkg_names):
+                names = set()
+                for pname in target_pkg_names:
+                    pkg = pkgs.get(pname)
+                    if not pkg:
+                        continue
+                    for n in (pkg["name"], pkg["name"].replace("-", "_"), pkg["name"].replace("_", "-")):
+                        names.add(n)
+                    for tgt in pkg.get("targets", []):
+                        tn = tgt["name"]
+                        for n in (tn, tn.replace("-", "_"), tn.replace("_", "-")):
+                            names.add(n)
+                if not names:
+                    return 0
+
+                def matches(entry):
+                    candidates = [entry]
+                    if entry.startswith("lib"):
+                        candidates.append(entry[3:])
+                    for c in candidates:
+                        noext = c.split(".", 1)[0]
+                        prefix = noext.rsplit("-", 1)[0]
+                        if noext in names or prefix in names:
+                            return True
+                    return False
+
+                removed = 0
+                for sub in ("target/ci/.fingerprint", "target/ci/build"):
+                    if not os.path.isdir(sub):
+                        continue
+                    for entry in os.listdir(sub):
+                        if matches(entry):
+                            p = os.path.join(sub, entry)
+                            shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
+                            removed += 1
+                for sub in ("target/ci/deps", "target/ci/examples", "target/ci"):
+                    if not os.path.isdir(sub):
+                        continue
+                    for entry in os.listdir(sub):
+                        p = os.path.join(sub, entry)
+                        if (os.path.isfile(p) or os.path.islink(p)) and matches(entry):
+                            os.remove(p)
+                            removed += 1
+                return removed
+
+            def git_blobs():
+                out = subprocess.check_output(["git", "ls-tree", "-r", "-z", "--full-tree", "HEAD"])
+                blobs = {}
+                for rec in out.split(b"\0"):
+                    if not rec:
+                        continue
+                    meta_part, path_b = rec.split(b"\t", 1)
+                    parts = meta_part.decode("utf-8").split()
+                    if len(parts) >= 3 and parts[1] == "blob":
+                        blobs[path_b.decode("utf-8")] = parts[2]
+                return blobs
+
+            def sha256_file(path):
+                h = hashlib.sha256()
+                with open(path, "rb") as f:
+                    for chunk in iter(lambda: f.read(65536), b""):
+                        h.update(chunk)
+                return h.hexdigest()
+
+            meta = load_meta()
+            ws_pkgs = workspace_packages(meta)
+
+            def full_purge(reason):
+                if os.path.exists(MANIFEST):
+                    os.remove(MANIFEST)
+                removed = purge_packages(ws_pkgs, set(ws_pkgs.keys()))
+                write_reconcile_xml("full-purge", reason)
+                print(f"Full workspace purge ({reason}): removed {removed} artifacts across {len(ws_pkgs)} workspace crates")
+
+            if not os.path.isfile(MANIFEST):
+                full_purge("no cache manifest")
+                raise SystemExit(0)
+
+            try:
+                with open(MANIFEST, "r", encoding="utf-8") as f:
+                    mf = json.load(f)
+            except Exception as e:
+                full_purge(f"unreadable manifest: {e}")
+                raise SystemExit(0)
+
+            rustc_now = subprocess.check_output(["rustc", "--version"], text=True).strip()
+            lock_now = sha256_file("Cargo.lock") if os.path.isfile("Cargo.lock") else ""
+            rustflags_now = os.environ.get("RUSTFLAGS", "")
+            if (
+                mf.get("schema") != 1
+                or mf.get("rustc") != rustc_now
+                or mf.get("cwd") != os.getcwd()
+                or mf.get("cargo_lock_sha256") != lock_now
+                or ("rustflags" in mf and mf.get("rustflags") != rustflags_now)
+            ):
+                full_purge("manifest toolchain/cwd/Cargo.lock/RUSTFLAGS mismatch")
+                raise SystemExit(0)
+
+            fp_dirs = []
+            if os.path.isdir("target/ci/.fingerprint"):
+                fp_dirs.append("target/ci/.fingerprint")
+            if os.path.isdir("target/ci/build"):
+                for pkg_entry in os.listdir("target/ci/build"):
+                    pkg_path = os.path.join("target/ci/build", pkg_entry)
+                    if not os.path.isdir(pkg_path):
+                        continue
+                    direct_fp = os.path.join(pkg_path, "fingerprint")
+                    if os.path.isdir(direct_fp):
+                        fp_dirs.append(direct_fp)
+                    for sub_entry in os.listdir(pkg_path):
+                        sub_fp = os.path.join(pkg_path, sub_entry, "fingerprint")
+                        if os.path.isdir(sub_fp):
+                            fp_dirs.append(sub_fp)
+            if not fp_dirs:
+                full_purge("no fingerprint dir")
+                raise SystemExit(0)
+
+            fp_min, fp_max = None, None
+            for fp_dir in fp_dirs:
+                for root, _, files in os.walk(fp_dir):
+                    for fn in files:
+                        mt = os.path.getmtime(os.path.join(root, fn))
+                        if fp_min is None or mt < fp_min:
+                            fp_min = mt
+                        if fp_max is None or mt > fp_max:
+                            fp_max = mt
+            if fp_min is None:
+                full_purge("empty fingerprint dir")
+                raise SystemExit(0)
+
+            now_t = time.time()
+            if fp_max > now_t + 5.0:
+                full_purge("fingerprint mtime ahead of wall clock")
+                raise SystemExit(0)
+
+            old_t = fp_min - 60.0
+            new_t = max(now_t, fp_max + 60.0)
+
+            cur_blobs = git_blobs()
+            old_blobs = mf.get("files", {})
+
+            # Map repo-relative package dirs -> package names (longest prefix wins).
+            cwd = os.path.realpath(os.getcwd())
+            pkg_dirs = []
+            for pname, pkg in ws_pkgs.items():
+                mdir = os.path.dirname(os.path.realpath(pkg["manifest_path"]))
+                rel = os.path.relpath(mdir, cwd).replace(os.sep, "/")
+                if rel != ".":
+                    pkg_dirs.append((rel + "/", pname))
+            pkg_dirs.sort(key=lambda x: len(x[0]), reverse=True)
+
+            def owner_pkg(rel_path):
+                for prefix, pname in pkg_dirs:
+                    if rel_path.startswith(prefix):
+                        return pname
+                return None
+
+            # Reverse dependency map among workspace crates.
+            rev_deps = {p: set() for p in ws_pkgs}
+            for pname, pkg in ws_pkgs.items():
+                for dep in pkg.get("dependencies", []):
+                    dname = dep.get("name")
+                    if dname in ws_pkgs:
+                        rev_deps[dname].add(pname)
+
+            unchanged = 0
+            changed = []
+            deleted = []
+            dirty_pkgs = set()
+            purge_all_reason = None
+
+            for rel_path, blob in cur_blobs.items():
+                if rel_path.startswith(".circleci/"):
+                    continue
+                if old_blobs.get(rel_path) == blob:
+                    if os.path.isfile(rel_path) and not os.path.islink(rel_path):
+                        os.utime(rel_path, (old_t, old_t))
+                    unchanged += 1
+                else:
+                    if os.path.isfile(rel_path) and not os.path.islink(rel_path):
+                        os.utime(rel_path, (new_t, new_t))
+                    changed.append(rel_path)
+                    if is_workspace_build_file(rel_path):
+                        purge_all_reason = f"workspace/build file changed: {rel_path}"
+                    else:
+                        p = owner_pkg(rel_path)
+                        if p:
+                            dirty_pkgs.add(p)
+                        elif not is_non_build_non_crate_file(rel_path):
+                            purge_all_reason = f"non-crate build input changed: {rel_path}"
+
+            for rel_path in old_blobs:
+                if rel_path.startswith(".circleci/"):
+                    continue
+                if rel_path not in cur_blobs:
+                    deleted.append(rel_path)
+                    if is_workspace_build_file(rel_path):
+                        purge_all_reason = f"workspace/build file deleted: {rel_path}"
+                    else:
+                        p = owner_pkg(rel_path)
+                        if p:
+                            dirty_pkgs.add(p)
+                        elif not is_non_build_non_crate_file(rel_path):
+                            purge_all_reason = f"non-crate build input deleted: {rel_path}"
+
+            # Untracked or modified working-tree files must never be backdated.
+            st_out = subprocess.check_output(["git", "status", "--porcelain", "-z"])
+            for entry in st_out.split(b"\0"):
+                if len(entry) < 4:
+                    continue
+                rel_path = entry[3:].decode("utf-8", errors="replace")
+                if rel_path.startswith(("target/", "test-results/", ".circleci/")):
+                    continue
+                if os.path.isfile(rel_path) and not os.path.islink(rel_path):
+                    os.utime(rel_path, (new_t, new_t))
+                if is_workspace_build_file(rel_path):
+                    purge_all_reason = f"dirty working-tree build file: {rel_path}"
+                else:
+                    p = owner_pkg(rel_path)
+                    if p:
+                        dirty_pkgs.add(p)
+                    elif not is_non_build_non_crate_file(rel_path):
+                        purge_all_reason = f"dirty non-crate file: {rel_path}"
+
+            if purge_all_reason:
+                full_purge(purge_all_reason)
+                raise SystemExit(0)
+
+            # Also mark any workspace crate whose rustc .d dep-info references a
+            # changed or deleted file (catches cross-crate include_str!/include_bytes!
+            # without a Cargo [dependencies] edge, even across multi-hop saves).
+            touched = set(changed) | set(deleted)
+            if touched:
+                dirty_pkgs.update(depinfo_dirty_packages(ws_pkgs, touched))
+
+            # Expand dirty_pkgs to include transitive workspace reverse dependents.
+            expanded = set(dirty_pkgs)
+            stack = list(dirty_pkgs)
+            while stack:
+                cur = stack.pop()
+                for nxt in rev_deps.get(cur, ()):
+                    if nxt not in expanded:
+                        expanded.add(nxt)
+                        stack.append(nxt)
+
+            removed = purge_packages(ws_pkgs, expanded)
+            # Remove the consumed manifest so an interrupted or failed build can
+            # never leave a stale manifest claiming target/ci matches an old commit.
+            if os.path.exists(MANIFEST):
+                os.remove(MANIFEST)
+            mf_head = mf.get("head", "?")[:12]
+            write_reconcile_xml("hit", f"from={mf_head} unchanged={unchanged} changed={len(changed)} deleted={len(deleted)} dirty={len(expanded)}")
+            print(
+                f"Manifest cache hit (from {mf_head}): "
+                f"{unchanged} unchanged blobs, {len(changed)} changed, {len(deleted)} deleted; "
+                f"purged {removed} artifacts for {len(expanded)} dirty workspace crate(s): {sorted(expanded)}"
+            )
+            '
+
+  write-target-manifest:
+    steps:
+      - run:
+          name: Write target/ci content-addressed blob manifest
+          when: always
+          command: |
+            set -euo pipefail
+            rm -rf target/nextest target/ci/incremental
+            if [ ! -d target/ci ]; then
+              echo "No target/ci directory; skipping manifest"
+              exit 0
+            fi
+            if [ ! -f /tmp/wbpcb-build-ok ]; then
+              echo "Compilation did not complete cleanly; removing target/ci so incomplete cache is not saved"
+              rm -rf target/ci
+              exit 0
+            fi
+            python3 -c '
+            import hashlib, json, os, subprocess
+
+            out = subprocess.check_output(["git", "ls-tree", "-r", "-z", "--full-tree", "HEAD"])
+            blobs = {}
+            for rec in out.split(b"\0"):
+                if not rec:
+                    continue
+                meta_part, path_b = rec.split(b"\t", 1)
+                parts = meta_part.decode("utf-8").split()
+                if len(parts) >= 3 and parts[1] == "blob":
+                    p = path_b.decode("utf-8")
+                    if not p.startswith(".circleci/"):
+                        blobs[p] = parts[2]
+
+            h = hashlib.sha256()
+            if os.path.isfile("Cargo.lock"):
+                with open("Cargo.lock", "rb") as f:
+                    for chunk in iter(lambda: f.read(65536), b""):
+                        h.update(chunk)
+
+            scope = ""
+            if os.path.isfile("/tmp/wbpcb-scope.txt"):
+                with open("/tmp/wbpcb-scope.txt", "r", encoding="utf-8") as f:
+                    scope = f.read().strip()
+
+            st_out = subprocess.check_output(["git", "status", "--porcelain", "-z"])
+            for entry in st_out.split(b"\0"):
+                if len(entry) < 4:
+                    continue
+                rel_path = entry[3:].decode("utf-8", errors="replace")
+                if rel_path.startswith(("target/", "test-results/", ".circleci/")):
+                    continue
+                print(f"Dirty working tree ({rel_path}); skipping cache manifest write")
+                if os.path.exists("target/ci/.wbpcb-cache-manifest.json"):
+                    os.remove("target/ci/.wbpcb-cache-manifest.json")
+                raise SystemExit(0)
+
+            mf = {
+                "schema": 1,
+                "head": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
+                "cwd": os.getcwd(),
+                "scope": scope,
+                "rustflags": os.environ.get("RUSTFLAGS", ""),
+                "cargo_lock_sha256": h.hexdigest(),
+                "files": blobs,
+            }
+            with open("target/ci/.wbpcb-cache-manifest.json", "w", encoding="utf-8") as f:
+                json.dump(mf, f, sort_keys=True, separators=(",", ":"))
+            mf_head = mf["head"][:12]
+            print(f"Wrote target/ci/.wbpcb-cache-manifest.json ({len(blobs)} blobs, head={mf_head}, scope={scope})")
+            '
+            du -sh target/ci "$HOME/.cargo/registry" "$HOME/.cargo/git" || true
+
+  restore-warm-caches:
+    parameters:
+      legacy_prefix:
+        type: string
+        default: "full"
+    steps:
+      - restore_cache:
+          name: Restore Cargo registry & git cache
+          keys:
+            - v4-cargo-{{ checksum "Cargo.lock" }}
+            - v2-cargo-{{ checksum "Cargo.lock" }}
+            - v4-cargo-
+            - v2-cargo-
+      - restore_cache:
+          name: Restore warm target/ci cache
+          keys:
+            - v5-target-{{ checksum "/tmp/wbpcb-class-save.txt" }}-{{ checksum "/tmp/wbpcb-rustc.txt" }}-{{ checksum "Cargo.lock" }}-{{ checksum "/tmp/wbpcb-scope.txt" }}-<< pipeline.parameters.main_sha >>-{{ checksum "/tmp/wbpcb-tier-main.txt" }}
+            - v5-target-{{ checksum "/tmp/wbpcb-class-save.txt" }}-{{ checksum "/tmp/wbpcb-rustc.txt" }}-{{ checksum "Cargo.lock" }}-{{ checksum "/tmp/wbpcb-scope.txt" }}-<< pipeline.parameters.main_sha >>-{{ checksum "/tmp/wbpcb-tier-piece.txt" }}
+            - v5-target-{{ checksum "/tmp/wbpcb-class-save.txt" }}-{{ checksum "/tmp/wbpcb-rustc.txt" }}-{{ checksum "Cargo.lock" }}-{{ checksum "/tmp/wbpcb-scope.txt" }}-
+            - v5-target-{{ checksum "/tmp/wbpcb-class-heavy-test.txt" }}-{{ checksum "/tmp/wbpcb-rustc.txt" }}-{{ checksum "Cargo.lock" }}-
+            - v5-target-{{ checksum "/tmp/wbpcb-class-heavy-lint.txt" }}-{{ checksum "/tmp/wbpcb-rustc.txt" }}-{{ checksum "Cargo.lock" }}-
+            - v3-target-<< parameters.legacy_prefix >>-{{ checksum "Cargo.lock" }}
+            - v2-target-<< parameters.legacy_prefix >>-{{ checksum "Cargo.lock" }}
+            - v3-target-<< parameters.legacy_prefix >>-
+            - v2-target-<< parameters.legacy_prefix >>-
+
+  save-warm-caches:
+    steps:
+      - write-target-manifest
+      - save_cache:
+          name: Save Cargo registry & git cache
+          when: always
+          key: v4-cargo-{{ checksum "Cargo.lock" }}
+          paths:
+            - ~/.cargo/registry
+            - ~/.cargo/git
+      - save_cache:
+          name: Save warm target/ci cache
+          when: always
+          key: v5-target-{{ checksum "/tmp/wbpcb-class-save.txt" }}-{{ checksum "/tmp/wbpcb-rustc.txt" }}-{{ checksum "Cargo.lock" }}-{{ checksum "/tmp/wbpcb-scope.txt" }}-<< pipeline.parameters.main_sha >>-{{ checksum "/tmp/wbpcb-tier-save.txt" }}
+          paths:
+            - target/ci
+
+jobs:
+  full-test:
+    executor:
+      name: linux-vm
+      class: << pipeline.parameters.resource_class >>
+    environment:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - prepare-machine:
+          install_nextest: true
+          install_build_deps: true
+      - prepare-cache-keys:
+          scope: full-test
+      - restore-warm-caches:
+          legacy_prefix: full
+      - reconcile-workspace-target
+      - run:
+          name: cargo build --profile ci --workspace --all-targets
+          no_output_timeout: 50m
+          environment:
+            CARGO_BUILD_JOBS: << pipeline.parameters.build_jobs >>
+          command: |
+            set -euo pipefail
+            /usr/bin/time -v cargo build --locked --profile ci --workspace --all-targets
+            touch /tmp/wbpcb-build-ok
+            free -h
+            swapon --show
+            du -sh target || true
+      - run:
+          name: cargo nextest run --workspace
+          no_output_timeout: 30m
+          environment:
+            CARGO_BUILD_JOBS: << pipeline.parameters.build_jobs >>
+            WBPCB_PLAIN_TESTS: << pipeline.parameters.plain_tests >>
+          command: |
+            set -euo pipefail
+            cfg="/tmp/wbpcb-nextest.toml"
+            printf '[store]\ndir = "target/nextest"\n[profile.wbpcb]\nfail-fast = false\n[profile.wbpcb.junit]\npath = "junit.xml"\n' > "$cfg"
+            args=()
+            plain=""
+            for b in $WBPCB_PLAIN_TESTS; do
+              plain="${plain:+$plain | }binary_id($b)"
+            done
+            if [ -n "$plain" ]; then
+              args+=(-E "not ($plain)")
+            fi
+            /usr/bin/time -v cargo nextest run \
+              --config-file "$cfg" \
+              --profile wbpcb \
+              --cargo-profile ci \
+              --locked \
+              --workspace \
+              "${args[@]}"
+      - run:
+          name: Collect JUnit report
+          when: always
+          command: |
+            mkdir -p test-results/nextest
+            if [ -f target/nextest/wbpcb/junit.xml ]; then
+              cp target/nextest/wbpcb/junit.xml test-results/nextest/junit.xml
+              ls -lh test-results/nextest/junit.xml
+            else
+              echo "No JUnit file produced"
+            fi
+      - store_test_results:
+          path: test-results
+      - store_artifacts:
+          path: test-results
+      - run:
+          name: Plain harness=false tests
+          no_output_timeout: 15m
+          environment:
+            CARGO_BUILD_JOBS: << pipeline.parameters.build_jobs >>
+            WBPCB_PLAIN_TESTS: << pipeline.parameters.plain_tests >>
+          command: |
+            set -euo pipefail
+            for b in $WBPCB_PLAIN_TESTS; do
+              target="${b#*::}"
+              /usr/bin/time -v cargo test --locked --profile ci --workspace --test "$target"
+            done
+      - run:
+          name: cargo test --doc --workspace
+          no_output_timeout: 15m
+          environment:
+            CARGO_BUILD_JOBS: << pipeline.parameters.build_jobs >>
+          command: |
+            set -euo pipefail
+            /usr/bin/time -v cargo test --locked --profile ci --workspace --doc
+      - save-warm-caches
+      - run:
+          name: Final memory and disk summary
+          when: always
+          command: |
+            free -h
+            swapon --show
+            du -sh target "$HOME/.cargo" || true
+
+  full-lint:
+    executor:
+      name: linux-vm
+      class: << pipeline.parameters.resource_class >>
+    environment:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - prepare-machine:
+          install_nextest: false
+          install_build_deps: true
+      - prepare-cache-keys:
+          scope: full-lint
+      - restore-warm-caches:
+          legacy_prefix: lint
+      - reconcile-workspace-target
+      - run:
+          name: cargo fmt --all --check
+          command: |
+            set -euo pipefail
+            /usr/bin/time -v cargo fmt --all --check
+      - run:
+          name: cargo clippy --workspace --all-targets
+          no_output_timeout: 45m
+          environment:
+            CARGO_BUILD_JOBS: << pipeline.parameters.build_jobs >>
+          command: |
+            set -euo pipefail
+            /usr/bin/time -v cargo clippy --locked --profile ci --workspace --all-targets -- -D warnings
+            touch /tmp/wbpcb-build-ok
+      - run:
+          name: cargo clippy performance-harness
+          no_output_timeout: 20m
+          environment:
+            CARGO_BUILD_JOBS: << pipeline.parameters.build_jobs >>
+          command: |
+            set -euo pipefail
+            /usr/bin/time -v cargo clippy --locked --profile ci -p pcbcraft-app --features performance-harness --all-targets -- -D warnings
+      - run:
+          name: Performance harness tests
+          no_output_timeout: 20m
+          environment:
+            CARGO_BUILD_JOBS: << pipeline.parameters.build_jobs >>
+          command: |
+            set -euo pipefail
+            /usr/bin/time -v cargo test --locked --profile ci -p pcbcraft-app --features performance-harness performance::
+      - store_test_results:
+          path: test-results
+      - save-warm-caches
+      - run:
+          name: Final memory and disk summary
+          when: always
+          command: |
+            free -h
+            swapon --show
+            du -sh target "$HOME/.cargo" || true
+
+  quick-job:
+    executor:
+      name: linux-vm
+      class: << pipeline.parameters.resource_class >>
+    environment:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - when:
+          condition:
+            equal: ["fmt", << pipeline.parameters.kind >>]
+          steps:
+            - prepare-machine:
+                install_nextest: false
+                install_build_deps: false
+      - when:
+          condition:
+            equal: ["lint", << pipeline.parameters.kind >>]
+          steps:
+            - prepare-machine:
+                install_nextest: false
+                install_build_deps: true
+            - prepare-cache-keys:
+                scope: quick-auto
+            - restore-warm-caches:
+                legacy_prefix: lint
+            - reconcile-workspace-target
+      - when:
+          condition:
+            and:
+              - not:
+                  equal: ["fmt", << pipeline.parameters.kind >>]
+              - not:
+                  equal: ["lint", << pipeline.parameters.kind >>]
+          steps:
+            - prepare-machine:
+                install_nextest: true
+                install_build_deps: true
+            - prepare-cache-keys:
+                scope: quick-auto
+            - restore-warm-caches:
+                legacy_prefix: full
+            - reconcile-workspace-target
+      - run:
+          name: Run quick check
+          no_output_timeout: 45m
+          environment:
+            CARGO_BUILD_JOBS: << pipeline.parameters.build_jobs >>
+            WBPCB_KIND: << pipeline.parameters.kind >>
+            WBPCB_PLAIN_TESTS: << pipeline.parameters.plain_tests >>
+          command: |
+            set -euo pipefail
+            case "$WBPCB_KIND" in
+              fmt)
+                /usr/bin/time -v cargo fmt --all --check
+                ;;
+              lint)
+                /usr/bin/time -v cargo clippy --locked --profile ci --workspace --all-targets -- -D warnings
+                touch /tmp/wbpcb-build-ok
+                ;;
+              test-crate:*)
+                rest="${WBPCB_KIND#test-crate:}"
+                pkg="${rest%%/*}"
+                filt=""
+                if [ "$rest" != "$pkg" ]; then
+                  filt="${rest#*/}"
+                fi
+                cfg="/tmp/wbpcb-nextest.toml"
+                printf '[store]\ndir = "target/nextest"\n[profile.wbpcb]\nfail-fast = false\n[profile.wbpcb.junit]\npath = "junit.xml"\n' > "$cfg"
+                args=()
+                if [ -n "$filt" ]; then
+                  args+=("$filt")
+                fi
+                plain=""
+                for b in $WBPCB_PLAIN_TESTS; do
+                  if [ "${b%%::*}" = "$pkg" ]; then
+                    plain="${plain:+$plain | }binary_id($b)"
+                  fi
+                done
+                plain_args=()
+                if [ -n "$plain" ]; then
+                  plain_args=(-E "not ($plain)")
+                  args+=("${plain_args[@]}")
+                fi
+                echo "=== Compile phase (-p $pkg) ==="
+                /usr/bin/time -v cargo nextest run \
+                  --no-run \
+                  --config-file "$cfg" \
+                  --profile wbpcb \
+                  --cargo-profile ci \
+                  --locked \
+                  -p "$pkg" \
+                  "${plain_args[@]}"
+                touch /tmp/wbpcb-build-ok
+                echo "=== Test phase (-p $pkg) ==="
+                /usr/bin/time -v cargo nextest run \
+                  --config-file "$cfg" \
+                  --profile wbpcb \
+                  --cargo-profile ci \
+                  --locked \
+                  -p "$pkg" \
+                  "${args[@]}"
+                ;;
+              *)
+                echo "Unknown quick kind: $WBPCB_KIND" >&2
+                exit 2
+                ;;
+            esac
+      - run:
+          name: Collect JUnit report
+          when: always
+          command: |
+            mkdir -p test-results/nextest
+            if [ -f target/nextest/wbpcb/junit.xml ]; then
+              cp target/nextest/wbpcb/junit.xml test-results/nextest/junit.xml
+            fi
+      - store_test_results:
+          path: test-results
+      - when:
+          condition:
+            not:
+              equal: ["fmt", << pipeline.parameters.kind >>]
+          steps:
+            - save-warm-caches
+
+workflows:
+  full:
+    when:
+      equal: [full, << pipeline.parameters.mode >>]
+    jobs:
+      - full-test
+      - full-lint
+  quick:
+    when:
+      equal: [quick, << pipeline.parameters.mode >>]
+    jobs:
+      - quick-job
