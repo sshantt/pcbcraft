@@ -111,6 +111,7 @@ impl Session {
         let census = view.census(self.revision())?;
         let source = Source {
             fill_authority: snapshot.fill_authority(),
+            fill_slot_stamp: None,
             snapshot,
             session: self.clearance_identity.clone(),
             target,
@@ -194,7 +195,9 @@ impl BoardView<'_> {
         let zone_intent = (!zones.is_empty()).then(|| self.project().accepted_net_memberships());
         for zone in zones {
             by_kind.zones += 1;
-            by_layer.entry(zone.layer.to_string()).or_default().zones += 1;
+            for layer in &zone.layers {
+                by_layer.entry(layer.to_string()).or_default().zones += 1;
+            }
             let net_key = if self.zone_net_state(zone.net) == "active" {
                 zone_intent
                     .as_ref()
@@ -212,7 +215,7 @@ impl BoardView<'_> {
             footprints: digest_footprints(self.project().board.footprints())?,
             tracks: digest_tracks(tracks),
             vias: digest_vias(vias)?,
-            drawings: digest_drawings(&drawings),
+            drawings: digest_drawings(&drawings)?,
             zones: digest_zones(zones),
         };
 
@@ -288,6 +291,7 @@ fn digest_footprints(footprints: &[Footprint]) -> Result<String, CommandError> {
     for footprint in sorted {
         hash_u64(&mut hasher, footprint.id);
         hash_u64(&mut hasher, footprint.component);
+        hash_opt_str(&mut hasher, footprint.board_reference.as_deref());
         hash_opt_str(&mut hasher, footprint.library.as_deref());
         hash_str(&mut hasher, &footprint.definition);
         hash_u64(&mut hasher, u64::from(footprint.definition_revision));
@@ -328,6 +332,11 @@ fn digest_footprints(footprints: &[Footprint]) -> Result<String, CommandError> {
             hash_str(&mut hasher, pad);
             hash_json(&mut hasher, flags)?;
         }
+        hash_u64(&mut hasher, footprint.pad_overrides.len() as u64);
+        for (pad, override_pad) in &footprint.pad_overrides {
+            hash_str(&mut hasher, pad);
+            hash_json(&mut hasher, override_pad)?;
+        }
     }
     Ok(finalize_hex(hasher))
 }
@@ -360,6 +369,14 @@ fn digest_vias(vias: &[Via]) -> Result<String, CommandError> {
     for via in sorted {
         hasher.update(via.id.as_bytes());
         hasher.update([u8::from(via.locked)]);
+        match via.stitch_group {
+            Some(group) => {
+                hasher.update([1]);
+                hasher.update(group.as_bytes());
+            }
+            None => hasher.update([0]),
+        }
+        hash_json(&mut hasher, &via.protection)?;
         hash_point(&mut hasher, via.at);
         hash_i64(&mut hasher, via.diameter_nm);
         hash_i64(&mut hasher, via.drill_nm);
@@ -370,7 +387,7 @@ fn digest_vias(vias: &[Via]) -> Result<String, CommandError> {
 }
 
 /// Hash all board drawings in ascending UUID order.
-fn digest_drawings(drawings: &[Drawing]) -> String {
+fn digest_drawings(drawings: &[Drawing]) -> Result<String, CommandError> {
     let mut sorted: Vec<&Drawing> = drawings.iter().collect();
     sorted.sort_by_key(|drawing| drawing.id);
     let mut hasher = Sha256::new();
@@ -379,14 +396,16 @@ fn digest_drawings(drawings: &[Drawing]) -> String {
     for drawing in sorted {
         hasher.update(drawing.id.as_bytes());
         hasher.update(drawing.layer.as_bytes());
-        hasher.update([u8::from(drawing.closed)]);
+        hasher.update([u8::from(drawing.closed), u8::from(drawing.filled)]);
         hash_opt_i64(&mut hasher, drawing.stroke_nm);
         hash_u64(&mut hasher, drawing.points.len() as u64);
         for point in &drawing.points {
             hash_point(&mut hasher, *point);
         }
+        hash_json(&mut hasher, &drawing.arcs)?;
+        hash_json(&mut hasher, &drawing.text)?;
     }
-    finalize_hex(hasher)
+    Ok(finalize_hex(hasher))
 }
 
 /// Hash all authored copper zones in ascending UUID order.
@@ -398,11 +417,21 @@ fn digest_zones(zones: &[Zone]) -> String {
     hash_u64(&mut hasher, sorted.len() as u64);
     for zone in sorted {
         hasher.update(zone.id.as_bytes());
-        hasher.update(zone.layer.as_bytes());
+        hash_u64(&mut hasher, zone.layers.len() as u64);
+        for layer in &zone.layers {
+            hasher.update(layer.as_bytes());
+        }
         hasher.update(zone.net.as_bytes());
         hash_u64(&mut hasher, zone.points.len() as u64);
         for point in &zone.points {
             hash_point(&mut hasher, *point);
+        }
+        hash_u64(&mut hasher, zone.holes.len() as u64);
+        for hole in &zone.holes {
+            hash_u64(&mut hasher, hole.len() as u64);
+            for point in hole {
+                hash_point(&mut hasher, *point);
+            }
         }
         hasher.update(zone.options.priority.to_le_bytes());
         hash_opt_i64(&mut hasher, zone.options.clearance_nm);
@@ -415,6 +444,9 @@ fn digest_zones(zones: &[Zone]) -> String {
         };
         hasher.update([connection]);
         hash_u64(&mut hasher, zone.options.min_island_area_nm2);
+        hasher.update([u8::from(zone.options.remove_unconnected_islands)]);
+        hash_i64(&mut hasher, zone.options.min_width_nm);
+        hash_u64(&mut hasher, zone.options.min_unconnected_island_area_nm2);
     }
     finalize_hex(hasher)
 }
