@@ -42,6 +42,20 @@ pub(super) fn hole_label(field: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// Labels and boundary descriptions of the optional copper-feature rules, by schema field name.
+pub(super) fn copper_feature_label(field: &str) -> (&'static str, &'static str) {
+    match field {
+        "min_connection_width_nm" => (
+            "Minimum connection width",
+            "Narrowest copper bridge in a pour neck or pad-to-pour connection, measured across its opposite copper walls.",
+        ),
+        _ => (
+            "Minimum copper sliver",
+            "Narrowest width of an isolated copper strip or sharp protruding copper wedge on a copper layer.",
+        ),
+    }
+}
+
 /// Reserve the diagram cell and give it the same accessible caption and hover as its rule.
 /// Returns the rectangle to paint, or `None` when it is scrolled out of view.
 fn diagram_cell(ui: &mut Ui, label: &str, description: &str) -> Option<Rect> {
@@ -76,6 +90,26 @@ pub(super) fn show_hole(ui: &mut Ui, field: &str) {
         hole(at(24., 24.));
         painter.rect_filled(Rect::from_min_max(at(74., 2.), at(92., 46.)), 0., t.stack_copper);
         measure(&painter, at(34., 24.), at(74., 24.), dimension);
+    }
+}
+
+/// Draw a fixed-scale example of an optional copper-feature rule: a narrowed pour bridge for
+/// minimum connection width, or a narrow copper wedge for minimum copper sliver.
+pub(super) fn show_copper_feature(ui: &mut Ui, field: &str) {
+    let (label, description) = copper_feature_label(field);
+    let Some(rect) = diagram_cell(ui, label, description) else { return };
+    let t = Tokens::get();
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let at = |x, y| rect.min + vec2(x, y);
+    let dimension = Stroke::new(1.5, t.accent);
+    if field == "min_connection_width_nm" {
+        painter.rect_filled(Rect::from_min_max(at(8., 6.), at(34., 42.)), 2., t.stack_copper);
+        painter.rect_filled(Rect::from_min_max(at(70., 6.), at(96., 42.)), 2., t.stack_copper);
+        painter.rect_filled(Rect::from_min_max(at(34., 18.), at(70., 30.)), 0., t.stack_copper);
+        measure(&painter, at(52., 18.), at(52., 30.), dimension);
+    } else {
+        painter.add(egui::Shape::convex_polygon(vec![at(10., 14.), at(92., 24.), at(10., 34.)], t.stack_copper, Stroke::NONE));
+        measure(&painter, at(44., 18.), at(44., 30.), dimension);
     }
 }
 

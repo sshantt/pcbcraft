@@ -2288,6 +2288,55 @@ fn named_board_defaults_edit_optional_hole_rules() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Optional copper-feature minimums live in the shared Board defaults form, save through the
+/// shared command, clear back to unchecked when emptied, and undo cleanly.
+#[test]
+fn board_defaults_edits_and_clears_optional_copper_feature_rules() {
+    let mut h = ready_board();
+    h.set_size(egui::vec2(1400., 950.));
+    let board = h.state().session.project().unwrap().board_target().unwrap();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let view = h.state().views.active.id().0;
+    click_handle(&mut h, &format!("board_layers:{view}:setup"));
+    click_handle(&mut h, "board_setup:page:board_defaults");
+    let scope = format!("board_rules:{view}:{}", board.board);
+    let builtin = format!("{scope}:builtin");
+    let scroll = |h: &mut Harness<'_, PcbApp>, over: &str, delta_y: i64| {
+        command(h, "ui.scroll", json!({"window":0,"target":{"handle":over},"delta_x":0,"delta_y":delta_y})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        h.run();
+    };
+    click_handle(&mut h, &builtin);
+    scroll(&mut h, &builtin, -2400);
+    let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:min_")})).unwrap();
+    let names: Vec<_> = targets["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    assert!(
+        names.contains(&format!("{scope}:min_connection_width_nm").as_str()) && names.contains(&format!("{scope}:min_copper_sliver_nm").as_str()),
+        "{names:?}"
+    );
+    let (conn, sliver) = (format!("{scope}:min_connection_width_nm"), format!("{scope}:min_copper_sliver_nm"));
+    replace_named_text(&mut h, &conn, "0.15 mm");
+    replace_named_text(&mut h, &sliver, "0.1 mm");
+    click_handle(&mut h, "button:Apply board defaults");
+    let rules = h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().copper_features;
+    assert_eq!((rules.min_connection_width_nm, rules.min_copper_sliver_nm), (Some(150_000), Some(100_000)));
+
+    click_handle(&mut h, &sliver);
+    for (key, modifiers) in [("A", json!({"command":true})), ("Backspace", json!({}))] {
+        command(&mut h, "ui.key", json!({"window":0,"key":key,"modifiers":modifiers})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+    }
+    h.run();
+    click_handle(&mut h, "button:Apply board defaults");
+    let rules = h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().copper_features;
+    assert_eq!((rules.min_connection_width_nm, rules.min_copper_sliver_nm), (Some(150_000), None));
+    click_handle(&mut h, "button:Cancel");
+    for _ in 0..2 {
+        h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Rule page handles distinguish editable class fields, assignment targets and voltage owners.
 #[test]
 fn named_net_classes_create_and_assign_a_class() {

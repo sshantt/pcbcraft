@@ -2,7 +2,7 @@
 use crate::{Dialog, PcbApp, ViewInput};
 use pcbcraft_chrome::{automation, controls, rule_form as form, shell, units};
 use pcbcraft_engine::board::{
-    rules::{HoleSpacing, Values},
+    rules::{CopperFeatures, HoleSpacing, Values},
     view::BoardTarget,
 };
 use pcbcraft_engine::net_classes::Property;
@@ -17,7 +17,8 @@ pub(super) struct Edit {
     builtin: bool,
     original_builtin: bool,
     fields: Vec<Field>,
-    holes: Vec<HoleField>,
+    holes: Vec<OptionalField>,
+    copper_features: Vec<OptionalField>,
     error: Option<String>,
 }
 
@@ -32,9 +33,9 @@ struct Field {
     text: String,
 }
 
-/// One optional drill-spacing minimum. Empty text leaves the rule unchecked.
+/// One optional board-rule minimum (drill spacing or copper feature). Empty text leaves the rule unchecked.
 #[derive(Debug)]
-struct HoleField {
+struct OptionalField {
     /// Stable schema field name, also the live MCP handle suffix.
     key: &'static str,
     label: &'static str,
@@ -44,11 +45,11 @@ struct HoleField {
     text: String,
 }
 
-impl HoleField {
+impl OptionalField {
     /// Capture one optional value with its exact display text, or empty text when unset.
-    fn new(key: &'static str, value: Option<i64>, unit: units::Unit) -> Self {
+    fn new(key: &'static str, label: &'static str, value: Option<i64>, unit: units::Unit) -> Self {
         let text = value.map_or_else(String::new, |value| units::edit_label(value, unit));
-        Self { key, label: crate::rule_diagram::hole_label(key).0, original: value, captured: value, initial: text.clone(), text }
+        Self { key, label, original: value, captured: value, initial: text.clone(), text }
     }
 
     /// Parse the edited text: empty means unchecked, untouched text keeps exact nanometres.
@@ -75,8 +76,17 @@ impl Edit {
                 Field { property, label: crate::rule_diagram::label(property), original, captured: original, initial: text.clone(), text }
             })
             .collect();
-        let spacing = board.effective_rules().hole_spacing;
-        let holes = pcbcraft_engine::board::rules::HOLE_FIELDS.iter().map(|key| HoleField::new(key, spacing.get(key), unit)).collect();
+        let effective = board.effective_rules();
+        let spacing = effective.hole_spacing;
+        let holes = pcbcraft_engine::board::rules::HOLE_FIELDS
+            .iter()
+            .map(|key| OptionalField::new(key, crate::rule_diagram::hole_label(key).0, spacing.get(key), unit))
+            .collect();
+        let features = effective.copper_features;
+        let copper_features = pcbcraft_engine::board::rules::COPPER_FEATURE_FIELDS
+            .iter()
+            .map(|key| OptionalField::new(key, crate::rule_diagram::copper_feature_label(key).0, features.get(key), unit))
+            .collect();
         Self {
             source,
             board: board.target,
@@ -85,6 +95,7 @@ impl Edit {
             original_builtin: board.authored_rules().is_none(),
             fields,
             holes,
+            copper_features,
             error: None,
         }
     }
@@ -98,23 +109,30 @@ impl Edit {
     }
     /// Whether this page can publish; the containing host separately validates authority.
     pub(super) fn can_apply(&self) -> bool {
-        self.builtin || (self.values().is_ok() && self.hole_spacing().is_ok())
+        self.builtin || (self.values().is_ok() && self.hole_spacing().is_ok() && self.copper_features().is_ok())
     }
     /// Produce the shared command's `rules` and, unless resetting to built-ins, its
-    /// `hole_spacing`, without publishing or changing history.
+    /// `hole_spacing` and `copper_features`, without publishing or changing history.
     pub(super) fn rules(&self) -> Result<serde_json::Value, String> {
-        if self.builtin { Ok(json!({"rules":null})) } else { Ok(json!({"rules":self.values()?,"hole_spacing":self.hole_spacing()?})) }
+        if self.builtin {
+            Ok(json!({"rules":null}))
+        } else {
+            Ok(json!({"rules":self.values()?,"hole_spacing":self.hole_spacing()?,"copper_features":self.copper_features()?}))
+        }
     }
     /// Detect edits in this page without losing exact original text at display-unit boundaries.
     pub(super) fn changed(&self) -> bool {
         self.builtin != self.original_builtin
             || self.values().map_or(true, |values| self.fields.iter().any(|field| field.property.value(&values) != field.captured))
             || self.hole_spacing().map_or(true, |spacing| self.holes.iter().any(|field| spacing.get(field.key) != field.captured))
+            || self
+                .copper_features()
+                .map_or(true, |features| self.copper_features.iter().any(|field| features.get(field.key) != field.captured))
     }
     /// Paint editor content only; the host supplies navigation, scrolling and actions.
     pub(super) fn show(&mut self, ui: &mut egui::Ui, current: bool) {
         let edit = self;
-        let value = edit.values().and_then(|_| edit.hole_spacing());
+        let value = edit.values().and_then(|_| edit.hole_spacing()).and_then(|_| edit.copper_features());
         let handle = format!("board_rules:{}:{}", edit.source.view().0, edit.board.board);
         ui.horizontal(|ui| {
             let builtin = controls::checkbox(ui, &mut edit.builtin, "Use built-in defaults");
@@ -133,7 +151,10 @@ impl Edit {
                         field.text = field.initial.clone();
                     }
                     for field in &mut edit.holes {
-                        *field = HoleField::new(field.key, field.captured, edit.unit);
+                        *field = OptionalField::new(field.key, field.label, field.captured, edit.unit);
+                    }
+                    for field in &mut edit.copper_features {
+                        *field = OptionalField::new(field.key, field.label, field.captured, edit.unit);
                     }
                     edit.error = None;
                 }
@@ -188,6 +209,26 @@ impl Edit {
                 }
             },
         );
+        form::rows(
+            ui,
+            "board_copper_features",
+            "Copper features",
+            [if edit.builtin { "Built-in value" } else { "Board value" }, "Constraint"],
+            &mut edit.copper_features,
+            |ui, field, cell| match cell {
+                form::Cell::Rule => {
+                    ui.label(field.label);
+                }
+                form::Cell::Diagram => crate::rule_diagram::show_copper_feature(ui, field.key),
+                form::Cell::Value => {
+                    let value = form::length_field(ui, &mut field.text, !edit.builtin, field.label);
+                    automation::publish(ui, &value, format!("{handle}:{}", field.key));
+                }
+                form::Cell::Source => {
+                    ui.label(shell::dim(if field.text.trim().is_empty() { "Not checked" } else { "Lower limit" }));
+                }
+            },
+        );
         if !current {
             ui.label(shell::error("The project changed. Close and reopen Rules to continue."));
         }
@@ -205,7 +246,10 @@ impl Edit {
             field.text = field.initial.clone();
         }
         for field in &mut self.holes {
-            *field = HoleField { captured: field.captured, ..HoleField::new(field.key, None, self.unit) };
+            *field = OptionalField { captured: field.captured, ..OptionalField::new(field.key, field.label, None, self.unit) };
+        }
+        for field in &mut self.copper_features {
+            *field = OptionalField { captured: field.captured, ..OptionalField::new(field.key, field.label, None, self.unit) };
         }
         self.error = None;
     }
@@ -218,6 +262,16 @@ impl Edit {
         }
         spacing.validate()?;
         Ok(spacing)
+    }
+
+    /// Parse the copper-feature fields; empty ones stay unset.
+    fn copper_features(&self) -> Result<CopperFeatures, String> {
+        let mut features = CopperFeatures::default();
+        for field in &self.copper_features {
+            features.set(field.key, field.parse(self.unit)?);
+        }
+        features.validate()?;
+        Ok(features)
     }
 
     /// Preserve untouched integers while parsing edited fields in the captured display unit.

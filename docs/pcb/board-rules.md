@@ -18,6 +18,8 @@ cancelling the form changes no project data.
 | Preferred via diameter / drill | 0.6 / 0.3 mm | Initial dimensions for upcoming vias |
 | Hole to hole (optional) | Not checked | Minimum drill edge to drill edge distance |
 | Hole to copper (optional) | Not checked | Minimum drill edge to other-net copper distance |
+| Minimum connection width (optional) | Not checked | Narrowest copper neck across a pour constriction or pad-to-pour bridge |
+| Minimum copper sliver (optional) | Not checked | Narrowest width of an isolated copper strip or sharp protruding copper wedge |
 
 The broad built-in via bounds preserve the existing supported geometry range;
 they are not a fabrication qualification. Preferred dimensions must satisfy all
@@ -55,6 +57,25 @@ fill keeps its clearance to pads and vias, and copper clearance checks the fill.
 classes, per-hole-type or inner/outer values, router and via-placement enforcement are
 not part of this slice (#906).
 
+## Copper features
+
+The two optional copper-feature minimums are unset by default, and an unset rule is
+not checked. On **Board defaults** they are under **Copper features**; clear a field to
+stop checking it. `pcb.check_design` and the resumable DRC job report them with their
+own finding kinds (`connection_width` and `copper_sliver`). Each finding states the
+measured width, the copper layer and the limit, names the touching copper items, and
+marks the narrowest spot. Equality passes.
+
+- **Minimum connection width** (`min_connection_width_nm`, finding `connection_width`)
+  inspects the united copper on every copper layer (pads, tracks, arcs, vias, net-tie
+  artwork and retained filled zones) for narrow copper bridges: pour necks pinched
+  between clearances or cutouts, and narrow pad-to-pour connections including thermal
+  spokes and grazing pad/track touches.
+- **Minimum copper sliver** (`min_copper_sliver_nm`, finding `copper_sliver`) flags
+  narrow isolated copper strips and sharp protruding copper wedges on copper layers.
+  Normal 90° and 45° corners do not trigger it, and solder-mask slivers are not
+  checked by this rule.
+
 ## Resolution and commands
 
 Each property resolves from an authored board default when present, otherwise
@@ -67,21 +88,25 @@ board supplies the scope. DRC reports the values and sources it actually used.
 a complete object containing the eight `LIMIT_FIELDS` and three
 `PREFERENCE_FIELDS` listed by command discovery, or explicit `null` to remove
 authored defaults. The optional `hole_spacing` parameter holds the drill-spacing
-minimums `hole_to_hole_nm` and `hole_to_copper_nm`, integer nanometres from 0 to the
-board coordinate range. A given `hole_spacing` replaces both: an omitted field (or
-`{}`) leaves that rule unchecked, and explicit `null` fields are refused. Omitting the
-parameter keeps the saved drill-spacing rules, so clients that only send `rules` do
-not clear them; `rules: null` removes them with the other defaults, and refuses a
-nonempty `hole_spacing`. Inspection and DRC reports carry the set minimums in a
-separate `hole_spacing` object, omitted when neither is set. The form's **Use built-in defaults** performs that reset.
+minimums `hole_to_hole_nm` and `hole_to_copper_nm`, and the optional `copper_features`
+parameter holds `min_connection_width_nm` and `min_copper_sliver_nm`, integer
+nanometres from 0 to the board coordinate range. A given object replaces its two
+fields: an omitted field (or `{}`) leaves that rule unchecked, and explicit `null`
+fields are refused. Omitting the parameter keeps the saved values, so clients that
+only send `rules` do not clear them; `rules: null` removes them with the other
+defaults, and refuses a nonempty `hole_spacing` or `copper_features`. Inspection and
+DRC reports carry the set minimums in separate `hole_spacing` and `copper_features`
+objects, each omitted when unset. The form's **Use built-in defaults** performs that
+reset.
 Changing values retains the saved rule UUID; identical values and repeated resets
 do not create history steps. Changes are atomic and undoable.
 
 `pcb.check_design` and `Session::clearance_query_with_rules` accept request-local
-hard-limit overrides, including the two hole minimums. On a board with authored
-defaults, minimums may only increase and maximums may only decrease; contradictions
-are refused. A request may enable a hole minimum the board leaves unset. Such an
-override does not change the saved values or routing preferences. Without authored
+hard-limit overrides, including the optional hole-spacing and copper-feature minimums.
+On a board with authored defaults, minimums may only increase and maximums may only
+decrease; contradictions are refused. A request may enable an optional minimum the
+board leaves unset. Such an override does not change the saved values or routing
+preferences. Without authored
 defaults, diagnostic thresholds retain the earlier coordinate-range validation,
 even when no legal routing dimensions could satisfy them. Saved defaults still
 require feasible dimensions. Direct query overrides must be an object containing
@@ -113,11 +138,12 @@ headers reject it, and higher compatible formats permit omission. An explicitly
 null or invalid rule record is refused before adoption. Removing the record
 returns to the format required by the board's remaining data.
 
-The drill-spacing minimums are written as an optional `hole_spacing` object beside
-`values`, only when at least one is set, under the same `pcbcraft-rules/1` record and
-board format; they add no format number. An empty, null or out-of-range
-`hole_spacing` is refused on load. A board whose rules leave them unset keeps its
-exact bytes. Builds older than this field refuse a record that sets them as an
+The optional drill-spacing and copper-feature minimums are written as optional
+`hole_spacing` and `copper_features` objects beside `values`, only when at least one
+field in each is set, under the same `pcbcraft-rules/1` record and board format; they
+add no format number. An empty, null or out-of-range `hole_spacing` or
+`copper_features` is refused on load. A board whose rules leave them unset keeps its
+exact bytes. Builds older than these fields refuse a record that sets them as an
 unknown field rather than dropping it.
 
 An unchanged canonical board without authored rules round-trips byte-for-byte

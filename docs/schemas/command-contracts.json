@@ -9664,6 +9664,16 @@
             "minimum": 0,
             "type": "integer"
           },
+          "min_connection_width_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "min_copper_sliver_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
           "min_track_width_nm": {
             "maximum": 987300000,
             "minimum": 0,
@@ -24899,6 +24909,22 @@
           "board": {
             "format": "uuid",
             "type": "string"
+          },
+          "copper_features": {
+            "additionalProperties": false,
+            "properties": {
+              "min_connection_width_nm": {
+                "maximum": 987300000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min_copper_sliver_nm": {
+                "maximum": 987300000,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
           },
           "expected_revision": {
             "minimum": 0,

@@ -123,6 +123,8 @@ fn label(kind: Kind) -> &'static str {
         Kind::AnnularRing => "Annular ring",
         Kind::HoleToHole => "Hole to hole",
         Kind::HoleToCopper => "Hole to copper",
+        Kind::ConnectionWidth => "Connection width",
+        Kind::CopperSliver => "Copper sliver",
         Kind::Unconnected => "Unconnected",
         Kind::UnconnectedUnavailable => "Unrouted connections not checked",
         Kind::NoOutline => "No outline",
@@ -452,7 +454,12 @@ impl Drc {
                 units::label(report.rules.edge_clearance_nm, unit),
                 units::label(report.rules.min_annular_ring_nm, unit),
             );
-            for (name, value) in [("hole to hole", report.hole_spacing.hole_to_hole_nm), ("hole to copper", report.hole_spacing.hole_to_copper_nm)] {
+            for (name, value) in [
+                ("hole to hole", report.hole_spacing.hole_to_hole_nm),
+                ("hole to copper", report.hole_spacing.hole_to_copper_nm),
+                ("connection width", report.copper_features.min_connection_width_nm),
+                ("copper sliver", report.copper_features.min_copper_sliver_nm),
+            ] {
                 if let Some(value) = value {
                     rules.push_str(&format!(" · {name} ≥ {}", units::label(value, unit)));
                 }

@@ -5,7 +5,8 @@
 //! unrouted connections, the board outline (missing, copper outside it or inside a cut-out,
 //! copper too close to its edge) and overlapping footprint courtyards, decided from their
 //! actual supported shapes. Optional drill-spacing rules check hole to hole and hole to
-//! copper when the effective rules set them. Rule values resolve saved board defaults and bounded request-local
+//! copper, and optional copper-feature rules check minimum connection width and copper slivers,
+//! when the effective rules set them. Rule values resolve saved board defaults and bounded request-local
 //! overrides through the shared resolver. Results are deterministic, so the same board and rules
 //! give the same report. Analytic zone fill shares connectivity and spacing checks.
 //! Silkscreen clearance uses the plotted same-side solder-mask openings.
@@ -239,6 +240,10 @@ pub enum Kind {
     HoleToHole,
     /// A drilled hole is closer than the optional hole-to-copper rule to copper of another net.
     HoleToCopper,
+    /// A copper neck (pour constriction or pad-to-pour bridge) is narrower than the optional minimum connection width rule.
+    ConnectionWidth,
+    /// An isolated copper strip or sharp protruding wedge is narrower than the optional minimum copper sliver rule.
+    CopperSliver,
     Unconnected,
     /// Unrouted connections could not be listed, most often because the board has no
     /// accepted connectivity yet; the message gives the reason.
@@ -298,6 +303,9 @@ pub struct Report {
     /// Drill-spacing minimums used by this check; omitted when neither is set.
     #[serde(skip_serializing_if = "super::rules::HoleSpacing::is_empty")]
     pub hole_spacing: super::rules::HoleSpacing,
+    /// Copper-feature minimums used by this check; omitted when neither is set.
+    #[serde(skip_serializing_if = "super::rules::CopperFeatures::is_empty")]
+    pub copper_features: super::rules::CopperFeatures,
     /// Per-property built-in, saved board-rule or request-local provenance.
     pub sources: BTreeMap<String, super::rules::Source>,
     /// Snapshot-local copper addresses refer to deduplicated class/origin/conflict reports.
@@ -399,6 +407,7 @@ impl Findings {
         Report {
             rules: effective.values,
             hole_spacing: effective.hole_spacing,
+            copper_features: effective.copper_features,
             sources: effective.sources,
             class_rules,
             violations: listed.into_iter().map(|(_, violation)| violation).collect(),
@@ -804,6 +813,8 @@ impl BoardView<'_> {
         while !silk.step(4096, &mut found) {}
         let mut drills = holes::HoleCheck::new(self, &geometry, holes, &effective.hole_spacing);
         while !drills.step(&geometry, 4096, &mut found) {}
+        let mut copper = copper_features::CopperFeatureCheck::new(self, &effective.copper_features);
+        while !copper.step(&geometry, fill.as_deref(), 4096, &mut found) {}
 
         found.finish(self, effective, class_rules)
     }
@@ -1759,8 +1770,12 @@ pub(crate) mod contour_tests;
 pub(crate) mod short_tests;
 
 #[cfg(test)]
+mod copper_feature_tests;
+
+#[cfg(test)]
 mod hole_tests;
 
+mod copper_features;
 mod courtyard;
 mod holes;
 pub(crate) mod placement;

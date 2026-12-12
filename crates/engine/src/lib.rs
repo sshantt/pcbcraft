@@ -376,6 +376,7 @@ enum ParamKind {
     FindingCursor,
     BoardRules,
     HoleSpacing,
+    CopperFeatures,
     PlacementOrigin,
     TestPointTarget,
     PlacedPadProperties,
@@ -721,6 +722,7 @@ impl ParamKind {
             Self::BoardSide => json!({"type":"string","enum":["front","back"]}),
             Self::BoardRules => board::rules::schema(),
             Self::HoleSpacing => board::rules::hole_spacing_schema(),
+            Self::CopperFeatures => board::rules::copper_features_schema(),
             Self::PlacementOrigin => board::origin::schema(),
             Self::TestPointTarget => board::test_points::target_schema(),
             Self::PlacedPadProperties => {
@@ -1417,6 +1419,10 @@ impl ParamKind {
             Self::BoardRules => Err("must contain complete board rule values or null to reset"),
             Self::HoleSpacing if serde_json::from_value::<board::rules::HoleSpacing>(value.clone()).is_ok_and(|s| s.validate().is_ok()) => Ok(()),
             Self::HoleSpacing => Err("must be an object of optional hole_to_hole_nm and hole_to_copper_nm lengths"),
+            Self::CopperFeatures if serde_json::from_value::<board::rules::CopperFeatures>(value.clone()).is_ok_and(|s| s.validate().is_ok()) => {
+                Ok(())
+            }
+            Self::CopperFeatures => Err("must be an object of optional min_connection_width_nm and min_copper_sliver_nm lengths"),
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
             Self::PlacementOrigin => Err("must be a board_zero, outline_lower_left or in-range point origin, or null to reset"),
             Self::PlacedPadProperties if board::padstack::valid_properties(value) => Ok(()),
@@ -4387,6 +4393,12 @@ const CATALOG: &[Command] = &[
                 summary: "Optional drill-spacing minimums hole_to_hole_nm and hole_to_copper_nm; an omitted field is unchecked. Omit the parameter to keep the saved ones",
                 kind: ParamKind::HoleSpacing,
             },
+            Param {
+                name: "copper_features",
+                required: false,
+                summary: "Optional copper-feature minimums min_connection_width_nm and min_copper_sliver_nm; an omitted field is unchecked. Omit the parameter to keep the saved ones",
+                kind: ParamKind::CopperFeatures,
+            },
         ],
     },
     Command {
@@ -4927,6 +4939,18 @@ const CATALOG: &[Command] = &[
                 name: "hole_to_copper_nm",
                 required: false,
                 summary: "Request-local minimum drill edge to other-net copper distance on every copper layer; unchecked unless given here or saved, and cannot weaken a saved value",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "min_connection_width_nm",
+                required: false,
+                summary: "Request-local minimum copper neck width (pour constrictions and pad-to-pour connections) on every copper layer; unchecked unless given here or saved, and cannot weaken a saved value",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "min_copper_sliver_nm",
+                required: false,
+                summary: "Request-local minimum copper sliver width (narrow strips and sharp wedges) on every copper layer; unchecked unless given here or saved, and cannot weaken a saved value",
                 kind: ParamKind::RuleLength,
             },
         ],

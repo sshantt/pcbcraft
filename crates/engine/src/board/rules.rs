@@ -21,6 +21,8 @@ pub const LIMIT_FIELDS: &[&str] = &[
 ];
 /// Optional drill-spacing minimums, authored through `hole_spacing` beside the complete values.
 pub const HOLE_FIELDS: &[&str] = &["hole_to_hole_nm", "hole_to_copper_nm"];
+/// Optional copper-feature minimums, authored through `copper_features` beside the complete values.
+pub const COPPER_FEATURE_FIELDS: &[&str] = &["min_connection_width_nm", "min_copper_sliver_nm"];
 /// Preferred upcoming dimensions are independent of hard bounds and existing authored copper.
 pub const PREFERENCE_FIELDS: &[&str] = &["preferred_track_width_nm", "preferred_via_diameter_nm", "preferred_via_drill_nm"];
 
@@ -161,6 +163,59 @@ fn present_spacing<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<
     HoleSpacing::deserialize(deserializer).map(Some)
 }
 
+/// Optional copper-feature minimums in integer nanometres. An unset rule is not checked, and an
+/// unset field is omitted when saved, so boards that never author one keep their bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopperFeatures {
+    /// Minimum width of a same-net copper connection (such as a pour neck or a pad-to-pour bridge).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_length")]
+    pub min_connection_width_nm: Option<i64>,
+    /// Minimum width of an isolated copper sliver or sharp protruding copper wedge.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_length")]
+    pub min_copper_sliver_nm: Option<i64>,
+}
+
+/// A saved `copper_features` is either omitted or an object; explicit null is refused.
+fn present_copper_features<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<CopperFeatures>, D::Error> {
+    CopperFeatures::deserialize(deserializer).map(Some)
+}
+
+impl CopperFeatures {
+    /// Whether neither rule is set, so nothing is checked, saved or reported.
+    pub fn is_empty(&self) -> bool {
+        self.min_connection_width_nm.is_none() && self.min_copper_sliver_nm.is_none()
+    }
+
+    /// Read one field by its schema name; unknown names read as unset.
+    pub fn get(&self, field: &str) -> Option<i64> {
+        match field {
+            "min_connection_width_nm" => self.min_connection_width_nm,
+            "min_copper_sliver_nm" => self.min_copper_sliver_nm,
+            _ => None,
+        }
+    }
+
+    /// Set one field by its schema name; unknown names change nothing.
+    pub fn set(&mut self, field: &str, value: Option<i64>) {
+        match field {
+            "min_connection_width_nm" => self.min_connection_width_nm = value,
+            "min_copper_sliver_nm" => self.min_copper_sliver_nm = value,
+            _ => {}
+        }
+    }
+
+    /// Each set minimum must be a board-range length; unset rules are always valid.
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, value) in [("Minimum connection width", self.min_connection_width_nm), ("Minimum copper sliver", self.min_copper_sliver_nm)] {
+            if let Some(value) = value {
+                length_in_range(name, value, 0, crate::schematic::MAX_CENTER_NM)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl HoleSpacing {
     /// Whether neither rule is set, so nothing is checked, saved or reported.
     pub fn is_empty(&self) -> bool {
@@ -209,10 +264,13 @@ pub struct Settings {
     /// Optional drill-spacing minimums, absent unless at least one is set.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_spacing")]
     pub hole_spacing: Option<HoleSpacing>,
+    /// Optional copper-feature minimums, absent unless at least one is set.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_copper_features")]
+    pub copper_features: Option<CopperFeatures>,
 }
 impl Settings {
     /// Unsupported versions, nil identities, contradictory dimensions and an empty or invalid
-    /// `hole_spacing` object are refused on load.
+    /// `hole_spacing` or `copper_features` object are refused on load.
     pub fn validate(&self) -> Result<(), String> {
         if self.format != "pcbcraft-rules/1" || self.id.is_nil() {
             return Err("Unsupported board rule format or invalid rule identity.".into());
@@ -222,6 +280,12 @@ impl Settings {
                 return Err("Saved hole spacing must set at least one rule; omit it otherwise.".into());
             }
             spacing.validate()?;
+        }
+        if let Some(features) = &self.copper_features {
+            if features.is_empty() {
+                return Err("Saved copper features must set at least one rule; omit it otherwise.".into());
+            }
+            features.validate()?;
         }
         self.values.validate()
     }
@@ -247,8 +311,11 @@ pub struct Effective {
     /// Optional drill-spacing minimums; omitted when neither is set.
     #[serde(skip_serializing_if = "HoleSpacing::is_empty")]
     pub hole_spacing: HoleSpacing,
+    /// Optional copper-feature minimums; omitted when neither is set.
+    #[serde(skip_serializing_if = "CopperFeatures::is_empty")]
+    pub copper_features: CopperFeatures,
     /// One explicit source for each typed property, keyed by its stable schema field name. An
-    /// unset hole-spacing rule has no source.
+    /// unset optional rule has no source.
     pub sources: BTreeMap<String, Source>,
 }
 
@@ -262,20 +329,28 @@ impl<'a> BoardView<'a> {
     pub fn effective_rules(self) -> Effective {
         let (values, source) = self.authored_rules().map_or((Values::default(), Source::Builtin), |s| (s.values, Source::Board { rule: s.id }));
         let hole_spacing = self.authored_rules().and_then(|s| s.hole_spacing).unwrap_or_default();
+        let copper_features = self.authored_rules().and_then(|s| s.copper_features).unwrap_or_default();
         let set_holes = HOLE_FIELDS.iter().filter(|name| hole_spacing.get(name).is_some());
-        let sources = LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).chain(set_holes).map(|name| ((*name).into(), source.clone())).collect();
-        Effective { values, hole_spacing, sources }
+        let set_copper = COPPER_FEATURE_FIELDS.iter().filter(|name| copper_features.get(name).is_some());
+        let sources =
+            LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).chain(set_holes).chain(set_copper).map(|name| ((*name).into(), source.clone())).collect();
+        Effective { values, hole_spacing, copper_features, sources }
     }
 
     /// Diagnostic overrides replace built-ins on legacy boards; authored hard limits may only
     /// tighten. Legacy diagnostic thresholds retain coordinate-range validation without
     /// requiring a feasible routing configuration. Only an object of recognized limit fields
     /// is accepted; saved intent and upcoming preferred dimensions never change. The hole
-    /// minimums may enable a rule the board leaves unset; a saved one may only increase.
+    /// and copper-feature minimums may enable a rule the board leaves unset; a saved one may
+    /// only increase.
     pub fn resolve_rules(self, params: &Value) -> Result<Effective, CommandError> {
         let overrides =
             params.as_object().ok_or_else(|| CommandError::InvalidParams("Rule overrides must be an object of hard-limit fields.".into()))?;
-        if let Some(name) = overrides.keys().find(|name| !LIMIT_FIELDS.contains(&name.as_str()) && !HOLE_FIELDS.contains(&name.as_str())) {
+        if let Some(name) = overrides.keys().find(|name| {
+            !LIMIT_FIELDS.contains(&name.as_str())
+                && !HOLE_FIELDS.contains(&name.as_str())
+                && !COPPER_FEATURE_FIELDS.contains(&name.as_str())
+        }) {
             return Err(CommandError::InvalidParams(format!("Unknown rule override field: {name}")));
         }
         let mut effective = self.effective_rules();
@@ -304,6 +379,19 @@ impl<'a> BoardView<'a> {
                     return Err(CommandError::InvalidParams(format!("{name} cannot weaken an authored board limit")));
                 }
                 effective.hole_spacing.set(name, Some(n));
+                effective.sources.insert((*name).into(), Source::Request);
+            }
+        }
+        for name in COPPER_FEATURE_FIELDS {
+            if let Some(given) = params.get(*name) {
+                let n = given
+                    .as_i64()
+                    .filter(|n| (0..=crate::schematic::MAX_CENTER_NM).contains(n))
+                    .ok_or_else(|| CommandError::InvalidParams(format!("{name} must be integer nanometres from 0 to the board coordinate range")))?;
+                if effective.copper_features.get(name).is_some_and(|saved| n < saved) {
+                    return Err(CommandError::InvalidParams(format!("{name} cannot weaken an authored board limit")));
+                }
+                effective.copper_features.set(name, Some(n));
                 effective.sources.insert((*name).into(), Source::Request);
             }
         }
@@ -344,11 +432,20 @@ pub(crate) fn hole_spacing_schema() -> Value {
     json!({"type":"object","properties":properties,"additionalProperties":false})
 }
 
+/// Optional copper-feature minimums beside `rules`; every field is optional and an omitted one
+/// is unchecked.
+pub(crate) fn copper_features_schema() -> Value {
+    let length = json!({"type":"integer","minimum":0,"maximum":crate::schematic::MAX_CENTER_NM});
+    let properties: BTreeMap<_, _> = COPPER_FEATURE_FIELDS.iter().map(|name| (*name, length.clone())).collect();
+    json!({"type":"object","properties":properties,"additionalProperties":false})
+}
+
 impl Session {
     /// Replace all board defaults in one revision-checked undo step, retaining an existing rule
-    /// UUID. Null removes intent, including hole spacing; identical values and repeated resets
-    /// do not advance history. An omitted `hole_spacing` keeps the saved drill-spacing rules,
-    /// and a given one replaces both, an omitted field leaving that rule unchecked.
+    /// UUID. Null removes intent, including hole spacing and copper features; identical values
+    /// and repeated resets do not advance history. An omitted `hole_spacing` or `copper_features`
+    /// keeps the saved optional rules, and a given one replaces its group, an omitted field
+    /// leaving that rule unchecked.
     pub(crate) fn set_rules(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -360,16 +457,29 @@ impl Session {
                 Some(spacing)
             }
         };
+        let features = match params.get("copper_features") {
+            None => None,
+            Some(value) => {
+                let features: CopperFeatures = serde_json::from_value(value.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                features.validate().map_err(CommandError::InvalidParams)?;
+                Some(features)
+            }
+        };
         let next = if params["rules"].is_null() {
             if spacing.is_some_and(|spacing| !spacing.is_empty()) {
                 return Err(CommandError::InvalidParams("Hole spacing needs board defaults; rules cannot be null.".into()));
+            }
+            if features.is_some_and(|features| !features.is_empty()) {
+                return Err(CommandError::InvalidParams("Copper features need board defaults; rules cannot be null.".into()));
             }
             None
         } else {
             let values: Values = serde_json::from_value(params["rules"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
             values.validate().map_err(CommandError::InvalidParams)?;
-            let saved = project.board.rules.as_ref().and_then(|settings| settings.hole_spacing);
-            let hole_spacing = spacing.map_or(saved, |spacing| (!spacing.is_empty()).then_some(spacing));
+            let saved_spacing = project.board.rules.as_ref().and_then(|settings| settings.hole_spacing);
+            let hole_spacing = spacing.map_or(saved_spacing, |spacing| (!spacing.is_empty()).then_some(spacing));
+            let saved_features = project.board.rules.as_ref().and_then(|settings| settings.copper_features);
+            let copper_features = features.map_or(saved_features, |features| (!features.is_empty()).then_some(features));
             Some(Settings {
                 format: "pcbcraft-rules/1".into(),
                 id: match &project.board.rules {
@@ -378,6 +488,7 @@ impl Session {
                 },
                 values,
                 hole_spacing,
+                copper_features,
             })
         };
         if project.board.rules == next {

@@ -52,6 +52,7 @@ pub struct CheckJob {
     /// Footprint drills captured with the footprint batches, only when a hole rule is set.
     holes: Vec<super::holes::Hole>,
     hole_check: Option<super::holes::HoleCheck>,
+    copper_check: Option<super::copper_features::CopperFeatureCheck>,
     report: Option<Report>,
     zone_worker: Option<super::super::fill::FillJob>,
     zone_problems: Option<Vec<super::super::fill::Problem>>,
@@ -110,6 +111,7 @@ impl Session {
             silk_check: None,
             holes: Vec::new(),
             hole_check: None,
+            copper_check: None,
             report: None,
             zone_worker: fill.worker,
             zone_problems: None,
@@ -141,7 +143,7 @@ impl CheckJob {
     }
     /// Source authority once every checker phase finished; `None` while pending or canceled.
     pub fn completed_source(&self) -> Option<CompletedCheck> {
-        (self.phase == 12).then(|| CompletedCheck(self.source.clone()))
+        (self.phase == 13).then(|| CompletedCheck(self.source.clone()))
     }
     /// Stage-local progress, available without waiting on worker completion.
     pub fn progress(&self) -> CheckProgress {
@@ -157,6 +159,7 @@ impl CheckJob {
             "Courtyards",
             "Silkscreen",
             "Hole spacing",
+            "Copper features",
             "Finishing report",
             "Complete",
         ];
@@ -177,9 +180,14 @@ impl CheckJob {
             7 => count,
             8 => self.courtyards.len().saturating_mul(self.courtyards.len().saturating_sub(1)) / 2,
             10 => self.hole_check.as_ref().map_or(1, super::holes::HoleCheck::len),
+            11 => self.copper_check.as_ref().map_or(1, super::copper_features::CopperFeatureCheck::len),
             _ => 1,
         };
-        let completed = if self.phase == 10 { self.hole_check.as_ref().map_or(0, super::holes::HoleCheck::done) } else { self.work };
+        let completed = match self.phase {
+            10 => self.hole_check.as_ref().map_or(0, super::holes::HoleCheck::done),
+            11 => self.copper_check.as_ref().map_or(0, super::copper_features::CopperFeatureCheck::done),
+            _ => self.work,
+        };
         CheckProgress { stage: stage[self.phase as usize], completed: completed.min(total), total }
     }
     /// Advance at most `budget` pair/outline units, yielding at every stage boundary.
@@ -188,7 +196,7 @@ impl CheckJob {
     /// Zone diagnostics consume material from this check's captured slot, or the isolated
     /// worker on web. A zero budget does no work; take only a complete report, once.
     pub fn step(&mut self, budget: usize) -> bool {
-        if self.phase == 12 {
+        if self.phase == 13 {
             return true;
         }
         if budget == 0 {
@@ -223,7 +231,7 @@ impl CheckJob {
                     Ok(arcs) => self.arcs = arcs,
                     Err(message) => {
                         self.report = Some(view.unsupported_geometry(&self.source.effective, self.found.page.clone(), message));
-                        self.phase = 12;
+                        self.phase = 13;
                         return true;
                     }
                 }
@@ -410,13 +418,24 @@ impl CheckJob {
                 self.hole_check = None;
             }
             11 => {
+                if let Some(g) = &self.geometry {
+                    let check = self
+                        .copper_check
+                        .get_or_insert_with(|| super::copper_features::CopperFeatureCheck::new(view, &self.source.effective.copper_features));
+                    if !check.step(g, self.zone_fill.as_deref(), budget, &mut self.found) {
+                        return false;
+                    }
+                }
+                self.copper_check = None;
+            }
+            12 => {
                 self.report = Some(std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take()));
             }
             _ => {}
         }
         self.phase += 1;
         self.work = 0;
-        self.phase == 12
+        self.phase == 13
     }
     /// Consume a complete report once; pending and canceled work never masquerades as a pass.
     pub fn take_report(&mut self) -> Option<Report> {
