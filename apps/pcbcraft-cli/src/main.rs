@@ -1145,6 +1145,7 @@ mod tests {
                             },
                             "inspect": false
                         }),
+                        None,
                     );
                     assert_ne!(moved["isError"], true, "{moved}");
                 } else {

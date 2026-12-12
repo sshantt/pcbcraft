@@ -99,6 +99,66 @@ fn sample_transcript() -> Vec<Value> {
     ]
 }
 
+/// Canonical non-zero lowercase hyphenated UUID check for freshly allocated schematic object IDs.
+fn assert_canonical_uuid(id: &str) {
+    assert_eq!(id.len(), 36, "invalid UUID length: {id}");
+    for (index, byte) in id.bytes().enumerate() {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            assert_eq!(byte, b'-', "invalid UUID separator: {id}");
+        } else {
+            assert!(byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte), "invalid UUID hex: {id}");
+        }
+    }
+    assert_ne!(id, "00000000-0000-0000-0000-000000000000");
+}
+
+/// Replace only the four schematic object UUIDs freshly allocated by [`sample_transcript`] on its
+/// two inspected lines (`id: 5` and `id: 7`), after checking they are distinct, valid, and
+/// consistent across `schematic.symbols`, `sheets[0].schematic.symbols`, `components`, and both
+/// lines. Every other line and byte is kept untouched.
+fn normalize_sample_transcript_uuids(output: &[u8]) -> String {
+    let text = std::str::from_utf8(output).unwrap();
+    assert!(text.ends_with('\n'));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 9);
+    let place: Value = serde_json::from_str(lines[4]).unwrap();
+    let inspect: Value = serde_json::from_str(lines[6]).unwrap();
+    let inspected = &inspect["result"]["structuredContent"]["project"];
+    let placed = &place["result"]["structuredContent"]["project"];
+    let uuids = [
+        inspected["schematic"]["symbols"][0]["uuid"].as_str().unwrap(),
+        inspected["schematic"]["symbols"][1]["uuid"].as_str().unwrap(),
+        inspected["components"][0]["uuid"].as_str().unwrap(),
+        inspected["components"][1]["uuid"].as_str().unwrap(),
+    ];
+    for (index, &uuid) in uuids.iter().enumerate() {
+        assert_canonical_uuid(uuid);
+        assert!(!uuids[..index].contains(&uuid), "duplicate allocated UUID: {uuid}");
+    }
+    assert_eq!(inspected["sheets"][0]["schematic"]["symbols"][0]["uuid"].as_str(), Some(uuids[0]));
+    assert_eq!(inspected["sheets"][0]["schematic"]["symbols"][1]["uuid"].as_str(), Some(uuids[1]));
+    assert_eq!(placed["schematic"]["symbols"][0]["uuid"].as_str(), Some(uuids[0]));
+    assert_eq!(placed["sheets"][0]["schematic"]["symbols"][0]["uuid"].as_str(), Some(uuids[0]));
+    assert_eq!(placed["components"][0]["uuid"].as_str(), Some(uuids[2]));
+    let mut normalized = String::with_capacity(text.len());
+    for (index, &line) in lines.iter().enumerate() {
+        if index == 4 || index == 6 {
+            let mut replaced = line.to_owned();
+            for (slot, &uuid) in uuids.iter().enumerate() {
+                replaced = replaced.replace(uuid, &format!("00000000-0000-4000-8000-00000000000{}", slot + 1));
+            }
+            normalized.push_str(&replaced);
+        } else {
+            for &uuid in &uuids {
+                assert!(!line.contains(uuid), "unexpected allocated UUID in line {index}");
+            }
+            normalized.push_str(line);
+        }
+        normalized.push('\n');
+    }
+    normalized
+}
+
 /// Every headless MCP call records all four top-level phases, byte sizes, and never exceeds the
 /// measured call total. Enabling timing does not alter any MCP output or error shape.
 #[test]
@@ -109,7 +169,11 @@ fn headless_timing_records_every_phase_and_preserves_exact_outputs() {
     let (sink, captured) = TimingSink::memory();
     let timed_output = run_session(project, &transcript, Some(sink));
 
-    assert_eq!(timed_output, untimed_output, "enabling timing must leave every MCP result and error byte-identical");
+    assert_eq!(
+        normalize_sample_transcript_uuids(&timed_output),
+        normalize_sample_transcript_uuids(&untimed_output),
+        "enabling timing must leave every MCP result and error byte-identical apart from allocated object UUIDs"
+    );
 
     let records = captured.lock().unwrap().clone();
     assert_eq!(records.len(), transcript.len());
