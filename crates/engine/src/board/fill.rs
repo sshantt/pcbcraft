@@ -29,6 +29,7 @@ pub(super) use cache::CheckerFill;
 pub use cache::FillJob;
 pub(crate) use cache::{Cache, CapturedZoneFill, Observation as FillObservation, SlotStamp};
 use cuts::{Cuts, near};
+pub use inspect::{ZoneMetrics, summarize_fill};
 use templates::{Keepout, Memo, Thermal};
 
 /// Subtract display openings with the same local grouping used by copper fill. Only
@@ -216,7 +217,7 @@ pub(super) fn zone_contacts(fill: &Fill, zone: Uuid, layers: &[Uuid], object: &O
 }
 
 /// Clip without translating a kernel refusal into empty material.
-fn clip(a: &Regions, b: &Regions, operation: Operation) -> Result<Regions, String> {
+pub(super) fn clip(a: &Regions, b: &Regions, operation: Operation) -> Result<Regions, String> {
     a.boolean(b, operation).map_err(|e| e.to_string())
 }
 
@@ -300,7 +301,7 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
 
 /// Resolve the same closed components and nested cutouts used by DRC and fabrication.
 /// Missing closure or a curved boundary makes fill unavailable; neither zone outlines nor arc chords substitute.
-fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
+pub(super) fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
     let (stock, _) = view.outline_edges().closed_material()?;
     if stock.is_empty() {
         return Err("Zone fill needs a closed Board Outline.".into());

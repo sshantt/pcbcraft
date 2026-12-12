@@ -280,7 +280,13 @@ impl Session {
             Observation::Pending => (serde_json::json!({"state":"pending"}), None),
             Observation::Failed { message, .. } => (serde_json::json!({"state":"unavailable","message":message}), None),
             Observation::Ready { fill, .. } => {
-                let zones = fill.zones.iter().map(|z| zone_report(z, view.zones().iter().find(|authored| authored.id == z.id))).collect::<Vec<_>>();
+                let metrics = super::inspect::summarize_fill(view, &fill).map_err(CommandError::Unavailable)?;
+                let zones = fill
+                    .zones
+                    .iter()
+                    .zip(&metrics)
+                    .map(|(z, m)| zone_report(z, m, view.zones().iter().find(|authored| authored.id == z.id)))
+                    .collect::<Vec<_>>();
                 let report = serde_json::json!({"state":"ready","zones":zones,"problems":fill.problems});
                 (report, Some(fill))
             }
@@ -415,11 +421,22 @@ impl FillJob {
     }
 }
 
-/// One zone's row of a ready fill report: retained island count and removals, plus a
-/// `warnings` list of `{reason, message}` for valid but probably unintended settings of the
-/// authored zone. The list is omitted when empty, so zones without advice report as before.
-fn zone_report(fill: &ZoneFill, authored: Option<&super::super::zones::Zone>) -> serde_json::Value {
-    let mut row = serde_json::json!({"id":fill.id,"net":fill.net,"layer":fill.layer,"islands":fill.islands.len(),"dropped":fill.dropped,"removed":fill.removed});
+/// One zone's row of a ready fill report: retained island count, exact copper coverage percent,
+/// stitching via count, priority and removals, plus a `warnings` list of `{reason, message}` for
+/// valid but probably unintended settings of the authored zone. The list is omitted when empty, so
+/// zones without advice report as before.
+fn zone_report(fill: &ZoneFill, metrics: &super::inspect::ZoneMetrics, authored: Option<&super::super::zones::Zone>) -> serde_json::Value {
+    let mut row = serde_json::json!({
+        "id":fill.id,
+        "net":fill.net,
+        "layer":fill.layer,
+        "priority":metrics.priority,
+        "islands":metrics.islands,
+        "dropped":metrics.dropped,
+        "coverage_percent":metrics.coverage_percent,
+        "stitching_vias":metrics.stitching_vias,
+        "removed":fill.removed,
+    });
     let warnings: Vec<_> = authored
         .map(|zone| zone.options.warnings())
         .unwrap_or_default()

@@ -1,0 +1,640 @@
+//! Read-only Pour Inspector table panel with keyboard stepping and canvas highlight.
+//!
+//! Reads per-zone fill metrics directly from [`pcbcraft_engine::board::fill::summarize_fill`]
+//! (the same source of truth used by `pcb.inspect_zone_fill`) without mutating board documents,
+//! revision, undo history or selection state.
+use crate::{board_appearance, board_net_choice::net_choices, editor_view::ViewId};
+use egui::{Color32, Id, Key, Modifiers, Rect, Ui};
+use pcbcraft_chrome::{controls, pour_inspector as chrome, shell, workspace};
+use pcbcraft_engine::board::{
+    fill::{Fill, ZoneMetrics, summarize_fill},
+    setup::LayerPurpose,
+    view::{BoardTarget, BoardView},
+};
+use std::{
+    cmp::Reverse,
+    collections::BTreeMap,
+    sync::Arc,
+};
+use uuid::Uuid;
+
+/// Identifies one poured zone instance on a specific copper layer.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct PourKey {
+    pub(crate) zone: Uuid,
+    pub(crate) layer: Uuid,
+}
+
+/// One displayed row in the Pour Inspector table.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PourRow {
+    pub(crate) key: PourKey,
+    pub(crate) net_id: Uuid,
+    pub(crate) net: String,
+    pub(crate) layer: String,
+    pub(crate) layer_color: Color32,
+    pub(crate) priority: u16,
+    pub(crate) pieces: Option<usize>,
+    pub(crate) coverage_percent: Option<f64>,
+    pub(crate) stitching_vias: Option<usize>,
+}
+
+/// Observed state of derived copper fill for the currently inspected board.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FillState {
+    Unfilled,
+    Pending,
+    Ready,
+    Unavailable(String),
+}
+
+/// Cached read-only net labels and per-zone fill metrics so planar area and stitching-via
+/// calculations only run when the board target, authored revision or ready fill changes.
+struct Cache {
+    target: BoardTarget,
+    revision: u64,
+    fill_enabled: bool,
+    fill: Option<Arc<Fill>>,
+    fill_state: FillState,
+    net_names: BTreeMap<Uuid, String>,
+    metrics: BTreeMap<PourKey, ZoneMetrics>,
+}
+
+impl std::fmt::Debug for Cache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PourInspectorCache")
+            .field("target", &self.target)
+            .field("revision", &self.revision)
+            .field("fill_state", &self.fill_state)
+            .field("metrics_len", &self.metrics.len())
+            .finish()
+    }
+}
+
+/// View-scoped Pour Inspector panel state (purely local; never persisted or recorded in undo).
+#[derive(Debug)]
+pub(crate) struct State {
+    pub(crate) open: bool,
+    pub(crate) collapsed: bool,
+    pub(crate) rect: Rect,
+    pub(crate) highlighted: Option<PourKey>,
+    pub(crate) rows: Vec<PourRow>,
+    cache: Option<Cache>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self { open: false, collapsed: false, rect: Rect::NOTHING, highlighted: None, rows: Vec::new(), cache: None }
+    }
+}
+
+impl State {
+    /// Toggle panel visibility. Closing clears the temporary canvas highlight.
+    pub(crate) fn set_open(&mut self, open: bool) {
+        self.open = open;
+        if !open {
+            self.highlighted = None;
+            self.rect = Rect::NOTHING;
+        }
+    }
+
+    /// The currently highlighted pour while the panel is open, or `None` when closed.
+    pub(crate) fn active_highlight(&self) -> Option<PourKey> {
+        self.open.then_some(self.highlighted).flatten()
+    }
+
+    /// Move the highlight to the next (`forward = true`) or previous (`forward = false`) pour,
+    /// wrapping around the table. Returns `true` when the highlighted pour changed.
+    pub(crate) fn step(&mut self, forward: bool) -> bool {
+        let len = self.rows.len();
+        if len == 0 {
+            let changed = self.highlighted.take().is_some();
+            return changed;
+        }
+        let next = match self.highlighted.and_then(|key| self.rows.iter().position(|row| row.key == key)) {
+            None => {
+                if forward {
+                    0
+                } else {
+                    len - 1
+                }
+            }
+            Some(index) => {
+                if forward {
+                    (index + 1) % len
+                } else {
+                    (index + len - 1) % len
+                }
+            }
+        };
+        let target = Some(self.rows[next].key);
+        let changed = self.highlighted != target;
+        self.highlighted = target;
+        changed
+    }
+
+    /// Refresh cached fill metrics and rebuild display rows from the current board snapshot.
+    /// Never mutates project state or schedules fill work.
+    pub(crate) fn refresh(&mut self, view: BoardView<'_>, revision: u64, appearance: &board_appearance::Appearance) -> FillState {
+        let fill_enabled = view.zone_fill_enabled();
+        let filled = view.filled_zones();
+        let ready_fill = match &filled {
+            Some(Ok(fill)) if fill_enabled => Some(fill.clone()),
+            _ => None,
+        };
+        let same_cache = self.cache.as_ref().is_some_and(|cache| {
+            cache.target == view.target
+                && cache.revision == revision
+                && cache.fill_enabled == fill_enabled
+                && match (&cache.fill, &ready_fill) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => matches!((&cache.fill_state, &filled), (FillState::Unfilled, _) | (FillState::Pending, None)),
+                    _ => false,
+                }
+        });
+        if !same_cache {
+            let mut net_names = BTreeMap::new();
+            if let Ok(rows) = view.inspect_zone_nets() {
+                for choice in net_choices(&rows) {
+                    if let Some(id) = choice.id {
+                        net_names.insert(id, choice.label);
+                    }
+                }
+            }
+            let (fill_state, metrics) = if !fill_enabled {
+                (FillState::Unfilled, BTreeMap::new())
+            } else {
+                match &filled {
+                    None => (FillState::Pending, BTreeMap::new()),
+                    Some(Err(message)) => (FillState::Unavailable(message.clone()), BTreeMap::new()),
+                    Some(Ok(fill)) => match summarize_fill(view, fill) {
+                        Ok(list) => {
+                            let map = list
+                                .into_iter()
+                                .map(|item| (PourKey { zone: item.id, layer: item.layer }, item))
+                                .collect();
+                            (FillState::Ready, map)
+                        }
+                        Err(message) => (FillState::Unavailable(message), BTreeMap::new()),
+                    },
+                }
+            };
+            self.cache = Some(Cache {
+                target: view.target,
+                revision,
+                fill_enabled,
+                fill: ready_fill,
+                fill_state,
+                net_names,
+                metrics,
+            });
+        }
+
+        let cache = self.cache.as_ref().expect("cache populated above");
+        let copper_layers: Vec<_> = view
+            .layers()
+            .into_iter()
+            .filter(|layer| layer.purpose == LayerPurpose::Copper)
+            .collect();
+        let mut rows: Vec<(usize, PourRow)> = Vec::new();
+        for zone in view.zones() {
+            let net = cache
+                .net_names
+                .get(&zone.net)
+                .cloned()
+                .unwrap_or_else(|| board_appearance::unnamed_net(zone.net));
+            for (stack_index, layer) in copper_layers.iter().enumerate() {
+                if !zone.on_layer(layer.id) {
+                    continue;
+                }
+                let key = PourKey { zone: zone.id, layer: layer.id };
+                let metrics = cache.metrics.get(&key);
+                rows.push((
+                    stack_index,
+                    PourRow {
+                        key,
+                        net_id: zone.net,
+                        net: net.clone(),
+                        layer: layer.name.clone(),
+                        layer_color: appearance.color(view, layer),
+                        priority: zone.options.priority,
+                        pieces: metrics.map(|m| m.islands),
+                        coverage_percent: metrics.map(|m| m.coverage_percent),
+                        stitching_vias: metrics.map(|m| m.stitching_vias),
+                    },
+                ));
+            }
+        }
+        rows.sort_by_key(|(stack_index, row)| (*stack_index, Reverse(row.priority), row.key.zone));
+        self.rows = rows.into_iter().map(|(_, row)| row).collect();
+        if let Some(current) = self.highlighted
+            && !self.rows.iter().any(|row| row.key == current)
+        {
+            self.highlighted = None;
+        }
+        cache.fill_state.clone()
+    }
+
+    /// Render the floating Pour Inspector card and handle Up/Down arrow-key pour stepping.
+    /// Consuming Up/Down here runs before the board pane's nudge handler, so stepping never
+    /// nudges selected footprints or copper and never mutates the board.
+    pub(crate) fn show(
+        &mut self,
+        ui: &Ui,
+        area: Rect,
+        view_id: ViewId,
+        view: BoardView<'_>,
+        revision: u64,
+        appearance: &board_appearance::Appearance,
+        enabled: bool,
+    ) -> Rect {
+        if !self.open {
+            self.rect = Rect::NOTHING;
+            return Rect::NOTHING;
+        }
+        let fill_state = self.refresh(view, revision, appearance);
+        if enabled
+            && !self.collapsed
+            && !self.rows.is_empty()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && !egui::Popup::is_any_open(ui.ctx())
+        {
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                self.step(true);
+            } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                self.step(false);
+            }
+        }
+
+        let scope = format!("pour_inspector:{}", view_id.0);
+        let width = area.width().min(chrome::CARD_WIDTH).max(240.0);
+        let mut clicked_row: Option<PourKey> = None;
+        let mut close_clicked = false;
+        let (rect, collapsed) = workspace::floating_card_width(
+            ui,
+            Id::unique(("pour_inspector", view_id.0)),
+            "Pour Inspector",
+            area,
+            self.collapsed,
+            true,
+            width,
+            |ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    if self.rows.is_empty() {
+                        ui.label(shell::dim("No copper pours on this board."));
+                    } else {
+                        match &fill_state {
+                            FillState::Ready => {}
+                            FillState::Pending => {
+                                ui.label(shell::dim("Copper fill pending — metrics will update when fill finishes."));
+                            }
+                            FillState::Unfilled => {
+                                ui.label(shell::dim("Copper pours are unfilled. Use Pour copper to calculate fill metrics."));
+                            }
+                            FillState::Unavailable(message) => {
+                                ui.label(shell::error(format!("Fill unavailable: {message}")));
+                            }
+                        }
+                        chrome::header(ui);
+                        for row in &self.rows {
+                            let highlighted = self.highlighted == Some(row.key);
+                            let pieces_text = chrome::format_count(row.pieces);
+                            let cov_text = row.coverage_percent.map_or_else(|| "—".to_owned(), chrome::format_coverage);
+                            let vias_text = chrome::format_count(row.stitching_vias);
+                            let accessible = format!(
+                                "Pour {} on {} priority {} pieces {} coverage {} stitching vias {}",
+                                row.net, row.layer, row.priority, pieces_text, cov_text, vias_text
+                            );
+                            let handle = format!("{scope}:row:{}:{}", row.key.zone, row.key.layer);
+                            let response = chrome::row(
+                                ui,
+                                Id::unique(("pour_inspector_row", view_id.0, row.key.zone, row.key.layer)),
+                                &chrome::Row {
+                                    net: &row.net,
+                                    layer: &row.layer,
+                                    layer_color: row.layer_color,
+                                    priority: row.priority,
+                                    pieces: row.pieces,
+                                    coverage_percent: row.coverage_percent,
+                                    stitching_vias: row.stitching_vias,
+                                    highlighted,
+                                },
+                                &accessible,
+                                Some(&handle),
+                            );
+                            if response.clicked() {
+                                clicked_row = Some(row.key);
+                            }
+                        }
+                        ui.add_space(4.0);
+                        ui.label(shell::dim("Use Up/Down arrows to step through pours on the canvas."));
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if controls::named_button(ui, true, "Close", format!("{scope}:close")).clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            },
+        );
+        self.collapsed = collapsed;
+        if let Some(key) = clicked_row {
+            self.highlighted = Some(key);
+        }
+        if close_clicked {
+            self.set_open(false);
+            return Rect::NOTHING;
+        }
+        self.rect = rect;
+        rect
+    }
+}
+
+impl crate::PcbApp {
+    /// Render the active board view's floating Pour Inspector card.
+    pub(crate) fn pour_inspector_panel(&mut self, ui: &Ui, area: Rect) -> Rect {
+        let enabled = matches!(self.dialog, crate::Dialog::None) && !self.project_action_pending() && !self.files.busy();
+        let Some(project) = self.session.snapshot() else {
+            return Rect::NOTHING;
+        };
+        let revision = self.session.revision();
+        let view_id = self.views.active.id();
+        let Some(board) = self.views.active.board.target.and_then(|target| project.board_view(target)) else {
+            return Rect::NOTHING;
+        };
+        self.views
+            .active
+            .board
+            .pour_inspector
+            .show(ui, area, view_id, board, revision, &self.board_appearance, enabled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PcbApp;
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+    use pcbcraft_engine::{
+        ADD_DRAWING, ADD_TRACKS, ADD_VIA, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL,
+        board::{
+            fill::{INSPECT_FILL, REFILL_ZONES},
+            setup::LayerPurpose,
+            update::INITIALIZE_BASELINE,
+            zones::{ADD_ZONE, Connection, Options},
+        },
+        persistence::encode_documents,
+        schematic::Point,
+    };
+    use serde_json::json;
+
+    fn dummy_row(index: u128) -> PourRow {
+        PourRow {
+            key: PourKey { zone: Uuid::from_u128(index), layer: Uuid::from_u128(100) },
+            net_id: Uuid::from_u128(200 + index),
+            net: format!("NET_{index}"),
+            layer: "Top".to_owned(),
+            layer_color: Color32::RED,
+            priority: index as u16,
+            pieces: Some(1),
+            coverage_percent: Some(100.0),
+            stitching_vias: Some(0),
+        }
+    }
+
+    /// Stepping covers empty, single-row, multi-row, None-start, wrap-around and stale keys.
+    #[test]
+    fn step_handles_all_list_states_and_wraps() {
+        let mut state = State::default();
+        assert!(!state.step(true));
+        assert!(!state.step(false));
+        assert_eq!(state.highlighted, None);
+
+        state.rows = vec![dummy_row(1)];
+        assert!(state.step(true));
+        assert_eq!(state.highlighted, Some(state.rows[0].key));
+        assert!(!state.step(true));
+        assert!(!state.step(false));
+
+        state.highlighted = None;
+        state.rows = vec![dummy_row(1), dummy_row(2), dummy_row(3)];
+        assert!(state.step(false));
+        assert_eq!(state.highlighted, Some(state.rows[2].key), "Up from None selects last pour");
+        assert!(state.step(true));
+        assert_eq!(state.highlighted, Some(state.rows[0].key), "Down from last wraps to first");
+        assert!(state.step(true));
+        assert_eq!(state.highlighted, Some(state.rows[1].key));
+        assert!(state.step(false));
+        assert_eq!(state.highlighted, Some(state.rows[0].key));
+        assert!(state.step(false));
+        assert_eq!(state.highlighted, Some(state.rows[2].key), "Up from first wraps to last");
+
+        // Stale highlight recovers cleanly on next step.
+        state.highlighted = Some(PourKey { zone: Uuid::from_u128(999), layer: Uuid::from_u128(100) });
+        assert!(state.step(true));
+        assert_eq!(state.highlighted, Some(state.rows[0].key));
+    }
+
+    /// Build a board app fixture with one copper layer holding two pours:
+    /// - Pour A (priority 10, 20 x 16 mm = 320 mm^2) split into 3 pieces by a single U-shaped track
+    ///   (cut area = 2 * 0.8 * 16 = 25.6 mm^2 -> 92.0% coverage) with 2 stitching vias inside and 1 outside.
+    /// - Pour B (priority 5, 14 x 16 mm = 224 mm^2) unsplit (100.0% coverage) with 1 stitching via.
+    fn two_pour_three_piece_fixture() -> (Harness<'static, PcbApp>, Uuid, Uuid, Uuid) {
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1400.0, 900.0))
+            .build_state(|ctx, app: &mut PcbApp| app.frame(ctx), PcbApp::default());
+        let apply = |h: &mut Harness<'_, PcbApp>, cmd: &str, mut params: serde_json::Value| {
+            params["expected_revision"] = json!(h.state().session.revision());
+            h.state_mut().session.apply(cmd, &params).unwrap();
+        };
+        h.state_mut().session.apply("project.new", &json!({"create_board":true})).unwrap();
+        let mut symbols = Vec::new();
+        for i in 0..2_i64 {
+            apply(&mut h, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":i * 10_000_000,"y_nm":0}));
+            let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+            apply(
+                &mut h,
+                PLACE_FOOTPRINT,
+                json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":5_000_000 + i * 25_000_000,"y_nm":25_000_000}),
+            );
+            symbols.push(symbol);
+        }
+        for terminal in ["1", "2"] {
+            apply(
+                &mut h,
+                CONNECT_PINS,
+                json!({"from":{"symbol":symbols[0],"terminal":terminal},"to":{"symbol":symbols[1],"terminal":terminal}}),
+            );
+        }
+        apply(&mut h, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+        apply(&mut h, INITIALIZE_BASELINE, json!({}));
+
+        let (top, outline_layer, target_a, target_b) = {
+            let p = h.state().session.project().unwrap();
+            let v = p.board_view(p.board_target().unwrap()).unwrap();
+            let top = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
+            let outline = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+            let registry = p.inspect_net_registry().unwrap();
+            let nets = registry["nets"].as_array().unwrap();
+            assert!(nets.len() >= 2);
+            (top, outline, json!({"kind":"derived","anchor":nets[0]["anchor"]}), json!({"kind":"derived","anchor":nets[1]["anchor"]}))
+        };
+        let board_rect = [[0, 0], [40_000_000, 0], [40_000_000, 30_000_000], [0, 30_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        apply(&mut h, ADD_DRAWING, json!({"layer":outline_layer,"points":board_rect,"closed":true}));
+
+        let pour_a = [[2_000_000, 2_000_000], [22_000_000, 2_000_000], [22_000_000, 18_000_000], [2_000_000, 18_000_000]]
+            .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        let options_a = Options { connection: Connection::Solid, priority: 10, clearance_nm: Some(200_000), ..Options::default() };
+        apply(&mut h, ADD_ZONE, json!({"layer":top,"target":target_a,"points":pour_a,"options":options_a}));
+        let zone_a = {
+            let p = h.state().session.project().unwrap();
+            p.board_view(p.board_target().unwrap()).unwrap().zones().last().unwrap().id
+        };
+
+        let split_track = [[8_000_000, 1_000_000], [8_000_000, 19_000_000], [16_000_000, 19_000_000], [16_000_000, 1_000_000]]
+            .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        apply(&mut h, ADD_TRACKS, json!({"layer":top,"points":split_track,"width_nm":400_000}));
+
+        for [x_nm, y_nm] in [[5_000_000, 10_000_000], [12_000_000, 10_000_000], [12_000_000, 22_000_000]] {
+            apply(&mut h, ADD_VIA, json!({"at":{"x_nm":x_nm,"y_nm":y_nm},"target":target_a}));
+        }
+
+        let pour_b = [[24_000_000, 2_000_000], [38_000_000, 2_000_000], [38_000_000, 18_000_000], [24_000_000, 18_000_000]]
+            .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        let options_b = Options { connection: Connection::Solid, priority: 5, clearance_nm: Some(200_000), ..Options::default() };
+        apply(&mut h, ADD_ZONE, json!({"layer":top,"target":target_b,"points":pour_b,"options":options_b}));
+        let zone_b = {
+            let p = h.state().session.project().unwrap();
+            p.board_view(p.board_target().unwrap()).unwrap().zones().iter().find(|z| z.id != zone_a).unwrap().id
+        };
+        apply(&mut h, ADD_VIA, json!({"at":{"x_nm":31_000_000,"y_nm":10_000_000},"target":target_b}));
+
+        assert_eq!(h.state_mut().session.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+        let target = h.state().session.project().unwrap().board_target().unwrap();
+        h.state_mut().views.active.workspace = crate::editor_view::Workspace::Board;
+        h.state_mut().views.active.board.target = Some(target);
+        h.run();
+        (h, top, zone_a, zone_b)
+    }
+
+    /// End-to-end fixture test for Pour Inspector table columns, metrics parity with
+    /// `pcb.inspect_zone_fill`, Up/Down arrow-key canvas highlight stepping without nudging
+    /// selected footprints, and byte-for-byte unchanged board files.
+    #[test]
+    fn pour_inspector_displays_metrics_steps_highlights_and_never_mutates_board() {
+        let (mut h, top, zone_a, zone_b) = two_pour_three_piece_fixture();
+        let revision = h.state().session.revision();
+        let undo_before = h.state().session.available("edit.undo");
+        let dirty_before = h.state().files.dirty();
+        let docs_before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+        // Single source of truth: read-only engine inspection report.
+        let engine_report = h.state_mut().session.execute(INSPECT_FILL, &json!({})).unwrap();
+        let engine_zones = engine_report["zone_fill"]["result"]["zones"].as_array().unwrap();
+        assert_eq!(engine_zones.len(), 2);
+
+        // Open Pour Inspector via the View -> Panels -> Pours ribbon toggle.
+        crate::tests::click_tab(&mut h, "View");
+        h.get_by_label("Toggle Pour Inspector").click();
+        h.run();
+        assert!(h.state().views.active.board.pour_inspector.open);
+        assert!(h.state().views.active.board.pour_inspector.rect.is_positive());
+
+        // Verify Pour Inspector table rows match engine metrics and analytic expectations.
+        let rows = h.state().views.active.board.pour_inspector.rows.clone();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].key, PourKey { zone: zone_a, layer: top });
+        assert_eq!(rows[0].priority, 10);
+        assert_eq!(rows[0].pieces, Some(3));
+        assert_eq!(rows[0].stitching_vias, Some(2));
+        let cov_a = rows[0].coverage_percent.unwrap();
+        assert!((cov_a - 92.0).abs() <= 0.1, "expected ~92.0% coverage, got {cov_a}");
+
+        assert_eq!(rows[1].key, PourKey { zone: zone_b, layer: top });
+        assert_eq!(rows[1].priority, 5);
+        assert_eq!(rows[1].pieces, Some(1));
+        assert_eq!(rows[1].stitching_vias, Some(1));
+        let cov_b = rows[1].coverage_percent.unwrap();
+        assert!((cov_b - 100.0).abs() <= 0.1, "expected ~100.0% coverage, got {cov_b}");
+
+        for row in &rows {
+            let api_row = engine_zones.iter().find(|z| z["id"] == json!(row.key.zone)).unwrap();
+            assert_eq!(api_row["islands"].as_u64().unwrap() as usize, row.pieces.unwrap());
+            assert_eq!(api_row["stitching_vias"].as_u64().unwrap() as usize, row.stitching_vias.unwrap());
+            assert_eq!(api_row["priority"].as_u64().unwrap() as u16, row.priority);
+            assert!((api_row["coverage_percent"].as_f64().unwrap() - row.coverage_percent.unwrap()).abs() < 1e-9);
+        }
+
+        // Verify accessible row labels expose the exact formatted column values.
+        let label_a = format!(
+            "Pour {} on {} priority 10 pieces 3 coverage {} stitching vias 2",
+            rows[0].net,
+            rows[0].layer,
+            chrome::format_coverage(cov_a)
+        );
+        let label_b = format!(
+            "Pour {} on {} priority 5 pieces 1 coverage {} stitching vias 1",
+            rows[1].net,
+            rows[1].layer,
+            chrome::format_coverage(cov_b)
+        );
+        assert_eq!(h.get_by_label(&label_a).accesskit_node().is_selected(), Some(false));
+        assert_eq!(h.get_by_label(&label_b).accesskit_node().is_selected(), Some(false));
+
+        // Select a footprint on the board to prove Up/Down steps pours instead of nudging copper.
+        let (fp_id, fp_pos_before) = {
+            let p = h.state().session.project().unwrap();
+            let fp = &p.board_view(p.board_target().unwrap()).unwrap().footprints()[0];
+            (fp.id.clone(), fp.position)
+        };
+        h.state_mut().views.active.board.selection.insert(fp_id.clone());
+        h.run();
+
+        // Step Down -> highlights Pour A on canvas.
+        h.key_press(Key::ArrowDown);
+        h.run();
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_a, layer: top }));
+        assert_eq!(h.get_by_label(&label_a).accesskit_node().is_selected(), Some(true));
+        assert_eq!(h.get_by_label(&label_b).accesskit_node().is_selected(), Some(false));
+
+        // Step Down -> highlights Pour B on canvas.
+        h.key_press(Key::ArrowDown);
+        h.run();
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_b, layer: top }));
+        assert_eq!(h.get_by_label(&label_a).accesskit_node().is_selected(), Some(false));
+        assert_eq!(h.get_by_label(&label_b).accesskit_node().is_selected(), Some(true));
+
+        // Step Up -> returns highlight to Pour A.
+        h.key_press(Key::ArrowUp);
+        h.run();
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_a, layer: top }));
+
+        // Step Up from first -> wraps to Pour B.
+        h.key_press(Key::ArrowUp);
+        h.run();
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_b, layer: top }));
+
+        // Verify the selected footprint did not move while stepping pours with Up/Down.
+        let fp_pos_after = {
+            let p = h.state().session.project().unwrap();
+            p.board_view(p.board_target().unwrap()).unwrap().footprints().iter().find(|f| f.id == fp_id).unwrap().position
+        };
+        assert_eq!(fp_pos_after, fp_pos_before);
+
+        // Close Pour Inspector -> clears highlight.
+        h.get_by_label("Close").click();
+        h.run();
+        assert!(!h.state().views.active.board.pour_inspector.open);
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), None);
+
+        // Board document, revision, undo history and dirty state are completely unchanged.
+        assert_eq!(h.state().session.revision(), revision);
+        assert_eq!(h.state().session.available("edit.undo"), undo_before);
+        assert_eq!(h.state().files.dirty(), dirty_before);
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before);
+    }
+}

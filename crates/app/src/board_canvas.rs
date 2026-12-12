@@ -784,7 +784,13 @@ pub(super) fn show(
     // then the active fill, active tracks and the remaining pads.
     let active_copper = state.active_layer.as_deref().and_then(|id| uuid::Uuid::try_parse(id).ok());
     let dim_inactive = state.dim_inactive_layers();
-    let fill_pass = |on_active| crate::board_fills::Pass { active: active_copper, on_active, dim_inactive };
+    let pour_highlight = state.pour_inspector.active_highlight();
+    let fill_pass = |on_active| crate::board_fills::Pass {
+        active: active_copper,
+        on_active,
+        dim_inactive,
+        highlighted: pour_highlight.map(|key| (key.zone, key.layer)),
+    };
     crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(false));
     // A transform committed in this frame is painted at its new pose. The engine applies it after
     // this pass, so painting the stored pose here would make the footprint spring back for a frame.
@@ -863,6 +869,19 @@ pub(super) fn show(
     }
     crate::board_drawing::paint(&context, rect, camera, project, &mut state.zones, state.tracks.width_nm, &state.hidden_layers, appearance, palette);
     crate::board_drawing::paint(&context, rect, camera, project, &mut state.drawing, state.tracks.width_nm, &state.hidden_layers, appearance, None);
+    if let Some(hl) = pour_highlight
+        && !state.hidden_layers.contains(&hl.layer.to_string())
+        && let Some(zone) = project.zones().iter().find(|zone| zone.id == hl.zone && zone.on_layer(hl.layer))
+        && let Some(layer) = project.layers().into_iter().find(|layer| layer.id == hl.layer)
+    {
+        let base = palette.and_then(|palette| palette.get(&zone.net)).copied().unwrap_or_else(|| appearance.color(project, &layer));
+        let outer: Vec<_> = zone.points.iter().map(|pt| camera.screen(*pt, rect)).collect();
+        board::pour_highlight_outline(&p, outer, base);
+        for hole in &zone.holes {
+            let ring: Vec<_> = hole.iter().map(|pt| camera.screen(*pt, rect)).collect();
+            board::pour_highlight_outline(&p, ring, base);
+        }
+    }
     if let Some(preview) = outline_preview {
         crate::board_outline_corners::paint_canvas_preview(&p, rect, camera, preview);
     }
