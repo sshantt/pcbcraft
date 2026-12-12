@@ -138,7 +138,7 @@ fn pour_neck_flags_connection_width_and_accepts_equality() {
     let found = findings(&report, "connection_width");
     assert_eq!(found.len(), 1, "{report:#}");
     assert_eq!(found[0]["items"], json!([zone_id]));
-    assert_eq!(found[0]["message"], "Copper connection width 0.080 mm on F.Cu is below the 0.100 mm rule");
+    assert_eq!(found[0]["message"], "Copper connection width 0.080 mm on Top is below the 0.100 mm rule");
     let at_x = found[0]["at"]["x_nm"].as_i64().unwrap();
     let at_y = found[0]["at"]["y_nm"].as_i64().unwrap();
     assert!((9 * MM..=11 * MM).contains(&at_x), "marker x={at_x} should lie in neck [9..11] mm");
@@ -215,7 +215,7 @@ fn narrow_track_bridge_between_pads_flags_connection_width() {
     let report = check(&s, json!({"min_connection_width_nm":150_000}));
     let found = findings(&report, "connection_width");
     assert_eq!(found.len(), 1, "{report:#}");
-    assert_eq!(found[0]["message"], "Copper connection width 0.100 mm on F.Cu is below the 0.150 mm rule");
+    assert_eq!(found[0]["message"], "Copper connection width 0.100 mm on Top is below the 0.150 mm rule");
     assert!(findings(&check(&s, json!({"min_connection_width_nm":100_000})), "connection_width").is_empty());
 }
 
@@ -239,7 +239,7 @@ fn ring_pinch_around_cutout_flags_connection_width() {
     let report = check(&s, json!({"min_connection_width_nm":100_000}));
     let found = findings(&report, "connection_width");
     assert_eq!(found.len(), 1, "{report:#}");
-    assert_eq!(found[0]["message"], "Copper connection width 0.080 mm on F.Cu is below the 0.100 mm rule");
+    assert_eq!(found[0]["message"], "Copper connection width 0.080 mm on Top is below the 0.100 mm rule");
     let at_x = found[0]["at"]["x_nm"].as_i64().unwrap();
     assert!((at_x - 14_960_000).abs() <= 2_000, "marker x={at_x} should sit in the 0.08 mm wall");
     assert!(findings(&check(&s, json!({"min_connection_width_nm":80_000})), "connection_width").is_empty());
@@ -265,7 +265,7 @@ fn isolated_copper_strip_flags_copper_sliver() {
     let found = findings(&report, "copper_sliver");
     assert_eq!(found.len(), 1, "{report:#}");
     assert_eq!(found[0]["items"], json!([zone_id]));
-    assert_eq!(found[0]["message"], "Copper sliver width 0.080 mm on F.Cu is below the 0.100 mm rule");
+    assert_eq!(found[0]["message"], "Copper sliver width 0.080 mm on Top is below the 0.100 mm rule");
     assert_eq!(found[0]["at"], json!({"x_nm":9 * MM,"y_nm":10_040_000}));
     assert_eq!(report["copper_features"], json!({"min_copper_sliver_nm":100_000}));
     assert_eq!(report["sources"]["min_copper_sliver_nm"]["kind"], "request");
@@ -335,17 +335,23 @@ fn clean_board_and_mask_layer_slivers_stay_quiet() {
     // Normal 0.25 mm track and 0.6 mm via.
     s.apply(
         ADD_TRACKS,
-        &json!({"layer":top,"width_nm":250_000,"points":[{"x_nm":16 * MM,"y_nm":8 * MM},{"x_nm":24 * MM,"y_nm":8 * MM}],"expected_revision":s.revision()}),
+        &json!({
+            "layer":top,
+            "width_nm":250_000,
+            "points":[{"x_nm":16 * MM,"y_nm":8 * MM},{"x_nm":24 * MM,"y_nm":8 * MM}],
+            "expected_revision":s.revision()
+        }),
     )
     .unwrap();
     s.apply(ADD_VIA, &json!({"at":{"x_nm":24 * MM,"y_nm":8 * MM},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()}))
         .unwrap();
-    // Narrow 0.04 mm strip on solder mask (must be ignored by copper sliver rule).
+    // Narrow 0.05 mm stroked strip on solder mask (must be ignored by copper sliver rule).
     if let Some(mask_layer) = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Mask) {
-        let mask_strip = [[20 * MM, 20 * MM], [24 * MM, 20 * MM], [24 * MM, 20_040_000], [20 * MM, 20_040_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        let mask_strip =
+            [[20 * MM, 20 * MM], [24 * MM, 20 * MM], [24 * MM, 20_040_000], [20 * MM, 20_040_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
         s.apply(
             ADD_DRAWING,
-            &json!({"layer":mask_layer.id,"points":mask_strip,"closed":true,"filled":true,"stroke_nm":50_000,"expected_revision":s.revision()}),
+            &json!({"layer":mask_layer.id,"points":mask_strip,"closed":true,"stroke_nm":50_000,"expected_revision":s.revision()}),
         )
         .unwrap();
     }
