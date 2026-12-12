@@ -24,25 +24,37 @@ fn board_with_net() -> (Session, serde_json::Value) {
     let outline_layer = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
     let pts = [[0, 0], [40 * MM, 0], [40 * MM, 40 * MM], [0, 40 * MM]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
     s.apply(ADD_DRAWING, &json!({"layer":outline_layer,"points":pts,"closed":true,"width_nm":100_000,"expected_revision":s.revision()})).unwrap();
-    // Place one footprint on the far side of the board and bind a net target to pad 1.
+    // Place two resistors on the far side of the board and connect their pin 1 so they share a net.
     s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
-    let component = s.project().unwrap().components().next().unwrap().id();
-    let definition = crate::board::definition::basic_components("resistor-0603").unwrap();
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":10 * MM,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|sym| sym.id()).collect();
     s.apply(
-        crate::ASSIGN_FOOTPRINT,
-        &json!({
-            "component":component,
-            "library":definition.library,
-            "definition":definition.id,
-            "definition_revision":definition.revision,
-            "mapping":{"1":"1","2":"2"},
-            "expected_revision":s.revision()
-        }),
+        crate::CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":s.revision()}),
     )
     .unwrap();
-    s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":32 * MM,"y_nm":32 * MM,"expected_revision":s.revision()}))
+    let components: Vec<_> = s.project().unwrap().components().map(|c| c.id()).collect();
+    let definition = crate::board::definition::basic_components("resistor-0603").unwrap();
+    for (idx, component) in components.into_iter().enumerate() {
+        s.apply(
+            crate::ASSIGN_FOOTPRINT,
+            &json!({
+                "component":component,
+                "library":definition.library,
+                "definition":definition.id,
+                "definition_revision":definition.revision,
+                "mapping":{"1":"1","2":"2"},
+                "expected_revision":s.revision()
+            }),
+        )
         .unwrap();
-    s.apply(crate::UPDATE_PCB, &json!({"expected_revision":s.revision()})).unwrap();
+        s.apply(
+            crate::PLACE_ASSIGNED_FOOTPRINT,
+            &json!({"component":component,"x_nm":32 * MM,"y_nm":(32 + idx as i64 * 4) * MM,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
     let fp = view(&s).footprints().next().unwrap().id;
     let pad_name = format!("{fp}:1");
     let target = view(&s).net_class_target_for_copper(&pad_name).unwrap().unwrap();
@@ -268,8 +280,8 @@ fn sharp_wedges_flag_copper_sliver_while_normal_corners_pass() {
     let report = check(&s, json!({"min_copper_sliver_nm":100_000}));
     let found = findings(&report, "copper_sliver");
     assert_eq!(found.len(), 2, "expected standalone wedge + protruding wedge only (not 90°/45° corners): {report:#}");
-    assert!(found.iter().any(|v| v["at"]["x_nm"].as_i64().unwrap() < 8 * MM), "missing standalone wedge: {found:#}");
-    assert!(found.iter().any(|v| v["at"]["x_nm"].as_i64().unwrap() >= 14 * MM), "missing protruding wedge: {found:#}");
+    assert!(found.iter().any(|v| v["at"]["x_nm"].as_i64().unwrap() < 8 * MM), "missing standalone wedge: {found:#?}");
+    assert!(found.iter().any(|v| v["at"]["x_nm"].as_i64().unwrap() >= 14 * MM), "missing protruding wedge: {found:#?}");
 }
 
 /// A clean board with normal pads, tracks, vias, 90°/45° copper pours, and a narrow solder-mask
@@ -297,7 +309,7 @@ fn clean_board_and_mask_layer_slivers_stay_quiet() {
     s.apply(ADD_VIA, &json!({"at":{"x_nm":24 * MM,"y_nm":8 * MM},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()}))
         .unwrap();
     // Narrow 0.04 mm strip on solder mask (must be ignored by copper sliver rule).
-    if let Some(mask_layer) = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::SolderMask) {
+    if let Some(mask_layer) = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Mask) {
         let mask_strip = [[20 * MM, 20 * MM], [24 * MM, 20 * MM], [24 * MM, 20_040_000], [20 * MM, 20_040_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
         s.apply(ADD_DRAWING, &json!({"layer":mask_layer.id,"points":mask_strip,"closed":true,"width_nm":10_000,"expected_revision":s.revision()}))
             .unwrap();
@@ -325,8 +337,8 @@ fn inner_copper_layer_necks_and_slivers_are_checked() {
     let report = check(&s, json!({"min_copper_sliver_nm":100_000}));
     let found = findings(&report, "copper_sliver");
     assert_eq!(found.len(), 1, "{report:#}");
-    assert!(found[0]["message"].as_str().unwrap().contains(&inner_name), "{found:#}");
-    assert!(found[0]["message"].as_str().unwrap().contains("0.070 mm"), "{found:#}");
+    assert!(found[0]["message"].as_str().unwrap().contains(&inner_name), "{found:#?}");
+    assert!(found[0]["message"].as_str().unwrap().contains("0.070 mm"), "{found:#?}");
 }
 
 /// Unset rules add no findings, report fields or sources, and saved defaults without them keep

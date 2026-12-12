@@ -998,11 +998,13 @@ fn partition_boundary(boundary: &Boundary, opened: &Regions, opened_islands: &[R
                 }
                 // Check if the next run is a DIFFERENT contact island with no free edge between.
                 let next_idx = (i + 1) % runs.len();
-                if next_idx != i && matches!(runs[next_idx].0, EdgeTag::Contact(_)) && runs[next_idx].0 != tag {
-                    if let Some(last) = run_edges.last() {
-                        let v = last.end();
-                        free_walls.push(vec![GeomEdge::Line(v, v)]);
-                    }
+                if next_idx != i
+                    && matches!(runs[next_idx].0, EdgeTag::Contact(_))
+                    && runs[next_idx].0 != tag
+                    && let Some(last) = run_edges.last()
+                {
+                    let v = last.end();
+                    free_walls.push(vec![GeomEdge::Line(v, v)]);
                 }
             }
             EdgeTag::Free => {
@@ -1043,10 +1045,10 @@ fn measure_neck(
         let mut best: Option<(f64, [f64; 2])> = None;
         for i in 0..part.free_walls.len() {
             for j in (i + 1)..part.free_walls.len() {
-                if let Some((d, mid)) = wall_pair_closest(&part.free_walls[i], &part.free_walls[j], parent) {
-                    if best.is_none_or(|(best_d, _)| d < best_d) {
-                        best = Some((d, mid));
-                    }
+                if let Some((d, mid)) = wall_pair_closest(&part.free_walls[i], &part.free_walls[j], parent)
+                    && best.is_none_or(|(best_d, _)| d < best_d)
+                {
+                    best = Some((d, mid));
                 }
             }
         }
@@ -1068,13 +1070,12 @@ fn measure_neck(
         // before reaching the pad/via.
         let mut best_w = entry_width;
         let mut best_pt = entry_mid;
-        if let Some(wall) = part.free_walls.first() {
-            if let Some((pinch_w, pinch_pt)) = narrowest_peninsula_throat(wall, entry_a, entry_b, parent)
-                && pinch_w < best_w
-            {
-                best_w = pinch_w;
-                best_pt = pinch_pt;
-            }
+        if let Some(wall) = part.free_walls.first()
+            && let Some((pinch_w, pinch_pt)) = narrowest_peninsula_throat(wall, entry_a, entry_b, parent)
+            && pinch_w < best_w
+        {
+            best_w = pinch_w;
+            best_pt = pinch_pt;
         }
         if best_w + WIDTH_TOL_NM < limit_nm as f64 {
             return Some((best_w, point_round(best_pt)));
@@ -1217,7 +1218,7 @@ fn interior_point(region: &Regions) -> Option<[f64; 2]> {
         }
         xs.sort_by(f64::total_cmp);
         let mut best: Option<(f64, [f64; 2])> = None;
-        for pair in xs.chunks_exact(2) {
+        for pair in xs.as_chunks::<2>().0 {
             let span = pair[1] - pair[0];
             if span <= 0.0 {
                 continue;
