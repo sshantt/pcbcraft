@@ -152,7 +152,7 @@ pub fn report(ui: &mut Ui, messages: &[&Message], filters: &mut Filters, trailin
     let warnings = messages.iter().filter(|m| m.kind == Kind::Warning).count();
     ui.strong("Changes to Be Applied");
     let height = (ui.available_height() - t.control_height * (if trailing_actions { 6. } else { 3. }) - t.space_8 * 4.).max(t.control_height * 2.);
-    kit::report_list(ui, "pcb_update_report", height, |ui| {
+    scroll_report_list(ui, "pcb_update_report", height, |ui| {
         ui.set_min_height(height);
         let mut visible = false;
         for (index, message) in messages.iter().enumerate().filter(|(_, m)| filters.includes(m.kind)) {
@@ -213,4 +213,16 @@ pub fn report(ui: &mut Ui, messages: &[&Message], filters: &mut Filters, trailin
         action.copy = response.clicked();
     });
     action
+}
+
+fn scroll_report_list(ui: &mut Ui, key: &str, height: f32, add: impl FnOnce(&mut Ui)) {
+    kit::list_frame(ui, key, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(("report_list", key))
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .content_margin(egui::Margin::ZERO)
+            .auto_shrink([false, true])
+            .max_height(height)
+            .show(ui, add);
+    });
 }

@@ -373,6 +373,7 @@ pub(super) fn show(ui: &mut Ui, entries: &[Entry], rect: Rect) -> Vec<Placed> {
     let row = shared::Row {
         groups,
         labels: true,
+        small_icons: false,
         accent: solidcraft_theme::TabAccent::current(&ctx),
         exit: false,
         reveal: None,
@@ -404,23 +405,56 @@ pub(super) fn show(ui: &mut Ui, entries: &[Entry], rect: Rect) -> Vec<Placed> {
     // The » flyouts are popups outside the host's enabled scope: a disabled ribbon disables
     // their rows, so they neither run commands nor publish enabled targets.
     let enabled = row_ui.is_enabled();
-    let mut more_rows = |ui: &mut Ui, index: usize| {
-        let Some(entry) = entries.get(index) else { return false };
-        if !enabled {
-            ui.disable();
-        }
-        if entry.control.is_some() {
-            let label = format!("{}…", entry.title);
-            let handle = format!("toolbar:{}:menu", entry.title);
-            if crate::MenuItem::new(&label).named(&handle).show(ui) {
-                open_at_more = Some(index);
+    let mut more_items = |index: usize| {
+        let entry = entries.get(index)?;
+        let items = if entry.control.is_some() {
+            let mut item = solidcraft_ui_kit::Item::action(&format!("control:{index}"), &format!("{}…", entry.title), "");
+            item.enabled = enabled;
+            item.aliases.push(format!("toolbar:{}:menu", entry.title));
+            vec![item]
+        } else {
+            let mut items = Vec::new();
+            for (tool_index, tool) in entry.tools.iter().enumerate() {
+                if tool_index == entry.buttons && tool_index > 0 {
+                    items.push(solidcraft_ui_kit::Item::sep());
+                }
+                let icon = tool.icon;
+                let mut item = solidcraft_ui_kit::Item::action(&format!("tool:{index}:{tool_index}"), &tool.label, "").key(&tool.shortcut);
+                item.enabled = enabled && tool.enabled;
+                item.icon = solidcraft_ui_kit::ItemIcon::paint(move |painter, rect, opacity| {
+                    paint_icon(painter, icon, rect.center(), rect.width().min(rect.height()), Tokens::get(), opacity > 0.75);
+                });
+                item.aliases.push(format!("toolbar:{}:menu:{}", entry.title, tool.key));
+                if let Some(name) = entry.target(tool_index) {
+                    item.aliases.push(name);
+                }
+                if let Some(kind) = tool.menu_check {
+                    item.checked = Some(tool.active);
+                    item.radio = matches!(kind, super::CheckKind::Choice);
+                }
+                items.push(item);
             }
-        } else if let Some(picked) = menu_rows(ui, entry, &[]) {
-            flyout_picks[index] = Some(picked);
-        }
-        true
+            items
+        };
+        Some(items)
     };
-    let out = shared::show(&mut row_ui, &row, rect, &mut more_rows);
+    let out = shared::show(&mut row_ui, &row, rect, &mut more_items);
+    for picked in &out.menu_picked {
+        if let Some(group) = picked.id.strip_prefix("control:").and_then(|s| s.parse::<usize>().ok()) {
+            open_at_more = Some(group);
+        } else if let Some(rest) = picked.id.strip_prefix("tool:")
+            && let Some((group, tool)) = rest.split_once(':')
+            && let (Ok(group), Ok(tool)) = (group.parse::<usize>(), tool.parse::<usize>())
+            && let Some(slot) = flyout_picks.get_mut(group)
+        {
+            *slot = Some(tool);
+        }
+    }
+    for (item, response) in &out.menu_rows {
+        for alias in &item.aliases {
+            crate::automation::layer_region(&ctx, response.layer_id, alias, response.interact_rect, item.enabled && response.enabled());
+        }
+    }
     let mut placed: Vec<Placed> = entries.iter().map(|entry| Placed { title: entry.title.clone(), ..Placed::default() }).collect();
     let mut drawn: Vec<Vec<bool>> = entries.iter().map(|entry| vec![false; entry.tools.len()]).collect();
     for button in out.buttons {
