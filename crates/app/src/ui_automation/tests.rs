@@ -2292,6 +2292,7 @@ fn named_board_defaults_edit_optional_hole_rules() {
 /// shared command, clear back to unchecked when emptied, and undo cleanly.
 #[test]
 fn board_defaults_edits_and_clears_optional_copper_feature_rules() {
+    use pcbcraft_engine::persistence::encode_documents;
     let mut h = ready_board();
     h.set_size(egui::vec2(1400., 950.));
     let board = h.state().session.project().unwrap().board_target().unwrap();
@@ -2324,7 +2325,7 @@ fn board_defaults_edits_and_clears_optional_copper_feature_rules() {
     click_handle(&mut h, &sliver);
     for (key, modifiers) in [("A", json!({"command":true})), ("Backspace", json!({}))] {
         command(&mut h, "ui.key", json!({"window":0,"key":key,"modifiers":modifiers})).unwrap();
-        assert_eq!(finish(h)["state"], "completed");
+        assert_eq!(finish(&mut h)["state"], "completed");
     }
     h.run();
     click_handle(&mut h, "button:Apply board defaults");
