@@ -148,6 +148,7 @@ struct Contacts<'a> {
     shared: BTreeSet<PinId>,
     wired: BTreeSet<PinId>,
     named: BTreeSet<Position>,
+    bus_entry_ends: BTreeSet<Position>,
     wire_ends: BTreeMap<(usize, u64), (usize, u64)>,
     first_authored: Option<&'a str>,
     multiple_authored: bool,
@@ -289,13 +290,20 @@ impl<'a> Contacts<'a> {
                     }
                 }
             }
+            for entry in sheet.bus_entries.iter() {
+                meter.visit().await;
+                let end = position(si, observe(entry).wire_end());
+                self.named.insert(end);
+                self.bus_entry_ends.insert(end);
+            }
             for (&id, &at) in sheet.junctions.iter() {
                 meter.visit().await;
                 let Some(&(degree, owner)) = self.wire_ends.get(&(si, observe(id))) else { continue };
                 let marked = sheet.no_connect_ends.contains(&id);
                 let free = degree == 1;
+                let on_bus_entry = self.bus_entry_ends.contains(&position(si, at));
                 if marked || (free && !self.named.contains(&position(si, at))) {
-                    report.wire_end(id, marked, free, no_connect::WireAppearance { sheet: target, wire: format!("wire-{owner}"), at });
+                    report.wire_end(id, marked, free && !on_bus_entry, no_connect::WireAppearance { sheet: target, wire: format!("wire-{owner}"), at });
                 }
             }
         }
@@ -343,6 +351,18 @@ async fn collect<'a>(
                 }
                 contacts.wire_findings(project, &mut report, meter).await;
                 RuleResult::NoConnectCheck(report)
+            }
+            RuleKind::Bus => {
+                let mut report = buses::Report::default();
+                for sheet in project.sheets.iter() {
+                    meter.visit().await;
+                    if !sheet.buses.is_empty() || !sheet.bus_entries.is_empty() {
+                        observe(sheet.sheet_id);
+                        let target = crate::SheetTarget { project: project.id(), sheet: sheet.sheet_id };
+                        project.check_buses_sheet(target, &mut report);
+                    }
+                }
+                RuleResult::BusCheck(report)
             }
             RuleKind::ConnectedPin => {
                 let mut findings = Vec::new();
@@ -392,6 +412,7 @@ async fn evaluate(project: Arc<Project>, revision: u64, meter: Arc<Meter>) -> Op
             || contacts.shared.pop_first().is_some()
             || contacts.wired.pop_first().is_some()
             || contacts.named.pop_first().is_some()
+            || contacts.bus_entry_ends.pop_first().is_some()
             || contacts.wire_ends.pop_first().is_some()
             || net_names_work.retire_one())
         {

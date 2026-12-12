@@ -194,7 +194,7 @@ fn equal_conflicts_on_two_sheets_have_distinct_keys() {
     let report = s.project().unwrap().check_net_names();
     assert_eq!(report.total_findings, 2);
     let ran = s.execute(RUN, &json!({})).unwrap();
-    let wire_findings = ran["erc_report"]["rules"][2]["result"]["net_names"]["findings"].as_array().unwrap();
+    let wire_findings = ran["erc_report"]["rules"][3]["result"]["net_names"]["findings"].as_array().unwrap();
     let keys = wire_findings.iter().map(|finding| finding["key"].as_str().unwrap()).collect::<Vec<_>>();
     assert_eq!(keys, ["multiple_net_names/Root%3A%3AI2C_DATA", "multiple_net_names/Second%3A%3AI2C_DATA"], "qualified keys escape separators");
     for finding in &report.findings {

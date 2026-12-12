@@ -6,9 +6,11 @@
 //! editor and MCP read the same results; once the project changes, that run is reported as
 //! stale and only a new run produces current results. The first rule reuses the existing
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
-//! `schematic.check_no_connects` response stay as they were.
+//! `schematic.check_no_connects` response stay as they were. Subsequent rules check bus names
+//! and bus entry assignments ([`Project::check_buses`]), connected `no_connect`-type pins, and
+//! conflicting authored net names.
 
-use crate::{CommandError, Project, Session, no_connect, schematic::ElectricalType};
+use crate::{CommandError, Project, Session, buses, no_connect, schematic::ElectricalType};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::{
@@ -17,6 +19,9 @@ use std::sync::{
 };
 
 pub mod net_names;
+
+pub mod conflict_table;
+pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
 pub const RUN: &str = "schematic.run_erc";
@@ -35,6 +40,7 @@ pub struct Rule {
 #[derive(Clone, Copy)]
 enum RuleKind {
     NoConnect,
+    Bus,
     ConnectedPin,
     NetNames,
 }
@@ -43,6 +49,7 @@ impl RuleKind {
     fn evaluate(self, project: &Project, revision: u64, connectivity: &no_connect::PinConnectivity) -> RuleResult {
         match self {
             Self::NoConnect => no_connect_rule(project, revision, connectivity),
+            Self::Bus => bus_rule(project, revision),
             Self::ConnectedPin => no_connect_pin_connected_rule(project, revision, connectivity),
             Self::NetNames => RuleResult::NetNames(net_names::evaluate(project)),
         }
@@ -65,8 +72,12 @@ pub const NO_CONNECT_PIN_CONNECTED: Rule = Rule { id: "no_connect_pin_connected"
 /// Net carrying more than one distinct authored label or power symbol name.
 pub const NET_NAMES: Rule = Rule { id: "net_names", title: "Net name conflicts", kind: RuleKind::NetNames };
 
+/// The bus rule: unnamed buses, buses whose labels disagree, and entries that reach no single
+/// member of their bus.
+pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", kind: RuleKind::Bus };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, NO_CONNECT_PIN_CONNECTED, NET_NAMES];
+static RULES: &[Rule] = &[NO_CONNECT, BUS, NO_CONNECT_PIN_CONNECTED, NET_NAMES];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -139,12 +150,19 @@ pub struct PinFindingsReport {
     pub truncated: bool,
 }
 
+/// Evaluate every sheet's buses and entries; the revision is stamped by the report.
+fn bus_rule(project: &Project, _revision: u64) -> RuleResult {
+    RuleResult::BusCheck(project.check_buses())
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
     NoConnectCheck(no_connect::Report),
+    /// The bus rule's findings.
+    BusCheck(buses::Report),
     /// Pin-addressed findings from a single ERC rule.
     PinFindings(PinFindingsReport),
     /// Net-name conflict findings, listing every conflicting authored name and its placements.
@@ -156,6 +174,7 @@ impl RuleResult {
     pub fn total_findings(&self) -> usize {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
+            Self::BusCheck(report) => report.total_findings,
             Self::PinFindings(report) => report.total_findings,
             Self::NetNames(report) => report.total_findings,
         }
@@ -165,6 +184,7 @@ impl RuleResult {
     pub fn truncated(&self) -> bool {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
+            Self::BusCheck(report) => report.truncated,
             Self::PinFindings(report) => report.truncated,
             Self::NetNames(report) => report.truncated,
         }
@@ -174,7 +194,15 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::PinFindings(_) | Self::NetNames(_) => None,
+            Self::BusCheck(_) | Self::PinFindings(_) | Self::NetNames(_) => None,
+        }
+    }
+
+    /// This result as the bus report, when it is the bus rule's result.
+    pub fn bus(&self) -> Option<&buses::Report> {
+        match self {
+            Self::BusCheck(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::PinFindings(_) | Self::NetNames(_) => None,
         }
     }
 
@@ -182,7 +210,7 @@ impl RuleResult {
     pub fn pin_findings(&self) -> Option<&PinFindingsReport> {
         match self {
             Self::PinFindings(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::NetNames(_) => None,
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::NetNames(_) => None,
         }
     }
 
@@ -190,7 +218,7 @@ impl RuleResult {
     pub fn net_names(&self) -> Option<&net_names::Report> {
         match self {
             Self::NetNames(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::PinFindings(_) => None,
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::PinFindings(_) => None,
         }
     }
 }
@@ -235,6 +263,11 @@ impl Report {
     /// The no-connect rule's report, which the schematic findings list navigates.
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         self.rules.iter().find_map(|run| run.result.no_connect())
+    }
+
+    /// The bus rule's report.
+    pub fn bus(&self) -> Option<&buses::Report> {
+        self.rules.iter().find_map(|run| run.result.bus())
     }
 
     /// Every pin-addressed finding across all pin-findings rules, in registry order.
