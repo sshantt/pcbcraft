@@ -2217,3 +2217,16 @@ copper preparation and existing Craft menu/field/painter adapters. The demonstra
 fixture is built through PCBcraft authoring/library/project commands. No external
 EDA implementation, artwork, dependency or native format was added; curved board
 drawing authoring reuses the model merged in #1097.
+
+
+## Shared Craft plugin host
+
+`craft-plugin` and `craft-plugin-wasm` are consumed from
+[SolidCraft](https://github.com/tangency-labs/solidcraft) at revision
+`c8d28cfcfd7d682e6f6e97ad0e74e3eb128b4247`, copyright (c) 2026 SolidCraft
+contributors, under `MIT OR Apache-2.0`, used unmodified. They are wired behind
+the opt-in `plugins` Cargo feature on `pcbcraft-engine` (`craft-plugin-wasm` on
+x86-64 and AArch64 only), with no vendoring. The shared SolidCraft UI, viewport,
+egui and `winit` dependency group (and `crates/app`'s `solidcore-record` pin) is
+updated to the same `c8d28cfcfd7d682e6f6e97ad0e74e3eb128b4247` revision so all
+non-SolidCore SolidCraft crates stay at one pin.
