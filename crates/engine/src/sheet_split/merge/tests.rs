@@ -1026,7 +1026,8 @@ fn merge_refuses_sheet_cap_overflows_with_cap_exceeded() {
     s.apply("project.new", &json!({})).unwrap();
     let main = s.project().unwrap().sheet_target();
     let child = add_child(&mut s, main, "LabelOverflow");
-    let mut proj = (*s.snapshot().unwrap()).clone();
+    let previous = s.snapshot().unwrap();
+    let mut proj = (*previous).clone();
     let mut next_id = proj.allocation_high_water() + 1;
     for (sheet_idx, prefix) in [(0usize, "P_LBL_"), (1usize, "C_LBL_")] {
         let labels = Arc::make_mut(&mut Arc::make_mut(&mut proj.sheets)[sheet_idx].net_labels);
@@ -1046,6 +1047,7 @@ fn merge_refuses_sheet_cap_overflows_with_cap_exceeded() {
         }
     }
     proj.numeric_id_high_water = Some(next_id);
+    proj.assign_object_ids(Some(&previous)).unwrap();
     let docs = encode_documents(Arc::new(proj)).unwrap();
     s.open_snapshot(decode_documents(&docs).unwrap());
 
@@ -1070,7 +1072,8 @@ fn merge_refuses_sheet_cap_overflows_with_cap_exceeded() {
     sw.apply("project.new", &json!({})).unwrap();
     let main_w = sw.project().unwrap().sheet_target();
     let child_w = add_child(&mut sw, main_w, "WireOverflow");
-    let mut wproj = (*sw.snapshot().unwrap()).clone();
+    let wprevious = sw.snapshot().unwrap();
+    let mut wproj = (*wprevious).clone();
     let mut wid = wproj.allocation_high_water() + 1;
     for sheet_idx in [0usize, 1usize] {
         let sheet = &mut Arc::make_mut(&mut wproj.sheets)[sheet_idx];
@@ -1100,6 +1103,7 @@ fn merge_refuses_sheet_cap_overflows_with_cap_exceeded() {
         }
     }
     wproj.numeric_id_high_water = Some(wid);
+    wproj.assign_object_ids(Some(&wprevious)).unwrap();
     forget_connectivity(&mut wproj);
     assert!(decode_documents(&encode_documents(Arc::new(wproj.clone())).unwrap()).is_err(), "the loader refuses more than MAX_WIRES wires");
     sw.open_snapshot(Arc::new(wproj));
@@ -1139,7 +1143,8 @@ fn build_multi_sheet_label_fixture(sheet_count: usize, labels_per_sheet: usize) 
         apply(&mut s, CREATE_SHEET, json!({"name": format!("Sibling-{idx}")}));
     }
 
-    let mut proj = (*s.snapshot().unwrap()).clone();
+    let previous = s.snapshot().unwrap();
+    let mut proj = (*previous).clone();
     let mut next_id = proj.allocation_high_water() + 1;
     for sheet_idx in 2..sheet_count {
         let labels = Arc::make_mut(&mut Arc::make_mut(&mut proj.sheets)[sheet_idx].net_labels);
@@ -1159,6 +1164,7 @@ fn build_multi_sheet_label_fixture(sheet_count: usize, labels_per_sheet: usize) 
         }
     }
     proj.numeric_id_high_water = Some(next_id);
+    proj.assign_object_ids(Some(&previous)).unwrap();
     let docs = encode_documents(Arc::new(proj)).unwrap();
     s.open_snapshot(decode_documents(&docs).unwrap());
     (s, child, parent_r, child_r)
