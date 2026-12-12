@@ -2292,12 +2292,17 @@ fn named_board_defaults_edit_optional_hole_rules() {
 /// shared command, clear back to unchecked when emptied, and undo cleanly.
 #[test]
 fn board_defaults_edits_and_clears_optional_copper_feature_rules() {
-    use pcbcraft_engine::persistence::encode_documents;
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, persistence::encode_documents};
+
     let mut h = ready_board();
-    h.set_size(egui::vec2(1400., 950.));
-    let board = h.state().session.project().unwrap().board_target().unwrap();
-    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let view = h.state().views.active.id().0;
+    let session = &mut h.state_mut().session;
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let board = session.project().unwrap().board_target().unwrap();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    h.run();
     click_handle(&mut h, &format!("board_layers:{view}:setup"));
     click_handle(&mut h, "board_setup:page:board_defaults");
     let scope = format!("board_rules:{view}:{}", board.board);
