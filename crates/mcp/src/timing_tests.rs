@@ -121,10 +121,14 @@ fn normalize_sample_transcript_uuids(output: &[u8]) -> String {
     assert!(text.ends_with('\n'));
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 9);
-    let place: Value = serde_json::from_str(lines[4]).unwrap();
-    let inspect: Value = serde_json::from_str(lines[6]).unwrap();
-    let inspected = &inspect["result"]["structuredContent"]["project"];
-    let placed = &place["result"]["structuredContent"]["project"];
+    let payload = |line: &str| {
+        let reply: Value = serde_json::from_str(line).unwrap();
+        serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let placed_body = payload(lines[4]);
+    let inspected_body = payload(lines[6]);
+    let placed = &placed_body["project"];
+    let inspected = &inspected_body["project"];
     let uuids = [
         inspected["schematic"]["symbols"][0]["uuid"].as_str().unwrap(),
         inspected["schematic"]["symbols"][1]["uuid"].as_str().unwrap(),
