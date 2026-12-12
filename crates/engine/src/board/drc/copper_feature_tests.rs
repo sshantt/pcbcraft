@@ -23,7 +23,7 @@ fn board_with_net() -> (Session, serde_json::Value) {
     s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"expected_revision":s.revision()})).unwrap();
     let outline_layer = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
     let pts = [[0, 0], [40 * MM, 0], [40 * MM, 40 * MM], [0, 40 * MM]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
-    s.apply(ADD_DRAWING, &json!({"layer":outline_layer,"points":pts,"closed":true,"width_nm":100_000,"expected_revision":s.revision()})).unwrap();
+    s.apply(ADD_DRAWING, &json!({"layer":outline_layer,"points":pts,"closed":true,"expected_revision":s.revision()})).unwrap();
     // Place two resistors on the far side of the board and connect their pin 1 so they share a net.
     s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":10 * MM,"y_nm":0,"expected_revision":s.revision()})).unwrap();
@@ -187,6 +187,38 @@ fn pad_to_pour_thermal_neck_flags_connection_width() {
     assert!(findings(&check(&s, json!({"min_connection_width_nm":100_000})), "connection_width").is_empty());
 }
 
+/// A solid pour that meets a pad through a 0.10 mm neck (or a 0.10 mm track joining two pads)
+/// fails a 0.15 mm minimum connection width rule and passes at 0.10 mm.
+#[test]
+fn narrow_track_bridge_between_pads_flags_connection_width() {
+    let (mut s, _target) = board_with_net();
+    let top = copper_layers(&s)[0];
+    // Connect the two resistor pad-1 lands (at y = 32 mm and y = 36 mm) with a 0.10 mm track.
+    let pads: Vec<_> = view(&s)
+        .footprints()
+        .flat_map(|fp| {
+            let id = fp.id.clone();
+            fp.lands.into_iter().filter(move |land| land.pad.number.as_str() == "1").map(move |land| (id.clone(), land.center))
+        })
+        .collect();
+    assert_eq!(pads.len(), 2);
+    s.apply(
+        ADD_TRACKS,
+        &json!({
+            "layer":top,
+            "width_nm":100_000,
+            "points":[{"x_nm":pads[0].1.x_nm,"y_nm":pads[0].1.y_nm},{"x_nm":pads[1].1.x_nm,"y_nm":pads[1].1.y_nm}],
+            "expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let report = check(&s, json!({"min_connection_width_nm":150_000}));
+    let found = findings(&report, "connection_width");
+    assert_eq!(found.len(), 1, "{report:#}");
+    assert_eq!(found[0]["message"], "Copper connection width 0.100 mm on F.Cu is below the 0.150 mm rule");
+    assert!(findings(&check(&s, json!({"min_connection_width_nm":100_000})), "connection_width").is_empty());
+}
+
 /// A single copper ring pinched to 0.08 mm on one side around an internal cutout is still
 /// detected as one `connection_width` violation (even though the opened body stays one island).
 #[test]
@@ -311,8 +343,11 @@ fn clean_board_and_mask_layer_slivers_stay_quiet() {
     // Narrow 0.04 mm strip on solder mask (must be ignored by copper sliver rule).
     if let Some(mask_layer) = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Mask) {
         let mask_strip = [[20 * MM, 20 * MM], [24 * MM, 20 * MM], [24 * MM, 20_040_000], [20 * MM, 20_040_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
-        s.apply(ADD_DRAWING, &json!({"layer":mask_layer.id,"points":mask_strip,"closed":true,"width_nm":10_000,"expected_revision":s.revision()}))
-            .unwrap();
+        s.apply(
+            ADD_DRAWING,
+            &json!({"layer":mask_layer.id,"points":mask_strip,"closed":true,"filled":true,"stroke_nm":50_000,"expected_revision":s.revision()}),
+        )
+        .unwrap();
     }
 
     let report = check(&s, json!({"min_connection_width_nm":150_000,"min_copper_sliver_nm":150_000}));
