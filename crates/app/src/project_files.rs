@@ -173,10 +173,10 @@ struct Upgrades {
 }
 
 impl Upgrades {
-    /// Whether opening prepared an in-memory migration or paper upgrade to write on Save.
+    /// Whether opening prepared an in-memory migration, paper or object-ID upgrade to write on Save.
     #[cfg(not(target_arch = "wasm32"))]
     fn any(self) -> bool {
-        self.libraries || self.paper
+        self.libraries || self.paper || self.object_ids
     }
 
     /// The open notice for these changes, or `None` when nothing changed.
@@ -851,6 +851,11 @@ mod name_tests {
         );
         assert_eq!(Upgrades { libraries: true, paper: true, object_ids: true }.notice(), Some(all));
         assert_eq!(Upgrades { paper: true, ..Upgrades::default() }.notice(), Some(format!("Project opened · {save} will add paper to older sheets")));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert!(!Upgrades::default().any());
+            assert!(Upgrades { object_ids: true, ..Upgrades::default() }.any());
+        }
     }
 }
 

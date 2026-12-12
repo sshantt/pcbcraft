@@ -6024,7 +6024,12 @@ impl Project {
 
     /// One `junctions` record of [`Self::inspect_schematic`].
     pub(crate) fn inspect_junction(&self, id: u64, point: Point) -> Value {
-        let mut value = json!({"id": format!("junction-{id}"), "uuid": self.object_uuid(identity::Kind::Junction, id), "x_nm": point.x_nm, "y_nm": point.y_nm});
+        let mut value = json!({
+            "id": format!("junction-{id}"),
+            "uuid": self.object_uuid(identity::Kind::Junction, id),
+            "x_nm": point.x_nm,
+            "y_nm": point.y_nm,
+        });
         if self.no_connect_ends.contains(&id) {
             value["no_connect"] = json!(true);
         }
