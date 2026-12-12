@@ -198,7 +198,7 @@ fn narrow_track_bridge_between_pads_flags_connection_width() {
         .footprints()
         .flat_map(|fp| {
             let id = fp.id.clone();
-            fp.lands.into_iter().filter(move |land| land.pad.number.as_str() == "1").map(move |land| (id.clone(), land.center))
+            fp.pads.into_iter().filter(|pad| pad.number == "1").map(move |pad| (id.clone(), pad.center))
         })
         .collect();
     assert_eq!(pads.len(), 2);
