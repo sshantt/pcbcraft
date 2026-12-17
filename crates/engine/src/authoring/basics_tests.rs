@@ -892,6 +892,8 @@ fn full_capacity_footprint_insert_names_pad_limit_atomically() {
     definition.artwork = (0..footprint::MAX_ARTWORK)
         .map(|i| footprint::Artwork {
             purpose: footprint::GraphicPurpose::Fabrication,
+            height_min_nm: None,
+            height_max_nm: None,
             graphic: Graphic {
                 geometry: Geometry::Line { from: p(0, i as i64 * 10_000), to: p(100_000, i as i64 * 10_000) },
                 stroke_nm: 150_000,
@@ -905,6 +907,8 @@ fn full_capacity_footprint_insert_names_pad_limit_atomically() {
     definition.graphics = (0..64)
         .map(|i| footprint::GraphicRect {
             purpose: footprint::GraphicPurpose::Fabrication,
+            height_min_nm: None,
+            height_max_nm: None,
             center: p(i as i64 * 100_000, -20_000_000),
             width_nm: 1_000_000,
             height_nm: 1_000_000,

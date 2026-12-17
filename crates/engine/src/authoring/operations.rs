@@ -94,7 +94,7 @@ impl Primitive {
 }
 /// Resolve a nonempty, distinct selection before mutating the candidate document.
 pub(super) fn selected(item: &Item, objects: &[u64]) -> Result<Vec<Primitive>, String> {
-    let limit = item.reachable_max_objects();
+    let limit = item.max_objects();
     if objects.is_empty() || objects.len() > limit {
         return Err(format!("Choose between one and {limit} primitives."));
     }
@@ -180,7 +180,7 @@ pub(super) fn ball_grid_array(item: &mut Item, objects: &[u64], spec: BallGridSp
     }
     let grid_total = usize::from(rows).checked_mul(usize::from(columns)).ok_or("Ball-grid pad count overflow.")?;
     crate::limits::check("pads", footprint::MAX_PADS, item.pad_count().saturating_add(grid_total.saturating_sub(1)))?;
-    let limit = item.reachable_max_objects();
+    let limit = item.max_objects();
     if item.objects.len().saturating_add(grid_total.saturating_sub(1)) > limit {
         return Err(format!("Array exceeds the definition's {limit} primitive limit."));
     }
