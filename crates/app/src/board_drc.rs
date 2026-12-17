@@ -134,6 +134,10 @@ fn label(kind: Kind) -> &'static str {
         Kind::CourtyardOverlap => "Courtyard overlap",
         Kind::SilkscreenClearance => "Silkscreen clearance",
         Kind::SilkscreenUnavailable => "Silkscreen check unavailable",
+        Kind::MaskSliver => "Solder mask sliver",
+        Kind::MaskSliverUnavailable => "Solder mask sliver check unavailable",
+        Kind::ParallelRun => "Parallel run",
+        Kind::ParallelRunUnavailable => "Parallel run check unavailable",
         Kind::RuleArea => "Rule area",
     }
 }
@@ -457,6 +461,7 @@ impl Drc {
             for (name, value) in [
                 ("hole to hole", report.hole_spacing.hole_to_hole_nm),
                 ("hole to copper", report.hole_spacing.hole_to_copper_nm),
+                ("mask sliver", report.solder_mask.min_mask_sliver_nm),
                 ("connection width", report.copper_features.min_connection_width_nm),
                 ("copper sliver", report.copper_features.min_copper_sliver_nm),
             ] {

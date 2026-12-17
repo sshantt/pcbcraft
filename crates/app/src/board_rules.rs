@@ -1,8 +1,9 @@
 //! A disposable rule draft uses the shared settings modal and engine transaction.
+mod parallel_runs;
 use crate::{Dialog, PcbApp, ViewInput};
 use pcbcraft_chrome::{automation, controls, rule_form as form, shell, units};
 use pcbcraft_engine::board::{
-    rules::{CopperFeatures, HoleSpacing, Values},
+    rules::{CopperFeatures, HoleSpacing, SolderMask, Values},
     view::BoardTarget,
 };
 use pcbcraft_engine::net_classes::Property;
@@ -19,6 +20,9 @@ pub(super) struct Edit {
     fields: Vec<Field>,
     holes: Vec<OptionalField>,
     copper_features: Vec<OptionalField>,
+    /// Optional solder-mask minimums, edited like the drill-spacing ones.
+    mask: Vec<OptionalField>,
+    parallel_runs: parallel_runs::ParallelRuns,
     error: Option<String>,
 }
 
@@ -33,7 +37,7 @@ struct Field {
     text: String,
 }
 
-/// One optional board-rule minimum (drill spacing or copper feature). Empty text leaves the rule unchecked.
+/// One optional board-rule minimum (drill spacing, solder mask or copper feature). Empty text leaves the rule unchecked.
 #[derive(Debug)]
 struct OptionalField {
     /// Stable schema field name, also the live MCP handle suffix.
@@ -80,12 +84,17 @@ impl Edit {
         let spacing = effective.hole_spacing;
         let holes = pcbcraft_engine::board::rules::HOLE_FIELDS
             .iter()
-            .map(|key| OptionalField::new(key, crate::rule_diagram::hole_label(key).0, spacing.get(key), unit))
+            .map(|key| OptionalField::new(key, crate::rule_diagram::optional_label(key).0, spacing.get(key), unit))
             .collect();
         let features = effective.copper_features;
         let copper_features = pcbcraft_engine::board::rules::COPPER_FEATURE_FIELDS
             .iter()
             .map(|key| OptionalField::new(key, crate::rule_diagram::copper_feature_label(key).0, features.get(key), unit))
+            .collect();
+        let solder_mask = effective.solder_mask;
+        let mask = pcbcraft_engine::board::rules::MASK_FIELDS
+            .iter()
+            .map(|key| OptionalField::new(key, crate::rule_diagram::optional_label(key).0, solder_mask.get(key), unit))
             .collect();
         Self {
             source,
@@ -96,6 +105,8 @@ impl Edit {
             fields,
             holes,
             copper_features,
+            mask,
+            parallel_runs: parallel_runs::ParallelRuns::capture(board, unit),
             error: None,
         }
     }
@@ -104,20 +115,36 @@ impl Edit {
         self.source
     }
     /// Advance authority only after the containing host's own validated command; text is retained.
-    pub(super) fn context_after_owned_command(&mut self, source: ViewInput) {
+    /// The net classes that a limit can name are read again, because the command may have changed
+    /// them.
+    pub(super) fn context_after_owned_command(&mut self, source: ViewInput, board: Option<pcbcraft_engine::board::view::BoardView<'_>>) {
         self.source = source;
+        if let Some(board) = board {
+            self.parallel_runs.refresh(board, self.unit);
+        }
     }
     /// Whether this page can publish; the containing host separately validates authority.
     pub(super) fn can_apply(&self) -> bool {
-        self.builtin || (self.values().is_ok() && self.hole_spacing().is_ok() && self.copper_features().is_ok())
+        self.builtin
+            || (self.values().is_ok()
+                && self.hole_spacing().is_ok()
+                && self.copper_features().is_ok()
+                && self.solder_mask().is_ok()
+                && self.parallel_runs.value(self.unit).is_ok())
     }
     /// Produce the shared command's `rules` and, unless resetting to built-ins, its
-    /// `hole_spacing` and `copper_features`, without publishing or changing history.
+    /// `hole_spacing`, `copper_features`, `solder_mask` and `parallel_runs`, without publishing or changing history.
     pub(super) fn rules(&self) -> Result<serde_json::Value, String> {
         if self.builtin {
             Ok(json!({"rules":null}))
         } else {
-            Ok(json!({"rules":self.values()?,"hole_spacing":self.hole_spacing()?,"copper_features":self.copper_features()?}))
+            Ok(json!({
+                "rules":self.values()?,
+                "hole_spacing":self.hole_spacing()?,
+                "copper_features":self.copper_features()?,
+                "solder_mask":self.solder_mask()?,
+                "parallel_runs":self.parallel_runs.value(self.unit)?
+            }))
         }
     }
     /// Detect edits in this page without losing exact original text at display-unit boundaries.
@@ -125,14 +152,19 @@ impl Edit {
         self.builtin != self.original_builtin
             || self.values().map_or(true, |values| self.fields.iter().any(|field| field.property.value(&values) != field.captured))
             || self.hole_spacing().map_or(true, |spacing| self.holes.iter().any(|field| spacing.get(field.key) != field.captured))
-            || self
-                .copper_features()
-                .map_or(true, |features| self.copper_features.iter().any(|field| features.get(field.key) != field.captured))
+            || self.copper_features().map_or(true, |features| self.copper_features.iter().any(|field| features.get(field.key) != field.captured))
+            || self.solder_mask().map_or(true, |mask| self.mask.iter().any(|field| mask.get(field.key) != field.captured))
+            || self.parallel_runs.changed(self.unit)
     }
     /// Paint editor content only; the host supplies navigation, scrolling and actions.
     pub(super) fn show(&mut self, ui: &mut egui::Ui, current: bool) {
         let edit = self;
-        let value = edit.values().and_then(|_| edit.hole_spacing()).and_then(|_| edit.copper_features());
+        let value = edit
+            .values()
+            .and_then(|_| edit.hole_spacing())
+            .and_then(|_| edit.copper_features())
+            .and_then(|_| edit.solder_mask())
+            .and_then(|_| edit.parallel_runs.value(edit.unit));
         let handle = format!("board_rules:{}:{}", edit.source.view().0, edit.board.board);
         ui.horizontal(|ui| {
             let builtin = controls::checkbox(ui, &mut edit.builtin, "Use built-in defaults");
@@ -150,12 +182,10 @@ impl Edit {
                         field.initial = units::edit_label(field.captured, edit.unit);
                         field.text = field.initial.clone();
                     }
-                    for field in &mut edit.holes {
+                    for field in edit.holes.iter_mut().chain(&mut edit.mask).chain(&mut edit.copper_features) {
                         *field = OptionalField::new(field.key, field.label, field.captured, edit.unit);
                     }
-                    for field in &mut edit.copper_features {
-                        *field = OptionalField::new(field.key, field.label, field.captured, edit.unit);
-                    }
+                    edit.parallel_runs.revert(edit.unit);
                     edit.error = None;
                 }
             }
@@ -189,46 +219,30 @@ impl Edit {
                 },
             );
         }
-        form::rows(
-            ui,
-            "board_holes",
-            "Drill spacing",
-            [if edit.builtin { "Built-in value" } else { "Board value" }, "Constraint"],
-            &mut edit.holes,
-            |ui, field, cell| match cell {
+        let builtin = edit.builtin;
+        for (id, title, fields) in [
+            ("board_holes", "Drill spacing", &mut edit.holes),
+            ("board_mask", "Solder mask", &mut edit.mask),
+            ("board_copper_features", "Copper features", &mut edit.copper_features),
+        ] {
+            form::rows(ui, id, title, [if builtin { "Built-in value" } else { "Board value" }, "Constraint"], fields, |ui, field, cell| match cell {
                 form::Cell::Rule => {
                     ui.label(field.label);
                 }
-                form::Cell::Diagram => crate::rule_diagram::show_hole(ui, field.key),
+                form::Cell::Diagram if pcbcraft_engine::board::rules::COPPER_FEATURE_FIELDS.contains(&field.key) => {
+                    crate::rule_diagram::show_copper_feature(ui, field.key)
+                }
+                form::Cell::Diagram => crate::rule_diagram::show_optional(ui, field.key),
                 form::Cell::Value => {
-                    let value = form::length_field(ui, &mut field.text, !edit.builtin, field.label);
+                    let value = form::length_field(ui, &mut field.text, !builtin, field.label);
                     automation::publish(ui, &value, format!("{handle}:{}", field.key));
                 }
                 form::Cell::Source => {
                     ui.label(shell::dim(if field.text.trim().is_empty() { "Not checked" } else { "Lower limit" }));
                 }
-            },
-        );
-        form::rows(
-            ui,
-            "board_copper_features",
-            "Copper features",
-            [if edit.builtin { "Built-in value" } else { "Board value" }, "Constraint"],
-            &mut edit.copper_features,
-            |ui, field, cell| match cell {
-                form::Cell::Rule => {
-                    ui.label(field.label);
-                }
-                form::Cell::Diagram => crate::rule_diagram::show_copper_feature(ui, field.key),
-                form::Cell::Value => {
-                    let value = form::length_field(ui, &mut field.text, !edit.builtin, field.label);
-                    automation::publish(ui, &value, format!("{handle}:{}", field.key));
-                }
-                form::Cell::Source => {
-                    ui.label(shell::dim(if field.text.trim().is_empty() { "Not checked" } else { "Lower limit" }));
-                }
-            },
-        );
+            });
+        }
+        edit.parallel_runs.show(ui, edit.unit, !builtin, &handle);
         if !current {
             ui.label(shell::error("The project changed. Close and reopen Rules to continue."));
         }
@@ -245,12 +259,10 @@ impl Edit {
             field.initial = units::edit_label(field.original, self.unit);
             field.text = field.initial.clone();
         }
-        for field in &mut self.holes {
+        for field in self.holes.iter_mut().chain(&mut self.mask).chain(&mut self.copper_features) {
             *field = OptionalField { captured: field.captured, ..OptionalField::new(field.key, field.label, None, self.unit) };
         }
-        for field in &mut self.copper_features {
-            *field = OptionalField { captured: field.captured, ..OptionalField::new(field.key, field.label, None, self.unit) };
-        }
+        self.parallel_runs.clear();
         self.error = None;
     }
 
@@ -272,6 +284,16 @@ impl Edit {
         }
         features.validate()?;
         Ok(features)
+    }
+
+    /// Parse the solder-mask fields; empty ones stay unset.
+    fn solder_mask(&self) -> Result<SolderMask, String> {
+        let mut mask = SolderMask::default();
+        for field in &self.mask {
+            mask.set(field.key, field.parse(self.unit)?);
+        }
+        mask.validate()?;
+        Ok(mask)
     }
 
     /// Preserve untouched integers while parsing edited fields in the captured display unit.
@@ -310,7 +332,8 @@ impl PcbApp {
     }
 
     /// Submit board-default values for an explicitly addressed source through the shared command.
-    /// `request` holds `rules` and optionally `hole_spacing`, as [`Edit::rules`] produces them.
+    /// `request` holds `rules` and optionally `hole_spacing`, `copper_features`, `solder_mask` and `parallel_runs`,
+    /// as [`Edit::rules`] produces them.
     /// Both containing hosts receive errors without losing their drafts or refreshing stale input.
     pub(super) fn apply_board_rule_values(&mut self, source: ViewInput, board: BoardTarget, request: serde_json::Value) -> Result<(), String> {
         if !self.views.view(source.view()).is_some_and(|view| view.accepts(source, &self.session)) {
