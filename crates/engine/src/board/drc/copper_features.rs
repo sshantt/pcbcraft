@@ -307,11 +307,7 @@ impl CopperFeatureCheck {
             *remaining -= 1;
             let item = &geometry.items[idx];
             if !item.mechanical && item.layers.contains(&layer_id) {
-                build.pieces.push(Piece {
-                    source: PieceSource::Item(idx),
-                    bounds: item.contour.bounds(),
-                    item_island: Some(item.island),
-                });
+                build.pieces.push(Piece { source: PieceSource::Item(idx), bounds: item.contour.bounds(), item_island: Some(item.island) });
             }
         }
         if build.next_item < geometry.items.len() {
@@ -479,13 +475,7 @@ impl CopperFeatureCheck {
     }
 
     /// Inspect one connected copper island for both minimum connection width and copper slivers.
-    fn step_island_work(
-        &self,
-        work: &mut IslandWork,
-        members: &[MemberRegion],
-        remaining: &mut usize,
-        found: &mut Findings,
-    ) -> bool {
+    fn step_island_work(&self, work: &mut IslandWork, members: &[MemberRegion], remaining: &mut usize, found: &mut Findings) -> bool {
         let layer_name = &self.layers[self.layer_idx].name;
         let same_limit = self.min_connection_width_nm.is_some() && self.min_connection_width_nm == self.min_copper_sliver_nm;
 
@@ -533,11 +523,7 @@ impl CopperFeatureCheck {
                         let items = attribute_items(candidate, members);
                         found.push(Violation {
                             kind: Kind::ConnectionWidth,
-                            message: format!(
-                                "Copper connection width {} on {layer_name} is below the {} rule",
-                                mm(width_nm),
-                                mm(limit as f64)
-                            ),
+                            message: format!("Copper connection width {} on {layer_name} is below the {} rule", mm(width_nm), mm(limit as f64)),
                             at,
                             items,
                             nets: Vec::new(),
@@ -599,11 +585,7 @@ impl CopperFeatureCheck {
                         let items = attribute_items(&work.island, members);
                         found.push(Violation {
                             kind: Kind::CopperSliver,
-                            message: format!(
-                                "Copper sliver width {} on {layer_name} is below the {} rule",
-                                mm(width_nm),
-                                mm(limit as f64)
-                            ),
+                            message: format!("Copper sliver width {} on {layer_name} is below the {} rule", mm(width_nm), mm(limit as f64)),
                             at,
                             items,
                             nets: Vec::new(),
@@ -625,11 +607,7 @@ impl CopperFeatureCheck {
                             let items = attribute_items(&search.target, members);
                             found.push(Violation {
                                 kind: Kind::CopperSliver,
-                                message: format!(
-                                    "Copper sliver width {} on {layer_name} is below the {} rule",
-                                    mm(width_nm),
-                                    mm(limit as f64)
-                                ),
+                                message: format!("Copper sliver width {} on {layer_name} is below the {} rule", mm(width_nm), mm(limit as f64)),
                                 at,
                                 items,
                                 nets: Vec::new(),
@@ -765,9 +743,7 @@ fn simple_convex_min_width(contour: &Contour) -> Option<f64> {
             let l2 = e2.0.hypot(e2.1);
             let l3 = e3.0.hypot(e3.1);
             let scale = l0.max(l1).max(1.0);
-            let rect = (l0 - l2).abs() <= 1e-3 * scale
-                && (l1 - l3).abs() <= 1e-3 * scale
-                && (e0.0 * e1.0 + e0.1 * e1.1).abs() <= 1e-3 * l0 * l1;
+            let rect = (l0 - l2).abs() <= 1e-3 * scale && (l1 - l3).abs() <= 1e-3 * scale && (e0.0 * e1.0 + e0.1 * e1.1).abs() <= 1e-3 * l0 * l1;
             rect.then_some(l0.min(l1) + 2.0 * radius)
         }
         _ => None,
@@ -781,8 +757,7 @@ fn convert_piece(piece: &Piece, geometry: &BoardGeometry, fill: Option<&Fill>) -
             let item = geometry.items.get(*idx)?;
             let region = contour_to_region(&item.contour)?;
             let bounds = region.bounds_nm().unwrap_or(piece.bounds);
-            let pad_or_via_anchor =
-                matches!(item.kind, ObjectKind::Pad | ObjectKind::Via).then_some([item.at.x_nm as f64, item.at.y_nm as f64]);
+            let pad_or_via_anchor = matches!(item.kind, ObjectKind::Pad | ObjectKind::Via).then_some([item.at.x_nm as f64, item.at.y_nm as f64]);
             Some(MemberRegion { name: item.name.clone(), region, bounds, pad_or_via_anchor })
         }
         PieceSource::NetTie { owner, points } => {
@@ -962,11 +937,8 @@ fn partition_boundary(boundary: &Boundary, opened: &Regions, opened_islands: &[R
     if edges.is_empty() {
         return BoundaryPartition { contact_runs: 0, contact_endpoints: Vec::new(), free_walls: Vec::new() };
     }
-    let mut tagged: Vec<(EdgeTag, GeomEdge)> = edges
-        .into_iter()
-        .filter(|e| e.length() > 1e-3)
-        .map(|e| (classify_edge(e, opened, opened_islands), e))
-        .collect();
+    let mut tagged: Vec<(EdgeTag, GeomEdge)> =
+        edges.into_iter().filter(|e| e.length() > 1e-3).map(|e| (classify_edge(e, opened, opened_islands), e)).collect();
     if tagged.is_empty() {
         return BoundaryPartition { contact_runs: 0, contact_endpoints: Vec::new(), free_walls: Vec::new() };
     }
@@ -1111,10 +1083,7 @@ fn narrowest_peninsula_throat(wall: &[GeomEdge], entry_a: [f64; 2], entry_b: [f6
         return None;
     }
     let entry_mid = [(entry_a[0] + entry_b[0]) * 0.5, (entry_a[1] + entry_b[1]) * 0.5];
-    let (far_idx, _) = wall
-        .iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| dist(a.sample(0.5), entry_mid).total_cmp(&dist(b.sample(0.5), entry_mid)))?;
+    let (far_idx, _) = wall.iter().enumerate().max_by(|(_, a), (_, b)| dist(a.sample(0.5), entry_mid).total_cmp(&dist(b.sample(0.5), entry_mid)))?;
     if far_idx == 0 || far_idx + 1 >= wall.len() {
         return None;
     }
@@ -1126,13 +1095,7 @@ fn narrowest_peninsula_throat(wall: &[GeomEdge], entry_a: [f64; 2], entry_b: [f6
 
 /// Whether a single-contact component `C ⊂ R \ O` is a protruding copper sliver/wedge rather
 /// than a normal corner cap (90°, 135°, 45° corners protrude at most `1.613 * r < 2 * r = limit`).
-fn is_protruding_sliver(
-    opened: &Regions,
-    opened_islands: &[Regions],
-    candidate: &Regions,
-    members: &[MemberRegion],
-    limit_nm: i64,
-) -> bool {
+fn is_protruding_sliver(opened: &Regions, opened_islands: &[Regions], candidate: &Regions, members: &[MemberRegion], limit_nm: i64) -> bool {
     let Ok(boundaries) = candidate.boundaries() else { return false };
     let Some(boundary) = boundaries.first() else { return false };
     let part = partition_boundary(boundary, opened, opened_islands);
@@ -1205,11 +1168,8 @@ fn interior_point(region: &Regions) -> Option<[f64; 2]> {
         return Some(center);
     }
     let boundaries = region.boundaries().ok()?;
-    let all_edges: Vec<GeomEdge> = boundaries
-        .iter()
-        .flat_map(|b| std::iter::once(&b.outer).chain(b.holes.iter()))
-        .flat_map(|lp| GeomEdge::from_boundary_loop(lp))
-        .collect();
+    let all_edges: Vec<GeomEdge> =
+        boundaries.iter().flat_map(|b| std::iter::once(&b.outer).chain(b.holes.iter())).flat_map(|lp| GeomEdge::from_boundary_loop(lp)).collect();
     for fraction in [0.5, 0.25, 0.75, 0.375, 0.625, 0.125, 0.875] {
         let y = min_y + (max_y - min_y) * fraction;
         let mut xs = Vec::new();
@@ -1224,9 +1184,7 @@ fn interior_point(region: &Regions) -> Option<[f64; 2]> {
                 continue;
             }
             let cand = [(pair[0] + pair[1]) * 0.5, y];
-            if region.signed_point_margin_nm(cand).ok().flatten().is_some_and(|m| m < 0.0)
-                && best.is_none_or(|(best_span, _)| span > best_span)
-            {
+            if region.signed_point_margin_nm(cand).ok().flatten().is_some_and(|m| m < 0.0) && best.is_none_or(|(best_span, _)| span > best_span) {
                 best = Some((span, cand));
             }
         }
@@ -1334,12 +1292,7 @@ fn line_line_closest(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> (f64
             return (dist(p1, p2), p1, p2);
         }
     }
-    let candidates = [
-        (a, point_to_segment(a, c, d)),
-        (b, point_to_segment(b, c, d)),
-        (point_to_segment(c, a, b), c),
-        (point_to_segment(d, a, b), d),
-    ];
+    let candidates = [(a, point_to_segment(a, c, d)), (b, point_to_segment(b, c, d)), (point_to_segment(c, a, b), c), (point_to_segment(d, a, b), d)];
     let mut best = (dist(candidates[0].0, candidates[0].1), candidates[0].0, candidates[0].1);
     for (p1, p2) in candidates.into_iter().skip(1) {
         let d = dist(p1, p2);
@@ -1510,15 +1463,7 @@ fn point_to_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
     [a[0] + ab[0] * t, a[1] + ab[1] * t]
 }
 
-fn point_to_arc(
-    p: [f64; 2],
-    center: [f64; 2],
-    radius: f64,
-    start_angle: f64,
-    sweep: f64,
-    arc_start: [f64; 2],
-    arc_end: [f64; 2],
-) -> [f64; 2] {
+fn point_to_arc(p: [f64; 2], center: [f64; 2], radius: f64, start_angle: f64, sweep: f64, arc_start: [f64; 2], arc_end: [f64; 2]) -> [f64; 2] {
     let radial = sub(p, center);
     let r_len = hypot(radial);
     if r_len > 1e-9 && arc_accepts(radial, start_angle, sweep) {

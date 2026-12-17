@@ -349,11 +349,8 @@ fn clean_board_and_mask_layer_slivers_stay_quiet() {
     if let Some(mask_layer) = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Mask) {
         let mask_strip =
             [[20 * MM, 20 * MM], [24 * MM, 20 * MM], [24 * MM, 20_040_000], [20 * MM, 20_040_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
-        s.apply(
-            ADD_DRAWING,
-            &json!({"layer":mask_layer.id,"points":mask_strip,"closed":true,"stroke_nm":50_000,"expected_revision":s.revision()}),
-        )
-        .unwrap();
+        s.apply(ADD_DRAWING, &json!({"layer":mask_layer.id,"points":mask_strip,"closed":true,"stroke_nm":50_000,"expected_revision":s.revision()}))
+            .unwrap();
     }
 
     let report = check(&s, json!({"min_connection_width_nm":150_000,"min_copper_sliver_nm":150_000}));
@@ -438,12 +435,9 @@ fn unset_copper_feature_rules_keep_reports_and_saved_bytes() {
     set_rules(&mut s, json!(Values::default()), Some(json!({}))).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), plain);
 
-    for bad in [
-        json!({"min_copper_sliver_nm":-1}),
-        json!({"min_copper_sliver_nm":null}),
-        json!({"min_copper_sliver_nm":"0.1 mm"}),
-        json!({"other_nm":1}),
-    ] {
+    for bad in
+        [json!({"min_copper_sliver_nm":-1}), json!({"min_copper_sliver_nm":null}), json!({"min_copper_sliver_nm":"0.1 mm"}), json!({"other_nm":1})]
+    {
         assert!(set_rules(&mut s, json!(Values::default()), Some(bad)).is_err());
     }
     assert!(set_rules(&mut s, json!(null), Some(json!({"min_copper_sliver_nm":1}))).is_err(), "copper_features needs board defaults");

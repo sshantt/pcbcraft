@@ -54,10 +54,7 @@ pub(super) fn copper_feature_label(field: &str) -> (&'static str, &'static str) 
             "Minimum connection width",
             "Narrowest copper bridge in a pour neck or pad-to-pour connection, measured across its opposite copper walls.",
         ),
-        _ => (
-            "Minimum copper sliver",
-            "Narrowest width of an isolated copper strip or sharp protruding copper wedge on a copper layer.",
-        ),
+        _ => ("Minimum copper sliver", "Narrowest width of an isolated copper strip or sharp protruding copper wedge on a copper layer."),
     }
 }
 
