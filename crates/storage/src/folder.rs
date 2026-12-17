@@ -1,8 +1,8 @@
 //! Recoverable publication of the independently diffable project documents.
 
 use pcbcraft_engine::persistence::{
-    Documents, ENTRY_POINT, MAX_ASSET_BYTES, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, decode_documents, is_asset_path,
-    is_document_path,
+    Documents, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_STORED_BYTES, SIMULATION_SETUP_PATH, decode_documents, document_limit,
+    is_asset_path, is_document_path, is_model_asset_path, project_owns_simulation_setup, project_owns_variants,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,7 +13,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(test)]
+use crate::power_loss::{Op, observe};
+
 const TRANSACTION: &str = ".pcbcraft-save";
+
+/// The refusal for a folder whose interrupted save has not been recovered, which a reader that
+/// must not write, such as [`crate::preview`], returns instead of recovering it.
+pub const RECOVERY_PENDING: &str = "Project folder needs recovery, but its save lock is not writable. Open a writable copy to recover it.";
 const JOURNAL_LIMIT: usize = 4 * 1024 * 1024;
 /// Names that Windows reads as a device, not a file, when they come before the first dot of a
 /// file or folder name in a usual (not `\\?\`) path, so `C:\…\con.r2.json` means the console
@@ -138,20 +145,42 @@ pub fn load_with_upgrade(root: &Path) -> Result<(Documents, bool), String> {
 /// Read a disposable preview without recovering data or holding a lock during I/O.
 /// Compare the raw document sets so a save that finishes between lock probes can be detected.
 pub(super) fn preview(root: &Path) -> Result<Documents, String> {
-    preview_with_reader(root, |root| read_documents(root, false))
+    preview_with_reader(root, None, |root| read_documents(root, false))
+}
+
+/// Keep the directory whose raw bytes were decoded, not a path to resolve again at export.
+/// The two inventory reads detect ordinary saves. Confirm every selected payload through the
+/// retained root before normalizing a legacy layout; an identical replacement is not authority.
+pub(super) fn bound_preview(root: &Path) -> Result<(Documents, crate::PreviewFolder), String> {
+    let binding = crate::PreviewFolder::open(root).map_err(error)?;
+    let documents = preview_with_reader(root, Some(&binding.0), |root| read_documents(root, false))?;
+    Ok((documents, binding))
 }
 
 /// Check the journal and existing lock around two bounded document reads. Refuse a changed
 /// set rather than retrying, and normalize legacy documents only after comparing raw bytes.
-fn preview_with_reader(root: &Path, mut read: impl FnMut(&Path) -> Result<Documents, String>) -> Result<Documents, String> {
+fn preview_with_reader(
+    root: &Path,
+    binding: Option<&crate::bound::Directory>,
+    mut read: impl FnMut(&Path) -> Result<Documents, String>,
+) -> Result<Documents, String> {
     regular_directory(root)?;
     let path = lock_path(root)?;
     let had_lock = probe_preview_lock(&path)?;
     require_no_journal(root)?;
-    let baseline = read(root)?;
+    let mut baseline = read(root)?;
     require_no_journal(root)?;
     let changed = "Project changed while reading its preview.";
-    if read(root)? != baseline {
+    if let Some(directory) = binding {
+        for (name, bytes) in &mut baseline {
+            let confirmed = bound_existing(directory, name)?.ok_or(changed)?;
+            if confirmed != *bytes {
+                return Err(changed.to_owned());
+            }
+            *bytes = confirmed;
+        }
+    }
+    if read(root)? != baseline || binding.is_some_and(|dir| !dir.matches_path(root).unwrap_or(false)) {
         return Err(changed.to_owned());
     }
     require_no_journal(root)?;
@@ -170,7 +199,7 @@ pub(super) fn load_legacy(root: &Path) -> Result<Documents, String> {
     let file = match fs::symlink_metadata(&lock_path) {
         Ok(metadata) if metadata.is_file() => {
             let file = File::open(&lock_path).map_err(error)?;
-            file.try_lock_shared().map_err(|e| format!("Could not lock conversion source: {e}"))?;
+            crate::try_lock_shared(&file).map_err(|e| format!("Could not lock conversion source: {e}"))?;
             Some(file)
         }
         Ok(_) => return Err("Save lock is not a regular file.".to_owned()),
@@ -197,7 +226,7 @@ fn probe_preview_lock(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {
             let file = File::open(path).map_err(error)?;
-            file.try_lock_shared().map_err(|e| format!("Could not lock preview: {e}"))?;
+            crate::try_lock_shared(&file).map_err(|e| format!("Could not lock preview: {e}"))?;
             file.unlock().map_err(error)?;
             Ok(true)
         }
@@ -225,33 +254,86 @@ pub(super) fn preflight(documents: &Documents) -> Result<(), String> {
 /// Stage and flush every changed payload and its backup before atomically publishing a
 /// recovery journal. Once published, recovery completes the transaction before any open.
 /// A checkpoint failure simulates interruption; committed journals remain available for recovery.
+/// `expected` is the folder's documents as last read or written (`None` for a new destination);
+/// a folder that no longer holds them refuses the save. See [`save_after`] for a retry.
 pub fn save(
     root: &Path,
     expected: Option<&Documents>,
     documents: &Documents,
     checkpoint: &mut impl FnMut(&str) -> Result<(), String>,
 ) -> Result<(), String> {
+    save_after(root, expected, None, documents, checkpoint).map_err(|failure| failure.message)
+}
+
+/// A failed folder save. `published` is true once the save's recovery journal was renamed into
+/// place: the folder then holds, or recovery completes, exactly the documents that save wrote,
+/// unless another writer changed them too.
+pub(crate) struct Failure {
+    pub(crate) message: String,
+    pub(crate) published: bool,
+}
+
+/// [`save`], also accepting a folder that holds exactly `committed`: the documents of this
+/// session's own earlier save that failed after publishing its journal (#1046). The comparison
+/// runs under the writer lock after that journal is recovered, so the session's own recovered
+/// write is not mistaken for an external change. Any other difference from `expected` is still
+/// refused. The failure reports whether this save published its own journal.
+pub(crate) fn save_after(
+    root: &Path,
+    expected: Option<&Documents>,
+    committed: Option<&Documents>,
+    documents: &Documents,
+    checkpoint: &mut impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), Failure> {
+    let mut published = false;
+    publish(root, expected, committed, documents, checkpoint, &mut published).map_err(|message| Failure { message, published })
+}
+
+/// The body of [`save_after`]. Sets `published` once the journal rename succeeds. After that
+/// point the write may be complete already or may still need recovery from its active journal.
+/// A retry that finds the folder already holding `documents` syncs the root before reporting
+/// success, so a root sync that failed after the journal was retired is not skipped.
+fn publish(
+    root: &Path,
+    expected: Option<&Documents>,
+    committed: Option<&Documents>,
+    documents: &Documents,
+    checkpoint: &mut impl FnMut(&str) -> Result<(), String>,
+    published: &mut bool,
+) -> Result<(), String> {
     preflight(documents)?;
     let _lock = lock(root, false)?;
     if !root.exists() {
         fs::create_dir(root).map_err(error)?;
+        #[cfg(test)]
+        observe(Op::Directory(root));
         sync_dir(root.parent().ok_or("missing project parent")?)?;
     }
     regular_directory(root)?;
-    recover(root, &mut |_| Ok(()))?;
+    // A journal left by an earlier failed save is completed first, reporting the same phases.
+    recover(root, checkpoint)?;
     let baseline = read_documents(root, false)?;
     match expected {
         None if !baseline.is_empty() => return Err("That folder already contains a project. Choose a new or empty folder.".to_owned()),
-        Some(expected) if expected != &readable_documents(baseline.clone())? => {
+        // Exact bytes: a recovered journal of this session's failed save leaves `committed`.
+        Some(expected) if committed != Some(&baseline) && expected != &readable_documents(baseline.clone())? => {
             return Err("Project folder changed on disk. Use Save As to keep your edits in a separate folder.".to_owned());
         }
         _ => {}
     }
     if &baseline == documents {
+        // A retry after a post-completion failure may find nothing left to write, but the
+        // earlier save's final root sync may not have happened.
+        if committed.is_some() {
+            sync_dir(root)?;
+            checkpoint("root-synced")?;
+        }
         return Ok(());
     }
     crate::layout::preflight_ownership(root, &readable_documents(baseline.clone())?, documents)?;
     let stage = tempfile::Builder::new().prefix(".pcbcraft-stage-").tempdir_in(root).map_err(error)?;
+    #[cfg(test)]
+    observe(Op::Directory(stage.path()));
     let mut changes = Vec::new();
     let paths: BTreeSet<_> = baseline.keys().chain(documents.keys()).collect();
     for path in paths {
@@ -283,7 +365,11 @@ pub fn save(
         return Err("Project folder changed while saving.".to_owned());
     }
     crate::layout::preflight_ownership(root, &readable_documents(baseline.clone())?, documents)?;
-    fs::rename(stage.path(), root.join(TRANSACTION)).map_err(error)?;
+    let transaction = root.join(TRANSACTION);
+    fs::rename(stage.path(), &transaction).map_err(error)?;
+    *published = true;
+    #[cfg(test)]
+    observe(Op::Rename(stage.path(), &transaction));
     sync_dir(root)?;
     checkpoint("journal")?;
     recover(root, checkpoint)
@@ -291,6 +377,13 @@ pub fn save(
 
 /// Replay a validated journal. Each path must still hold its old or new bytes, and every
 /// staged payload is checked before the first mutation. Unrelated changes stop recovery.
+/// Before the journal is retired, every directory on a replaced document's path and the root
+/// are synced once each, reporting `synced-directory:<prefix>` (empty for the root), so an
+/// entry an earlier interrupted recovery created but never synced is made durable on Unix
+/// (directory syncs do nothing on Windows; see the storage manual). A failure
+/// before retirement, including a failed sync, returns the error and leaves the journal active
+/// for a later retry. A failure after retirement, such as a later sync or the `completed`
+/// checkpoint, returns the error with the journal already moved out of its active location.
 fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>) -> Result<(), String> {
     let transaction = root.join(TRANSACTION);
     match fs::symlink_metadata(&transaction) {
@@ -315,17 +408,16 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
             return Err(format!("Invalid save journal path: {}", change.path));
         }
 
-        let max_payload = if is_asset_path(&change.path) { MAX_ASSET_BYTES } else { MAX_DOCUMENT_BYTES };
         let mut payload = |claimed: &Option<Payload>, suffix: &str| -> Result<Option<Vec<u8>>, String> {
             claimed
                 .as_ref()
                 .map(|claimed| {
-                    if claimed.size > max_payload {
+                    if claimed.size > document_limit(&change.path) {
                         return Err("Recovery payload exceeds its size limit.".to_owned());
                     }
                     let bytes = recovery.read(&format!("{index}.{suffix}"), claimed.size).map_err(error)?.ok_or("Missing recovery payload")?;
                     total += bytes.len();
-                    if total > MAX_DOCUMENTS_BYTES * 2 || bytes.len() != claimed.size || digest(&bytes) != claimed.sha256 {
+                    if total > MAX_STORED_BYTES * 2 || bytes.len() != claimed.size || digest(&bytes) != claimed.sha256 {
                         return Err("Recovery payload size or digest mismatch.".to_owned());
                     }
                     Ok(bytes)
@@ -350,7 +442,14 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
         }
     }
     decode_documents(&result)?;
+    // Every directory prefix of a replaced document, synced once after publication.
+    let mut directories = BTreeSet::new();
     for (index, (relative, before, after)) in replacements.into_iter().enumerate() {
+        let mut prefix = relative.as_str();
+        while let Some((parent, _)) = prefix.rsplit_once('/') {
+            directories.insert(parent.to_owned());
+            prefix = parent;
+        }
         let bound = bind_document(&root_directory, &relative, true)?.ok_or("Missing publication parent")?;
         // This checkpoint exercises a directory being replaced after resolution. Publication
         // remains bound to the captured parent, and the final consistency check refuses adoption.
@@ -359,7 +458,8 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
         if current != before && current != after {
             return Err(format!("{relative} changed during recovery; publication stopped."));
         }
-        let removed_owned_leaf = after.is_none() && (relative.ends_with("/board.json") || relative.ends_with("/instances.json"));
+        let removed_owned_leaf =
+            after.is_none() && (relative.ends_with("/board.json") || relative.ends_with("/instances.json") || relative.starts_with("variants/"));
         if current != after {
             if let Some(bytes) = after {
                 let temporary = format!("publication-{index}.tmp");
@@ -369,19 +469,37 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
                 if let Some(previous) = bound.parent.open_file(&bound.name).map_err(error)? {
                     file.set_permissions(previous.metadata().map_err(error)?.permissions()).map_err(error)?;
                 }
-                file.write_all(&bytes).and_then(|()| file.sync_all()).map_err(error)?;
+                write_and_sync(&mut file, &bytes, || transaction.join(&temporary))?;
                 drop(file);
                 recovery.rename(&temporary, &bound.parent, &bound.name).map_err(error)?;
             } else {
                 bound.parent.remove_file(&bound.name).map_err(error)?;
             }
-            bound.parent.sync().map_err(error)?;
+            // Exercises a failure between the leaf change and its parent sync.
+            checkpoint(&format!("replaced:{relative}"))?;
         }
+        // Sync even when the leaf already holds `after`: an interrupted earlier recovery may
+        // have replaced it without syncing its parent, and the journal is retired below.
+        bound.parent.sync().map_err(error)?;
+        checkpoint(&format!("synced:{relative}"))?;
         if removed_owned_leaf {
             bound.remove_empty_parent()?;
         }
         checkpoint(&format!("published:{relative}"))?;
     }
+    // `Directory::child` syncs a containing directory only when it creates the entry. If an
+    // earlier recovery created `library/symbols` and failed before or while syncing `library`,
+    // binding finds the directory and skips that sync, so sync every prefix and the root here.
+    for directory in &directories {
+        // A missing prefix was an emptied board directory removed above, whose containing
+        // directory was synced then and is also in this set.
+        if let Some(bound) = bind_directory(&root_directory, directory)? {
+            bound.sync().map_err(error)?;
+            checkpoint(&format!("synced-directory:{directory}"))?;
+        }
+    }
+    root_directory.sync().map_err(error)?;
+    checkpoint("synced-directory:")?;
     // A moved/replaced parent must not turn a successful write to the captured directory into
     // a successful save of a different visible tree. Keep the journal for an explicit recovery.
     if read_documents(root, true)? != result {
@@ -391,6 +509,8 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
     // handles intentionally deny deletion/renaming. The source and cleanup parents stay bound.
     drop(recovery);
     let cleanup = tempfile::Builder::new().prefix(".pcbcraft-stage-").tempdir_in(root).map_err(error)?;
+    #[cfg(test)]
+    observe(Op::Directory(cleanup.path()));
     let cleanup_directory = crate::bound::Directory::open(cleanup.path()).map_err(error)?;
     root_directory.rename(TRANSACTION, &cleanup_directory, "completed").map_err(error)?;
     root_directory.sync().map_err(error)?;
@@ -473,6 +593,11 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
             documents.insert(name.to_owned(), bytes);
         }
     }
+    if documents.get(entry_point).is_some_and(|entry| project_owns_simulation_setup(entry))
+        && let Some(bytes) = existing(&root.join(SIMULATION_SETUP_PATH))?
+    {
+        documents.insert(SIMULATION_SETUP_PATH.into(), bytes);
+    }
     if let Some(entry) = documents.get(entry_point)
         && let Some(path) = pcbcraft_engine::persistence::project_board_path(entry)?
         && path != "board.json"
@@ -486,15 +611,19 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
     {
         documents.insert(path, bytes);
     }
-    for name in ["sheets", "library", "assets"] {
+    // Only a variant entry point owns this namespace. Read its direct variant documents so
+    // decode can identify missing or unregistered documents. Older projects may use the path
+    // for unrelated data or for their registered board layout.
+    let variant_folder = documents.get(entry_point).filter(|entry| project_owns_variants(entry)).map(|_| "variants");
+    for name in ["sheets", "library", "assets"].into_iter().chain(variant_folder) {
         let path = root.join(name);
         match fs::symlink_metadata(&path) {
-            Ok(_) => scan(root, &path, &mut documents, 0, multiplier, &mut entries)?,
+            Ok(_) => scan(root, &path, &mut documents, 0, name != "variants", multiplier, &mut entries)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(error(e)),
         }
     }
-    if documents.len() > MAX_DOCUMENTS * multiplier || documents.values().map(Vec::len).sum::<usize>() > MAX_DOCUMENTS_BYTES * multiplier {
+    if documents.len() > MAX_DOCUMENTS * multiplier || documents.values().map(Vec::len).sum::<usize>() > MAX_STORED_BYTES * multiplier {
         return Err("Project folder exceeds its document or size limit.".to_owned());
     }
     Ok(documents)
@@ -502,7 +631,15 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
 
 /// Walk bounded owned subdirectories, leaving ordinary OS metadata untouched and refusing
 /// every other unexpected file before reading it. Ignored files still count toward the scan bound.
-fn scan(root: &Path, directory: &Path, documents: &mut Documents, depth: usize, multiplier: usize, entries: &mut usize) -> Result<(), String> {
+fn scan(
+    root: &Path,
+    directory: &Path,
+    documents: &mut Documents,
+    depth: usize,
+    descend: bool,
+    multiplier: usize,
+    entries: &mut usize,
+) -> Result<(), String> {
     regular_directory(directory)?;
     if depth > 3 {
         return Err(format!("{}: unexpected project directory", directory.display()));
@@ -515,19 +652,25 @@ fn scan(root: &Path, directory: &Path, documents: &mut Documents, depth: usize, 
         let path = entry.map_err(error)?.path();
         let metadata = fs::symlink_metadata(&path).map_err(error)?;
         if metadata.is_dir() {
-            scan(root, &path, documents, depth + 1, multiplier, entries)?;
+            if descend {
+                scan(root, &path, documents, depth + 1, true, multiplier, entries)?;
+            }
             continue;
         }
         let relative = path.strip_prefix(root).map_err(error)?.to_str().ok_or("Invalid document filename")?.replace(std::path::MAIN_SEPARATOR, "/");
         if metadata.is_file() && matches!(path.file_name().and_then(|name| name.to_str()), Some(".DS_Store" | "Thumbs.db" | "desktop.ini")) {
             continue;
         }
+        // A file directly in `variants` that is not a variant document belongs to the user.
+        if !descend && !is_document_path(&relative) {
+            continue;
+        }
         if !is_document_path(&relative) || !metadata.is_file() {
             return Err(format!("{relative}: unexpected project file"));
         }
-        let bytes = if is_asset_path(&relative) { read_regular_asset(&path)? } else { read_regular(&path, MAX_DOCUMENT_BYTES)? };
+        let bytes = read_regular_entry(&path, document_limit(&relative), is_asset_path(&relative))?;
         documents.insert(relative, bytes);
-        if documents.len() > MAX_DOCUMENTS * multiplier || documents.values().map(Vec::len).sum::<usize>() > MAX_DOCUMENTS_BYTES * multiplier {
+        if documents.len() > MAX_DOCUMENTS * multiplier || documents.values().map(Vec::len).sum::<usize>() > MAX_STORED_BYTES * multiplier {
             return Err("Project folder exceeds its document or size limit.".to_owned());
         }
     }
@@ -561,7 +704,7 @@ fn lock(root: &Path, allow_read_only: bool) -> Result<FolderLock, String> {
             require_no_journal(root)?;
             return match File::open(&path) {
                 Ok(file) => {
-                    file.try_lock_shared().map_err(|e| format!("Could not lock project folder: {e}"))?;
+                    crate::try_lock_shared(&file).map_err(|e| format!("Could not lock project folder: {e}"))?;
                     Ok(FolderLock { file: Some(file), can_recover: false })
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => Ok(FolderLock { file: None, can_recover: false }),
@@ -570,7 +713,7 @@ fn lock(root: &Path, allow_read_only: bool) -> Result<FolderLock, String> {
         }
         Err(e) => return Err(error(e)),
     };
-    file.try_lock().map_err(|e| format!("Could not lock project folder: {e}"))?;
+    crate::try_lock(&file).map_err(|e| format!("Could not lock project folder: {e}"))?;
     Ok(FolderLock { file: Some(file), can_recover: true })
 }
 
@@ -580,7 +723,7 @@ fn require_no_journal(root: &Path) -> Result<(), String> {
     match fs::symlink_metadata(root.join(TRANSACTION)) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(error(e)),
-        Ok(_) => Err("Project folder needs recovery, but its save lock is not writable. Open a writable copy to recover it.".to_owned()),
+        Ok(_) => Err(RECOVERY_PENDING.to_owned()),
     }
 }
 
@@ -645,7 +788,24 @@ fn bind_document(root: &crate::bound::Directory, relative: &str, create: bool) -
 
 /// Read a bound document or binary asset with its corresponding size limit and diagnostic.
 fn read_bound(bound: &BoundDocument, relative: &str) -> std::io::Result<Option<Vec<u8>>> {
-    if is_asset_path(relative) { bound.parent.read_asset(&bound.name) } else { bound.parent.read_document(&bound.name) }
+    if is_model_asset_path(relative) {
+        bound.parent.read(&bound.name, document_limit(relative))
+    } else if is_asset_path(relative) {
+        bound.parent.read_asset(&bound.name)
+    } else {
+        bound.parent.read_document(&bound.name)
+    }
+}
+
+/// Open an existing project directory one no-follow component at a time, as [`bind_document`]
+/// binds a document's parent. `None` when a component is missing; nothing is created.
+fn bind_directory(root: &crate::bound::Directory, relative: &str) -> Result<Option<crate::bound::Directory>, String> {
+    let mut directory = root.clone();
+    for piece in relative.split('/') {
+        let Some(child) = directory.child(piece, false).map_err(|error| format!("{relative}: {error}"))? else { return Ok(None) };
+        directory = child;
+    }
+    Ok(Some(directory))
 }
 
 /// Read through the same no-follow parent binding used for writes, preserving absence.
@@ -673,11 +833,6 @@ fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     read_regular_entry(path, limit, false)
 }
 
-/// Bound binary asset reads to `MAX_ASSET_BYTES` without reporting `document_bytes`.
-fn read_regular_asset(path: &Path) -> Result<Vec<u8>, String> {
-    read_regular_entry(path, MAX_ASSET_BYTES, true)
-}
-
 fn read_regular_entry(path: &Path, limit: usize, is_asset: bool) -> Result<Vec<u8>, String> {
     if !fs::symlink_metadata(path).map_err(error)?.is_file() {
         return Err(format!("{}: not a regular file", path.display()));
@@ -697,7 +852,23 @@ fn read_regular_entry(path: &Path, limit: usize, is_asset: bool) -> Result<Vec<u
 /// Write a new staging file and flush it before making the journal visible.
 fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path).map_err(error)?;
-    file.write_all(bytes).and_then(|()| file.sync_all()).map_err(error)
+    #[cfg(test)]
+    observe(Op::File(path));
+    write_and_sync(&mut file, bytes, || path.to_owned())
+}
+
+/// Flush both staged and publication files. The test path identifies the file being traced;
+/// it is never resolved by this operation, which writes through the captured file handle.
+fn write_and_sync(file: &mut File, bytes: &[u8], _trace_path: impl FnOnce() -> PathBuf) -> Result<(), String> {
+    file.write_all(bytes).map_err(error)?;
+    #[cfg(test)]
+    let path = _trace_path();
+    #[cfg(test)]
+    observe(Op::Write(&path, bytes));
+    file.sync_all().map_err(error)?;
+    #[cfg(test)]
+    observe(Op::SyncFile(&path));
+    Ok(())
 }
 
 /// Sync directory entry changes where the platform exposes directory fsync.
@@ -706,6 +877,8 @@ pub(super) fn sync_dir(path: &Path) -> Result<(), String> {
     File::open(path).and_then(|file| file.sync_all()).map_err(error)?;
     #[cfg(not(unix))]
     let _ = path;
+    #[cfg(test)]
+    observe(Op::SyncDir(path));
     Ok(())
 }
 
@@ -858,7 +1031,7 @@ mod tests {
         let initial = tree(parent.path());
         let mut written = None;
         let mut reads = 0;
-        let result = preview_with_reader(&root, |path| {
+        let result = preview_with_reader(&root, None, |path| {
             reads += 1;
             if reads == 1 {
                 let old_entry = fs::read(path.join(ENTRY_POINT)).unwrap();
@@ -1052,7 +1225,7 @@ mod tests {
         let disk_asset = root.join("assets").join(&asset_hash);
         fs::create_dir_all(disk_asset.parent().unwrap()).unwrap();
 
-        for size in [MAX_ASSET_BYTES + 1, MAX_DOCUMENT_BYTES + 1] {
+        for size in [pcbcraft_engine::persistence::MAX_ASSET_BYTES + 1, MAX_DOCUMENT_BYTES + 1] {
             File::create(&disk_asset).unwrap().set_len(size as u64).unwrap();
             let suffix = format!("{asset_hash}: asset payload is empty or exceeds its size limit");
             for error in [

@@ -40,9 +40,14 @@ impl Primitive {
                 appearance: appearance.as_ref().map(|a| crate::schematic::PinAppearance { orientation: a.orientation.transformed(t), ..a.clone() }),
             },
             Self::Graphic { graphic } => Self::Graphic { graphic: graphic.transformed(t)? },
-            Self::Artwork { artwork } => {
-                Self::Artwork { artwork: footprint::Artwork { purpose: artwork.purpose, graphic: artwork.graphic.transformed(t)? } }
-            }
+            Self::Artwork { artwork } => Self::Artwork {
+                artwork: footprint::Artwork {
+                    purpose: artwork.purpose,
+                    graphic: artwork.graphic.transformed(t)?,
+                    height_min_nm: artwork.height_min_nm,
+                    height_max_nm: artwork.height_max_nm,
+                },
+            },
             Self::Line { from, to } => Self::Line { from: t.point(*from)?, to: t.point(*to)? },
             Self::Rectangle { min, max } => {
                 let a = t.point(*min)?;
@@ -89,7 +94,7 @@ impl Primitive {
 }
 /// Resolve a nonempty, distinct selection before mutating the candidate document.
 pub(super) fn selected(item: &Item, objects: &[u64]) -> Result<Vec<Primitive>, String> {
-    let limit = item.max_objects();
+    let limit = item.reachable_max_objects();
     if objects.is_empty() || objects.len() > limit {
         return Err(format!("Choose between one and {limit} primitives."));
     }
@@ -105,6 +110,7 @@ pub(super) fn selected(item: &Item, objects: &[u64]) -> Result<Vec<Primitive>, S
         .collect()
 }
 /// Allocate a bounded batch into a temporary candidate, giving copied electrical objects unused numbers.
+/// The batch is bounded by the widest format the draft can move to; final validation picks the format.
 pub(super) fn paste(item: &mut Item, primitives: &[Primitive], offset: Point, cursor: &mut u64) -> Result<(), String> {
     if !primitives.is_empty() {
         match item.kind {
@@ -122,7 +128,7 @@ pub(super) fn paste(item: &mut Item, primitives: &[Primitive], offset: Point, cu
             }
         }
     }
-    let limit = item.max_objects();
+    let limit = item.reachable_max_objects();
     if primitives.is_empty() || item.objects.len().saturating_add(primitives.len()) > limit {
         return Err(format!("A definition can contain at most {limit} primitives."));
     }
@@ -174,7 +180,7 @@ pub(super) fn ball_grid_array(item: &mut Item, objects: &[u64], spec: BallGridSp
     }
     let grid_total = usize::from(rows).checked_mul(usize::from(columns)).ok_or("Ball-grid pad count overflow.")?;
     crate::limits::check("pads", footprint::MAX_PADS, item.pad_count().saturating_add(grid_total.saturating_sub(1)))?;
-    let limit = item.max_objects();
+    let limit = item.reachable_max_objects();
     if item.objects.len().saturating_add(grid_total.saturating_sub(1)) > limit {
         return Err(format!("Array exceeds the definition's {limit} primitive limit."));
     }
