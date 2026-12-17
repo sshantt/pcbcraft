@@ -820,7 +820,7 @@ fn the_board_size_limit_stays_exact_for_group_edits() {
     session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(save(&session), without);
 
-    let limit_mib = format!("{} MiB limit", MAX_DOCUMENT_BYTES >> 20);
+    let overflow = format!("limit document_bytes ({MAX_DOCUMENT_BYTES}) exceeded: count {}", MAX_DOCUMENT_BYTES + 1);
     for (slack, fits) in [(growth + 1, true), (growth, true), (growth - 1, false)] {
         let padded = fill_board(&session, slack);
         let mut board = Session::default();
@@ -838,7 +838,7 @@ fn the_board_size_limit_stays_exact_for_group_edits() {
             assert_eq!(save(&board)[&path].len(), MAX_DOCUMENT_BYTES - slack + growth, "slack {slack}");
         } else {
             let error = real.unwrap_err();
-            assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains(&limit_mib)), "{error:?}");
+            assert!(matches!(&error, CommandError::InvalidParams(message) if message == &overflow), "{error:?}");
             assert_eq!(preview.unwrap_err(), error, "a dry run reports the same refusal");
             assert!(Arc::ptr_eq(&opened, &board.snapshot().unwrap()));
             assert_eq!(board.revision(), revision);

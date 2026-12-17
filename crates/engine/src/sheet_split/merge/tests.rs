@@ -1578,7 +1578,7 @@ fn merge_preview_runs_publication_checks_and_refuses_registry_capacity_overflow(
     let preview = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
     assert_eq!(preview["can_merge"], json!(false), "preview must refuse when net registry capacity would be exceeded");
     let refusal = preview["refusal"].as_str().expect("preview must report the registry capacity refusal");
-    assert!(refusal.contains("Net identity registry is full."), "{refusal}");
+    assert_eq!(refusal, "limit net_records (4096) exceeded: count 4097");
     assert_eq!(s.revision(), rev);
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 
