@@ -639,7 +639,16 @@ impl Regions {
     /// Offset a profile made of lines and circular arcs. If the kernel cannot
     /// reconstruct the boundary, use exact swept neighborhoods with the same radius.
     pub fn offset_line_arc(&self, distance_nm: i64) -> Result<Self> {
-        self.offset(distance_nm)
+        self.offset_line_arc_fractional(distance_nm as f64)
+    }
+
+    /// Like [`Self::offset_line_arc`], but preserve fractional radii for derived geometry
+    /// such as the midpoint between two consecutive whole-nanometre width thresholds.
+    pub fn offset_line_arc_fractional(&self, distance_nm: f64) -> Result<Self> {
+        if !distance_nm.is_finite() || distance_nm.abs() > MAX_LENGTH_NM as f64 {
+            return Err(invalid("offset exceeds the supported range"));
+        }
+        self.offset_distance(distance_nm)
             .and_then(|result| {
                 result.boundaries()?;
                 Ok(result)
@@ -648,7 +657,7 @@ impl Regions {
                 if primary.code() != ErrorCode::OperationFailed {
                     return Err(primary);
                 }
-                guard("planar line-arc offset", || material_offset::offset(self, distance_nm as f64))
+                guard("planar line-arc offset", || material_offset::offset(self, distance_nm))
                     .map_err(|alternate| GeometryError::new(ErrorCode::OperationFailed, format!("{primary}; analytic boundary offset: {alternate}")))
             })
     }

@@ -153,6 +153,43 @@ fn pour_neck_flags_connection_width_and_accepts_equality() {
     assert!(findings(&check(&s, json!({"min_connection_width_nm":80_000})), "connection_width").is_empty());
 }
 
+#[test]
+fn limit_width_shoulders_still_anchor_a_narrow_connection() {
+    let (mut s, target) = board_with_net();
+    let top = copper_layers(&s)[0];
+    let dumbbell = [
+        [5 * MM, 5 * MM],
+        [6 * MM, 5 * MM],
+        [6 * MM, 5_025_000],
+        [7 * MM, 5_025_000],
+        [7 * MM, 5 * MM],
+        [8 * MM, 5 * MM],
+        [8 * MM, 5_150_000],
+        [7 * MM, 5_150_000],
+        [7 * MM, 5_125_000],
+        [6 * MM, 5_125_000],
+        [6 * MM, 5_150_000],
+        [5 * MM, 5_150_000],
+    ];
+    let solid = || Options { connection: Connection::Solid, min_island_area_nm2: 0, min_width_nm: 0, ..Options::default() };
+    let zone_id = add_zone(&mut s, top, &target, &dumbbell, &[], solid());
+    let uniform = [[5 * MM, 7 * MM], [8 * MM, 7 * MM], [8 * MM, 7_150_000], [5 * MM, 7_150_000]];
+    add_zone(&mut s, top, &target, &uniform, &[], solid());
+    for (limit, count) in [(150_000, 1), (100_000, 0), (100_001, 1)] {
+        let params = json!({"min_connection_width_nm":limit});
+        let report = check(&s, params.clone());
+        let found = findings(&report, "connection_width");
+        assert_eq!(found.len(), count, "{report:#}");
+        if let Some(v) = found.first() {
+            assert_eq!(v["items"], json!([zone_id]));
+            assert_eq!(v["at"], json!({"x_nm":6_500_000,"y_nm":5_075_000}));
+        }
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+    }
+}
+
 /// A pad-to-pour thermal relief with 0.10 mm spokes fails a 0.15 mm minimum connection width
 /// rule and passes at 0.10 mm.
 #[test]
