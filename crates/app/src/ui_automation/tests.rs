@@ -2339,9 +2339,10 @@ fn board_defaults_edits_and_clears_optional_copper_feature_rules() {
     let rules = h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().copper_features;
     assert_eq!((rules.min_connection_width_nm, rules.min_copper_sliver_nm), (Some(150_000), None));
     click_handle(&mut h, "button:Cancel");
-    for _ in 0..2 {
-        h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
-    }
+    h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    let restored = h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().copper_features;
+    assert_eq!((restored.min_connection_width_nm, restored.min_copper_sliver_nm), (Some(150_000), Some(100_000)));
+    h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
