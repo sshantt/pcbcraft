@@ -1262,18 +1262,23 @@ fn horizontal_crossings(edge: GeomEdge, y: f64, out: &mut Vec<f64>) {
 /// Candidate pairs whose midpoint falls strictly outside the parent copper `parent` are skipped.
 async fn wall_pair_closest(a: &[GeomEdge], b: &[GeomEdge], parent: &Regions) -> Option<(f64, [f64; 2])> {
     let mut best: Option<(f64, [f64; 2])> = None;
+    let mut best_inset = 0.0;
     for &e1 in a {
         yield_unit().await;
         for &e2 in b {
             yield_unit().await;
             let (d, p1, p2) = edge_pair_closest(e1, e2);
-            if best.is_some_and(|(best_d, _)| d >= best_d) {
+            // A shoulder endpoint can tie the full parallel span. Prefer the pair
+            // farthest from edge ends, ignoring only floating-point roundoff.
+            let inset = dist(p1, e1.start()).min(dist(p1, e1.end())).min(dist(p2, e2.start())).min(dist(p2, e2.end()));
+            if best.is_some_and(|(best_d, _)| d > best_d + 1e-6 || ((d - best_d).abs() <= 1e-6 && inset <= best_inset)) {
                 continue;
             }
             let mid = [(p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5];
             yield_unit().await;
             let inside = parent.signed_point_margin_nm(mid).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM);
             if inside {
+                best_inset = inset;
                 best = Some((d, mid));
             }
         }
@@ -1310,7 +1315,7 @@ fn line_line_closest(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> (f64
     let len_ab = hypot(ab);
     let len_cd = hypot(cd);
     // Parallel overlapping segments: choose the midpoint of their projected overlap.
-    if len_ab > 1e-9 && len_cd > 1e-9 && cross(ab, cd) == 0.0 {
+    if len_ab > 1e-9 && len_cd > 1e-9 && cross(ab, cd).abs() <= 1e-6 * len_ab.min(len_cd) {
         let u = [ab[0] / len_ab, ab[1] / len_ab];
         let tc = dot(sub(c, a), u);
         let td = dot(sub(d, a), u);

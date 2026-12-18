@@ -182,7 +182,7 @@ fn limit_width_shoulders_still_anchor_a_narrow_connection() {
         assert_eq!(found.len(), count, "limit={limit}, found={found:?}");
         if let Some(v) = found.first() {
             assert_eq!(v["items"], json!([zone_id]));
-            assert_eq!(v["at"], json!({"x_nm":6_500_000,"y_nm":5_075_000}));
+            assert_eq!(v["at"], json!({"x_nm":6_500_000,"y_nm":5_075_000}), "limit={limit}, v={v}");
         }
         let mut job = s.design_check_job(&params).unwrap();
         while !job.step(1) {}
