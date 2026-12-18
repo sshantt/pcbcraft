@@ -274,7 +274,7 @@ footprint draft with a courtyard height or the courtyard requirement uses
 `pcbcraft-library-item/13` until both are removed, and one with filled silkscreen
 artwork uses `pcbcraft-library-item/16` while the fill remains. One with a rule area that
 [allows pad nets](footprint-schema-v14.md#allow-the-nets-of-some-pads) uses `pcbcraft-library-item/17`,
-and one with a [hole tolerance or press-fit](footprint-schema-v14.md#hole-tolerance-and-press-fit) uses `pcbcraft-library-item/18`. The envelope records definition identity,
+and one with a [hole tolerance or press-fit](footprint-schema-v14.md#hole-tolerance-and-press-fit) uses `pcbcraft-library-item/18`. One with a [drawing-layer role or an assembly, 3D body or courtyard technical layer](../technical-layers.md#purpose-and-role) uses `pcbcraft-library-item/19`. The envelope records definition identity,
 revision, provenance (including a forked footprint’s original source record and
 a version-9 symbol’s [`source`](symbol-schema.md#source-provenance), kept in
 `pcbcraft-library-item/12`)

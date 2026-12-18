@@ -60,6 +60,25 @@ pub enum LayerPurpose {
     User,
 }
 
+/// The saved token of every purpose this build knows, in schema order.
+const PURPOSES: [&str; 12] =
+    ["copper", "mask", "paste", "silkscreen", "adhesive", "fabrication", "courtyard", "assembly", "body_3d", "outline", "mechanical", "user"];
+
+/// Bound the purpose text kept for a user layer read from a file: the same rule as a layer name,
+/// and never the spelling of a purpose this build knows. The token is not repeated in the error,
+/// so an oversized one is not copied into messages.
+fn valid_unknown_purpose(layer: &str, token: &str) -> Result<(), String> {
+    if valid_text("purpose", token).is_err() || PURPOSES.contains(&token) {
+        return Err(format!(
+            "layer {layer}: an unknown purpose must contain 1 to {MAX_NAME} characters without surrounding whitespace or control characters, and must not be a known purpose"
+        ));
+    }
+    Ok(())
+}
+
+/// The schema's word on purposes kept from a file.
+const PURPOSE_NOTE: &str = "Inspection may report a purpose outside this list for a layer read from a file that names a purpose this version does not know; such a layer acts as a user layer. Send that text back unchanged with the same layer id to keep it. Any other purpose outside the list is refused.";
+
 /// One stable layer record. Its order here does not determine physical stack order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "SavedLayer", into = "SavedLayer")]
@@ -359,6 +378,12 @@ impl TryFrom<SetupRecords> for BoardSetup {
             valid_text("layer name", &layer.name)?;
             if !names.insert(layer.name.to_lowercase()) {
                 return Err(format!("duplicate layer name: {}", layer.name));
+            }
+            if let Some(token) = &layer.unknown_purpose {
+                if layer.purpose != LayerPurpose::User {
+                    return Err(format!("layer {}: an unknown purpose is kept only on a user layer", layer.name));
+                }
+                valid_unknown_purpose(&layer.name, token)?;
             }
             use super::layer_role::LayerRole;
             if let Some(role) = &layer.role {
@@ -715,6 +740,34 @@ impl BoardSetup {
         &self.layers
     }
 
+    /// Whether any layer uses the vocabulary of board format 95: a role, the assembly or body_3d
+    /// purpose, or a purpose kept from a file because this build does not know it.
+    pub(crate) fn requires_role_format(&self) -> bool {
+        self.layers.iter().any(|layer| {
+            layer.role.is_some() || layer.unknown_purpose.is_some() || matches!(layer.purpose, LayerPurpose::Assembly | LayerPurpose::Body3d)
+        })
+    }
+
+    /// Command input names only the purposes this build knows. A purpose kept from a file is
+    /// accepted only when the same layer ID comes back with exactly the same text, as inspection
+    /// reported it, so a setup read from a file can still be edited and sent back. Every other
+    /// purpose outside the list is refused, naming the layer and the text.
+    pub(crate) fn refuse_new_unknown_purposes(&self, current: Option<&Self>) -> Result<(), CommandError> {
+        for layer in &self.layers {
+            let Some(token) = &layer.unknown_purpose else { continue };
+            let kept =
+                current.is_some_and(|before| before.layers.iter().any(|old| old.id == layer.id && old.unknown_purpose.as_ref() == Some(token)));
+            if !kept {
+                return Err(CommandError::InvalidParams(format!(
+                    "layer {}: unknown purpose {token:?}; use one of {}",
+                    layer.name,
+                    PURPOSES.join(", ")
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Unrecognized names remain in the saved setup and are reported on inspection.
     pub fn layer_warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
@@ -853,7 +906,7 @@ impl BoardSetup {
             "materials":materials::schema::catalog(),
             "layers":{"type":"array", "minItems":2, "maxItems":MAX_LAYERS, "items":{
                 "type":"object", "additionalProperties":false, "required":["id","name","purpose"], "properties":{
-                    "id":id, "name":name, "purpose":{"type":"string", "enum":["copper","mask","paste","silkscreen","adhesive","fabrication","courtyard","assembly","body_3d","outline","mechanical","user"]},
+                    "id":id, "name":name, "purpose":{"type":"string", "enum":PURPOSES, "description":PURPOSE_NOTE},
                     "side":{"type":"string", "enum":["front","back"]},
                     "role":super::layer_role::LayerRole::schema()
                 }
@@ -935,6 +988,7 @@ impl Session {
         let count = params["copper_layers"].as_u64().unwrap_or_default();
         let setup = if let Some(value) = params.get("setup") {
             let setup: BoardSetup = serde_json::from_value(value.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+            setup.refuse_new_unknown_purposes(None)?;
             if setup.stackup.strata.len().div_ceil(2) as u64 != count {
                 return Err(CommandError::InvalidParams("setup must match the requested copper-layer count".into()));
             }

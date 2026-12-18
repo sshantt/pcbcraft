@@ -31,23 +31,30 @@ Roles let a board carry several drawing layers of the same purpose, such as
 mechanical layers for assembly, 3D bodies and dimensions, and let a footprint say
 which of them each piece of artwork belongs on.
 
-Board `purpose` values `assembly` and `body_3d` require a side. An unknown
-purpose opens as a user layer; the original string is written back, and
-`project.board.layer_warnings` names the layer and its purpose on inspection.
+Board `purpose` values `assembly` and `body_3d` require a side. A purpose that
+a project file names but this version does not know opens as a user layer; the
+original string (1–80 characters, no surrounding whitespace or control
+characters) is written back, and `project.board.layer_warnings` names the layer
+and its purpose in project inspection. The desktop editor does not show that
+warning yet. Setup commands accept such a purpose only on the layer that already
+has it, unchanged, so an inspected setup can be sent back; any other purpose
+outside the published list is refused.
 
 The optional `role` on a board drawing layer or footprint `user_layers` entry
 uses the vocabulary below. Copper and outline layers take no role. Assembly,
 courtyard and body layers accept only their matching known role. Unknown tokens
 are kept and reported, not interpreted. A token is 1–40 lowercase ASCII letters,
 digits or underscores, starting with a letter. Footprint layer roles and new
-technical purposes use [format 26](libraries/footprint-schema.md).
+technical purposes use [format 26](libraries/footprint-schema.md) and, in the
+library editor, library item format 19. On a board, a role, the `assembly` or
+`body_3d` purpose, or a purpose kept from a file needs board format 95.
 
 ## Roles
 
 Part roles describe a part and follow it to the side it is placed on. Board roles
 document the board as a whole and do not follow a part.
 
-| Role | Kind | What it holds | Sided | Consumers |
+| Role | Kind | What it holds | Sided | Planned use |
 | --- | --- | --- | --- | --- |
 | `assembly` | part | Part outlines and reference designators for assembly | yes | Assembly drawings (#59) |
 | `courtyard` | part | Keep-clear area around a part | yes | Courtyard overlap check, Gerber X3 courtyard |
@@ -58,8 +65,12 @@ document the board as a whole and do not follow a part.
 | `dimensions` | board | Dimension lines and measurements | no | Fabrication drawing (#59) |
 | `assembly_notes` | board | Board or panel notes that are not part outlines | no | Assembly drawings (#59) |
 
-The courtyard check and the Gerber X3 layers exist today; the other consumers are
-planned.
+Roles and the new `assembly`, `body_3d` and `courtyard` technical purposes are
+stored, saved, reopened and reported today, but nothing reads them yet: no
+check, output or view uses a role, and artwork on these technical purposes does
+not reach the Gerber X3 layers or the 3D view. The uses above are planned. The
+courtyard check and the Gerber X3 output that exist today work from footprint
+courtyard outlines and part data, not from roles.
 
 ## Front/back pairs (proposed)
 

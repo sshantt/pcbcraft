@@ -103,6 +103,11 @@ impl SetupProfile {
         if self.format != CURRENT_FORMAT && self.setup.has_solder_mask() {
             return Err(format!("Solder mask stackup entries require setup profile format {CURRENT_FORMAT}."));
         }
+        if self.format != CURRENT_FORMAT && self.setup.requires_role_format() {
+            return Err(format!(
+                "Layer roles, the assembly and body_3d purposes and purposes this version does not know require setup profile format {CURRENT_FORMAT}."
+            ));
+        }
         if self.format != CURRENT_FORMAT && !self.silkscreen.text_readability.is_default() {
             return Err(format!("Silkscreen text_readability requires setup profile format {CURRENT_FORMAT}."));
         }

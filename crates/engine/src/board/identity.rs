@@ -108,6 +108,9 @@ impl Session {
             .map(|value| serde_json::from_value::<super::setup::BoardSetup>(value.clone()))
             .transpose()
             .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+        if let Some(setup) = &setup {
+            setup.refuse_new_unknown_purposes(None)?;
+        }
         let silkscreen = params
             .get("silkscreen")
             .map(|value| serde_json::from_value::<super::silkscreen::Settings>(value.clone()))

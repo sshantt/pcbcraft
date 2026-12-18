@@ -537,7 +537,10 @@ A courtyard height band or `courtyard_required` moves the draft to
 `pcbcraft-library-item/13`, which also carries every format-11 feature, and
 filled silkscreen artwork moves it to `pcbcraft-library-item/16`. A rule area that
 allows pad nets moves it to `pcbcraft-library-item/17`, and a hole tolerance or press-fit
-to `pcbcraft-library-item/18`, which carries all of these.
+to `pcbcraft-library-item/18`, which carries all of these. A drawing-layer `role` on a user
+layer, or artwork or a field on the `assembly`, `body_3d` or `courtyard` technical layer, moves
+it to `pcbcraft-library-item/19`, which carries every format-18 feature; earlier item formats
+refuse that vocabulary.
 Each format keeps stable primitive IDs, draft state and revision allocation. Drafts may have
 no pads; a footprint with at least one non-plated hole can also be exported with
 zero pads. Export validates the published definition against the footprint contract.

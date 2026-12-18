@@ -287,6 +287,7 @@ fn malformed_setups_never_change_state() {
         ("/stackup/strata/1/material", json!(" padded ")),
         ("/layers/0/name", json!(" ")),
         ("/layers/0/name", json!("a".repeat(81))),
+        ("/layers/0/purpose", json!("future-conductor")),
         ("/layers/0/purpose", json!(42)),
         ("/layers/0/side", Value::Null),
         ("/stackup/strata/0/layer", json!(Uuid::from_u128(1))),
@@ -301,11 +302,21 @@ fn malformed_setups_never_change_state() {
         c.pointer_mut(parent).unwrap()[key] = value;
         candidates.push(c);
     }
-    // An unknown purpose falls back to User, which cannot serve as stack copper.
-    // Layer order follows UUIDs, so select an actual conductor rather than index zero.
-    let mut c = base.clone();
-    layer(&mut c, "Top")["purpose"] = json!("future-conductor");
-    candidates.push(c);
+    // Command input never introduces an unknown purpose, on a conductor or on a drawing layer,
+    // and an empty, padded, control-character or over-long purpose is refused outright. Layer
+    // order follows UUIDs, so select layers by name rather than by index.
+    for (name, purpose) in [
+        ("Top", json!("future-conductor")),
+        ("Front fabrication", json!("future-conductor")),
+        ("Front fabrication", json!("")),
+        ("Front fabrication", json!(" padded ")),
+        ("Front fabrication", json!("tab\there")),
+        ("Front fabrication", json!("a".repeat(81))),
+    ] {
+        let mut c = base.clone();
+        layer(&mut c, name)["purpose"] = purpose;
+        candidates.push(c);
+    }
     let mut c = base.clone();
     c["stackup"]["strata"][2] = c["stackup"]["strata"][0].clone();
     candidates.push(c);
@@ -643,7 +654,15 @@ fn saved_board(s: &Session) -> persistence::Documents {
     let documents = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     let board: Value = serde_json::from_slice(&documents[&persistence::test_board_path(&documents)]).unwrap();
     let masked = s.project().unwrap().board_setup().is_some_and(BoardSetup::has_solder_mask);
-    assert_eq!(board["format"], if masked { SOLDER_MASK_BOARD_FORMAT } else { persistence::CURRENT_BOARD_FORMAT });
+    let roles = s.project().unwrap().board_setup().is_some_and(BoardSetup::requires_role_format);
+    let format = if roles {
+        persistence::LAYER_ROLE_BOARD_FORMAT
+    } else if masked {
+        SOLDER_MASK_BOARD_FORMAT
+    } else {
+        persistence::CURRENT_BOARD_FORMAT
+    };
+    assert_eq!(board["format"], format);
     assert_eq!(persistence::encode_documents(persistence::decode_documents(&documents).unwrap()).unwrap(), documents);
     documents
 }
