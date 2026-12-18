@@ -93,7 +93,7 @@ pub(super) fn show(ui: &mut Ui, table: &ConflictTable, can_edit: bool, read_only
         ui.label(format!("Customized cells: {customized_count}"));
     }
     if report_stale {
-        ui.label(shell::dim("The schematic changed since this check. Run again to refresh."));
+        ui.label(shell::dim("The conflict table or schematic changed since this check. Run again to refresh."));
     }
     if read_only {
         ui.label(shell::dim("This session is read-only. You can inspect the conflict table but not edit it."));

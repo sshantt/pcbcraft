@@ -67,7 +67,7 @@ fn conflict_table_click_cycles_severity_and_updates_erc_rerun() {
     assert_eq!(h.state().session.erc_report().unwrap().1, erc::Status::Stale);
     h.get_by_label("Customized cells: 1");
     h.get_by_label("Output × Output: ok (customized)");
-    h.get_by_label("The schematic changed since this check. Run again to refresh.");
+    h.get_by_label("The conflict table or schematic changed since this check. Run again to refresh.");
     assert!(!h.get_by_label("Reset to defaults").accesskit_node().is_disabled());
 
     click(&mut h, "Run again");
@@ -248,7 +248,7 @@ fn conflict_table_gui_and_live_mcp_share_effective_table_across_save_and_reopen(
     h.get_by_label("Customized cells: 1");
     h.get_by_label("Output × Output: warning (customized)");
 
-    // Edit in GUI (warning -> error? Wait: next after warning is error; let's cycle to ok via two clicks or check error -> ok).
+    // Cycle the cell in the GUI: warning -> error (default) -> ok (customized).
     click(&mut h, "Output × Output: warning (customized)"); // back to error (default)
     click(&mut h, "Output × Output: error"); // now ok (customized)
     h.get_by_label("Output × Output: ok (customized)");
