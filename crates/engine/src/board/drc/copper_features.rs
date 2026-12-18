@@ -311,19 +311,27 @@ fn dense_overlap_visits_at_most_one_pair_per_poll() {
 }
 
 async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option<i64>, sliver: Option<i64>, layer: &str, found: &mut Findings) {
-    // Keep a positive-area core in exactly legal shoulders while removing even a 1 nm
-    // shortfall. Slivers still use the conservative outer probe and a separate disk test.
-    let connection = conn.map(|limit| (limit, (limit as f64 - WIDTH_TOL_NM) * 0.5, true));
-    let strip = sliver.map(|limit| (limit, opening_radius(limit) as f64, false));
-    for (limit, radius, is_connection) in [connection, strip].into_iter().flatten() {
+    // The outer probe catches one-nanometre shortfalls but can erase legal shoulders
+    // along with the bridge. If it found no neck, try one smaller opening to recover
+    // those contacts. Only the original limit decides the measured width verdict.
+    let mut found_neck = false;
+    let probes = [(conn, false), (sliver.filter(|_| sliver != conn), false), (conn, true)];
+    for (limit, recover_contacts) in probes {
+        let Some(limit) = limit else { continue };
+        if recover_contacts && found_neck {
+            continue;
+        }
         yield_unit().await;
+        let radius = opening_radius(limit);
+        let radius = if recover_contacts { radius - OPENING_RETRY_STEP_NM.min(radius / 2) } else { radius };
         let Some(mut result) = open_and_diff(island, radius).await else { continue };
         let opened = &result.opened;
-        if is_connection {
+        if conn == Some(limit) {
             for d in &result.diff {
                 yield_unit().await;
                 let candidate = &d.component;
                 if let Some((width, at)) = measure_neck(island, opened, &result.opened_islands, candidate, members, limit).await {
+                    found_neck = true;
                     let items = attribute_items(candidate, members).await;
                     publish(
                         found,
@@ -338,7 +346,8 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                     .await;
                 }
             }
-        } else {
+        }
+        if !recover_contacts && sliver == Some(limit) {
             let isolated = opened.is_empty();
             let targets = isolated.then_some(island).into_iter().chain(result.diff.iter().map(|d| &d.component));
             for target in targets {
@@ -689,24 +698,24 @@ fn opening_radius(limit_nm: i64) -> i64 {
 }
 
 /// Morphologically open `island` at `radius` and compute its difference `island \ opened`.
-async fn open_and_diff(island: &Regions, radius: f64) -> Option<OpenedIsland> {
-    if radius <= 0.0 {
+async fn open_and_diff(island: &Regions, radius: i64) -> Option<OpenedIsland> {
+    if radius <= 0 {
         return None;
     }
     let mut opened = None;
     for attempt in 0..=OPENING_RETRIES {
-        let r = radius - (attempt * OPENING_RETRY_STEP_NM) as f64;
-        if r <= 0.0 {
+        let r = radius - attempt * OPENING_RETRY_STEP_NM;
+        if r <= 0 {
             break;
         }
         yield_unit().await;
-        let Ok(core) = island.offset_line_arc_fractional(-r) else { continue };
+        let Ok(core) = island.offset_line_arc(-r) else { continue };
         if core.is_empty() {
             opened = Some(core);
             break;
         }
         yield_unit().await;
-        let Ok(grown) = core.offset_line_arc_fractional(r) else { continue };
+        let Ok(grown) = core.offset_line_arc(r) else { continue };
         yield_unit().await;
         let Ok(clipped) = grown.boolean(island, Operation::Intersection) else { continue };
         opened = Some(clipped);
