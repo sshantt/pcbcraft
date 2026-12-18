@@ -2916,8 +2916,8 @@ fn zone_inspection_and_prepared_via_commit_build_no_board_geometry() {
 }
 
 /// A via joined to the zone's net only through an arc track is reported with the style the
-/// fill gave it, and the fill's copper around it matches the report. The straight-copper
-/// projection, which leaves arcs out of island membership, does not put this via on the net.
+/// fill gave it, and the fill's copper around it matches the report. The isolated worker and
+/// fill inspection return the same entry, since all three read the fill's own record.
 #[test]
 fn object_thermals_follow_the_fill_for_a_via_joined_only_by_an_arc() {
     use super::super::arc::{ArcTrack, SET_ARCS};
@@ -2950,8 +2950,6 @@ fn object_thermals_follow_the_fill_for_a_via_joined_only_by_an_arc() {
     let entry = zone.objects.iter().find(|o| o.object == name).expect("the arc-joined via is on the zone's net in the fill");
     assert_eq!((entry.kind, entry.connection), (ObjectKind::Via, Connection::Thermal));
     assert_eq!(entry.sources.connection, StyleSource::ZoneKind);
-    let linear = obstacles(v, &BoardGeometry::new(v)).unwrap();
-    assert!(linear.iter().any(|o| o.object.name == name && o.net != Some(zone.net)), "the straight-copper projection misses the arc");
 
     // Thermal relief on the fill: an empty gap ring on the diagonals, spokes on the axes.
     let material = |x: f64, y: f64| zone.islands.iter().any(|i| i.region.contains([x as i64, y as i64]).unwrap() == Some(true));
