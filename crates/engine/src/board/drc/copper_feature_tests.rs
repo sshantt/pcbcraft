@@ -191,6 +191,48 @@ fn limit_width_shoulders_still_anchor_a_narrow_connection() {
 }
 
 #[test]
+fn offset_neck_uses_the_only_fitting_center_on_each_shoulder() {
+    let (mut s, target) = board_with_net();
+    let top = copper_layers(&s)[0];
+    let outline = [
+        [5 * MM, 5 * MM],
+        [6 * MM, 5 * MM],
+        [6 * MM, 5_000_250],
+        [7 * MM, 5_000_250],
+        [7 * MM, 5 * MM],
+        [8 * MM, 5 * MM],
+        [8 * MM, 5_150_000],
+        [7 * MM, 5_150_000],
+        [7 * MM, 5_149_250],
+        [6 * MM, 5_149_250],
+        [6 * MM, 5_150_000],
+        [5 * MM, 5_150_000],
+    ];
+    let id = add_zone(
+        &mut s,
+        top,
+        &target,
+        &outline,
+        &[],
+        Options { connection: Connection::Solid, min_island_area_nm2: 0, min_width_nm: 0, ..Options::default() },
+    );
+    for (limit, count) in [(150_000, 1), (149_000, 0)] {
+        let params = json!({"min_connection_width_nm":limit});
+        let report = check(&s, params.clone());
+        let found = findings(&report, "connection_width");
+        assert_eq!(found.len(), count, "{report:#}");
+        if let Some(v) = found.first() {
+            assert_eq!(v["items"], json!([id]));
+            assert_eq!(v["at"], json!({"x_nm":6_500_000,"y_nm":5_074_750}));
+            assert_eq!(v["message"], "Copper connection width 0.149 mm on Top is below the 0.150 mm rule");
+        }
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+    }
+}
+
+#[test]
 fn mixed_and_near_limit_necks_keep_independent_markers() {
     for widths in [vec![400_000, 100_000, 400_000, 100_000, 150_000], vec![150_000, 149_000, 150_000], vec![150_000, 149_999, 150_000]] {
         let (mut s, target) = board_with_net();

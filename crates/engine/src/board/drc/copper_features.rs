@@ -408,7 +408,7 @@ async fn straight_necks(island: &Regions, members: &[MemberRegion], limit: i64, 
                 if let GeomEdge::Line(a, b) = edge {
                     for &(c, d) in &lines {
                         yield_unit().await;
-                        let Some((width, mid)) = straight_throat(island, a, b, c, d, limit as f64).await else { continue };
+                        let Some((width, mid)) = straight_throat(island, &boundaries, (a, b), (c, d), limit as f64).await else { continue };
                         let mut names = BTreeSet::new();
                         for member in members {
                             yield_unit().await;
@@ -442,7 +442,13 @@ async fn straight_necks(island: &Regions, members: &[MemberRegion], limit: i64, 
     release_boundaries(boundaries).await;
 }
 
-async fn straight_throat(island: &Regions, a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], limit: f64) -> Option<(f64, [f64; 2])> {
+async fn straight_throat(
+    island: &Regions,
+    boundaries: &[Boundary],
+    (a, b): ([f64; 2], [f64; 2]),
+    (c, d): ([f64; 2], [f64; 2]),
+    limit: f64,
+) -> Option<(f64, [f64; 2])> {
     let ab = sub(b, a);
     let cd = sub(d, c);
     let len = hypot(ab);
@@ -465,19 +471,68 @@ async fn straight_throat(island: &Regions, a: [f64; 2], b: [f64; 2], c: [f64; 2]
     }
     let radius = limit / 2.0;
     for along in [lo - radius, hi + radius] {
-        let mut fits = false;
-        for across in [gap / 2.0, gap.signum() * radius, gap - gap.signum() * radius] {
-            yield_unit().await;
-            if -island.signed_point_margin_nm(point(along, across)).ok()?? + 1e-6 >= radius {
-                fits = true;
-                break;
-            }
-        }
-        if !fits {
+        if !shoulder_fits(island, boundaries, point(along, gap / 2.0), [-u[1], u[0]], radius, radius - width / 2.0).await {
             return None;
         }
     }
     Some((width, mid))
+}
+
+/// Slide the disk transversely while its projection still covers the throat. If neither
+/// extreme fits, a feasible interval (even a single point) must end at a tangency to a
+/// line, arc or vertex. Test the supporting curves; the island margin rejects extensions
+/// outside the actual edges and accounts for holes and other nearby walls.
+async fn shoulder_fits(island: &Regions, boundaries: &[Boundary], origin: [f64; 2], axis: [f64; 2], radius: f64, travel: f64) -> bool {
+    let fits = |t: f64| {
+        let p = [origin[0] + axis[0] * t, origin[1] + axis[1] * t];
+        t.abs() <= travel + 1e-6 && island.signed_point_margin_nm(p).ok().flatten().is_some_and(|m| -m + 1e-6 >= radius)
+    };
+    for t in [0.0, -travel, travel] {
+        yield_unit().await;
+        if fits(t) {
+            return true;
+        }
+    }
+    let circle = |center, r: f64| {
+        let delta = sub(center, origin);
+        let h = cross(axis, delta).abs();
+        if h > r + 1e-6 {
+            return None;
+        }
+        let half = ((r - h) * (r + h)).max(0.0).sqrt();
+        Some([dot(axis, delta) - half, dot(axis, delta) + half])
+    };
+    for boundary in boundaries {
+        yield_unit().await;
+        for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
+            yield_unit().await;
+            for edge in GeomEdge::from_boundary_loop(edges) {
+                yield_unit().await;
+                // Each vertex occurs once as the start of an edge in this closed loop.
+                let vertex = circle(edge.start(), radius);
+                let offsets = match edge {
+                    GeomEdge::Line(a, b) => {
+                        let v = sub(b, a);
+                        let slope = cross(v, axis);
+                        let tangent = (slope != 0.0).then(|| {
+                            let offset = cross(v, sub(a, origin));
+                            let distance = radius * hypot(v);
+                            [(offset - distance) / slope, (offset + distance) / slope]
+                        });
+                        [vertex, tangent, None]
+                    }
+                    GeomEdge::Arc { center, radius: r, .. } => [vertex, circle(center, r + radius), circle(center, (r - radius).abs())],
+                };
+                for t in offsets.into_iter().flatten().flatten() {
+                    yield_unit().await;
+                    if fits(t) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Compare canonical keys without a synchronous walk over a shared prefix of item names.
