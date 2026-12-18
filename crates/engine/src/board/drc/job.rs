@@ -482,6 +482,7 @@ impl CheckJob {
                         g,
                         self.zone_fill.clone(),
                         std::mem::take(&mut self.found),
+                        self.projection.clone(),
                     ));
                 }
                 if let Some(check) = &mut self.copper_check {

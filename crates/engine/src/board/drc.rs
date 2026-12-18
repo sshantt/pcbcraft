@@ -115,6 +115,10 @@ impl Fingerprint {
     fn add(&mut self, violation: &Violation) {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(serde_json::to_vec(violation).unwrap_or_default());
+        self.add_digest(&digest);
+    }
+
+    fn add_digest(&mut self, digest: &[u8]) {
         for (lane, chunk) in self.0.iter_mut().zip(digest.as_chunks::<8>().0) {
             *lane = lane.wrapping_add(u64::from_be_bytes(*chunk));
         }
@@ -366,6 +370,8 @@ type Key = (Kind, i64, i64, Vec<String>, usize);
 #[derive(Default)]
 struct Findings {
     listed: BTreeMap<Key, Violation>,
+    /// Sorted separately so comparing long copper item lists can suspend between names.
+    copper: Vec<(usize, Violation)>,
     counts: BTreeMap<Kind, usize>,
     ambiguous_outlines: std::collections::BTreeSet<Vec<String>>,
     total: usize,
@@ -407,6 +413,12 @@ impl Findings {
         }
     }
 
+    fn merge_copper(&mut self) {
+        for (index, v) in self.copper.drain(..) {
+            self.listed.insert((v.kind, v.at.x_nm, v.at.y_nm, v.items.clone(), index), v);
+        }
+    }
+
     /// Finish either checker with the advisory from its exact board snapshot. Both sections
     /// are bounded independently; the advisory cannot change native findings or authored state.
     /// The effective drill-spacing and solder-mask rules are reported beside the board defaults.
@@ -414,7 +426,8 @@ impl Findings {
     /// offset mode, and names the next page's offset and cursor while findings remain. A page
     /// at or past the end lists nothing and has no next page. A page that names a fingerprint
     /// is marked stale when this check's fingerprint differs.
-    fn finish(self, view: BoardView<'_>, effective: super::rules::Effective, class_rules: Option<super::class_rules::Context>) -> Report {
+    fn finish(mut self, view: BoardView<'_>, effective: super::rules::Effective, class_rules: Option<super::class_rules::Context>) -> Report {
+        self.merge_copper();
         let Page { offset, after, limit, fingerprint: requested } = self.page;
         let (offset, skip) = if after.is_some() { (self.before, 0) } else { (offset, offset) };
         let listed: Vec<_> = self.listed.into_iter().skip(skip).take(limit).collect();
@@ -835,6 +848,7 @@ impl BoardView<'_> {
         let mut drills = holes::HoleCheck::new(self, &geometry, holes, &effective.hole_spacing);
         while !drills.step(&geometry, 4096, &mut found) {}
         copper_features::check(self, effective.copper_features, &geometry, fill.as_deref(), &mut found);
+        found.merge_copper();
         let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
         while !parallel.step(self, &geometry, 4096, &mut found) {}
 

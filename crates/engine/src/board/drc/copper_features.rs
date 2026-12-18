@@ -111,7 +111,13 @@ pub(super) struct CopperFeatureCheck {
 }
 
 impl CopperFeatureCheck {
-    pub(super) fn new(source: &Source, geometry: BoardGeometry, fill: Option<Arc<Fill>>, mut found: Findings) -> Self {
+    pub(super) fn new(
+        source: &Source,
+        geometry: BoardGeometry,
+        fill: Option<Arc<Fill>>,
+        mut found: Findings,
+        projection: crate::board::view::ProjectionIndex,
+    ) -> Self {
         let snapshot = source.snapshot.clone();
         let target = source.target;
         let rules = source.effective.copper_features;
@@ -120,7 +126,7 @@ impl CopperFeatureCheck {
         let progress = completed.clone();
         let task = Box::pin(async move {
             if let Some(view) = snapshot.board_view(target) {
-                inspect(view, rules, &geometry, fill.as_deref(), &mut found, &progress).await;
+                inspect(view, rules, &geometry, fill.as_deref(), &mut found, &progress, projection).await;
             }
             (geometry, found)
         });
@@ -145,7 +151,7 @@ impl CopperFeatureCheck {
 
 pub(super) fn check(view: BoardView<'_>, rules: CopperFeatures, geometry: &BoardGeometry, fill: Option<&Fill>, found: &mut Findings) {
     let completed = AtomicUsize::new(0);
-    let mut task = std::pin::pin!(inspect(view, rules, geometry, fill, found, &completed));
+    let mut task = std::pin::pin!(inspect(view, rules, geometry, fill, found, &completed, Default::default()));
     let mut cx = Context::from_waker(Waker::noop());
     while task.as_mut().poll(&mut cx).is_pending() {}
 }
@@ -157,11 +163,12 @@ async fn inspect(
     fill: Option<&Fill>,
     found: &mut Findings,
     completed: &AtomicUsize,
+    projection: crate::board::view::ProjectionIndex,
 ) {
     let conn = rules.min_connection_width_nm.filter(|&n| n > 0);
     let sliver = rules.min_copper_sliver_nm.filter(|&n| n > 0);
     let Some(max_limit) = conn.max(sliver) else { return };
-    let mut ties = collect_net_ties(view).await;
+    let mut ties = collect_net_ties(view, projection).await;
     for layer in view.layers() {
         yield_unit().await;
         if layer.purpose != LayerPurpose::Copper {
@@ -314,13 +321,17 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                 let candidate = &d.component;
                 if let Some((width, at)) = measure_neck(island, opened, &result.opened_islands, candidate, members, limit).await {
                     let items = attribute_items(candidate, members).await;
-                    found.push(Violation {
-                        kind: Kind::ConnectionWidth,
-                        message: format!("Copper connection width {} on {layer} is below the {} rule", mm(width), mm(limit as f64)),
-                        at,
-                        items,
-                        nets: Vec::new(),
-                    });
+                    publish(
+                        found,
+                        Violation {
+                            kind: Kind::ConnectionWidth,
+                            message: format!("Copper connection width {} on {layer} is below the {} rule", mm(width), mm(limit as f64)),
+                            at,
+                            items,
+                            nets: Vec::new(),
+                        },
+                    )
+                    .await;
                 }
             }
         }
@@ -334,13 +345,17 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                 }
                 if let Some((width, at)) = measure_sliver(island, target, (!isolated).then_some(opened), limit).await {
                     let items = attribute_items(target, members).await;
-                    found.push(Violation {
-                        kind: Kind::CopperSliver,
-                        message: format!("Copper sliver width {} on {layer} is below the {} rule", mm(width), mm(limit as f64)),
-                        at,
-                        items,
-                        nets: Vec::new(),
-                    });
+                    publish(
+                        found,
+                        Violation {
+                            kind: Kind::CopperSliver,
+                            message: format!("Copper sliver width {} on {layer} is below the {} rule", mm(width), mm(limit as f64)),
+                            at,
+                            items,
+                            nets: Vec::new(),
+                        },
+                    )
+                    .await;
                 }
             }
         }
@@ -353,8 +368,149 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
     }
 }
 
+/// Compare canonical keys without a synchronous walk over a shared prefix of item names.
+async fn precedes(v: &Violation, index: usize, other: (Kind, i64, i64, &[String], usize)) -> bool {
+    let here = (v.kind, v.at.x_nm, v.at.y_nm);
+    let there = (other.0, other.1, other.2);
+    if here != there {
+        return here < there;
+    }
+    for (left, right) in v.items.iter().zip(other.3) {
+        yield_unit().await;
+        if left != right {
+            return left < right;
+        }
+    }
+    (v.items.len(), index) <= (other.3.len(), other.4)
+}
+
+/// Stream the same JSON bytes as Fingerprint::add. Copper findings have no nets, so items
+/// is the last serialized field. Only the retained page gets duplicate keys, at report finish.
+async fn publish(found: &mut Findings, mut v: Violation) {
+    use sha2::{Digest, Sha256};
+    let names = std::mem::take(&mut v.items);
+    let empty = serde_json::to_vec(&v).expect("serializable copper finding");
+    let mut hash = Sha256::new();
+    hash.update(empty.strip_suffix(b"]}").expect("items ends a copper finding"));
+    v.items = names;
+    for (i, name) in v.items.iter().enumerate() {
+        yield_unit().await;
+        #[cfg(test)]
+        HASHED_NAMES.update(|n| n + 1);
+        if i != 0 {
+            hash.update(b",");
+        }
+        hash.update(serde_json::to_vec(name).expect("serializable item name"));
+    }
+    hash.update(b"]}");
+    found.fingerprint.add_digest(&hash.finalize());
+    let index = found.total;
+    found.total += 1;
+    *found.counts.entry(v.kind).or_default() += 1;
+    if let Some(super::Cursor((kind, x, y, items, order))) = &found.page.after
+        && precedes(&v, index, (*kind, *x, *y, items, *order)).await
+    {
+        found.before += 1;
+    } else {
+        let (mut lo, mut hi) = (0, found.copper.len());
+        while lo < hi {
+            yield_unit().await;
+            let mid = (lo + hi) / 2;
+            let (order, other) = &found.copper[mid];
+            if precedes(&v, index, (other.kind, other.at.x_nm, other.at.y_nm, &other.items, *order)).await {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        found.copper.insert(lo, (index, v));
+        if found.copper.len() + found.listed.len() <= found.page.retained() {
+            return;
+        }
+        // No other check produces either copper kind, so kind alone orders the two tails.
+        if let Some((key, _)) = found.listed.last_key_value()
+            && key.0 > found.copper.last().unwrap().1.kind
+        {
+            found.listed.pop_last();
+            return;
+        }
+        v = found.copper.pop().unwrap().1;
+    }
+    while v.items.pop().is_some() {
+        yield_unit().await;
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static HASHED_NAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn publishing_many_items_streams_names_and_preserves_pages() {
+    let mut page = super::Page { limit: 1, ..Default::default() };
+    for _ in 0..2 {
+        let mut expected = Findings::new(page.clone());
+        let mut actual = Findings::new(page.clone());
+        for kind in [Kind::CopperSliver, Kind::ConnectionWidth, Kind::ConnectionWidth] {
+            let v = Violation {
+                kind,
+                at: Point { x_nm: 0, y_nm: 1 },
+                items: (0..257).map(|i| format!("pad-\"{i:03}\"")).collect(),
+                message: "narrow".into(),
+                nets: Vec::new(),
+            };
+            expected.push(v.clone());
+            let mut task = std::pin::pin!(publish(&mut actual, v));
+            let mut cx = Context::from_waker(Waker::noop());
+            HASHED_NAMES.set(0);
+            loop {
+                let before = HASHED_NAMES.get();
+                let result = task.as_mut().poll(&mut cx);
+                assert!(HASHED_NAMES.get() - before <= 1);
+                if result.is_ready() {
+                    break;
+                }
+            }
+            assert_eq!(HASHED_NAMES.get(), 257);
+        }
+        actual.merge_copper();
+        assert_eq!(actual.listed, expected.listed);
+        assert_eq!(actual.fingerprint, expected.fingerprint);
+        assert_eq!(actual.before, expected.before);
+        assert_eq!(actual.counts, expected.counts);
+        page.after = Some(super::Cursor(expected.listed.first_key_value().unwrap().0.clone()));
+    }
+}
+
+#[test]
+fn net_tie_walk_reuses_the_accepted_projection() {
+    use crate::board::{pad_groups::Group, track::tests::routed_fixture, update::TERMINAL_NET_INDEX_BUILDS};
+    let session = routed_fixture();
+    let mut project = session.project().unwrap().clone();
+    let target = project.board_target().unwrap();
+    let board = Arc::make_mut(&mut project.board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.net_ties = vec![Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
+    let view = project.board_view(target).unwrap();
+    let mut projection = Default::default();
+    TERMINAL_NET_INDEX_BUILDS.set(0);
+    assert!(view.footprints_batch(&mut projection, 0, 1).next().is_some());
+    assert_eq!(TERMINAL_NET_INDEX_BUILDS.get(), 1);
+    let mut task = std::pin::pin!(collect_net_ties(view, projection.clone()));
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        let result = task.as_mut().poll(&mut cx);
+        assert_eq!(TERMINAL_NET_INDEX_BUILDS.get(), 1);
+        if result.is_ready() {
+            break;
+        }
+    }
+}
+
 /// Collect authored footprint net-tie copper paths once per check when any definition has ties.
-async fn collect_net_ties(view: BoardView<'_>) -> Vec<NetTieArtwork> {
+async fn collect_net_ties(view: BoardView<'_>, mut projection: crate::board::view::ProjectionIndex) -> Vec<NetTieArtwork> {
     let board = &view.project().board;
     let mut has_ties = false;
     for definition in board.definitions.values() {
@@ -368,7 +524,8 @@ async fn collect_net_ties(view: BoardView<'_>) -> Vec<NetTieArtwork> {
         return Vec::new();
     }
     let mut ties = Vec::new();
-    for footprint in view.footprints() {
+    // Reuse the job's accepted terminal index instead of rebuilding it before the first yield.
+    for footprint in view.footprints_batch(&mut projection, 0, board.footprints.len()) {
         yield_unit().await;
         for graphic in footprint.user_graphics {
             yield_unit().await;
@@ -1082,7 +1239,7 @@ fn line_line_closest(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> (f64
     let len_ab = hypot(ab);
     let len_cd = hypot(cd);
     // Parallel overlapping segments: choose the midpoint of their projected overlap.
-    if len_ab > 1e-9 && len_cd > 1e-9 && cross(ab, cd).abs() <= 1e-6 * len_ab * len_cd {
+    if len_ab > 1e-9 && len_cd > 1e-9 && cross(ab, cd) == 0.0 {
         let u = [ab[0] / len_ab, ab[1] / len_ab];
         let tc = dot(sub(c, a), u);
         let td = dot(sub(d, a), u);
@@ -1104,6 +1261,18 @@ fn line_line_closest(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> (f64
         }
     }
     best
+}
+
+#[test]
+fn tapered_walls_use_the_narrow_end_in_either_direction() {
+    let (a, b) = ([0., 0.], [6_000_000., 0.]);
+    let (c, d) = ([0., 79_999.], [6_000_000., 80_001.]);
+    for (start, end) in [(a, b), (b, a)] {
+        for (other_start, other_end) in [(c, d), (d, c)] {
+            let (width, first, second) = line_line_closest(start, end, other_start, other_end);
+            assert_eq!((width, first, second), (79_999., a, c));
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
