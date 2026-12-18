@@ -10975,6 +10975,79 @@
             "minimum": 1,
             "type": "integer"
           },
+          "live_checks": {
+            "additionalProperties": false,
+            "anyOf": [
+              {
+                "properties": {
+                  "clearance": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "clearance"
+                ]
+              },
+              {
+                "properties": {
+                  "outline": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "outline"
+                ]
+              },
+              {
+                "properties": {
+                  "courtyards": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "courtyards"
+                ]
+              },
+              {
+                "properties": {
+                  "silkscreen": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "silkscreen"
+                ]
+              },
+              {
+                "properties": {
+                  "holes": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "holes"
+                ]
+              }
+            ],
+            "properties": {
+              "clearance": {
+                "type": "boolean"
+              },
+              "courtyards": {
+                "type": "boolean"
+              },
+              "holes": {
+                "type": "boolean"
+              },
+              "outline": {
+                "type": "boolean"
+              },
+              "silkscreen": {
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
           "max_via_diameter_nm": {
             "maximum": 987300000,
             "minimum": 0,
