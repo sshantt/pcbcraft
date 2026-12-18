@@ -1705,7 +1705,8 @@ impl Session {
                         } else {
                             let originals = operations::selected(&next, &objects)?;
                             let limit = next.reachable_max_objects();
-                            let count = usize::from(columns).saturating_mul(usize::from(rows));
+                            // A u16 grid fits in u32, but repeating a selection can exceed it on wasm32.
+                            let count = u64::from(columns) * u64::from(rows);
                             if columns == 0 || rows == 0 {
                                 return Err(format!("Array exceeds the definition's {limit} primitive limit."));
                             }
@@ -1713,20 +1714,19 @@ impl Session {
                                 Kind::Footprint => {
                                     let pad_originals = originals.iter().filter(|p| matches!(p, Primitive::Pad { .. })).count();
                                     if pad_originals > 0 {
-                                        let attempted_pads = next.pad_count().saturating_add(count.saturating_sub(1).saturating_mul(pad_originals));
-                                        crate::limits::check("pads", footprint::MAX_PADS, attempted_pads)?;
+                                        let attempted_pads = next.pad_count() as u64 + (count - 1) * pad_originals as u64;
+                                        crate::limits::check_declared("pads", footprint::MAX_PADS, attempted_pads)?;
                                     }
                                 }
                                 Kind::Symbol => {
                                     let pin_originals = originals.iter().filter(|p| matches!(p, Primitive::Pin { .. })).count();
                                     if pin_originals > 0 {
-                                        let attempted_terminals =
-                                            next.distinct_terminal_count().saturating_add(count.saturating_sub(1).saturating_mul(pin_originals));
-                                        crate::limits::check("terminals", library::MAX_TERMINALS, attempted_terminals)?;
+                                        let attempted_terminals = next.distinct_terminal_count() as u64 + (count - 1) * pin_originals as u64;
+                                        crate::limits::check_declared("terminals", library::MAX_TERMINALS, attempted_terminals)?;
                                     }
                                 }
                             }
-                            if count > limit || next.objects.len().saturating_add(count.saturating_sub(1).saturating_mul(originals.len())) > limit {
+                            if count > limit as u64 || next.objects.len() as u64 + (count - 1) * originals.len() as u64 > limit as u64 {
                                 return Err(format!("Array exceeds the definition's {limit} primitive limit."));
                             }
                             for row in 0..rows {

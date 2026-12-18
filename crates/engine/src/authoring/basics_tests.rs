@@ -565,6 +565,19 @@ fn ball_grid_array_wraps_past_z_when_jedec_skip_is_disabled() {
     assert!(numbers.contains(&"AB2"));
 }
 
+fn largest_pair_array() -> Action {
+    Action::Array { objects: vec![1, 2], columns: u16::MAX, rows: u16::MAX, column_step: p(800_000, 0), row_step: p(0, 800_000), numbering: None }
+}
+
+fn assert_array_refused(session: &mut Session, action: Action, expected: &str) {
+    let before = session.snapshot();
+    assert_eq!(session.preview(0, action.clone()).unwrap_err(), expected);
+    assert_eq!(session.execute(0, action).unwrap_err(), expected);
+    assert!(Arc::ptr_eq(&session.snapshot(), &before));
+    assert_eq!(session.revision(), 0);
+    assert!(!session.can_undo() && !session.can_redo());
+}
+
 /// Ball-grid and plain pad arrays enforce the pad limit before the primitive limit and report exact totals.
 #[test]
 fn ball_grid_append_reports_total_pads_atomically() {
@@ -582,6 +595,23 @@ fn ball_grid_append_reports_total_pads_atomically() {
         definition.graphics.clear();
         Session::new(Item::from_footprint(&definition).unwrap(), false).unwrap()
     };
+
+    let mut pair = footprint_with_pads(2);
+    assert_array_refused(&mut pair, largest_pair_array(), "limit pads (1024) exceeded: count 8589672450");
+
+    let mut almost_full = footprint_with_pads(1023);
+    let circle = circular_array::Circle {
+        center: p(0, 0),
+        radius_nm: 5_000_000,
+        count: 4,
+        start_degrees: 0,
+        direction: circular_array::Turn::Clockwise,
+        rotate: true,
+    };
+    let action = Action::CircularArray { objects: vec![1], circle };
+    assert_array_refused(&mut almost_full, action, "limit pads (1024) exceeded: count 1026");
+    let action = Action::CircularArray { objects: vec![1, 2], circle };
+    assert_array_refused(&mut almost_full, action, "limit pads (1024) exceeded: count 1029");
 
     // 1,024 existing pads + 2x1 (1,025) and 2x257 (1,537 > 1,536 primitives): both must name pads.
     let mut full = footprint_with_pads(footprint::MAX_PADS);
@@ -793,6 +823,9 @@ fn symbol_terminal_limits_take_precedence_atomically() {
         let definition = library::read_saved_copy(native).unwrap();
         Session::new(Item::from_symbol(&definition).unwrap(), false).unwrap()
     };
+
+    let mut pair = exact_symbol(2, 0);
+    assert_array_refused(&mut pair, largest_pair_array(), "limit terminals (1024) exceeded: count 8589672450");
 
     // 1. Full-capacity 1,280-object exact symbol (1,024 pins + 256 shapes).
     let mut full = exact_symbol(library::MAX_TERMINALS, library::MAX_SHAPES);
