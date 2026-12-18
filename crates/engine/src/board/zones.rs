@@ -142,7 +142,7 @@ impl Default for Options {
     }
 }
 /// Physical objects that can receive a same-net zone connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObjectKind {
     Via,
@@ -193,14 +193,24 @@ impl Options {
     }
 
     /// Non-blocking advice about valid settings that probably do not do what the user wants.
-    /// A thermal zone whose minimum width exceeds its default spoke width can lose the spokes
-    /// that use that default to the width opening, leaving those thermal pads unconnected. Pad
-    /// and footprint spoke-width overrides are not consulted, and an island the opening retries
-    /// at a smaller radius can keep a spoke up to 6 µm narrower than the width. Valid settings
-    /// are still accepted and filled as authored; an empty list means nothing to report.
+    /// A minimum width above the spoke width of any object kind the zone joins by thermal relief
+    /// can lose those spokes to the width opening, leaving such objects unconnected. Each kind
+    /// uses its own connection and spoke width when set, otherwise the zone's; vias of a zone
+    /// with no per-kind settings join directly and never count. Pad and footprint overrides are
+    /// not consulted, and an island the opening retries at a smaller radius can keep a spoke up
+    /// to 6 µm narrower than the width. Valid settings are still accepted and filled as
+    /// authored; an empty list means nothing to report.
     pub fn warnings(&self) -> Vec<SettingWarning> {
+        let styled = self.has_kind_styles();
+        let narrow = [ObjectKind::ThroughHolePad, ObjectKind::SmdPad, ObjectKind::Via].into_iter().any(|kind| {
+            if kind == ObjectKind::Via && !styled {
+                return false;
+            }
+            let (connection, _, width) = self.overrides(kind);
+            connection.unwrap_or(self.connection) == Connection::Thermal && self.min_width_nm > width.unwrap_or(self.spoke_width_nm)
+        });
         let mut found = Vec::new();
-        if self.connection == Connection::Thermal && self.min_width_nm > self.spoke_width_nm {
+        if narrow {
             found.push(SettingWarning::MinWidthExceedsSpokeWidth);
         }
         found
@@ -211,8 +221,9 @@ impl Options {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingWarning {
-    /// The minimum width is larger than the zone's default thermal spoke width, so the fill can
-    /// remove the spokes that use it; a wider pad or footprint override keeps its spokes.
+    /// The minimum width is larger than the thermal spoke width of an object kind (the kind's own
+    /// or the zone's default), so the fill can remove the spokes that use it; a wider pad or
+    /// footprint override keeps its spokes.
     MinWidthExceedsSpokeWidth,
 }
 
@@ -221,7 +232,7 @@ impl SettingWarning {
     pub fn message(self) -> &'static str {
         match self {
             Self::MinWidthExceedsSpokeWidth => {
-                "Minimum copper width is larger than the zone's spoke width, so the fill can remove thermal spokes that no wider pad or footprint override covers. A spoke up to 6 µm narrower than the minimum width can survive when the fill retries an island."
+                "Minimum copper width is larger than a spoke width this zone uses for thermal relief, so the fill can remove thermal spokes that no wider pad or footprint override covers. A spoke up to 6 µm narrower than the minimum width can survive when the fill retries an island."
             }
         }
     }
@@ -732,13 +743,11 @@ impl Project {
         }
     }
     /// Inspect authored outlines plus current identity status; inspection never promotes nets.
-    /// `effective_thermal` gives class-adjusted defaults. `object_thermals` includes kind and
-    /// process overrides for same-net pads and vias sharing a layer, not proof of contact.
+    /// `effective_thermal` reports the connection, thermal gap and spoke width pads without
+    /// their own override receive, with the zone or net class each comes from. This builds no
+    /// board geometry: each object's resolved connection comes from the completed fill, through
+    /// `pcb.inspect_zone_fill` with `objects: true`.
     pub fn inspect_zones(&self) -> Value {
-        if self.board.zones.is_empty() {
-            return json!([]);
-        }
-        let objects = self.boards().next().and_then(|view| super::fill::styles::Objects::new(view).ok());
         json!(
             self.board
                 .zones
@@ -746,9 +755,7 @@ impl Project {
                 .map(|zone| {
                     let mut value = zone.inspect();
                     value["net_state"] = json!(self.zone_net_state(zone.net));
-                    let thermal = self.zone_thermal(zone).ok();
-                    value["effective_thermal"] = json!(thermal);
-                    value["object_thermals"] = json!(objects.as_ref().zip(thermal.as_ref()).map(|(objects, thermal)| objects.inspect(zone, thermal)));
+                    value["effective_thermal"] = self.zone_thermal(zone).map_or(Value::Null, |thermal| json!(thermal));
                     value
                 })
                 .collect::<Vec<_>>()

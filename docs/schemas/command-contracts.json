@@ -15853,6 +15853,9 @@
             "minimum": 1,
             "type": "integer"
           },
+          "objects": {
+            "type": "boolean"
+          },
           "region": {
             "additionalProperties": false,
             "properties": {

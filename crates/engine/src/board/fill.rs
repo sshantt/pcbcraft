@@ -123,6 +123,51 @@ pub struct ZoneFill {
     pub dropped: usize,
     pub removed: Vec<RemovedIsland>,
     pub clearance_nm: i64,
+    /// Every same-net pad and via on this layer, in the fill's object order, with the connection,
+    /// thermal gap and spoke width this fill applied to it. This is intent, not proof of contact:
+    /// an object outside the zone's copper is listed too.
+    pub objects: Vec<ObjectThermal>,
+}
+
+/// Where one effective connection setting of a pad or via in a zone comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StyleSource {
+    /// The pad's own override.
+    Pad,
+    /// The override of the pad's footprint.
+    Footprint,
+    /// Net-class thermal intent on the zone's net.
+    Class,
+    /// The zone's setting for this object kind.
+    ZoneKind,
+    /// The zone's default.
+    Zone,
+    /// A via in a zone with no per-kind settings, joined directly as before they existed.
+    DirectVia,
+}
+
+/// The source of each setting of an [`ObjectThermal`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectThermalSources {
+    pub connection: StyleSource,
+    pub thermal_gap_nm: StyleSource,
+    pub spoke_width_nm: StyleSource,
+}
+
+/// How one zone fill joined one same-net pad or via: its kind, effective connection, thermal gap
+/// and spoke width, and the source of each.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectThermal {
+    /// The pad (`footprint-<id>:<number>`) or via UUID, as in fill and DRC findings.
+    pub object: String,
+    pub kind: ObjectKind,
+    pub connection: Connection,
+    pub thermal_gap_nm: i64,
+    pub spoke_width_nm: i64,
+    pub sources: ObjectThermalSources,
 }
 
 /// A modeled group in the completed fill graph. IDs are local to this result and give neither
@@ -447,9 +492,12 @@ fn zone_fill(
     let thermal = view.zone_thermal(zone).map_err(|e| e.to_string())?;
     let styles = styles::Styles::new(zone, &thermal);
     let scope = objects.iter().enumerate().filter(|(_, obstacle)| obstacle.net == Some(zone.net) && obstacle.object.layers.contains(&layer));
+    let mut resolved = Vec::new();
     for (index, pad) in scope {
         let Some(kind) = pad.kind else { continue };
-        let (connection, thermal_gap, spoke_width) = styles.resolve(pad, kind);
+        let object = styles.resolve(pad, kind);
+        let (connection, thermal_gap, spoke_width) = (object.connection, object.thermal_gap_nm, object.spoke_width_nm);
+        resolved.push(object);
         if connection == Connection::Solid {
             continue;
         }
@@ -482,7 +530,16 @@ fn zone_fill(
         cuts
     };
     let material = cuts.subtract_zone_clearances(base, canceled).map_err(|err| format!("subtract clearances: {err}"))?;
-    let mut result = ZoneFill { id: zone.id, net: zone.net, layer, islands: Vec::new(), dropped: 0, removed: Vec::new(), clearance_nm: clearance };
+    let mut result = ZoneFill {
+        id: zone.id,
+        net: zone.net,
+        layer,
+        islands: Vec::new(),
+        dropped: 0,
+        removed: Vec::new(),
+        clearance_nm: clearance,
+        objects: resolved,
+    };
     // The minimum-width trim runs on this layer's material, so a multi-layer zone is trimmed on
     // each of its layers independently.
     let (islands, narrow) = open_to_width(&material, zone.options.min_width_nm, canceled).map_err(|err| format!("apply minimum width: {err}"))?;

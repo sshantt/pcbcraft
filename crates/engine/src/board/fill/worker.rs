@@ -45,6 +45,8 @@ struct WireZone {
     dropped: usize,
     removed: Vec<RemovedIsland>,
     clearance_nm: i64,
+    #[serde(default)]
+    objects: Vec<ObjectThermal>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -213,6 +215,7 @@ fn encode_fill(fill: &Fill) -> Result<WireFill, String> {
                 dropped: zone.dropped,
                 removed: zone.removed.clone(),
                 clearance_nm: zone.clearance_nm,
+                objects: zone.objects.clone(),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -254,6 +257,12 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
         {
             return Err("Invalid fill worker island removal report.".into());
         }
+        // A bounded report with positive, bounded dimensions.
+        let dimension = |n: i64| (1..=pcbcraft_units::MAX_LENGTH_NM).contains(&n);
+        if zone.objects.len() > 1_000_000 || zone.objects.iter().any(|object| !dimension(object.thermal_gap_nm) || !dimension(object.spoke_width_nm))
+        {
+            return Err("Invalid fill worker object connection report.".into());
+        }
         let mut islands = Vec::new();
         for island in zone.islands {
             if island.mesh.vertices_nm.len() > 1_000_000
@@ -277,6 +286,7 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
             dropped: zone.dropped,
             removed: zone.removed,
             clearance_nm: zone.clearance_nm,
+            objects: zone.objects,
         });
     }
     // Every layer of every active zone has exactly one entry.

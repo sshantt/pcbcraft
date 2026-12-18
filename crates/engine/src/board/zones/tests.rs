@@ -749,3 +749,29 @@ fn zone_layer_selectors_match_the_published_schema() {
     assert!(matches!(edit(&mut s, SET_ZONE, refused), Err(CommandError::InvalidParams(_))));
     assert!(Arc::ptr_eq(&original, &s.snapshot().unwrap()));
 }
+
+/// The minimum-width warning checks each object kind's own connection and spoke width, falling
+/// back to the zone's. Vias of a zone without per-kind settings join directly and never count.
+#[test]
+fn minimum_width_warning_follows_each_object_kind() {
+    use Connection::{Solid, Thermal};
+    let warns = |options: Options| options.warnings() == [SettingWarning::MinWidthExceedsSpokeWidth];
+    // Without per-kind settings the zone-level comparison is unchanged.
+    let thermal = Options { min_width_nm: 400_000, spoke_width_nm: 300_000, ..Options::default() };
+    assert!(warns(thermal.clone()));
+    assert!(!warns(Options { connection: Solid, ..thermal.clone() }));
+    assert!(!warns(Options { min_width_nm: 300_000, ..thermal.clone() }));
+    // A solid default with thermal surface pads warns once their spoke width is narrow.
+    let solid = Options { connection: Solid, min_width_nm: 250_000, spoke_width_nm: 300_000, ..Options::default() };
+    assert!(!warns(Options { smd_connection: Some(Thermal), ..solid.clone() }));
+    assert!(warns(Options { smd_connection: Some(Thermal), smd_spoke_width_nm: Some(200_000), ..solid.clone() }));
+    assert!(!warns(Options { smd_spoke_width_nm: Some(200_000), ..solid.clone() }), "solid pads have no spokes");
+    assert!(warns(Options { via_connection: Some(Thermal), via_spoke_width_nm: Some(200_000), ..solid }));
+    // A thermal default with every kind solid has no spokes to lose.
+    let all_solid = Options { via_connection: Some(Solid), smd_connection: Some(Solid), through_hole_connection: Some(Solid), ..thermal.clone() };
+    assert!(all_solid.warnings().is_empty());
+    // Wide enough per-kind spokes on every thermal kind clear it; a styled zone's vias count.
+    let wide = Options { smd_spoke_width_nm: Some(400_000), through_hole_spoke_width_nm: Some(400_000), ..thermal };
+    assert!(warns(wide.clone()), "the vias inherit the narrow zone spokes");
+    assert!(!warns(Options { via_spoke_width_nm: Some(400_000), ..wide }));
+}

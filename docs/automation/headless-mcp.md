@@ -32,7 +32,8 @@ under `zones` in their result.
 `geometry: true` it also returns each zone's filled copper as outer loops and
 holes in board nanometres, with lines and exact arcs. Optional `zones` and
 `region` filters and a `max_points` limit bound the vertices, and `truncated`
-reports omitted islands. In the live editor a complete reply over the 16 MiB
+reports omitted islands. With `objects: true` each ready zone row also lists
+`object_thermals`, optionally only for the `zones` given. In the live editor a complete reply over the 16 MiB
 frame limit is refused as `cap_exceeded`. See [fill geometry](../pcb/copper-zone-outlines.md#fill-geometry).
 
 `pcb.move_items` takes `board`, `expected_revision`, a mixed `items` selection
@@ -159,8 +160,9 @@ With a ready zone fill, `thermal_spokes` reports a thermal-relief pad or via tha
 one of the two required spokes reaches. Its message gives both counts, its `at` is
 the object's position rather than the zone's first outline point, and its
 `items` end with the pad or via. An object with no spokes does not get this finding.
-Project inspection reports `object_thermals` for each zone, including the effective
-connection and source for each same-net pad or via sharing a layer. See
+`pcb.inspect_zone_fill` with `objects: true` reports `object_thermals` for each ready
+zone layer: the connection, gap and spoke width the fill gave each same-net pad or via
+on that layer, with the source of each. See
 [connections by object kind](../pcb/copper-zone-outlines.md#connections-by-object-kind).
 Closed Board Outline drawings whose boundaries cross, touch or share an edge are grouped into one
 union component and reported as `ambiguous_outline` (listing those drawings' UUIDs), while

@@ -2749,26 +2749,37 @@ fn kind_dimensions_inspection_undo_and_native_round_trip() {
     set_zone_options(&mut s, options.clone()).unwrap();
     assert_eq!(around(&s, ObjectKind::Via), (0, 0));
     assert_eq!(around(&s, ObjectKind::SmdPad), (4, 4));
-    let inspected = s.project().unwrap().inspect_zones();
-    let entries = inspected[0]["object_thermals"].as_array().unwrap();
-    for (kind, connection) in [("via", "none"), ("smd_pad", "solid"), ("through_hole_pad", "thermal")] {
-        let object = entries.iter().find(|o| o["kind"] == kind).unwrap();
-        assert_eq!(object["connection"], connection);
-        assert_eq!(object["sources"]["connection"], "zone_kind");
-        if kind == "through_hole_pad" {
-            assert_eq!(object["thermal_gap_nm"], 520_000);
-            assert_eq!(object["spoke_width_nm"], 205_000);
-            assert_eq!(object["sources"]["thermal_gap_nm"], "zone_kind");
+    let target = view(&s).target;
+    let entries = compute(view(&s)).unwrap().zones[0].objects.clone();
+    for (kind, connection) in
+        [(ObjectKind::Via, Connection::None), (ObjectKind::SmdPad, Connection::Solid), (ObjectKind::ThroughHolePad, Connection::Thermal)]
+    {
+        let object = entries.iter().find(|o| o.kind == kind).unwrap();
+        assert_eq!(object.connection, connection);
+        assert_eq!(object.sources.connection, StyleSource::ZoneKind);
+        if kind == ObjectKind::ThroughHolePad {
+            assert_eq!((object.thermal_gap_nm, object.spoke_width_nm), (520_000, 205_000));
+            assert_eq!(object.sources.thermal_gap_nm, StyleSource::ZoneKind);
         } else {
-            assert_eq!(object["sources"]["spoke_width_nm"], "zone");
+            assert_eq!(object.sources.spoke_width_nm, StyleSource::Zone);
         }
     }
+    // The fill inspection reports the same entries from the completed fill.
+    s.execute(REFILL_ZONES, &json!({})).unwrap();
+    let report = s.execute(INSPECT_FILL, &json!({"objects":true})).unwrap();
+    let reported = &report["zone_fill"]["result"]["zones"][0]["object_thermals"];
+    assert_eq!(reported, &json!(entries));
+    let through_hole = reported.as_array().unwrap().iter().find(|o| o["kind"] == "through_hole_pad").unwrap();
+    assert_eq!(through_hole["sources"], json!({"connection":"zone_kind","thermal_gap_nm":"zone_kind","spoke_width_nm":"zone_kind"}));
+    let inspected = s.project().unwrap().inspect_zones();
+    assert!(inspected[0].get("object_thermals").is_none(), "project inspection builds no board geometry");
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     let board: serde_json::Value = serde_json::from_slice(&saved[&path]).unwrap();
     assert_eq!(board["format"], "pcbcraft-board/95");
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.board.zones[0].options, options);
     assert_eq!(reopened.inspect_zones(), inspected);
+    assert_eq!(compute(reopened.board_view(target).unwrap()).unwrap().zones[0].objects, entries);
     assert_eq!(encode_documents(reopened).unwrap(), saved);
     let mut invalid = saved.clone();
     for (field, value) in [("via_connection", json!(null)), ("smd_spoke_width_nm", json!(0)), ("via_thermal_gap_nm", json!(10_000_001))] {
@@ -2880,4 +2891,110 @@ fn object_style_storage_round_trips_and_is_validated() {
     let mut null = board;
     null["zones"][0]["options"]["smd_connection"] = serde_json::Value::Null;
     assert!(decode_board(saved, null).contains("board.json:"));
+}
+
+/// Project inspection builds no board geometry on a zone board, including the commit with
+/// prepared via inspection that the live editor runs on its UI thread for a via array.
+#[test]
+fn zone_inspection_and_prepared_via_commit_build_no_board_geometry() {
+    use super::super::clearance::FORBID_SYNCHRONOUS_GEOMETRY;
+    let mut s = object_kinds(Options { via_connection: Some(Connection::Solid), smd_connection: Some(Connection::Thermal), ..Options::default() });
+    let params = json!({"board":view(&s).target.board,"origin":{"x_nm":20_000_000,"y_nm":25_000_000},"step":{"x_nm":0,"y_nm":3_000_000},
+        "count":2,"via_diameter_nm":300_000,"via_drill_nm":150_000,"expected_revision":s.revision()});
+    let mut job = s.prepare_copper_edit(crate::ADD_VIA_ARRAY, &params).unwrap().with_via_inspection();
+    while !job.step(32) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    FORBID_SYNCHRONOUS_GEOMETRY.set(true);
+    let zones = s.project().unwrap().inspect_zones();
+    let committed = s.commit_copper_edit_with_via_inspection(prepared);
+    FORBID_SYNCHRONOUS_GEOMETRY.set(false);
+    assert_eq!(zones[0]["effective_thermal"]["connection"], "thermal");
+    assert!(zones[0].get("object_thermals").is_none());
+    let committed = committed.unwrap();
+    assert_eq!(committed["project"]["boards"][0]["vias"].as_array().unwrap().len(), 3);
+    assert_eq!(committed["project"]["boards"][0]["zones"], s.project().unwrap().inspect_zones());
+}
+
+/// A via joined to the zone's net only through an arc track is reported with the style the
+/// fill gave it, and the fill's copper around it matches the report. The straight-copper
+/// projection, which leaves arcs out of island membership, does not put this via on the net.
+#[test]
+fn object_thermals_follow_the_fill_for_a_via_joined_only_by_an_arc() {
+    use super::super::arc::{ArcTrack, SET_ARCS};
+    let mut s = object_kinds(Options { connection: Connection::Solid, via_connection: Some(Connection::Thermal), ..Options::default() });
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let (target, zone_id, layer, start) = {
+        let v = view(&s);
+        let pad = v.footprints().flat_map(|f| f.pads).find(|pad| pad.number == "1").unwrap();
+        (v.target, v.zones()[0].id, v.zones()[0].layers[0], pad.center)
+    };
+    let end = p(start.x_nm + 2_000_000, start.y_nm + 2_000_000);
+    let before: BTreeSet<_> = view(&s).vias().iter().map(|via| via.id).collect();
+    s.apply(crate::ADD_VIA, &json!({"at":end,"expected_revision":s.revision()})).unwrap();
+    let via = view(&s).vias().iter().find(|via| !before.contains(&via.id)).unwrap().clone();
+    let arc = ArcTrack {
+        id: Uuid::from_u128(1),
+        layer,
+        width_nm: 200_000,
+        center: p(start.x_nm, start.y_nm + 2_000_000),
+        start,
+        end,
+        direction: Direction::Clockwise,
+    };
+    s.apply(SET_ARCS, &json!({"arcs":[arc],"board":target.board,"expected_revision":s.revision()})).unwrap();
+
+    let v = view(&s);
+    let fill = compute(v).unwrap();
+    let zone = &fill.zones[0];
+    let name = via.id.to_string();
+    let entry = zone.objects.iter().find(|o| o.object == name).expect("the arc-joined via is on the zone's net in the fill");
+    assert_eq!((entry.kind, entry.connection), (ObjectKind::Via, Connection::Thermal));
+    assert_eq!(entry.sources.connection, StyleSource::ZoneKind);
+    let linear = obstacles(v, &BoardGeometry::new(v)).unwrap();
+    assert!(linear.iter().any(|o| o.object.name == name && o.net != Some(zone.net)), "the straight-copper projection misses the arc");
+
+    // Thermal relief on the fill: an empty gap ring on the diagonals, spokes on the axes.
+    let material = |x: f64, y: f64| zone.islands.iter().any(|i| i.region.contains([x as i64, y as i64]).unwrap() == Some(true));
+    let radius = (via.diameter_nm / 2) as f64 + entry.thermal_gap_nm as f64 / 2.;
+    let (cx, cy) = (via.at.x_nm as f64, via.at.y_nm as f64);
+    let axes = [(radius, 0.), (-radius, 0.), (0., radius), (0., -radius)].into_iter().filter(|(x, y)| material(cx + x, cy + y)).count();
+    let d = radius / 2_f64.sqrt();
+    let diagonals = [(d, d), (-d, d), (d, -d), (-d, -d)].into_iter().filter(|(x, y)| material(cx + x, cy + y)).count();
+    assert!(axes >= super::MIN_THERMAL_SPOKES, "{axes} spokes");
+    assert_eq!(diagonals, 0, "the via keeps its thermal gap between spokes");
+
+    // The isolated worker returns the same entries.
+    let mut job = s.prepare_zone_fill(target, true).unwrap();
+    let request = job.worker_request().unwrap();
+    let accepted = job.accept_worker_response(&super::worker::execute(&request)).unwrap().unwrap();
+    assert_eq!(accepted.zones[0].objects, zone.objects);
+
+    // The fill inspection reports this same entry.
+    s.execute(REFILL_ZONES, &json!({})).unwrap();
+    let report = s.execute(INSPECT_FILL, &json!({"objects":true,"zones":[zone_id]})).unwrap();
+    let reported = report["zone_fill"]["result"]["zones"][0]["object_thermals"].as_array().unwrap().clone();
+    assert!(reported.contains(&json!(entry)));
+}
+
+/// `objects` reads only a ready fill: a pending one gains nothing and no work starts.
+#[test]
+fn object_thermals_need_a_ready_fill() {
+    let mut s = object_kinds(Options { via_connection: Some(Connection::Solid), ..Options::default() });
+    let pending = s.execute(INSPECT_FILL, &json!({})).unwrap();
+    assert_eq!(pending["zone_fill"]["result"]["state"], "pending");
+    assert_eq!(s.execute(INSPECT_FILL, &json!({"objects":true})).unwrap(), pending);
+    assert!(view(&s).filled_zones().is_none(), "inspection starts no fill");
+    s.execute(REFILL_ZONES, &json!({})).unwrap();
+    let plain = s.execute(INSPECT_FILL, &json!({})).unwrap();
+    assert!(plain["zone_fill"]["result"]["zones"][0].get("object_thermals").is_none());
+    let unknown = Uuid::from_u128(7);
+    assert!(matches!(s.execute(INSPECT_FILL, &json!({"objects":true,"zones":[unknown]})), Err(CommandError::InvalidParams(_))));
+    let objects = s.execute(INSPECT_FILL, &json!({"objects":true})).unwrap();
+    let kinds: BTreeSet<_> = objects["zone_fill"]["result"]["zones"][0]["object_thermals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["kind"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kinds, BTreeSet::from(["smd_pad", "through_hole_pad", "via"].map(String::from)));
 }

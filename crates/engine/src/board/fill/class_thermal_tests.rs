@@ -92,11 +92,10 @@ fn pad_overrides_outrank_class_thermal_intent() {
     let first = zone_pads(view(&s)).into_iter().next().unwrap();
     // The fixture can reuse the same pad definition at every placement. Check this exact
     // object before changing the definition, not a presumed unaffected second placement.
-    let before = s.project().unwrap().inspect_zones();
-    let inherited = before[0]["object_thermals"].as_array().unwrap().iter().find(|o| o["object"] == first.object.name).unwrap();
-    assert_eq!(inherited["sources"]["connection"], "class");
-    assert_eq!(inherited["connection"], "none");
     let fill = compute(view(&s)).unwrap();
+    let inherited = fill.zones[0].objects.iter().find(|o| o.object == first.object.name).unwrap();
+    assert_eq!(inherited.sources.connection, StyleSource::Class);
+    assert_eq!(inherited.connection, Connection::None);
     assert!(fill.zones[0].islands.iter().all(|island| !intersects_copper(&island.region, &first.object.contour, 650_000).unwrap()));
     let (footprint, number) = first.object.name.split_once(':').unwrap();
     let footprint_id = footprint.strip_prefix("footprint-").unwrap().parse::<u64>().unwrap();
@@ -108,15 +107,16 @@ fn pad_overrides_outrank_class_thermal_intent() {
     definition.pads.iter_mut().find(|pad| pad.number == number).unwrap().process =
         Some(pad_process::Process { zone_connection: Some(pad_process::Connection::Solid), ..pad_process::Process::default() });
     let v = snapshot.board_view(view(&s).target).unwrap();
-    let inspected = snapshot.inspect_zones();
-    let objects = inspected[0]["object_thermals"].as_array().unwrap();
-    let explicit = objects.iter().find(|o| o["object"] == first.object.name).unwrap();
-    assert_eq!(explicit["sources"]["connection"], "pad");
-    assert_eq!(explicit["connection"], "solid");
-    assert_eq!(explicit["sources"]["thermal_gap_nm"], "class");
-    assert_eq!(explicit["thermal_gap_nm"], 650_000);
     let fill = compute(v).unwrap();
+    let explicit = fill.zones[0].objects.iter().find(|o| o.object == first.object.name).unwrap();
+    assert_eq!(explicit.sources.connection, StyleSource::Pad);
+    assert_eq!(explicit.connection, Connection::Solid);
+    assert_eq!(explicit.sources.thermal_gap_nm, StyleSource::Class);
+    assert_eq!(explicit.thermal_gap_nm, 650_000);
     let effective = v.project().effective_zone_options(&v.zones()[0]).unwrap();
+    // The class connection and gap outrank the zone's per-kind values, which fill never applies.
+    assert_eq!((effective.smd_connection, effective.through_hole_connection), (None, None));
+    assert_eq!((effective.smd_thermal_gap_nm, effective.through_hole_thermal_gap_nm), (None, None));
     let (mut solid, mut isolated_pads) = (0, 0);
     for pad in zone_pads(v) {
         let (mode, gap, _) = pad.process.resolve(&effective, pad.through_hole);

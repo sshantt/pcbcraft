@@ -45,10 +45,24 @@ pub struct Sources {
 }
 
 impl ZoneThermal {
-    /// The zone's options with the effective thermal settings in place of its own. Every other
-    /// setting, including clearance and priority, is the zone's.
+    /// The zone's options with the effective thermal settings in place of its own. A class value
+    /// also outranks the zone's per-kind override of that setting, so such overrides are cleared
+    /// here, as fill never applies them. Every other setting, including clearance and priority,
+    /// is the zone's.
     pub fn options(&self, zone: &Options) -> Options {
-        Options { connection: self.connection, thermal_gap_nm: self.thermal_gap_nm, spoke_width_nm: self.spoke_width_nm, ..zone.clone() }
+        let mut options =
+            Options { connection: self.connection, thermal_gap_nm: self.thermal_gap_nm, spoke_width_nm: self.spoke_width_nm, ..zone.clone() };
+        let class = &self.resolution.values;
+        if class.connection.is_some() {
+            (options.via_connection, options.smd_connection, options.through_hole_connection) = (None, None, None);
+        }
+        if class.thermal_gap_nm.is_some() {
+            (options.via_thermal_gap_nm, options.smd_thermal_gap_nm, options.through_hole_thermal_gap_nm) = (None, None, None);
+        }
+        if class.spoke_width_nm.is_some() {
+            (options.via_spoke_width_nm, options.smd_spoke_width_nm, options.through_hole_spoke_width_nm) = (None, None, None);
+        }
+        options
     }
 
     /// Whether any setting comes from, or is contested by, a class rather than the zone alone.

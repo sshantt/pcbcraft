@@ -6380,7 +6380,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::fill::INSPECT_FILL,
         title: "Inspect Zone Fill",
-        summary: "Inspect pending, ready, unfilled or unavailable fill for the current board source without starting calculation or editing. With geometry, a ready result also returns the retained fill boundaries in nanometres, optionally filtered by zone and region and bounded by max_points.",
+        summary: "Inspect pending, ready, unfilled or unavailable fill for the current board source without starting calculation or editing. With geometry, a ready result also returns the retained fill boundaries in nanometres, optionally filtered by zone and region and bounded by max_points. With objects, each ready zone row lists the connection, thermal gap and spoke width the fill gave each same-net pad and via, with their sources.",
         params: &[
             BOARD,
             Param {
@@ -6389,7 +6389,18 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 summary: "Also return each zone's retained fill boundaries (outer loops and holes, lines and exact arcs) in nanometres; default false",
                 kind: ParamKind::Flag,
             },
-            Param { name: "zones", required: false, summary: "With geometry, return only these zone UUIDs on the board", kind: ParamKind::ZoneIds },
+            Param {
+                name: "objects",
+                required: false,
+                summary: "Also list, in each ready zone row, every same-net pad and via with the connection, thermal gap and spoke width the fill applied and the source of each; default false",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "zones",
+                required: false,
+                summary: "With geometry or objects, return geometry or objects only for these zone UUIDs on the board",
+                kind: ParamKind::ZoneIds,
+            },
             Param {
                 name: "region",
                 required: false,

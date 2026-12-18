@@ -170,8 +170,11 @@ island that cannot be divided this way is trimmed as a whole, under the same lim
 A thermal zone whose minimum width exceeds its spoke width is still accepted,
 but Properties shows a warning beside the field and fill inspection lists it
 under the zone's `warnings` with reason `min_width_exceeds_spoke_width`. The
-warning compares the zone's own spoke width; a pad or footprint override wider
-than the minimum width keeps that pad's spokes. It says the fill can remove the
+warning checks each object kind the zone joins by thermal relief, with that
+kind's own connection and spoke width where set and the zone's otherwise (see
+[connections by object kind](#connections-by-object-kind)); vias of a zone with
+no per-kind settings join directly and are not checked. A pad or footprint
+override wider than the minimum width keeps that pad's spokes. It says the fill can remove the
 other spokes rather than that it will: on an island trimmed with a smaller
 radius (above), a spoke up to 6 µm narrower than the width can remain.
 A zone on several copper layers applies its minimum width to each layer's fill
@@ -225,6 +228,17 @@ Without any per-kind settings, vias retain their original direct joins even with
 class intent. Once any is set, omitted settings inherit the zone defaults subject
 to the same class rules as pads. Set `via_connection` explicitly to keep vias solid
 when the zone default is thermal and no class sets a connection.
+
+To see what each pad and via received, pass `objects: true` to
+`pcb.inspect_zone_fill` (see [fill geometry](#fill-geometry)). Each ready zone row,
+one per zone layer, then lists `object_thermals`: every same-net pad and via on
+that layer, in fill order, with `object` (the pad as `footprint-<id>:<number>` or
+the via UUID), `kind` (`through_hole_pad`, `smd_pad` or `via`), the `connection`,
+`thermal_gap_nm` and `spoke_width_nm` the fill applied, and `sources` naming where
+each came from: `pad`, `footprint`, `class`, `zone_kind`, `zone` or `direct_via`.
+The entries are recorded by the fill itself, from the same copper and nets it
+poured around, so they always agree with the copper. They report intent, not
+contact: an object outside the zone's copper is listed too.
 
 Net classes can set the connection, thermal gap and spoke width for objects of their
 nets; see [class thermal settings](../formats/net-classes.md#class-thermal-settings).
@@ -373,10 +387,8 @@ several layers has no `layer` field. Project inspection also reports each zone's
 `spoke_width_nm` before per-object overrides, `sources` naming each one's origin (`zone`,
 `class` with the agreeing `classes`, or `class_conflict` with the disagreeing ones),
 and, when a class bound to the zone's net has thermal settings, the class `resolution`.
-`object_thermals` lists same-net pads and vias sharing a layer with the zone,
-with `object`, `kind`, effective values and a `sources` entry per setting (`pad`,
-`footprint`, `class`, `zone_kind`, `zone` or `direct_via`). It reports intent,
-not copper contact, and is null when resolution is unavailable.
+Per-object values come from fill inspection; see
+[connections by object kind](#connections-by-object-kind).
 `options` replaces the complete settings object; omitting it retains
 the current settings. `pcb.delete_zones` takes a nonempty list of distinct existing
 UUIDs in `zones`. All three take `expected_revision` and an optional explicit
@@ -422,7 +434,8 @@ and each of its layers, the `layer`, its
 retained island count, `dropped` count and `removed` islands (`reason`,
 `area_nm2`, `bounds_nm` as minimum x, minimum y, maximum x, maximum y). A zone
 whose settings, with class thermal settings applied, are valid but probably unintended also lists `warnings`, each with
-a stable `reason` and a `message`; the list is omitted when empty. Neither command dirties native files or adds
+a stable `reason` and a `message`; the list is omitted when empty. With `objects: true` each row also
+lists `object_thermals` (see [connections by object kind](#connections-by-object-kind)). Neither command dirties native files or adds
 a document undo entry.
 
 ### Fill geometry
@@ -445,10 +458,12 @@ A positive sweep turns from +x toward +y. Outer loops turn the same way as a
 positive sweep and holes the opposite way. Coordinates are the fill's own
 values and need not be whole nanometres.
 
-These options apply only with `geometry: true`; without it they are refused:
+These options apply only with `geometry: true`; without it they are refused
+(`zones` is also accepted with `objects: true`):
 
 - `zones`: 1–256 zone UUIDs. A UUID that is not a zone on the addressed board
-  is refused. The counts still list every zone.
+  is refused. The counts still list every zone; with `objects: true` only the
+  named zones' rows gain `object_thermals`.
 - `region`: `{min_x_nm, min_y_nm, max_x_nm, max_y_nm}`. Only islands whose
   bounds touch the box, edges included, are returned. Islands are returned
   whole, not clipped.

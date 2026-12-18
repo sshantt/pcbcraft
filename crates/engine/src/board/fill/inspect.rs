@@ -3,8 +3,10 @@
 //! The default inspection reports per-zone counts only. With `geometry: true` a ready result also
 //! carries each retained island's exact boundary as the fill model stores it: straight pieces and
 //! circular arcs in board nanometres, never flattened. Optional zone and region filters select
-//! whole islands, and a vertex limit keeps the reply bounded. Everything here reads an already
-//! completed fill; it never schedules work, changes the revision or adds history.
+//! whole islands, and a vertex limit keeps the reply bounded. With `objects: true` each ready zone
+//! row also lists the same-net pads and vias the fill joined, with the connection, gap and spoke
+//! width it applied and the source of each. Everything here reads an already completed fill; it
+//! never schedules work, builds board geometry, changes the revision or adds history.
 use super::Fill;
 use crate::{CommandError, Session};
 use pcbcraft_geometry::planar::{Boundary, Edge};
@@ -32,27 +34,19 @@ pub(crate) struct GeometryRequest {
 
 impl GeometryRequest {
     /// Read the geometry options from schema-checked parameters. Returns `None` when `geometry`
-    /// is absent or false. Refuses `zones`, `region` or `max_points` without `geometry: true`,
-    /// so a filter is never silently ignored.
+    /// is absent or false. Refuses `region` or `max_points` without `geometry: true`, and `zones`
+    /// without `geometry: true` or `objects: true`, so a filter is never silently ignored.
     pub(crate) fn parse(params: &Value) -> Result<Option<Self>, CommandError> {
         if params.get("geometry").and_then(Value::as_bool) != Some(true) {
-            if let Some(name) = ["zones", "region", "max_points"].into_iter().find(|name| params.get(*name).is_some()) {
+            if let Some(name) = ["region", "max_points"].into_iter().find(|name| params.get(*name).is_some()) {
                 return Err(CommandError::InvalidParams(format!("`{name}` applies only with `geometry: true`")));
+            }
+            if params.get("zones").is_some() && !objects_requested(params) {
+                return Err(CommandError::InvalidParams("`zones` applies only with `geometry: true` or `objects: true`".into()));
             }
             return Ok(None);
         }
-        let zones = match params.get("zones").and_then(Value::as_array) {
-            None => None,
-            Some(ids) => Some(
-                ids.iter()
-                    .map(|id| {
-                        id.as_str()
-                            .and_then(|id| Uuid::parse_str(id).ok())
-                            .ok_or_else(|| CommandError::InvalidParams("`zones` must contain zone UUIDs".into()))
-                    })
-                    .collect::<Result<_, _>>()?,
-            ),
-        };
+        let zones = parse_zones(params)?;
         let region = match params.get("region") {
             None => None,
             Some(value) => Some(parse_region(value).map_err(|message| CommandError::InvalidParams(format!("`region` {message}")))?.map(|n| n as f64)),
@@ -66,6 +60,33 @@ impl GeometryRequest {
                 .ok_or_else(|| CommandError::InvalidParams(format!("`max_points` must be from 1 to {MAX_POINTS}")))?,
         };
         Ok(Some(Self { zones, region, max_points }))
+    }
+}
+
+/// Whether the request asks for each ready zone's `object_thermals`.
+fn objects_requested(params: &Value) -> bool {
+    params.get("objects").and_then(Value::as_bool) == Some(true)
+}
+
+/// Read the optional `zones` filter: zone UUIDs, checked against the board by the caller.
+fn parse_zones(params: &Value) -> Result<Option<BTreeSet<Uuid>>, CommandError> {
+    let Some(ids) = params.get("zones").and_then(Value::as_array) else { return Ok(None) };
+    ids.iter()
+        .map(|id| {
+            id.as_str().and_then(|id| Uuid::parse_str(id).ok()).ok_or_else(|| CommandError::InvalidParams("`zones` must contain zone UUIDs".into()))
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
+/// Add `object_thermals` to each ready zone row the `zones` filter selects. Rows are built in the
+/// fill's own zone order, one per zone layer, so row `i` describes `fill.zones[i]`.
+fn add_object_thermals(report: &mut Value, fill: &Fill, zones: Option<&BTreeSet<Uuid>>) {
+    let Some(rows) = report["zone_fill"]["result"]["zones"].as_array_mut() else { return };
+    for (row, zone) in rows.iter_mut().zip(&fill.zones) {
+        if zones.is_none_or(|ids| ids.contains(&zone.id)) {
+            row["object_thermals"] = json!(zone.objects);
+        }
     }
 }
 
@@ -156,18 +177,25 @@ pub(crate) fn geometry(fill: &Fill, request: &GeometryRequest) -> Result<Value, 
 }
 
 impl Session {
-    /// Run `pcb.inspect_zone_fill`. Without `geometry` the report is exactly
-    /// [`Session::zone_fill_status`]. With it, every `zones` UUID must name a zone on the
-    /// addressed board, and a ready result gains a `geometry` section built from the same fill
-    /// the counts describe. Pending, unfilled and unavailable results carry no geometry. Never
+    /// Run `pcb.inspect_zone_fill`. Without `geometry` or `objects` the report is exactly
+    /// [`Session::zone_fill_status`]. With either, every `zones` UUID must name a zone on the
+    /// addressed board. With `geometry` a ready result gains a `geometry` section, and with
+    /// `objects` each selected ready zone row gains `object_thermals`, both from the same fill
+    /// the counts describe. Pending, unfilled and unavailable results carry neither. Never
     /// starts calculation, waits for a worker or changes the revision, files or history.
     pub(crate) fn inspect_zone_fill(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let Some(request) = GeometryRequest::parse(params)? else {
+        let request = GeometryRequest::parse(params)?;
+        let objects = objects_requested(params);
+        if request.is_none() && !objects {
             return self.zone_fill_status(target);
+        }
+        let zones = match &request {
+            Some(request) => request.zones.clone(),
+            None => parse_zones(params)?,
         };
-        if let Some(ids) = &request.zones {
+        if let Some(ids) = &zones {
             let view = project.board_view(target).ok_or_else(|| CommandError::InvalidParams("Unknown board.".into()))?;
             if let Some(unknown) = ids.iter().find(|id| !view.zones().iter().any(|zone| zone.id == **id)) {
                 return Err(CommandError::InvalidParams(format!("Zone {unknown} is not on this board.")));
@@ -175,7 +203,12 @@ impl Session {
         }
         let (mut report, fill) = self.zone_fill_report(target)?;
         if let Some(fill) = fill {
-            report["zone_fill"]["result"]["geometry"] = geometry(&fill, &request).map_err(CommandError::Unavailable)?;
+            if objects {
+                add_object_thermals(&mut report, &fill, zones.as_ref());
+            }
+            if let Some(request) = &request {
+                report["zone_fill"]["result"]["geometry"] = geometry(&fill, request).map_err(CommandError::Unavailable)?;
+            }
         }
         Ok(report)
     }
