@@ -138,11 +138,11 @@ Foreign and unknown copper is cleared by the larger applicable board, object
 class or zone minimum, with a 2 nm numerical reserve. Higher-priority zones are
 filled first; equal-priority foreign zones clear each other's authored outlines.
 Thermal connections use up to four board-axis spokes, retaining only spokes that
-reach the remaining material. Solid connects pads directly; None leaves gaps.
-A spoke counts toward its pad only when one unbroken piece of it touches the pad
+reach the remaining material. Solid connects pads or vias directly; None leaves gaps.
+A spoke counts only when one unbroken piece of it touches the pad or via
 and reaches past the thermal gap into copper that survives minimum-area removal.
-A pad that one spoke reaches still joins the zone, and DRC reports it as
-`thermal_spokes` with the found and required counts. A pad that no spoke reaches
+A pad or via that one spoke reaches still joins the zone, and DRC reports it as
+`thermal_spokes` with the found and required counts. A pad or via that no spoke reaches
 gets no copper from the zone, and its airwire stays. Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
 
@@ -204,11 +204,33 @@ without silently refilling it under different rules. Display triangles have no
 electrical authority. An explicitly net-assigned via connects wherever its land
 touches retained fill on a layer it spans.
 
-Net classes can set the connection, thermal gap and spoke width for pads of their
+### Connections by object kind
+
+In zone **Properties**, choose separate connections for **Through-hole pads**,
+**Surface pads** and **Vias**. For example, set Vias to Solid and both pad kinds
+to Thermal to give solder joints heat relief without narrowing via connections.
+None leaves an isolation gap. Each kind can also override the thermal gap or
+spoke width independently. Clear an override to inherit the corresponding value.
+
+In `pcb.add_zone` and `pcb.set_zone`, prefix `connection`, `thermal_gap_nm` or
+`spoke_width_nm` with `through_hole_`, `smd_` or `via_`. For example:
+
+```json
+{"priority":0,"connection":"thermal","thermal_gap_nm":300000,"spoke_width_nm":300000,
+ "min_island_area_nm2":0,"via_connection":"solid","smd_connection":"thermal",
+ "through_hole_connection":"thermal","through_hole_spoke_width_nm":400000}
+```
+
+Without any per-kind settings, vias retain their original direct joins even with
+class intent. Once any is set, omitted settings inherit the zone defaults subject
+to the same class rules as pads. Set `via_connection` explicitly to keep vias solid
+when the zone default is thermal and no class sets a connection.
+
+Net classes can set the connection, thermal gap and spoke width for objects of their
 nets; see [class thermal settings](../formats/net-classes.md#class-thermal-settings).
 For each setting a pad's own override wins, then its footprint's, then the classes
-bound to the zone's net, then the zone's own setting. When classes disagree on a
-setting, the zone's own setting applies. Class thermal settings never change a
+bound to the zone's net, then the per-kind override, then the zone default.
+A contested class setting falls through to the per-kind override or default. Class thermal settings never change a
 zone's outline or clearance. Zone **Properties** lists, below the zone's fields, each
 setting a class supplies or contests and the class names, and shows the minimum-width
 warning when a class spoke width causes it. Required and prohibited pour policy is
@@ -347,10 +369,15 @@ does not matter; the zone stores them in ascending UUID order, so the same set
 is a no-op. Project and region inspection report each zone's `layers` list; a
 one-layer zone also keeps its `layer` field for existing clients, and a zone on
 several layers has no `layer` field. Project inspection also reports each zone's
-`effective_thermal`: the `connection`, `thermal_gap_nm` and `spoke_width_nm` pads
-without their own override receive, `sources` naming each one's origin (`zone`,
+`effective_thermal`: the class-adjusted `connection`, `thermal_gap_nm` and
+`spoke_width_nm` before per-object overrides, `sources` naming each one's origin (`zone`,
 `class` with the agreeing `classes`, or `class_conflict` with the disagreeing ones),
-and, when a class bound to the zone's net has thermal settings, the class `resolution`. `options` replaces the complete settings object; omitting it retains
+and, when a class bound to the zone's net has thermal settings, the class `resolution`.
+`object_thermals` lists same-net pads and vias sharing a layer with the zone,
+with `object`, `kind`, effective values and a `sources` entry per setting (`pad`,
+`footprint`, `class`, `zone_kind`, `zone` or `direct_via`). It reports intent,
+not copper contact, and is null when resolution is unavailable.
+`options` replaces the complete settings object; omitting it retains
 the current settings. `pcb.delete_zones` takes a nonempty list of distinct existing
 UUIDs in `zones`. All three take `expected_revision` and an optional explicit
 `board` target, and run through the same GUI, live and headless MCP transaction
@@ -455,13 +482,10 @@ is a polygon in board coordinates. Pass an empty array to clear existing holes.
 
 ## Storage and limits
 
-Current board files use [formats 59–73, 75, 76 and 79–82](../formats/native-project-storage.md#current-board-records)
-(59 by default, 60 with pad overrides, 61 with board-only footprints, 62 with filled silkscreen polygons, 63 with zone holes, 64 with copper-pour keepouts, 65 with standalone silkscreen text, 66 with local nets, 67 with windowed paste openings, 68 with via protection, 69 with a zone minimum width, 70 with a zone on several copper layers, 71 with length-matching groups, 72 with solder mask entries, 73 with an unconnected-island area limit, 75 with a zone minimum width together with a zone on several copper layers, length-matching groups or a solder mask entry, 76 with drawing arcs, 79 with a zone on several copper layers together with length-matching groups or a solder mask entry, 80 with a driving placement dimension, 81 with an unconnected-island area limit and a zone on several copper layers, or 82 with that limit and a zone minimum width or driving placement dimension).
-A board with drawing arcs uses 76, which accepts every other record; otherwise,
-when a board has several of these features, the format that accepts all of
-them applies (82 first, then 81, 73, 80, then 75 before 79, then 72, 71, 70, 69 and the lower numbers). For
-example, a board with via protection and drawing arcs uses 76, because 68
-rejects drawing arcs. A one-layer zone stores
+Boards using [per-kind zone settings](#connections-by-object-kind) use
+[format 95](../formats/native-project-storage.md#per-kind-zone-settings).
+Otherwise the [existing board features](../formats/native-project-storage.md#current-board-records)
+choose the format. A one-layer zone stores
 `layer`; a zone on several layers stores `layers` instead, so projects whose
 zones each have one layer save with unchanged bytes. Releases that predate
 format 70 refuse such a board as newer.

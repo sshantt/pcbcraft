@@ -2830,3 +2830,54 @@ fn a_relieved_via_reached_by_one_spoke_is_reported_at_the_drc_boundary() {
     assert_eq!(found[0].at, via_at);
     assert_eq!(hemmed_airwires, airwires, "the single spoke still joins the via");
 }
+
+/// A styled zone preserves the board/59 island-removal option and optional test-point records.
+/// The current writer refuses incompatible old headers, missing policy and explicit null styles.
+#[test]
+fn object_style_storage_round_trips_and_is_validated() {
+    use crate::persistence::{CURRENT_BOARD_FORMAT, decode_documents, encode_documents, test_board_path};
+    let plain = encode_documents(object_kinds(Options::default()).snapshot().unwrap()).unwrap();
+    let plain_path = test_board_path(&plain);
+    let plain_board: serde_json::Value = serde_json::from_slice(&plain[&plain_path]).unwrap();
+    assert_eq!(plain_board["format"], CURRENT_BOARD_FORMAT);
+    assert!(plain_board["zones"][0]["options"].get("smd_connection").is_none());
+
+    let mut s = object_kinds(Options { smd_connection: Some(Connection::Solid), remove_unconnected_islands: true, ..Options::default() });
+    let via = view(&s).vias()[0].id;
+    let board_id = s.project().unwrap().board_target().unwrap().board;
+    s.apply(
+        crate::SET_TEST_POINT,
+        &json!({"board":board_id,"target":{"kind":"via","via":via},"purpose":"assembly","sides":"top","expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let saved_path = test_board_path(&saved);
+    let board: serde_json::Value = serde_json::from_slice(&saved[&saved_path]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/95");
+    assert_eq!(board["zones"][0]["options"]["smd_connection"], "solid");
+    assert_eq!(board["zones"][0]["options"]["remove_unconnected_islands"], true);
+    assert!(board["zones"][0]["options"].get("via_connection").is_none());
+    assert_eq!(board["test_points"], json!([{"target":{"kind":"via","via":via},"flags":{"assembly":"top"}}]));
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.board.zones[0].options.smd_connection, Some(Connection::Solid));
+    assert!(reopened.board.zones[0].options.remove_unconnected_islands);
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    let decode_board = |mut documents: crate::persistence::Documents, value: serde_json::Value| {
+        let path = test_board_path(&documents);
+        documents.insert(path, serde_json::to_vec(&value).unwrap());
+        decode_documents(&documents).unwrap_err()
+    };
+    let mut older = board.clone();
+    older["format"] = plain_board["format"].clone();
+    assert!(decode_board(saved.clone(), older).contains("per-kind zone settings require"));
+    let mut unused = plain_board;
+    unused["format"] = board["format"].clone();
+    assert!(decode_board(plain, unused).contains("requires at least one such setting"));
+    let mut missing_policy = board.clone();
+    missing_policy["zones"][0]["options"].as_object_mut().unwrap().remove("remove_unconnected_islands");
+    assert!(decode_board(saved.clone(), missing_policy).contains("remove_unconnected_islands is required"));
+    let mut null = board;
+    null["zones"][0]["options"]["smd_connection"] = serde_json::Value::Null;
+    assert!(decode_board(saved, null).contains("board.json:"));
+}

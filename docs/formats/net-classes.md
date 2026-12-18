@@ -77,13 +77,17 @@ sets it:
 1. The pad's own override.
 2. Its footprint's override.
 3. The classes bound to the zone's net.
-4. The zone's own setting.
+4. The zone's [per-kind setting](../pcb/copper-zone-outlines.md#connections-by-object-kind).
+5. The zone default.
+
+Vias follow steps 3–5 on zones with per-kind settings. Otherwise they retain
+their original direct connection.
 
 Classes have equal precedence among themselves. A setting on which every
 authoring class agrees resolves to that value. A setting on which they disagree
-has no class value, so the zone's own setting applies; the disagreement is
+has no class value, so the per-kind setting or zone default applies; the disagreement is
 reported, not broken by class UUID order, file order or name. Thermal settings
-apply only to the pad's relief to same-net fill. Clearance from fill to other
+apply only to same-net connections. Clearance from fill to other
 nets still uses the larger of the board, object class and zone clearance, and a
 `none` connection still isolates the pad by at least the board clearance, so
 class thermal settings never weaken a hard clearance limit.

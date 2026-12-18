@@ -201,6 +201,15 @@ fn described(options: &Options, names: &BTreeSet<String>, unit: Option<pcbcraft_
         "remove_unconnected_islands" => "unconnected islands kept".to_owned(),
         "min_width_nm" => format!("minimum width {}", length(options.min_width_nm)),
         "min_unconnected_island_area_nm2" => format!("unconnected island limit {}", area(options.min_unconnected_island_area_nm2)),
+        field if field.starts_with("via_") || field.starts_with("smd_") || field.starts_with("through_hole_") => {
+            let values = json!(options);
+            let value = match &values[field] {
+                Value::String(mode) => mode.clone(),
+                Value::Number(nm) => length(nm.as_i64().unwrap_or_default()),
+                _ => "inherited".to_owned(),
+            };
+            format!("{} {value}", field.trim_end_matches("_nm").replace('_', " "))
+        }
         // A setting added later shows its stored name until it has words here.
         other => other.to_owned(),
     });
@@ -430,11 +439,73 @@ pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &st
         pending |= waiting;
     }
     pending |= minimum_width(ui, handle, &mut options.min_width_nm, unit, source);
+    pending |= kind_options(ui, options, handle, unit, source);
     // Valid but probably unintended settings, such as a width that removes every spoke.
     for warning in options.warnings() {
         controls::warning(ui, &format!("{handle}:minimum_width_warning"), warning.message());
     }
     pending || waiting
+}
+
+/// All three object kinds use the same optional overrides. Keep separate draft keys so
+/// switching a length override off cannot restore stale text on the next edit.
+fn kind_options(ui: &mut egui::Ui, options: &mut Options, handle: &str, unit: pcbcraft_chrome::units::Unit, source: (u64, bool)) -> bool {
+    use crate::board_panels::properties::{discard_zone_length, zone_length};
+    let mut pending = false;
+    let legacy = !options.has_kind_styles();
+    for (name, prefix, mode, gap, width) in [
+        (
+            "Through-hole pads",
+            "through_hole",
+            &mut options.through_hole_connection,
+            &mut options.through_hole_thermal_gap_nm,
+            &mut options.through_hole_spoke_width_nm,
+        ),
+        ("Surface pads", "smd", &mut options.smd_connection, &mut options.smd_thermal_gap_nm, &mut options.smd_spoke_width_nm),
+        ("Vias", "via", &mut options.via_connection, &mut options.via_thermal_gap_nm, &mut options.via_spoke_width_nm),
+    ] {
+        let mut selected = match mode {
+            Some(Connection::Thermal) => "thermal",
+            Some(Connection::Solid) => "solid",
+            Some(Connection::None) => "none",
+            None => "inherit",
+        }
+        .to_owned();
+        let inherit = if prefix == "via" && legacy { "Default (solid)" } else { "Zone default" };
+        let key = format!("{handle}:{prefix}_connection");
+        properties::named_choice(
+            ui,
+            name,
+            ui.make_persistent_id(&key),
+            &mut selected,
+            &[("inherit", inherit.into()), ("thermal", "Thermal".into()), ("solid", "Solid".into()), ("none", "None".into())],
+            &key,
+        );
+        *mode = match selected.as_str() {
+            "thermal" => Some(Connection::Thermal),
+            "solid" => Some(Connection::Solid),
+            "none" => Some(Connection::None),
+            _ => None,
+        };
+        for (label, suffix, field, default) in
+            [("Thermal gap", "thermal_gap", gap, options.thermal_gap_nm), ("Spoke width", "spoke_width", width, options.spoke_width_nm)]
+        {
+            let key = format!("{handle}:{prefix}_{suffix}");
+            let mut enabled = field.is_some();
+            controls::named_checkbox(ui, &mut enabled, &format!("{name}: {} override", label.to_lowercase()), format!("{key}_override"));
+            if enabled {
+                let value = field.get_or_insert(default);
+                let (next, waiting) = zone_length(ui, (label, &key), *value, unit, source);
+                if let Some(next) = next {
+                    *value = next;
+                }
+                pending |= waiting;
+            } else if field.take().is_some() {
+                discard_zone_length(ui, (label, &key));
+            }
+        }
+    }
+    pending
 }
 
 const MINIMUM_COPPER_WIDTH: &str = "Minimum copper width";
@@ -443,6 +514,11 @@ const MINIMUM_COPPER_WIDTH: &str = "Minimum copper width";
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn discard_options_input(ui: &egui::Ui, handle: &str) {
     use crate::board_panels::properties::discard_zone_length;
+    for prefix in ["through_hole", "smd", "via"] {
+        for (label, suffix) in [("Thermal gap", "thermal_gap"), ("Spoke width", "spoke_width")] {
+            discard_zone_length(ui, (label, &format!("{handle}:{prefix}_{suffix}")));
+        }
+    }
     for (label, suffix) in [("Priority", "priority"), ("Minimum island area", "minimum_island_area")] {
         ui.data_mut(|data| data.remove::<Scalar>(ui.scope_id().with((label, format!("{handle}:{suffix}").as_str()))));
     }
@@ -574,5 +650,12 @@ mod tests {
         let rows = merge_choices(&zones, &differing_settings(&zones), pcbcraft_chrome::units::Unit::Mm);
         let expected = [(1, "Keep thermal gap 0.3 mm"), (2, "Keep thermal gap 0.30004 mm"), (4, "Keep thermal gap 0.4 mm")];
         assert_eq!(rows, expected.map(|(id, text)| (Uuid::from_u128(id), text.to_owned())));
+        let plain = zone(5, 300_000);
+        let mut styled = zone(6, 300_000);
+        styled.options.via_connection = Some(Connection::None);
+        let zones = [&plain, &styled];
+        let rows = merge_choices(&zones, &differing_settings(&zones), pcbcraft_chrome::units::Unit::Mm);
+        assert_eq!(rows[0].1, "Keep via connection inherited");
+        assert_eq!(rows[1].1, "Keep via connection none");
     }
 }
