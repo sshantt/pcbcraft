@@ -14,28 +14,35 @@
 //!   body, is a copper sliver. Normal rectangular (90°), chamfered (135°) and 45° corners
 //!   never protrude far enough to trigger it.
 //!
-//! Every step of [`CopperFeatureCheck::step`] spends at most its caller-supplied budget in
-//! bounded geometric units, so the resumable job matches the synchronous checker identically.
+//! A unit visits one record, pair or edge, or invokes one indivisible planar operation.
+//! Kernel operations (including bounds, offsets and booleans) are not time-sliced internally;
+//! the quota bounds calls, not their running time. Both hosts poll the same continuation.
 
 use super::{Findings, Kind, Point, Violation, mm};
 use crate::board::{
-    clearance::{BoardGeometry, ObjectKind, index::Tree},
+    clearance::{BoardGeometry, ObjectKind},
     fill::Fill,
     geometry::Contour,
     rules::CopperFeatures,
     setup::LayerPurpose,
     user_artwork::CopperOwner,
     view::BoardView,
+    work::{Source, yield_unit},
 };
 use pcbcraft_geometry::planar::{Boundary, Edge, Operation, Regions};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     f64::consts::TAU,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Waker},
 };
 use uuid::Uuid;
 
-/// How many spatial-tree candidates count as one work unit during per-layer clustering.
-const CANDIDATES_PER_UNIT: usize = 32;
 /// How much smaller each retry of a degenerate kernel opening makes the radius.
 const OPENING_RETRY_STEP_NM: i64 = 1_000;
 /// How many smaller radii are attempted before accepting an opening refusal.
@@ -49,18 +56,12 @@ const SLIVER_SEARCH_STEPS: u8 = 10;
 /// Tolerance (in nanometres) for strict `< limit` comparisons to avoid round-off false positives.
 const WIDTH_TOL_NM: f64 = 0.5;
 
-/// One copper layer to inspect, in deterministic stackup/setup order.
-struct LayerInfo {
-    id: Uuid,
-    name: String,
-}
-
 /// Source identity of one copper piece on a layer.
 enum PieceSource {
     /// Non-mechanical copper object from [`BoardGeometry::items`].
     Item(usize),
     /// Authored footprint net-tie copper polygon.
-    NetTie { owner: String, points: Vec<[i64; 2]> },
+    NetTie(usize),
     /// Retained island `(zone_index, island_index)` from [`Fill::zones`].
     ZoneIsland { zone_id: Uuid, zone_idx: usize, island_idx: usize },
 }
@@ -71,11 +72,6 @@ struct Piece {
     bounds: [f64; 4],
     /// Physical copper island ID for `Item` pieces (used to skip non-touching foreign nets).
     item_island: Option<usize>,
-}
-
-/// A cluster of potentially touching copper pieces on one copper layer.
-struct Cluster {
-    pieces: Vec<Piece>,
 }
 
 /// Converted planar geometry of one member in the active cluster.
@@ -91,70 +87,10 @@ struct DiffCandidate {
     component: Regions,
 }
 
-/// Resumable binary-search state for measuring a copper sliver's exact width and interior point.
-struct SliverSearch {
-    /// Full parent copper island (used for exact wall margin measurement).
-    parent: Regions,
-    /// The sliver region being eroded (`parent` for an isolated island, or `C` for a wedge).
-    target: Regions,
-    /// Optional contact opening `O` (present only for a protruding wedge).
-    opened: Option<Regions>,
-    lo: i64,
-    hi: i64,
-    step: u8,
-    best_core: Option<Regions>,
-}
-
-/// Active inspection state for one connected copper island `R` of the current cluster.
-struct IslandWork {
-    island: Regions,
-    /// Cached opening for `min_connection_width_nm` (reused by sliver check when limits match).
-    conn_opened: Option<OpenedIsland>,
-    conn_phase: ConnPhase,
-    sliver_phase: SliverPhase,
-}
-
 struct OpenedIsland {
     opened: Regions,
     opened_islands: Vec<Regions>,
     diff: Vec<DiffCandidate>,
-}
-
-enum ConnPhase {
-    Done,
-    Open,
-    Inspect { opened: OpenedIsland, next: usize },
-}
-
-enum SliverPhase {
-    Done,
-    Open,
-    InspectIsolated(SliverSearch),
-    InspectDiff { opened: OpenedIsland, next: usize, active_search: Option<SliverSearch> },
-}
-
-/// Current cluster processing state.
-struct ActiveCluster {
-    pieces: Vec<Piece>,
-    next_convert: usize,
-    members: Vec<MemberRegion>,
-    pending_union: VecDeque<Regions>,
-    islands: Vec<Regions>,
-    next_island: usize,
-    island_work: Option<IslandWork>,
-}
-
-/// Layer-building state before clusters on the active layer are processed.
-struct LayerBuild {
-    pieces: Vec<Piece>,
-    next_item: usize,
-    next_zone: usize,
-    next_zone_island: usize,
-    tree: Option<Tree>,
-    parent: Vec<usize>,
-    cluster_piece: usize,
-    pending_candidates: Vec<usize>,
-    candidate_offset: usize,
 }
 
 /// Net-tie copper artwork collected once per check when any footprint defines net ties.
@@ -165,508 +101,295 @@ struct NetTieArtwork {
     bounds: [f64; 4],
 }
 
-/// Resumable copper-feature DRC pass.
-///
-/// With both rules unset (or zero), no layer geometry is captured and [`Self::step`] finishes
-/// immediately on its first call.
+/// The future owns the job's inputs across suspensions. Return them rather than destroying
+/// the whole board geometry in the final poll.
+type ResultState = (BoardGeometry, Findings);
 pub(super) struct CopperFeatureCheck {
-    min_connection_width_nm: Option<i64>,
-    min_copper_sliver_nm: Option<i64>,
-    layers: Vec<LayerInfo>,
-    net_ties: Vec<NetTieArtwork>,
-    layer_idx: usize,
-    build: Option<LayerBuild>,
-    clusters: Vec<Cluster>,
-    cluster_idx: usize,
-    active: Option<ActiveCluster>,
+    task: Pin<Box<dyn Future<Output = ResultState> + Send>>,
+    layers: usize,
+    completed: Arc<AtomicUsize>,
 }
 
 impl CopperFeatureCheck {
-    /// Prepare a copper-feature pass from the checked board view and effective rules.
-    pub(super) fn new(view: BoardView<'_>, rules: &CopperFeatures) -> Self {
-        let min_connection_width_nm = rules.min_connection_width_nm.filter(|&v| v > 0);
-        let min_copper_sliver_nm = rules.min_copper_sliver_nm.filter(|&v| v > 0);
-        if min_connection_width_nm.is_none() && min_copper_sliver_nm.is_none() {
-            return Self {
-                min_connection_width_nm: None,
-                min_copper_sliver_nm: None,
-                layers: Vec::new(),
-                net_ties: Vec::new(),
-                layer_idx: 0,
-                build: None,
-                clusters: Vec::new(),
-                cluster_idx: 0,
-                active: None,
-            };
-        }
-        let layers: Vec<LayerInfo> = view
-            .layers()
-            .into_iter()
-            .filter(|layer| layer.purpose == LayerPurpose::Copper)
-            .map(|layer| LayerInfo { id: layer.id, name: layer.name })
-            .collect();
-        let net_ties = collect_net_ties(view);
-        Self {
-            min_connection_width_nm,
-            min_copper_sliver_nm,
-            layers,
-            net_ties,
-            layer_idx: 0,
-            build: None,
-            clusters: Vec::new(),
-            cluster_idx: 0,
-            active: None,
-        }
+    pub(super) fn new(source: &Source, geometry: BoardGeometry, fill: Option<Arc<Fill>>, mut found: Findings) -> Self {
+        let snapshot = source.snapshot.clone();
+        let target = source.target;
+        let rules = source.effective.copper_features;
+        let layers = snapshot.board_view(target).map_or(0, |v| v.layers().into_iter().filter(|l| l.purpose == LayerPurpose::Copper).count());
+        let completed = Arc::new(AtomicUsize::new(0));
+        let progress = completed.clone();
+        let task = Box::pin(async move {
+            if let Some(view) = snapshot.board_view(target) {
+                inspect(view, rules, &geometry, fill.as_deref(), &mut found, &progress).await;
+            }
+            (geometry, found)
+        });
+        Self { task, layers, completed }
     }
-
-    /// Progress denominator for `CheckProgress`.
     pub(super) fn len(&self) -> usize {
-        self.layers.len().max(1)
+        self.layers.max(1)
     }
-
-    /// Progress numerator for `CheckProgress`.
     pub(super) fn done(&self) -> usize {
-        self.layer_idx.min(self.layers.len())
+        self.completed.load(Ordering::Relaxed)
     }
-
-    /// Advance by at most `budget` bounded work units. Returns `true` when every copper layer
-    /// has been checked.
-    pub(super) fn step(&mut self, geometry: &BoardGeometry, fill: Option<&Fill>, budget: usize, found: &mut Findings) -> bool {
-        if self.min_connection_width_nm.is_none() && self.min_copper_sliver_nm.is_none() {
-            return true;
+    pub(super) fn step(&mut self, budget: usize) -> Option<ResultState> {
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..budget {
+            if let std::task::Poll::Ready(result) = self.task.as_mut().poll(&mut cx) {
+                return Some(result);
+            }
         }
-        let mut remaining = budget;
-        while remaining > 0 {
-            if self.layer_idx >= self.layers.len() {
-                return true;
-            }
-            if let Some(mut active) = self.active.take() {
-                let done = self.step_active_cluster(&mut active, geometry, fill, &mut remaining, found);
-                if done {
-                    self.cluster_idx += 1;
-                } else {
-                    self.active = Some(active);
-                }
-                continue;
-            }
-            if self.cluster_idx < self.clusters.len() {
-                let cluster = std::mem::replace(&mut self.clusters[self.cluster_idx], Cluster { pieces: Vec::new() });
-                self.active = Some(ActiveCluster {
-                    pieces: cluster.pieces,
-                    next_convert: 0,
-                    members: Vec::new(),
-                    pending_union: VecDeque::new(),
-                    islands: Vec::new(),
-                    next_island: 0,
-                    island_work: None,
-                });
-                continue;
-            }
-            if !self.clusters.is_empty() && self.cluster_idx >= self.clusters.len() {
-                self.clusters.clear();
-                self.cluster_idx = 0;
-                self.layer_idx += 1;
-                continue;
-            }
-            if let Some(mut build) = self.build.take() {
-                let done = self.step_build_layer(&mut build, geometry, fill, &mut remaining);
-                if done {
-                    self.clusters = finalize_clusters(build.pieces, &mut build.parent);
-                    self.cluster_idx = 0;
-                    if self.clusters.is_empty() {
-                        self.layer_idx += 1;
-                    }
-                } else {
-                    self.build = Some(build);
-                }
-                continue;
-            }
-            self.build = Some(LayerBuild {
-                pieces: Vec::new(),
-                next_item: 0,
-                next_zone: 0,
-                next_zone_island: 0,
-                tree: None,
-                parent: Vec::new(),
-                cluster_piece: 0,
-                pending_candidates: Vec::new(),
-                candidate_offset: 0,
-            });
-            remaining = remaining.saturating_sub(1);
-        }
-        self.layer_idx >= self.layers.len()
+        None
     }
+}
 
-    /// Collect pieces for the current layer and build spatial clusters within `remaining`.
-    fn step_build_layer(&self, build: &mut LayerBuild, geometry: &BoardGeometry, fill: Option<&Fill>, remaining: &mut usize) -> bool {
-        let layer_id = self.layers[self.layer_idx].id;
-        // Phase 1: collect geometry items on this layer.
-        while *remaining > 0 && build.next_item < geometry.items.len() {
-            let idx = build.next_item;
-            build.next_item += 1;
-            *remaining -= 1;
-            let item = &geometry.items[idx];
-            if !item.mechanical && item.layers.contains(&layer_id) {
-                build.pieces.push(Piece { source: PieceSource::Item(idx), bounds: item.contour.bounds(), item_island: Some(item.island) });
+pub(super) fn check(view: BoardView<'_>, rules: CopperFeatures, geometry: &BoardGeometry, fill: Option<&Fill>, found: &mut Findings) {
+    let completed = AtomicUsize::new(0);
+    let mut task = std::pin::pin!(inspect(view, rules, geometry, fill, found, &completed));
+    let mut cx = Context::from_waker(Waker::noop());
+    while task.as_mut().poll(&mut cx).is_pending() {}
+}
+
+async fn inspect(
+    view: BoardView<'_>,
+    rules: CopperFeatures,
+    geometry: &BoardGeometry,
+    fill: Option<&Fill>,
+    found: &mut Findings,
+    completed: &AtomicUsize,
+) {
+    let conn = rules.min_connection_width_nm.filter(|&n| n > 0);
+    let sliver = rules.min_copper_sliver_nm.filter(|&n| n > 0);
+    let Some(max_limit) = conn.max(sliver) else { return };
+    let mut ties = collect_net_ties(view).await;
+    for layer in view.layers() {
+        yield_unit().await;
+        if layer.purpose != LayerPurpose::Copper {
+            continue;
+        }
+        let mut pieces = Vec::new();
+        for (idx, item) in geometry.items.iter().enumerate() {
+            yield_unit().await;
+            if !item.mechanical && item.layers.contains(&layer.id) {
+                pieces.push(Piece { source: PieceSource::Item(idx), bounds: item.contour.bounds(), item_island: Some(item.island) });
             }
         }
-        if build.next_item < geometry.items.len() {
-            return false;
-        }
-        // Phase 2: collect filled zone islands on this layer.
         if let Some(fill) = fill {
-            while *remaining > 0 && build.next_zone < fill.zones.len() {
-                let z = &fill.zones[build.next_zone];
-                if z.layer != layer_id || build.next_zone_island >= z.islands.len() {
-                    build.next_zone += 1;
-                    build.next_zone_island = 0;
-                    *remaining -= 1;
+            for (zone_idx, z) in fill.zones.iter().enumerate() {
+                yield_unit().await;
+                if z.layer != layer.id {
                     continue;
                 }
-                let island_idx = build.next_zone_island;
-                build.next_zone_island += 1;
-                *remaining -= 1;
-                if let Some(bounds) = z.islands[island_idx].region.bounds_nm() {
-                    build.pieces.push(Piece {
-                        source: PieceSource::ZoneIsland { zone_id: z.id, zone_idx: build.next_zone, island_idx },
-                        bounds,
-                        item_island: None,
-                    });
-                }
-            }
-            if build.next_zone < fill.zones.len() {
-                return false;
-            }
-        }
-        // Phase 3: add net-tie artwork on this layer and build spatial tree once.
-        if build.tree.is_none() {
-            if *remaining == 0 {
-                return false;
-            }
-            *remaining -= 1;
-            for tie in &self.net_ties {
-                if tie.layer == layer_id {
-                    build.pieces.push(Piece {
-                        source: PieceSource::NetTie { owner: tie.owner.clone(), points: tie.points.clone() },
-                        bounds: tie.bounds,
-                        item_island: None,
-                    });
-                }
-            }
-            let bounds: Vec<[f64; 4]> = build.pieces.iter().map(|piece| piece.bounds).collect();
-            build.parent = (0..build.pieces.len()).collect();
-            build.tree = Some(Tree::new(bounds));
-            if build.pieces.is_empty() {
-                return true;
-            }
-        }
-        let Some(tree) = build.tree.as_ref() else {
-            return true;
-        };
-        // Phase 4: union potentially touching pieces using bounded candidate batches.
-        while *remaining > 0 && build.cluster_piece < build.pieces.len() {
-            let p = build.cluster_piece;
-            if build.pending_candidates.is_empty() && build.candidate_offset == 0 {
-                let candidates = tree.candidates(build.pieces[p].bounds, 1.0);
-                let cost = candidates.len().div_ceil(CANDIDATES_PER_UNIT).max(1);
-                *remaining = remaining.saturating_sub(cost);
-                build.pending_candidates = candidates;
-                if build.pending_candidates.is_empty() {
-                    build.cluster_piece += 1;
-                    continue;
-                }
-            }
-            while *remaining > 0 && build.candidate_offset < build.pending_candidates.len() {
-                let q = build.pending_candidates[build.candidate_offset];
-                build.candidate_offset += 1;
-                *remaining -= 1;
-                if q <= p {
-                    continue;
-                }
-                if pieces_may_connect(&build.pieces[p], &build.pieces[q], fill) {
-                    uf_union(&mut build.parent, p, q);
-                }
-            }
-            if build.candidate_offset >= build.pending_candidates.len() {
-                build.pending_candidates.clear();
-                build.candidate_offset = 0;
-                build.cluster_piece += 1;
-            }
-        }
-        build.cluster_piece >= build.pieces.len()
-    }
-
-    /// Convert, union and inspect one cluster within `remaining`.
-    fn step_active_cluster(
-        &self,
-        active: &mut ActiveCluster,
-        geometry: &BoardGeometry,
-        fill: Option<&Fill>,
-        remaining: &mut usize,
-        found: &mut Findings,
-    ) -> bool {
-        let max_limit = self.min_connection_width_nm.unwrap_or(0).max(self.min_copper_sliver_nm.unwrap_or(0));
-        // Fast path: single simple convex primitive that is at least as wide as every active limit.
-        if active.next_convert == 0
-            && active.pieces.len() == 1
-            && let PieceSource::Item(idx) = active.pieces[0].source
-            && let Some(width) = simple_convex_min_width(&geometry.items[idx].contour)
-            && width + WIDTH_TOL_NM >= max_limit as f64
-        {
-            *remaining = remaining.saturating_sub(1);
-            return true;
-        }
-        // Step 1: convert each cluster member to planar Regions (1 per budget unit).
-        while *remaining > 0 && active.next_convert < active.pieces.len() {
-            let idx = active.next_convert;
-            active.next_convert += 1;
-            *remaining -= 1;
-            if let Some(member) = convert_piece(&active.pieces[idx], geometry, fill) {
-                active.pending_union.push_back(member.region.clone());
-                active.members.push(member);
-            }
-        }
-        if active.next_convert < active.pieces.len() {
-            return false;
-        }
-        if active.pending_union.is_empty() && active.islands.is_empty() && active.island_work.is_none() {
-            return true;
-        }
-        // Step 2: balanced binary-tree FIFO union (1 boolean union per budget unit).
-        while *remaining > 0 && active.pending_union.len() > 1 {
-            *remaining -= 1;
-            if let (Some(a), Some(b)) = (active.pending_union.pop_front(), active.pending_union.pop_front()) {
-                match a.boolean(&b, Operation::Union) {
-                    Ok(united) => active.pending_union.push_back(united),
-                    Err(_) => {
-                        // Fall back to inspecting the two pieces separately rather than dropping them.
-                        active.islands.extend(a.islands());
-                        active.islands.extend(b.islands());
+                for (island_idx, island) in z.islands.iter().enumerate() {
+                    yield_unit().await;
+                    if let Some(bounds) = island.region.bounds_nm() {
+                        pieces.push(Piece { source: PieceSource::ZoneIsland { zone_id: z.id, zone_idx, island_idx }, bounds, item_island: None });
                     }
                 }
             }
         }
-        if active.pending_union.len() > 1 {
-            return false;
+        for (i, tie) in ties.iter().enumerate() {
+            yield_unit().await;
+            if tie.layer == layer.id {
+                pieces.push(Piece { source: PieceSource::NetTie(i), bounds: tie.bounds, item_island: None });
+            }
         }
-        if let Some(united) = active.pending_union.pop_front() {
-            active.islands.extend(united.islands());
-        }
-        // Step 3: inspect each connected planar island of this cluster.
-        while *remaining > 0 {
-            if let Some(mut work) = active.island_work.take() {
-                let done = self.step_island_work(&mut work, &active.members, remaining, found);
-                if !done {
-                    active.island_work = Some(work);
-                    return false;
-                }
-                active.next_island += 1;
+        let mut groups = clusters(pieces, fill).await;
+        while let Some((_, group)) = groups.pop_first() {
+            yield_unit().await;
+            if let [Piece { source: PieceSource::Item(idx), .. }] = group.as_slice()
+                && let Some(width) = simple_convex_min_width(&geometry.items[*idx].contour)
+                && width + WIDTH_TOL_NM >= max_limit as f64
+            {
                 continue;
             }
-            if active.next_island >= active.islands.len() {
-                return true;
+            let mut members = Vec::new();
+            let mut queue = VecDeque::new();
+            for piece in group {
+                yield_unit().await;
+                if let Some(member) = convert_piece(&piece, geometry, fill, &ties).await {
+                    yield_unit().await;
+                    queue.push_back(member.region.clone());
+                    members.push(member);
+                }
             }
-            let island = std::mem::take(&mut active.islands[active.next_island]);
-            let conn_phase = if self.min_connection_width_nm.is_some() { ConnPhase::Open } else { ConnPhase::Done };
-            let sliver_phase = if self.min_copper_sliver_nm.is_some() { SliverPhase::Open } else { SliverPhase::Done };
-            active.island_work = Some(IslandWork { island, conn_opened: None, conn_phase, sliver_phase });
+            while let Some(a) = queue.pop_front() {
+                yield_unit().await;
+                let mut fallback = None;
+                if let Some(b) = queue.pop_front() {
+                    match a.boolean(&b, Operation::Union) {
+                        Ok(united) => {
+                            queue.push_back(united);
+                            continue;
+                        }
+                        Err(_) => fallback = Some(b),
+                    }
+                }
+                for region in std::iter::once(a).chain(fallback) {
+                    yield_unit().await;
+                    for island in region.islands() {
+                        yield_unit().await;
+                        inspect_island(&island, &members, conn, sliver, &layer.name, found).await;
+                        yield_unit().await;
+                    }
+                }
+            }
+            while members.pop().is_some() {
+                yield_unit().await;
+            }
         }
-        false
+        completed.fetch_add(1, Ordering::Relaxed);
     }
+    while ties.pop().is_some() {
+        yield_unit().await;
+    }
+}
 
-    /// Inspect one connected copper island for both minimum connection width and copper slivers.
-    fn step_island_work(&self, work: &mut IslandWork, members: &[MemberRegion], remaining: &mut usize, found: &mut Findings) -> bool {
-        let layer_name = &self.layers[self.layer_idx].name;
-        let same_limit = self.min_connection_width_nm.is_some() && self.min_connection_width_nm == self.min_copper_sliver_nm;
+/// Sweep by lower X, retaining the range cursor across suspensions. The integer key is
+/// rounded outwards; the exact two-axis envelope test still decides each pair.
+async fn clusters(pieces: Vec<Piece>, fill: Option<&Fill>) -> BTreeMap<usize, Vec<Piece>> {
+    let mut order = BTreeSet::new();
+    let mut parent = Vec::with_capacity(pieces.len());
+    for (i, p) in pieces.iter().enumerate() {
+        yield_unit().await;
+        order.insert((p.bounds[0].floor() as i64, i));
+        parent.push(i);
+    }
+    while let Some((_, i)) = order.pop_first() {
+        yield_unit().await;
+        let p = &pieces[i];
+        for &(_, j) in order.range(..=(((p.bounds[2] + 1.0).floor() as i64), usize::MAX)) {
+            yield_unit().await;
+            #[cfg(test)]
+            PAIR_VISITS.update(|n| n + 1);
+            let q = &pieces[j];
+            if boxes_within(p.bounds, q.bounds, 1.0) && pieces_may_connect(p, q, fill).await {
+                let a = uf_find(&mut parent, i).await;
+                let b = uf_find(&mut parent, j).await;
+                parent[a.max(b)] = a.min(b);
+            }
+        }
+    }
+    let mut groups = BTreeMap::new();
+    for (i, p) in pieces.into_iter().enumerate() {
+        yield_unit().await;
+        let root = uf_find(&mut parent, i).await;
+        groups.entry(root).or_insert_with(Vec::new).push(p);
+    }
+    groups
+}
 
-        // 1. Minimum connection width phase.
-        while *remaining > 0 {
-            match &mut work.conn_phase {
-                ConnPhase::Done => break,
-                ConnPhase::Open => {
-                    *remaining -= 1;
-                    let Some(limit) = self.min_connection_width_nm else {
-                        work.conn_phase = ConnPhase::Done;
-                        break;
-                    };
-                    let Some(opened) = open_and_diff(&work.island, limit) else {
-                        work.conn_phase = ConnPhase::Done;
-                        break;
-                    };
-                    if same_limit {
-                        work.conn_opened = Some(OpenedIsland {
-                            opened: opened.opened.clone(),
-                            opened_islands: opened.opened_islands.clone(),
-                            diff: opened.diff.iter().map(|d| DiffCandidate { component: d.component.clone() }).collect(),
-                        });
-                    }
-                    if opened.opened.is_empty() || opened.diff.is_empty() {
-                        work.conn_phase = ConnPhase::Done;
-                    } else {
-                        work.conn_phase = ConnPhase::Inspect { opened, next: 0 };
-                    }
-                }
-                ConnPhase::Inspect { opened, next } => {
-                    let Some(limit) = self.min_connection_width_nm else {
-                        work.conn_phase = ConnPhase::Done;
-                        break;
-                    };
-                    if *next >= opened.diff.len() {
-                        work.conn_phase = ConnPhase::Done;
-                        break;
-                    }
-                    let idx = *next;
-                    *next += 1;
-                    *remaining -= 1;
-                    let candidate = &opened.diff[idx].component;
-                    if let Some((width_nm, at)) = measure_neck(&work.island, &opened.opened, &opened.opened_islands, candidate, members, limit) {
-                        let items = attribute_items(candidate, members);
-                        found.push(Violation {
-                            kind: Kind::ConnectionWidth,
-                            message: format!("Copper connection width {} on {layer_name} is below the {} rule", mm(width_nm), mm(limit as f64)),
-                            at,
-                            items,
-                            nets: Vec::new(),
-                        });
-                    }
+#[cfg(test)]
+thread_local! { static PAIR_VISITS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)}; }
+
+#[cfg(test)]
+#[test]
+fn dense_overlap_visits_at_most_one_pair_per_poll() {
+    let pieces = (0..65).map(|i| Piece { source: PieceSource::Item(i), bounds: [0., 0., 10., 10.], item_island: Some(0) }).collect();
+    let mut task = std::pin::pin!(clusters(pieces, None));
+    let mut cx = Context::from_waker(Waker::noop());
+    PAIR_VISITS.set(0);
+    loop {
+        let before = PAIR_VISITS.get();
+        let result = task.as_mut().poll(&mut cx);
+        assert!(PAIR_VISITS.get() - before <= 1);
+        if let std::task::Poll::Ready(groups) = result {
+            assert_eq!(groups[&0].len(), 65);
+            assert_eq!(PAIR_VISITS.get(), 65 * 64 / 2);
+            break;
+        }
+    }
+}
+
+async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option<i64>, sliver: Option<i64>, layer: &str, found: &mut Findings) {
+    for limit in [conn, sliver.filter(|_| sliver != conn)].into_iter().flatten() {
+        yield_unit().await;
+        let Some(mut result) = open_and_diff(island, limit).await else { continue };
+        let opened = &result.opened;
+        if conn == Some(limit) {
+            for d in &result.diff {
+                yield_unit().await;
+                let candidate = &d.component;
+                if let Some((width, at)) = measure_neck(island, opened, &result.opened_islands, candidate, members, limit).await {
+                    let items = attribute_items(candidate, members).await;
+                    found.push(Violation {
+                        kind: Kind::ConnectionWidth,
+                        message: format!("Copper connection width {} on {layer} is below the {} rule", mm(width), mm(limit as f64)),
+                        at,
+                        items,
+                        nets: Vec::new(),
+                    });
                 }
             }
         }
-        if !matches!(work.conn_phase, ConnPhase::Done) {
-            return false;
-        }
-
-        // 2. Copper sliver phase.
-        while *remaining > 0 {
-            match &mut work.sliver_phase {
-                SliverPhase::Done => return true,
-                SliverPhase::Open => {
-                    *remaining -= 1;
-                    let Some(limit) = self.min_copper_sliver_nm else {
-                        work.sliver_phase = SliverPhase::Done;
-                        return true;
-                    };
-                    let opened = if let Some(reused) = work.conn_opened.take() {
-                        reused
-                    } else if let Some(computed) = open_and_diff(&work.island, limit) {
-                        computed
-                    } else {
-                        work.sliver_phase = SliverPhase::Done;
-                        return true;
-                    };
-                    if opened.opened.is_empty() {
-                        // Entire copper island is narrower than the sliver limit (isolated strip/wedge).
-                        let r_hi = opening_radius(limit).max(1);
-                        work.sliver_phase = SliverPhase::InspectIsolated(SliverSearch {
-                            parent: work.island.clone(),
-                            target: work.island.clone(),
-                            opened: None,
-                            lo: 0,
-                            hi: r_hi,
-                            step: 0,
-                            best_core: None,
-                        });
-                    } else if opened.diff.is_empty() {
-                        work.sliver_phase = SliverPhase::Done;
-                        return true;
-                    } else {
-                        work.sliver_phase = SliverPhase::InspectDiff { opened, next: 0, active_search: None };
-                    }
+        if sliver == Some(limit) {
+            let isolated = opened.is_empty();
+            let targets = isolated.then_some(island).into_iter().chain(result.diff.iter().map(|d| &d.component));
+            for target in targets {
+                yield_unit().await;
+                if !isolated && !is_protruding_sliver(opened, &result.opened_islands, target, members, limit).await {
+                    continue;
                 }
-                SliverPhase::InspectIsolated(search) => {
-                    let Some(limit) = self.min_copper_sliver_nm else {
-                        work.sliver_phase = SliverPhase::Done;
-                        return true;
-                    };
-                    if !step_sliver_search(search, remaining) {
-                        return false;
-                    }
-                    if let Some((width_nm, at)) = finish_sliver_search(search, limit) {
-                        let items = attribute_items(&work.island, members);
-                        found.push(Violation {
-                            kind: Kind::CopperSliver,
-                            message: format!("Copper sliver width {} on {layer_name} is below the {} rule", mm(width_nm), mm(limit as f64)),
-                            at,
-                            items,
-                            nets: Vec::new(),
-                        });
-                    }
-                    work.sliver_phase = SliverPhase::Done;
-                    return true;
-                }
-                SliverPhase::InspectDiff { opened, next, active_search } => {
-                    let Some(limit) = self.min_copper_sliver_nm else {
-                        work.sliver_phase = SliverPhase::Done;
-                        return true;
-                    };
-                    if let Some(search) = active_search {
-                        if !step_sliver_search(search, remaining) {
-                            return false;
-                        }
-                        if let Some((width_nm, at)) = finish_sliver_search(search, limit) {
-                            let items = attribute_items(&search.target, members);
-                            found.push(Violation {
-                                kind: Kind::CopperSliver,
-                                message: format!("Copper sliver width {} on {layer_name} is below the {} rule", mm(width_nm), mm(limit as f64)),
-                                at,
-                                items,
-                                nets: Vec::new(),
-                            });
-                        }
-                        *active_search = None;
-                        continue;
-                    }
-                    if *next >= opened.diff.len() {
-                        work.sliver_phase = SliverPhase::Done;
-                        return true;
-                    }
-                    let idx = *next;
-                    *next += 1;
-                    *remaining -= 1;
-                    let candidate = &opened.diff[idx].component;
-                    if is_protruding_sliver(&opened.opened, &opened.opened_islands, candidate, members, limit) {
-                        let r_hi = opening_radius(limit).max(1);
-                        *active_search = Some(SliverSearch {
-                            parent: work.island.clone(),
-                            target: candidate.clone(),
-                            opened: Some(opened.opened.clone()),
-                            lo: 0,
-                            hi: r_hi,
-                            step: 0,
-                            best_core: None,
-                        });
-                    }
+                if let Some((width, at)) = measure_sliver(island, target, (!isolated).then_some(opened), limit).await {
+                    let items = attribute_items(target, members).await;
+                    found.push(Violation {
+                        kind: Kind::CopperSliver,
+                        message: format!("Copper sliver width {} on {layer} is below the {} rule", mm(width), mm(limit as f64)),
+                        at,
+                        items,
+                        nets: Vec::new(),
+                    });
                 }
             }
         }
-        matches!(work.sliver_phase, SliverPhase::Done)
+        while result.diff.pop().is_some() {
+            yield_unit().await;
+        }
+        while result.opened_islands.pop().is_some() {
+            yield_unit().await;
+        }
     }
 }
 
 /// Collect authored footprint net-tie copper paths once per check when any definition has ties.
-fn collect_net_ties(view: BoardView<'_>) -> Vec<NetTieArtwork> {
+async fn collect_net_ties(view: BoardView<'_>) -> Vec<NetTieArtwork> {
     let board = &view.project().board;
-    if !board.definitions.values().any(|definition| !definition.net_ties.is_empty()) {
+    let mut has_ties = false;
+    for definition in board.definitions.values() {
+        yield_unit().await;
+        if !definition.net_ties.is_empty() {
+            has_ties = true;
+            break;
+        }
+    }
+    if !has_ties {
         return Vec::new();
     }
     let mut ties = Vec::new();
     for footprint in view.footprints() {
+        yield_unit().await;
         for graphic in footprint.user_graphics {
+            yield_unit().await;
             if !matches!(graphic.copper_owner, Some(CopperOwner::NetTie { .. })) || graphic.points.len() < 3 {
                 continue;
             }
-            let points: Vec<[i64; 2]> = graphic.points.iter().map(|p| [p.x_nm, p.y_nm]).collect();
-            let Some(bounds) = points_bounds(&points) else { continue };
+            let mut points = Vec::new();
+            for p in &graphic.points {
+                yield_unit().await;
+                points.push([p.x_nm, p.y_nm]);
+            }
+            let Some(bounds) = points_bounds(&points).await else { continue };
             ties.push(NetTieArtwork { layer: graphic.layer, owner: footprint.id.clone(), points, bounds });
         }
     }
     ties
 }
 
-fn points_bounds(points: &[[i64; 2]]) -> Option<[f64; 4]> {
+async fn points_bounds(points: &[[i64; 2]]) -> Option<[f64; 4]> {
     let &[first_x, first_y] = points.first()?;
     let mut bounds = [first_x as f64, first_y as f64, first_x as f64, first_y as f64];
     for &[x, y] in &points[1..] {
+        yield_unit().await;
         bounds[0] = bounds[0].min(x as f64);
         bounds[1] = bounds[1].min(y as f64);
         bounds[2] = bounds[2].max(x as f64);
@@ -676,47 +399,33 @@ fn points_bounds(points: &[[i64; 2]]) -> Option<[f64; 4]> {
 }
 
 /// Whether two spatially overlapping pieces on one copper layer can physically touch.
-fn pieces_may_connect(a: &Piece, b: &Piece, fill: Option<&Fill>) -> bool {
+async fn pieces_may_connect(a: &Piece, b: &Piece, fill: Option<&Fill>) -> bool {
     match (&a.source, &b.source) {
         (PieceSource::Item(_), PieceSource::Item(_)) => a.item_island == b.item_island,
         (PieceSource::Item(item_idx), PieceSource::ZoneIsland { zone_idx, island_idx, .. })
-        | (PieceSource::ZoneIsland { zone_idx, island_idx, .. }, PieceSource::Item(item_idx)) => fill
-            .and_then(|f| f.zones.get(*zone_idx))
-            .and_then(|z| z.islands.get(*island_idx))
-            .is_some_and(|island| island.contacts.contains(item_idx)),
+        | (PieceSource::ZoneIsland { zone_idx, island_idx, .. }, PieceSource::Item(item_idx)) => {
+            let Some(island) = fill.and_then(|f| f.zones.get(*zone_idx)).and_then(|z| z.islands.get(*island_idx)) else { return false };
+            for contact in &island.contacts {
+                yield_unit().await;
+                if contact == item_idx {
+                    return true;
+                }
+            }
+            false
+        }
         // Overlapping zones on the same layer or net-tie artwork are grouped; `Regions::islands()`
         // separates any non-touching parts cleanly.
         _ => true,
     }
 }
 
-fn uf_find(parent: &mut [usize], mut i: usize) -> usize {
+async fn uf_find(parent: &mut [usize], mut i: usize) -> usize {
     while parent[i] != i {
+        yield_unit().await;
         parent[i] = parent[parent[i]];
         i = parent[i];
     }
     i
-}
-
-fn uf_union(parent: &mut [usize], a: usize, b: usize) {
-    let ra = uf_find(parent, a);
-    let rb = uf_find(parent, b);
-    if ra != rb {
-        if ra < rb {
-            parent[rb] = ra;
-        } else {
-            parent[ra] = rb;
-        }
-    }
-}
-
-fn finalize_clusters(pieces: Vec<Piece>, parent: &mut [usize]) -> Vec<Cluster> {
-    let mut groups: BTreeMap<usize, Vec<Piece>> = BTreeMap::new();
-    for (idx, piece) in pieces.into_iter().enumerate() {
-        let root = uf_find(parent, idx);
-        groups.entry(root).or_default().push(piece);
-    }
-    groups.into_values().map(|pieces| Cluster { pieces }).collect()
 }
 
 /// Exact minimum width for simple convex single-item primitives (circles, vias, obrounds,
@@ -751,20 +460,23 @@ fn simple_convex_min_width(contour: &Contour) -> Option<f64> {
 }
 
 /// Convert one cluster piece to planar `Regions`.
-fn convert_piece(piece: &Piece, geometry: &BoardGeometry, fill: Option<&Fill>) -> Option<MemberRegion> {
+async fn convert_piece(piece: &Piece, geometry: &BoardGeometry, fill: Option<&Fill>, ties: &[NetTieArtwork]) -> Option<MemberRegion> {
     match &piece.source {
         PieceSource::Item(idx) => {
             let item = geometry.items.get(*idx)?;
             let region = contour_to_region(&item.contour)?;
+            yield_unit().await;
             let bounds = region.bounds_nm().unwrap_or(piece.bounds);
             let pad_or_via_anchor = matches!(item.kind, ObjectKind::Pad | ObjectKind::Via).then_some([item.at.x_nm as f64, item.at.y_nm as f64]);
             Some(MemberRegion { name: item.name.clone(), region, bounds, pad_or_via_anchor })
         }
-        PieceSource::NetTie { owner, points } => {
+        PieceSource::NetTie(idx) => {
+            let NetTieArtwork { owner, points, .. } = &ties[*idx];
             let region = Regions::polygon(points).ok()?;
             if region.is_empty() {
                 return None;
             }
+            yield_unit().await;
             let bounds = region.bounds_nm().unwrap_or(piece.bounds);
             Some(MemberRegion { name: owner.clone(), region, bounds, pad_or_via_anchor: None })
         }
@@ -773,7 +485,7 @@ fn convert_piece(piece: &Piece, geometry: &BoardGeometry, fill: Option<&Fill>) -
             if island.region.is_empty() {
                 return None;
             }
-            let bounds = island.region.bounds_nm().unwrap_or(piece.bounds);
+            let bounds = piece.bounds;
             Some(MemberRegion { name: zone_id.to_string(), region: island.region.clone(), bounds, pad_or_via_anchor: None })
         }
     }
@@ -799,7 +511,7 @@ fn opening_radius(limit_nm: i64) -> i64 {
 }
 
 /// Morphologically open `island` at `limit_nm` and compute its difference `island \ opened`.
-fn open_and_diff(island: &Regions, limit_nm: i64) -> Option<OpenedIsland> {
+async fn open_and_diff(island: &Regions, limit_nm: i64) -> Option<OpenedIsland> {
     let radius = opening_radius(limit_nm);
     if radius <= 0 {
         return None;
@@ -810,12 +522,15 @@ fn open_and_diff(island: &Regions, limit_nm: i64) -> Option<OpenedIsland> {
         if r <= 0 {
             break;
         }
+        yield_unit().await;
         let Ok(core) = island.offset_line_arc(-r) else { continue };
         if core.is_empty() {
             opened = Some(core);
             break;
         }
+        yield_unit().await;
         let Ok(grown) = core.offset_line_arc(r) else { continue };
+        yield_unit().await;
         let Ok(clipped) = grown.boolean(island, Operation::Intersection) else { continue };
         opened = Some(clipped);
         break;
@@ -824,9 +539,20 @@ fn open_and_diff(island: &Regions, limit_nm: i64) -> Option<OpenedIsland> {
     if opened.is_empty() {
         return Some(OpenedIsland { opened, opened_islands: Vec::new(), diff: Vec::new() });
     }
-    let opened_islands: Vec<Regions> = opened.islands().collect();
+    let mut opened_islands = Vec::new();
+    yield_unit().await;
+    for part in opened.islands() {
+        opened_islands.push(part);
+        yield_unit().await;
+    }
+    yield_unit().await;
     let diff_region = island.boolean(&opened, Operation::Difference).ok()?;
-    let diff = diff_region.islands().map(|component| DiffCandidate { component }).collect();
+    let mut diff = Vec::new();
+    yield_unit().await;
+    for component in diff_region.islands() {
+        diff.push(DiffCandidate { component });
+        yield_unit().await;
+    }
     Some(OpenedIsland { opened, opened_islands, diff })
 }
 
@@ -838,26 +564,22 @@ enum GeomEdge {
 }
 
 impl GeomEdge {
-    fn from_boundary_loop(edges: &[Edge]) -> Vec<Self> {
+    fn from_boundary_loop(edges: &[Edge]) -> impl Iterator<Item = Self> + '_ {
         let n = edges.len();
-        if n == 0 {
-            return Vec::new();
-        }
+
         let start_of = |e: Edge| match e {
             Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => start_nm,
         };
-        let mut out = Vec::with_capacity(n);
-        for (i, &edge) in edges.iter().enumerate() {
+        edges.iter().enumerate().map(move |(i, &edge)| {
             let end = start_of(edges[(i + 1) % n]);
             match edge {
-                Edge::Line { start_nm } => out.push(Self::Line(start_nm, end)),
+                Edge::Line { start_nm } => Self::Line(start_nm, end),
                 Edge::Arc { start_nm, center_nm, radius_nm, sweep_rad } => {
                     let start_angle = (start_nm[1] - center_nm[1]).atan2(start_nm[0] - center_nm[0]);
-                    out.push(Self::Arc { center: center_nm, radius: radius_nm, start_angle, sweep: sweep_rad, start: start_nm, end });
+                    Self::Arc { center: center_nm, radius: radius_nm, start_angle, sweep: sweep_rad, start: start_nm, end }
                 }
             }
-        }
-        out
+        })
     }
 
     fn start(self) -> [f64; 2] {
@@ -900,11 +622,13 @@ enum EdgeTag {
     Free,
 }
 
-fn classify_edge(edge: GeomEdge, opened: &Regions, opened_islands: &[Regions]) -> EdgeTag {
+async fn classify_edge(edge: GeomEdge, opened: &Regions, opened_islands: &[Regions]) -> EdgeTag {
     let samples = [edge.sample(0.25), edge.sample(0.5), edge.sample(0.75)];
-    let on_opened = samples.iter().all(|&pt| opened.signed_point_margin_nm(pt).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM));
-    if !on_opened {
-        return EdgeTag::Free;
+    for pt in samples {
+        yield_unit().await;
+        if !opened.signed_point_margin_nm(pt).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM) {
+            return EdgeTag::Free;
+        }
     }
     if opened_islands.len() <= 1 {
         return EdgeTag::Contact(0);
@@ -913,6 +637,7 @@ fn classify_edge(edge: GeomEdge, opened: &Regions, opened_islands: &[Regions]) -
     let mut best_idx = 0;
     let mut best_margin = f64::INFINITY;
     for (idx, island) in opened_islands.iter().enumerate() {
+        yield_unit().await;
         if let Ok(Some(margin)) = island.signed_point_margin_nm(mid)
             && margin < best_margin
         {
@@ -932,22 +657,24 @@ struct BoundaryPartition {
     free_walls: Vec<Vec<GeomEdge>>,
 }
 
-fn partition_boundary(boundary: &Boundary, opened: &Regions, opened_islands: &[Regions]) -> BoundaryPartition {
-    let edges = GeomEdge::from_boundary_loop(&boundary.outer);
-    if edges.is_empty() {
-        return BoundaryPartition { contact_runs: 0, contact_endpoints: Vec::new(), free_walls: Vec::new() };
+async fn partition_boundary(boundary: &Boundary, opened: &Regions, opened_islands: &[Regions]) -> BoundaryPartition {
+    let mut tagged = Vec::new();
+    let mut change = None;
+    for e in GeomEdge::from_boundary_loop(&boundary.outer) {
+        yield_unit().await;
+        if e.length() <= 1e-3 {
+            continue;
+        }
+        let tag = classify_edge(e, opened, opened_islands).await;
+        if change.is_none() && tagged.last().is_some_and(|&(prev, _)| prev != tag) {
+            change = Some(tagged.len());
+        }
+        tagged.push((tag, e));
     }
-    let mut tagged: Vec<(EdgeTag, GeomEdge)> =
-        edges.into_iter().filter(|e| e.length() > 1e-3).map(|e| (classify_edge(e, opened, opened_islands), e)).collect();
-    if tagged.is_empty() {
-        return BoundaryPartition { contact_runs: 0, contact_endpoints: Vec::new(), free_walls: Vec::new() };
-    }
-    // Rotate so index 0 starts a new run (if not all edges have the same tag).
-    if let Some(change) = (1..tagged.len()).find(|&i| tagged[i].0 != tagged[i - 1].0) {
-        tagged.rotate_left(change);
-    }
+    let start = change.unwrap_or(0);
     let mut runs: Vec<(EdgeTag, Vec<GeomEdge>)> = Vec::new();
-    for (tag, edge) in tagged {
+    for &(tag, edge) in tagged[start..].iter().chain(&tagged[..start]) {
+        yield_unit().await;
         if let Some((last_tag, last_edges)) = runs.last_mut()
             && *last_tag == tag
         {
@@ -960,6 +687,7 @@ fn partition_boundary(boundary: &Boundary, opened: &Regions, opened_islands: &[R
     let mut contact_endpoints = Vec::new();
     let mut free_walls = Vec::new();
     for i in 0..runs.len() {
+        yield_unit().await;
         let (tag, ref run_edges) = runs[i];
         match tag {
             EdgeTag::Contact(_) => {
@@ -980,19 +708,26 @@ fn partition_boundary(boundary: &Boundary, opened: &Regions, opened_islands: &[R
                 }
             }
             EdgeTag::Free => {
-                free_walls.push(run_edges.clone());
+                free_walls.push(std::mem::take(&mut runs[i].1));
             }
         }
     }
     // Any hole inside `C` contributes its free edges as an additional wall.
     for hole in &boundary.holes {
-        let hole_edges: Vec<GeomEdge> = GeomEdge::from_boundary_loop(hole)
-            .into_iter()
-            .filter(|&e| e.length() > 1e-3 && matches!(classify_edge(e, opened, opened_islands), EdgeTag::Free))
-            .collect();
+        yield_unit().await;
+        let mut hole_edges = Vec::new();
+        for e in GeomEdge::from_boundary_loop(hole) {
+            yield_unit().await;
+            if e.length() > 1e-3 && matches!(classify_edge(e, opened, opened_islands).await, EdgeTag::Free) {
+                hole_edges.push(e);
+            }
+        }
         if !hole_edges.is_empty() {
             free_walls.push(hole_edges);
         }
+    }
+    while runs.pop().is_some() {
+        yield_unit().await;
     }
     BoundaryPartition { contact_runs, contact_endpoints, free_walls }
 }
@@ -1000,7 +735,7 @@ fn partition_boundary(boundary: &Boundary, opened: &Regions, opened_islands: &[R
 /// Measure a candidate component `C ⊂ R \ O` as a connection-width neck.
 /// Returns `Some((measured_width_nm, narrowest_point))` when `C` is a neck strictly narrower
 /// than `limit_nm`.
-fn measure_neck(
+async fn measure_neck(
     parent: &Regions,
     opened: &Regions,
     opened_islands: &[Regions],
@@ -1008,16 +743,19 @@ fn measure_neck(
     members: &[MemberRegion],
     limit_nm: i64,
 ) -> Option<(f64, Point)> {
+    yield_unit().await;
     let boundaries = candidate.boundaries().ok()?;
     let boundary = boundaries.first()?;
-    let part = partition_boundary(boundary, opened, opened_islands);
+    let part = partition_boundary(boundary, opened, opened_islands).await;
 
     // Case 1: Classic neck / bridge (touches `O` along >= 2 separate contact runs -> >= 2 free walls).
     if part.contact_runs >= 2 && part.free_walls.len() >= 2 {
         let mut best: Option<(f64, [f64; 2])> = None;
         for i in 0..part.free_walls.len() {
+            yield_unit().await;
             for j in (i + 1)..part.free_walls.len() {
-                if let Some((d, mid)) = wall_pair_closest(&part.free_walls[i], &part.free_walls[j], parent)
+                yield_unit().await;
+                if let Some((d, mid)) = wall_pair_closest(&part.free_walls[i], &part.free_walls[j], parent).await
                     && best.is_none_or(|(best_d, _)| d < best_d)
                 {
                     best = Some((d, mid));
@@ -1033,7 +771,7 @@ fn measure_neck(
 
     // Case 2: A narrow pad or via (whose own body is narrower than `limit_nm`, so it vanished
     // from `O`) connected to a wider copper body `O` through `candidate`.
-    if part.contact_runs == 1 && part.contact_endpoints.len() == 2 && contains_detached_pad_or_via(candidate, opened, members) {
+    if part.contact_runs == 1 && part.contact_endpoints.len() == 2 && contains_detached_pad_or_via(candidate, opened, members).await {
         let entry_a = part.contact_endpoints[0];
         let entry_b = part.contact_endpoints[1];
         let entry_width = dist(entry_a, entry_b);
@@ -1043,7 +781,7 @@ fn measure_neck(
         let mut best_w = entry_width;
         let mut best_pt = entry_mid;
         if let Some(wall) = part.free_walls.first()
-            && let Some((pinch_w, pinch_pt)) = narrowest_peninsula_throat(wall, entry_a, entry_b, parent)
+            && let Some((pinch_w, pinch_pt)) = narrowest_peninsula_throat(wall, entry_a, entry_b, parent).await
             && pinch_w < best_w
         {
             best_w = pinch_w;
@@ -1057,9 +795,11 @@ fn measure_neck(
 }
 
 /// Whether `candidate` contains the anchor of a pad or via that does not itself survive in `O`.
-fn contains_detached_pad_or_via(candidate: &Regions, opened: &Regions, members: &[MemberRegion]) -> bool {
+async fn contains_detached_pad_or_via(candidate: &Regions, opened: &Regions, members: &[MemberRegion]) -> bool {
+    yield_unit().await;
     let Some(c_bounds) = candidate.bounds_nm() else { return false };
     for member in members {
+        yield_unit().await;
         let Some(anchor) = member.pad_or_via_anchor else { continue };
         if !point_in_bounds(anchor, c_bounds, 100.0) {
             continue;
@@ -1068,6 +808,7 @@ fn contains_detached_pad_or_via(candidate: &Regions, opened: &Regions, members: 
         if !in_candidate {
             continue;
         }
+        yield_unit().await;
         let in_opened = opened.signed_point_margin_nm(anchor).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM);
         if !in_opened {
             return true;
@@ -1078,37 +819,50 @@ fn contains_detached_pad_or_via(candidate: &Regions, opened: &Regions, members: 
 
 /// For a single-contact peninsula containing a detached pad/via, find any throat narrower than
 /// the contact chord by splitting the free wall at its point farthest from the contact.
-fn narrowest_peninsula_throat(wall: &[GeomEdge], entry_a: [f64; 2], entry_b: [f64; 2], parent: &Regions) -> Option<(f64, [f64; 2])> {
+async fn narrowest_peninsula_throat(wall: &[GeomEdge], entry_a: [f64; 2], entry_b: [f64; 2], parent: &Regions) -> Option<(f64, [f64; 2])> {
     if wall.len() < 3 {
         return None;
     }
     let entry_mid = [(entry_a[0] + entry_b[0]) * 0.5, (entry_a[1] + entry_b[1]) * 0.5];
-    let (far_idx, _) = wall.iter().enumerate().max_by(|(_, a), (_, b)| dist(a.sample(0.5), entry_mid).total_cmp(&dist(b.sample(0.5), entry_mid)))?;
+    let mut far_idx = 0;
+    let mut far_dist = 0.;
+    for (i, e) in wall.iter().enumerate() {
+        yield_unit().await;
+        let d = dist(e.sample(0.5), entry_mid);
+        if d >= far_dist {
+            far_idx = i;
+            far_dist = d;
+        }
+    }
     if far_idx == 0 || far_idx + 1 >= wall.len() {
         return None;
     }
     // Exclude the edge at `far_idx` itself so adjacent edges meeting at the far end don't read 0.
     let left = &wall[..far_idx];
     let right = &wall[far_idx + 1..];
-    wall_pair_closest(left, right, parent)
+    wall_pair_closest(left, right, parent).await
 }
 
 /// Whether a single-contact component `C ⊂ R \ O` is a protruding copper sliver/wedge rather
 /// than a normal corner cap (90°, 135°, 45° corners protrude at most `1.613 * r < 2 * r = limit`).
-fn is_protruding_sliver(opened: &Regions, opened_islands: &[Regions], candidate: &Regions, members: &[MemberRegion], limit_nm: i64) -> bool {
+async fn is_protruding_sliver(opened: &Regions, opened_islands: &[Regions], candidate: &Regions, members: &[MemberRegion], limit_nm: i64) -> bool {
+    yield_unit().await;
     let Ok(boundaries) = candidate.boundaries() else { return false };
     let Some(boundary) = boundaries.first() else { return false };
-    let part = partition_boundary(boundary, opened, opened_islands);
+    let part = partition_boundary(boundary, opened, opened_islands).await;
     if part.contact_runs != 1 {
         return false;
     }
-    if contains_detached_pad_or_via(candidate, opened, members) {
+    if contains_detached_pad_or_via(candidate, opened, members).await {
         return false;
     }
     let mut max_protrusion = 0.0_f64;
     for wall in &part.free_walls {
+        yield_unit().await;
         for &edge in wall {
+            yield_unit().await;
             for pt in [edge.start(), edge.sample(0.5), edge.end()] {
+                yield_unit().await;
                 if let Ok(Some(margin)) = opened.signed_point_margin_nm(pt) {
                     max_protrusion = max_protrusion.max(margin);
                 }
@@ -1118,40 +872,39 @@ fn is_protruding_sliver(opened: &Regions, opened_islands: &[Regions], candidate:
     max_protrusion > limit_nm as f64
 }
 
-/// Advance one binary-search erosion step for a sliver (`1` kernel erosion = `1` budget unit).
-fn step_sliver_search(search: &mut SliverSearch, remaining: &mut usize) -> bool {
-    while *remaining > 0 && search.step < SLIVER_SEARCH_STEPS && search.lo + 1 < search.hi {
-        *remaining -= 1;
-        search.step += 1;
-        let mid = search.lo + (search.hi - search.lo) / 2;
-        if mid <= 0 {
+/// Search for a medial core, suspending before each kernel invocation.
+async fn measure_sliver(parent: &Regions, target: &Regions, opened: Option<&Regions>, limit_nm: i64) -> Option<(f64, Point)> {
+    let mut lo = 0;
+    let mut hi = opening_radius(limit_nm);
+    let mut best_core = None;
+    for _ in 0..SLIVER_SEARCH_STEPS {
+        if lo + 1 >= hi {
             break;
         }
-        match search.target.offset_line_arc(-mid) {
+        yield_unit().await;
+        let mid = lo + (hi - lo) / 2;
+        match target.offset_line_arc(-mid) {
             Ok(core) if !core.is_empty() => {
-                search.lo = mid;
-                search.best_core = Some(core);
+                lo = mid;
+                best_core = Some(core);
             }
-            _ => {
-                search.hi = mid;
-            }
+            _ => hi = mid,
         }
     }
-    search.step >= SLIVER_SEARCH_STEPS || search.lo + 1 >= search.hi
-}
-
-/// Extract the exact measured width and strictly-interior marker point once binary search finishes.
-fn finish_sliver_search(search: &SliverSearch, limit_nm: i64) -> Option<(f64, Point)> {
-    let probe_region = search.best_core.as_ref().unwrap_or(&search.target);
-    let pt = interior_point(probe_region).or_else(|| interior_point(&search.target))?;
+    let pt = match interior_point(best_core.as_ref().unwrap_or(target)).await {
+        Some(p) => p,
+        None => interior_point(target).await?,
+    };
+    yield_unit().await;
     // Measure exact distance to the full parent copper boundary `∂R`.
-    let margin = search.parent.signed_point_margin_nm(pt).ok().flatten()?;
+    let margin = parent.signed_point_margin_nm(pt).ok().flatten()?;
     let width_nm = (-margin * 2.0).max(0.0);
     if width_nm + WIDTH_TOL_NM >= limit_nm as f64 {
         return None;
     }
     // Ensure protruding slivers report a point strictly inside `target` (outside `opened`).
-    if let Some(opened) = &search.opened
+    yield_unit().await;
+    if let Some(opened) = opened
         && opened.signed_point_margin_nm(pt).ok().flatten().is_some_and(|m| m < -CONTACT_TOL_NM)
     {
         return None;
@@ -1161,24 +914,40 @@ fn finish_sliver_search(search: &SliverSearch, limit_nm: i64) -> Option<(f64, Po
 
 /// Return a point strictly inside `region` (exact center when inside, otherwise horizontal
 /// scanline midpoint over the widest interior chord).
-fn interior_point(region: &Regions) -> Option<[f64; 2]> {
+async fn interior_point(region: &Regions) -> Option<[f64; 2]> {
+    yield_unit().await;
     let [min_x, min_y, max_x, max_y] = region.bounds_nm()?;
     let center = [(min_x + max_x) * 0.5, (min_y + max_y) * 0.5];
+    yield_unit().await;
     if region.signed_point_margin_nm(center).ok().flatten().is_some_and(|m| m < 0.0) {
         return Some(center);
     }
+    yield_unit().await;
     let boundaries = region.boundaries().ok()?;
-    let all_edges: Vec<GeomEdge> =
-        boundaries.iter().flat_map(|b| std::iter::once(&b.outer).chain(b.holes.iter())).flat_map(|lp| GeomEdge::from_boundary_loop(lp)).collect();
     for fraction in [0.5, 0.25, 0.75, 0.375, 0.625, 0.125, 0.875] {
         let y = min_y + (max_y - min_y) * fraction;
-        let mut xs = Vec::new();
-        for &edge in &all_edges {
-            horizontal_crossings(edge, y, &mut xs);
+        // Include a serial so coincident crossings retain their multiplicity.
+        let mut xs = BTreeSet::new();
+        let mut crossings = Vec::with_capacity(2);
+        for b in &boundaries {
+            yield_unit().await;
+            for lp in std::iter::once(&b.outer).chain(&b.holes) {
+                yield_unit().await;
+                for edge in GeomEdge::from_boundary_loop(lp) {
+                    yield_unit().await;
+                    horizontal_crossings(edge, y, &mut crossings);
+                    for x in crossings.drain(..) {
+                        let bits = x.to_bits();
+                        let key = if x.is_sign_negative() { !bits } else { bits ^ (1 << 63) };
+                        xs.insert((key, xs.len(), bits));
+                    }
+                }
+            }
         }
-        xs.sort_by(f64::total_cmp);
         let mut best: Option<(f64, [f64; 2])> = None;
-        for pair in xs.as_chunks::<2>().0 {
+        while let (Some((_, _, a)), Some((_, _, b))) = (xs.pop_first(), xs.pop_first()) {
+            yield_unit().await;
+            let pair = [f64::from_bits(a), f64::from_bits(b)];
             let span = pair[1] - pair[0];
             if span <= 0.0 {
                 continue;
@@ -1232,15 +1001,18 @@ fn horizontal_crossings(edge: GeomEdge, y: f64, out: &mut Vec<f64>) {
 
 /// Closest pair across two free copper walls, returning `(distance_nm, midpoint_nm)`.
 /// Candidate pairs whose midpoint falls strictly outside the parent copper `parent` are skipped.
-fn wall_pair_closest(a: &[GeomEdge], b: &[GeomEdge], parent: &Regions) -> Option<(f64, [f64; 2])> {
+async fn wall_pair_closest(a: &[GeomEdge], b: &[GeomEdge], parent: &Regions) -> Option<(f64, [f64; 2])> {
     let mut best: Option<(f64, [f64; 2])> = None;
     for &e1 in a {
+        yield_unit().await;
         for &e2 in b {
+            yield_unit().await;
             let (d, p1, p2) = edge_pair_closest(e1, e2);
             if best.is_some_and(|(best_d, _)| d >= best_d) {
                 continue;
             }
             let mid = [(p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5];
+            yield_unit().await;
             let inside = parent.signed_point_margin_nm(mid).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM);
             if inside {
                 best = Some((d, mid));
@@ -1498,27 +1270,30 @@ fn segments_intersect(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> Opt
 }
 
 /// Collect the deterministic sorted list of board object names whose copper meets `feature`.
-fn attribute_items(feature: &Regions, members: &[MemberRegion]) -> Vec<String> {
-    let Some(f_bounds) = feature.bounds_nm() else {
-        return members.iter().map(|m| m.name.clone()).collect::<BTreeSet<_>>().into_iter().collect();
-    };
+async fn attribute_items(feature: &Regions, members: &[MemberRegion]) -> Vec<String> {
+    yield_unit().await;
+    let bounds = feature.bounds_nm();
     let mut names = BTreeSet::new();
-    for member in members {
-        if !boxes_within(f_bounds, member.bounds, ATTRIBUTION_GAP_NM) {
-            continue;
-        }
-        if feature.material_gap_nm(&member.region).ok().flatten().is_some_and(|gap| gap <= ATTRIBUTION_GAP_NM) {
-            names.insert(member.name.clone());
-        }
-    }
-    if names.is_empty() {
+    for exact in [true, false] {
         for member in members {
-            if boxes_within(f_bounds, member.bounds, ATTRIBUTION_GAP_NM) {
+            yield_unit().await;
+            if bounds.is_some_and(|b| !boxes_within(b, member.bounds, ATTRIBUTION_GAP_NM)) {
+                continue;
+            }
+            if bounds.is_none() || !exact || feature.material_gap_nm(&member.region).ok().flatten().is_some_and(|gap| gap <= ATTRIBUTION_GAP_NM) {
                 names.insert(member.name.clone());
             }
         }
+        if !names.is_empty() {
+            break;
+        }
     }
-    names.into_iter().collect()
+    let mut items = Vec::with_capacity(names.len());
+    while let Some(name) = names.pop_first() {
+        yield_unit().await;
+        items.push(name);
+    }
+    items
 }
 
 fn boxes_within(a: [f64; 4], b: [f64; 4], margin: f64) -> bool {

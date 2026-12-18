@@ -474,15 +474,22 @@ impl CheckJob {
                 self.parallel_check = None;
             }
             13 => {
-                if let Some(g) = &self.geometry {
-                    let check = self
-                        .copper_check
-                        .get_or_insert_with(|| super::copper_features::CopperFeatureCheck::new(view, &self.source.effective.copper_features));
-                    if !check.step(g, self.zone_fill.as_deref(), budget, &mut self.found) {
-                        return false;
-                    }
+                if self.copper_check.is_none()
+                    && let Some(g) = self.geometry.take()
+                {
+                    self.copper_check = Some(super::copper_features::CopperFeatureCheck::new(
+                        &self.source,
+                        g,
+                        self.zone_fill.clone(),
+                        std::mem::take(&mut self.found),
+                    ));
                 }
-                self.copper_check = None;
+                if let Some(check) = &mut self.copper_check {
+                    let Some((geometry, found)) = check.step(budget) else { return false };
+                    self.geometry = Some(geometry);
+                    self.found = found;
+                    self.copper_check = None;
+                }
             }
             14 => {
                 let report = std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take());
