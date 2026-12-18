@@ -389,9 +389,10 @@ async fn precedes(v: &Violation, index: usize, other: (Kind, i64, i64, &[String]
 async fn publish(found: &mut Findings, mut v: Violation) {
     use sha2::{Digest, Sha256};
     let names = std::mem::take(&mut v.items);
-    let empty = serde_json::to_vec(&v).expect("serializable copper finding");
+    let empty = serde_json::to_vec(&v).unwrap_or_default();
     let mut hash = Sha256::new();
-    hash.update(empty.strip_suffix(b"]}").expect("items ends a copper finding"));
+    debug_assert!(empty.ends_with(b"\"items\":[]}"));
+    hash.update(empty.strip_suffix(b"]}").unwrap_or_default());
     v.items = names;
     for (i, name) in v.items.iter().enumerate() {
         yield_unit().await;
@@ -400,7 +401,7 @@ async fn publish(found: &mut Findings, mut v: Violation) {
         if i != 0 {
             hash.update(b",");
         }
-        hash.update(serde_json::to_vec(name).expect("serializable item name"));
+        hash.update(serde_json::to_vec(name).unwrap_or_default());
     }
     hash.update(b"]}");
     found.fingerprint.add_digest(&hash.finalize());
@@ -428,13 +429,28 @@ async fn publish(found: &mut Findings, mut v: Violation) {
             return;
         }
         // No other check produces either copper kind, so kind alone orders the two tails.
-        if let Some((key, _)) = found.listed.last_key_value()
-            && key.0 > found.copper.last().unwrap().1.kind
+        if let (Some((key, _)), Some((_, tail))) = (found.listed.last_key_value(), found.copper.last())
+            && key.0 > tail.kind
         {
-            found.listed.pop_last();
+            if let Some((mut key, mut removed)) = found.listed.pop_last() {
+                while key.3.pop().is_some() {
+                    yield_unit().await;
+                }
+                while let Some(mut net) = removed.nets.pop() {
+                    yield_unit().await;
+                    while net.terminals.pop().is_some() {
+                        yield_unit().await;
+                    }
+                }
+                v = removed;
+            } else {
+                return;
+            }
+        } else if let Some((_, removed)) = found.copper.pop() {
+            v = removed;
+        } else {
             return;
         }
-        v = found.copper.pop().unwrap().1;
     }
     while v.items.pop().is_some() {
         yield_unit().await;
