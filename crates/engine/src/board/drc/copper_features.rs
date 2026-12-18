@@ -259,9 +259,9 @@ async fn clusters(pieces: Vec<Piece>, fill: Option<&Fill>) -> BTreeMap<usize, Ve
         yield_unit().await;
         let p = &pieces[i];
         for &(_, j) in order.range(..=(((p.bounds[2] + 1.0).floor() as i64), usize::MAX)) {
-            yield_unit().await;
             #[cfg(test)]
             PAIR_VISITS.update(|n| n + 1);
+            yield_unit().await;
             let q = &pieces[j];
             if boxes_within(p.bounds, q.bounds, 1.0) && pieces_may_connect(p, q, fill).await {
                 let a = uf_find(&mut parent, i).await;
@@ -280,7 +280,9 @@ async fn clusters(pieces: Vec<Piece>, fill: Option<&Fill>) -> BTreeMap<usize, Ve
 }
 
 #[cfg(test)]
-thread_local! { static PAIR_VISITS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)}; }
+thread_local! {
+    static PAIR_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 #[test]
@@ -539,14 +541,14 @@ async fn open_and_diff(island: &Regions, limit_nm: i64) -> Option<OpenedIsland> 
     if opened.is_empty() {
         return Some(OpenedIsland { opened, opened_islands: Vec::new(), diff: Vec::new() });
     }
+    yield_unit().await;
+    let diff_region = island.boolean(&opened, Operation::Difference).ok()?;
     let mut opened_islands = Vec::new();
     yield_unit().await;
     for part in opened.islands() {
         opened_islands.push(part);
         yield_unit().await;
     }
-    yield_unit().await;
-    let diff_region = island.boolean(&opened, Operation::Difference).ok()?;
     let mut diff = Vec::new();
     yield_unit().await;
     for component in diff_region.islands() {
@@ -732,6 +734,23 @@ async fn partition_boundary(boundary: &Boundary, opened: &Regions, opened_island
     BoundaryPartition { contact_runs, contact_endpoints, free_walls }
 }
 
+async fn release_boundaries(mut boundaries: Vec<Boundary>) {
+    while let Some(mut boundary) = boundaries.pop() {
+        yield_unit().await;
+        while boundary.holes.pop().is_some() {
+            yield_unit().await;
+        }
+    }
+}
+
+async fn partition_candidate(candidate: &Regions, opened: &Regions, opened_islands: &[Regions]) -> Option<BoundaryPartition> {
+    yield_unit().await;
+    let boundaries = candidate.boundaries().ok()?;
+    let part = partition_boundary(boundaries.first()?, opened, opened_islands).await;
+    release_boundaries(boundaries).await;
+    Some(part)
+}
+
 /// Measure a candidate component `C ⊂ R \ O` as a connection-width neck.
 /// Returns `Some((measured_width_nm, narrowest_point))` when `C` is a neck strictly narrower
 /// than `limit_nm`.
@@ -743,11 +762,22 @@ async fn measure_neck(
     members: &[MemberRegion],
     limit_nm: i64,
 ) -> Option<(f64, Point)> {
-    yield_unit().await;
-    let boundaries = candidate.boundaries().ok()?;
-    let boundary = boundaries.first()?;
-    let part = partition_boundary(boundary, opened, opened_islands).await;
+    let mut part = partition_candidate(candidate, opened, opened_islands).await?;
+    let result = neck_width(&part, parent, opened, candidate, members, limit_nm).await;
+    while part.free_walls.pop().is_some() {
+        yield_unit().await;
+    }
+    result
+}
 
+async fn neck_width(
+    part: &BoundaryPartition,
+    parent: &Regions,
+    opened: &Regions,
+    candidate: &Regions,
+    members: &[MemberRegion],
+    limit_nm: i64,
+) -> Option<(f64, Point)> {
     // Case 1: Classic neck / bridge (touches `O` along >= 2 separate contact runs -> >= 2 free walls).
     if part.contact_runs >= 2 && part.free_walls.len() >= 2 {
         let mut best: Option<(f64, [f64; 2])> = None;
@@ -846,20 +876,19 @@ async fn narrowest_peninsula_throat(wall: &[GeomEdge], entry_a: [f64; 2], entry_
 /// Whether a single-contact component `C ⊂ R \ O` is a protruding copper sliver/wedge rather
 /// than a normal corner cap (90°, 135°, 45° corners protrude at most `1.613 * r < 2 * r = limit`).
 async fn is_protruding_sliver(opened: &Regions, opened_islands: &[Regions], candidate: &Regions, members: &[MemberRegion], limit_nm: i64) -> bool {
-    yield_unit().await;
-    let Ok(boundaries) = candidate.boundaries() else { return false };
-    let Some(boundary) = boundaries.first() else { return false };
-    let part = partition_boundary(boundary, opened, opened_islands).await;
-    if part.contact_runs != 1 {
+    let Some(mut part) = partition_candidate(candidate, opened, opened_islands).await else {
         return false;
-    }
-    if contains_detached_pad_or_via(candidate, opened, members).await {
+    };
+    if part.contact_runs != 1 || contains_detached_pad_or_via(candidate, opened, members).await {
+        while part.free_walls.pop().is_some() {
+            yield_unit().await;
+        }
         return false;
     }
     let mut max_protrusion = 0.0_f64;
-    for wall in &part.free_walls {
+    for wall in part.free_walls {
         yield_unit().await;
-        for &edge in wall {
+        for edge in wall {
             yield_unit().await;
             for pt in [edge.start(), edge.sample(0.5), edge.end()] {
                 yield_unit().await;
@@ -958,9 +987,11 @@ async fn interior_point(region: &Regions) -> Option<[f64; 2]> {
             }
         }
         if let Some((_, pt)) = best {
+            release_boundaries(boundaries).await;
             return Some(pt);
         }
     }
+    release_boundaries(boundaries).await;
     // Fallback for sub-nanometre eroded cores: return the center of the core's bounds.
     Some(center)
 }
