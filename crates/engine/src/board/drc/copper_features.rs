@@ -792,10 +792,10 @@ fn contour_to_region(contour: &Contour) -> Option<Regions> {
     (!region.is_empty()).then_some(region)
 }
 
-/// Largest whole-nanometre erosion radius that preserves features of exact width `limit_nm`
-/// with a >= 2 nm core (matching zone fill's `open_to_width`).
+/// Generate candidates conservatively: even a one-nanometre shortfall must lose its core.
+/// Equality can disappear too; only the measured width decides whether to report it.
 fn opening_radius(limit_nm: i64) -> i64 {
-    ((limit_nm - 2) / 2).max(0)
+    limit_nm / 2 + 1
 }
 
 /// Morphologically open `island` at `limit_nm` and compute its difference `island \ opened`.

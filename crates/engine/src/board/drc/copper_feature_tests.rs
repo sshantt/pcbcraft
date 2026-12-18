@@ -499,6 +499,15 @@ fn resumable_job_agrees_across_budgets_and_stays_read_only() {
 
     let before_bytes = encode_documents(s.snapshot().unwrap()).unwrap();
     let before_rev = s.revision();
+    for (limit, count) in [(80_000, 0), (80_001, 1)] {
+        let params = json!({"min_connection_width_nm":limit,"min_copper_sliver_nm":limit});
+        let expected = s.check_design(&params).unwrap();
+        assert_eq!(findings(&expected, "connection_width").len(), count, "{expected}");
+        assert_eq!(findings(&expected, "copper_sliver").len(), count, "{expected}");
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), expected);
+    }
     let params = json!({"min_connection_width_nm":100_000,"min_copper_sliver_nm":100_000});
     let expected = s.check_design(&params).unwrap();
     assert_eq!(findings(&expected, "connection_width").len(), 1);
