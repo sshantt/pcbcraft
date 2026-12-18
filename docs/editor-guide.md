@@ -1360,7 +1360,9 @@ its markers. Over MCP, pass `live_checks` to `pcb.check_design` with one or more
 object for a full check. Neither operation edits the board.
 A live result covers only the selected checks, not zone diagnostics, shorts, dimensions
 or unrouted connections. **Run full check** stops monitoring and checks the whole board.
-Canceling a live check or closing the card also stops monitoring.
+Canceling a live check or closing the card also stops monitoring. Canceling a canvas
+gesture or switching to another window leaves live checks running, so an edit made over
+MCP while the editor is in the background still refreshes the markers.
 
 The card shows stage progress and **Cancel check** while work is pending. Pan and
 zoom remain usable. **Esc** cancels unfinished work when the canvas owns keyboard

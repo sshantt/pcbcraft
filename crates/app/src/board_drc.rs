@@ -223,11 +223,19 @@ impl Drc {
         if self.live { self.configure_live(false, self.selected) } else { self.abort() }
     }
 
-    /// Stop pending work without disabling live checks or clearing completed markers.
+    /// Input cancellation (a dropped gesture or a window losing focus, which repeats every frame
+    /// while it is unfocused) stops a manual check but leaves live monitoring alone: a live check
+    /// is read-only, is discarded by [`Self::poll`] when the revision changes, and so keeps
+    /// running until it publishes its markers. Returns true when the owning camera must cancel a
+    /// DRC-owned deferred frame.
+    pub(super) fn interrupt(&mut self) -> bool {
+        if self.live { false } else { self.abort() }
+    }
+
+    /// Stop pending work without disabling live checks or clearing completed markers. A live
+    /// check is requested again only after the revision, the board or the selection changes.
     pub(super) fn abort(&mut self) -> bool {
         if self.waiting {
-            // Input cancellation can interrupt a live check without changing the revision.
-            self.attempted_live = None;
             self.generation = self.generation.wrapping_add(1);
             self.waiting = false;
             self.notice = Some("Check canceled".into());
@@ -911,13 +919,31 @@ mod tests {
         drc.poll(&session, Some(target));
         assert_eq!(drc.generation, generation);
         drc.request(&session, target, Vec::new()).unwrap();
+        let requested = drc.generation;
         view.cancel_gesture();
+        let drc = &mut view.board.drc;
+        assert!(drc.pending());
+        assert!(drc.live);
+        finish(drc, &session);
+        assert_eq!(drc.generation, requested);
+        assert_eq!(drc.markers(Some(target), &session).len(), 1);
+        // An unfocused window cancels gestures every frame; the live check must still finish
+        // with one request for the new revision instead of restarting each frame.
+        let points = [Point { x_nm: 0, y_nm: 1_000_000 }, Point { x_nm: 5_000_000, y_nm: 1_000_000 }];
+        session
+            .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":50_000,"points":points,"expected_revision":session.revision()}))
+            .unwrap();
+        assert!(view.board.drc.markers(Some(target), &session).is_empty());
+        let before = view.board.drc.generation;
+        for _ in 0..100 {
+            view.cancel_gesture();
+            view.board.drc.poll(&session, Some(target));
+        }
         let drc = &mut view.board.drc;
         assert!(!drc.pending());
         assert!(drc.live);
-        let aborted = drc.generation;
-        finish(drc, &session);
-        assert_ne!(drc.generation, aborted);
+        assert_eq!(drc.generation, before.wrapping_add(1));
+        assert_eq!(drc.markers(Some(target), &session).len(), 1);
         session.open_snapshot(session.snapshot().unwrap());
         assert!(drc.markers(Some(target), &session).is_empty());
         finish(drc, &session);

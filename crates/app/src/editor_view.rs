@@ -1751,7 +1751,7 @@ impl EditorView {
 
     /// Drop unfinished gestures without altering selection or the document.
     pub(super) fn cancel_gesture(&mut self) {
-        if self.board.drc.abort() {
+        if self.board.drc.interrupt() {
             self.cancel_board_pending_frame();
         }
         #[cfg(not(target_arch = "wasm32"))]
