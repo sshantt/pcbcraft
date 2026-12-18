@@ -475,9 +475,13 @@ impl Drc {
         let width = if area.width() < 600. { area.width() } else { 300. };
         let (rect, collapse) = workspace::floating_card_width(ui, ui.scope_id().with("board_drc"), "DRC", area, self.collapsed, true, width, |ui| {
             properties::inspector_body(ui);
-            ui.horizontal(|ui| {
+            // Keep the first finding reachable in short panes: share the existing action row
+            // with the monitor toggle, wrapping only when the controls cannot fit.
+            let mut live = self.live;
+            ui.horizontal_wrapped(|ui| {
                 if self.waiting && pcbcraft_chrome::controls::button(ui, "Cancel check").clicked() {
                     cancel_deferred_frame |= self.cancel();
+                    live = self.live;
                 }
                 let caption = if self.live { "Run full check" } else { "Run again" };
                 if pcbcraft_chrome::controls::button(ui, caption).clicked() {
@@ -486,10 +490,9 @@ impl Drc {
                 if pcbcraft_chrome::controls::button(ui, "Close").clicked() {
                     close = true;
                 }
+                pcbcraft_chrome::controls::checkbox(ui, &mut live, "Live checks");
             });
-            let mut live = self.live;
             let mut selected = self.selected;
-            pcbcraft_chrome::controls::checkbox(ui, &mut live, "Live checks");
             if live {
                 pcbcraft_chrome::controls::checkbox(ui, &mut selected.clearance, "Copper clearance");
                 pcbcraft_chrome::controls::checkbox(ui, &mut selected.outline, "Board outline and edges");
