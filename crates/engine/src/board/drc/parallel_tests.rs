@@ -98,6 +98,32 @@ fn findings(s: &Session) -> Vec<Value> {
     expected["violations"].as_array().unwrap().iter().filter(|v| v["kind"].as_str().unwrap().starts_with("parallel_run")).cloned().collect()
 }
 
+#[test]
+fn copper_cursor_continues_across_parallel_check_hosts() {
+    let mut s = side_by_side();
+    limits(&mut s, &[limit([None, None], "same", 300, 20)]);
+    let stepped = |params: &Value| {
+        let mut job = s.design_check_job(params).unwrap();
+        while !job.step(7) {}
+        json!(job.take_report().unwrap())
+    };
+    let mut params = json!({"min_copper_sliver_nm":1_000_000});
+    let full = s.check_design(&params).unwrap();
+    let all = full["violations"].as_array().unwrap();
+    let end = all.iter().position(|v| v["kind"] == "copper_sliver").unwrap() + 1;
+    assert!(all[end..].iter().any(|v| v["kind"] == "parallel_run"));
+    params["limit"] = json!(end);
+    let sync = s.check_design(&params).unwrap();
+    let job = stepped(&params);
+    assert!(sync["next"].is_string());
+    assert_eq!(sync["next"], job["next"]);
+    assert_eq!(sync, job);
+    let continuation = |page: &Value| json!({"min_copper_sliver_nm":1_000_000,"after":page["next"],"fingerprint":page["fingerprint"]});
+    let tail = stepped(&continuation(&sync));
+    assert_eq!(tail, s.check_design(&continuation(&job)).unwrap());
+    assert_eq!(tail["violations"], json!(&all[end..]));
+}
+
 /// Two tracks 0.2 mm apart for 30 mm break a 0.3 mm / 20 mm limit and pass 0.3 mm / 40 mm, a
 /// limit of exactly their length, and a gap of exactly their distance.
 #[test]

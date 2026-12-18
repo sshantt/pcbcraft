@@ -921,10 +921,10 @@ impl BoardView<'_> {
         while !slivers.step(4096, &mut found) {}
         let mut drills = holes::HoleCheck::new(self, &geometry, holes, &effective.hole_spacing);
         while !drills.step(&geometry, 4096, &mut found) {}
-        copper_features::check(self, effective.copper_features, &geometry, fill.as_deref(), &mut found);
-        found.merge_copper();
         let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
         while !parallel.step(self, &geometry, 4096, &mut found) {}
+        // Match CheckJob discovery order: the cursor's last tie-breaker is the discovery index.
+        copper_features::check(self, effective.copper_features, &geometry, fill.as_deref(), &mut found);
 
         found.finish(self, effective, class_rules)
     }

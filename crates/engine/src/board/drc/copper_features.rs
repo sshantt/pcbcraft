@@ -51,7 +51,7 @@ const OPENING_RETRIES: i64 = 3;
 const CONTACT_TOL_NM: f64 = 25.0;
 /// Boundary-gap threshold (in nanometres) for attributing a member piece to an offending feature.
 const ATTRIBUTION_GAP_NM: f64 = 100.0;
-/// Number of binary-search erosion steps used to locate a sliver's medial core and exact width.
+/// Binary-search erosion steps for the initial medial sample (not a clearance proof).
 const SLIVER_SEARCH_STEPS: u8 = 10;
 /// Tolerance (in nanometres) for strict `< limit` comparisons to avoid round-off false positives.
 const WIDTH_TOL_NM: f64 = 0.5;
@@ -1074,6 +1074,47 @@ async fn is_protruding_sliver(opened: &Regions, opened_islands: &[Regions], cand
     max_protrusion > limit_nm as f64
 }
 
+/// An eroded core can collapse to a point or split before the final integer offset.
+/// Check the whole island, not just the component containing the initial sample.
+/// Signed clearance is 1-Lipschitz, so the center clearance plus the half-diagonal
+/// bounds every possible disk radius in a cell. Split depth-first on the longer axis.
+async fn isolated_below_limit(island: &Regions, limit_nm: i64) -> Option<bool> {
+    let required = (limit_nm as f64 - WIDTH_TOL_NM) * 0.5;
+    yield_unit().await;
+    let [x0, y0, x1, y1] = island.bounds_nm()?;
+    // A qualifying disk must fit entirely inside the island's bounding box.
+    let mut cells = vec![[x0 + required, y0 + required, x1 - required, y1 - required]];
+    while let Some([left, bottom, right, top]) = cells.pop() {
+        yield_unit().await;
+        if left > right || bottom > top {
+            continue;
+        }
+        let center = [(left + right) * 0.5, (bottom + top) * 0.5];
+        let radius = -island.signed_point_margin_nm(center).ok().flatten()?;
+        let dx = right - left;
+        let dy = top - bottom;
+        let reach = dx.hypot(dy) * 0.5;
+        if radius + reach < required {
+            continue;
+        }
+        // Do not report an unresolved tangency. Stop also at floating-point resolution.
+        if radius >= required || reach <= 0.001 {
+            return Some(false);
+        }
+        let [x, y] = center;
+        if dx >= dy && left < x && x < right {
+            cells.push([x, bottom, right, top]);
+            cells.push([left, bottom, x, top]);
+        } else if bottom < y && y < top {
+            cells.push([left, y, right, top]);
+            cells.push([left, bottom, right, y]);
+        } else {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
 /// Search for a medial core, suspending before each kernel invocation.
 async fn measure_sliver(parent: &Regions, target: &Regions, opened: Option<&Regions>, limit_nm: i64) -> Option<(f64, Point)> {
     let mut lo = 0;
@@ -1102,6 +1143,9 @@ async fn measure_sliver(parent: &Regions, target: &Regions, opened: Option<&Regi
     let margin = parent.signed_point_margin_nm(pt).ok().flatten()?;
     let width_nm = (-margin * 2.0).max(0.0);
     if width_nm + WIDTH_TOL_NM >= limit_nm as f64 {
+        return None;
+    }
+    if opened.is_none() && !isolated_below_limit(parent, limit_nm).await? {
         return None;
     }
     // Ensure protruding slivers report a point strictly inside `target` (outside `opened`).

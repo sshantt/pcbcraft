@@ -272,6 +272,28 @@ fn isolated_copper_strip_flags_copper_sliver() {
     assert!(findings(&check(&s, json!({"min_copper_sliver_nm":80_000})), "copper_sliver").is_empty());
 }
 
+/// At equality the only fitting disk touches all four sides. The center of a slightly
+/// eroded trapezoid's bounds is not the center of that disk.
+#[test]
+fn asymmetric_island_accepts_collapsed_core_at_equality() {
+    let (mut s, target) = board_with_net();
+    let top = copper_layers(&s)[0];
+    let points = [[0, 0], [300_000, 0], [150_000, 200_000], [0, 200_000]].map(|[x, y]| [6 * MM + x, 10 * MM + y]);
+    let id = add_zone(
+        &mut s,
+        top,
+        &target,
+        &points,
+        &[],
+        Options { connection: Connection::Solid, min_island_area_nm2: 0, min_width_nm: 0, ..Options::default() },
+    );
+    assert!(findings(&check(&s, json!({"min_copper_sliver_nm":200_000})), "copper_sliver").is_empty());
+    let report = check(&s, json!({"min_copper_sliver_nm":200_001}));
+    let found = findings(&report, "copper_sliver");
+    assert_eq!(found.len(), 1, "{report:#}");
+    assert_eq!(found[0]["items"], json!([id]));
+}
+
 /// Both a sharp standalone copper wedge (~0.05 mm) and a sharp wedge protruding from a wide
 /// copper pour trigger `copper_sliver`, while normal 90° and 45° corners stay quiet.
 #[test]
