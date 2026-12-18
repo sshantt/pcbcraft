@@ -71,16 +71,15 @@ impl Process {
         }
     }
 
-    /// Resolve the exact policy for a pad or via in a zone after footprint inheritance.
-    /// Without a pad or footprint override, the zone's style for `kind` applies.
-    pub(super) fn resolve(self, zone: &zones::Options, kind: zones::ObjectKind, through_hole: bool) -> (zones::Connection, i64, i64) {
+    /// Resolve the exact policy for a pad in a zone after footprint inheritance.
+    pub(super) fn resolve(self, zone: &zones::Options, through_hole: bool) -> (zones::Connection, i64, i64) {
         let connection = match self.zone_connection {
             Some(Connection::Solid) => zones::Connection::Solid,
             Some(Connection::Thermal) => zones::Connection::Thermal,
             Some(Connection::None) => zones::Connection::None,
             Some(Connection::ThermalThroughHole) if through_hole => zones::Connection::Thermal,
             Some(Connection::ThermalThroughHole) => zones::Connection::Solid,
-            None => zone.connection_for(kind),
+            None => zone.connection,
         };
         (connection, self.thermal_gap_nm.unwrap_or(zone.thermal_gap_nm), self.thermal_spoke_width_nm.unwrap_or(zone.spoke_width_nm))
     }
@@ -105,7 +104,7 @@ impl Process {
         }
         let side = if mounting { CopperSelector::Mounting } else { CopperSelector::Opposite };
         let mut land = OffsetLand {
-            geometry: if mounting { pad.land() } else { pad.opposite_copper.clone().unwrap_or_else(|| pad.land()) },
+            geometry: if mounting { pad.land() } else { pad.opposite_copper.as_deref().cloned().unwrap_or_else(|| pad.land()) },
             offset: crate::schematic::Point { x_nm: 0, y_nm: 0 },
         };
         if let Some(stack) = &pad.pad_stack {
@@ -140,13 +139,22 @@ impl Process {
     }
 }
 
-/// Index only pads with authored process intent so ordinary copper objects stay cheap to prepare.
-pub(super) fn projected(view: BoardView<'_>, includes: impl Fn(Process) -> bool + Copy) -> BTreeMap<String, (Process, bool)> {
+/// Preserve which overrides came from the pad rather than its footprint.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Projected {
+    pub process: Process,
+    pub through_hole: bool,
+    pub explicit: [bool; 3],
+}
+
+/// Index authored process intent and, for fill, distinguish drilled pads even without overrides.
+pub(super) fn projected(view: BoardView<'_>, classify: bool, includes: impl Fn(Process) -> bool + Copy) -> BTreeMap<String, Projected> {
     let board = &view.project().board;
-    if !board
-        .definitions
-        .values()
-        .any(|definition| definition.process.is_some_and(includes) || definition.pads.iter().any(|pad| pad.process.is_some_and(includes)))
+    if !classify
+        && !board
+            .definitions
+            .values()
+            .any(|definition| definition.process.is_some_and(includes) || definition.pads.iter().any(|pad| pad.process.is_some_and(includes)))
     {
         return BTreeMap::new();
     }
@@ -156,15 +164,18 @@ pub(super) fn projected(view: BoardView<'_>, includes: impl Fn(Process) -> bool 
         .filter_map(|footprint| Some((footprint, board.definition_for(footprint)?)))
         .flat_map(|(footprint, definition)| {
             definition.pads.iter().filter_map(move |default_pad| {
-                let mut process = default_pad.process.unwrap_or_default().inherit(definition.process.unwrap_or_default());
-                (process != Process::default() && includes(process)).then(|| {
-                    let pad = footprint.pad_overrides.get(&default_pad.number).unwrap_or(default_pad);
+                let local = default_pad.process.unwrap_or_default();
+                let mut process = local.inherit(definition.process.unwrap_or_default());
+                let pad = footprint.pad_overrides.get(&default_pad.number).unwrap_or(default_pad);
+                let through_hole = pad.drill_nm.is_some() || pad.plated_slot.is_some();
+                ((classify && through_hole) || includes(process)).then(|| {
                     process.thermal_spoke_angle_mdeg = process.thermal_spoke_angle_mdeg.map(|angle| {
                         let local = i32::from(pad.rotation) * 1000 + angle as i32;
                         let local = if footprint.bottom { -local } else { local };
                         (i32::from(footprint.rotation) * 1000 + local).rem_euclid(90_000) as u32
                     });
-                    (format!("footprint-{}:{}", footprint.id, pad.number), (process, pad.drill_nm.is_some() || pad.plated_slot.is_some()))
+                    let explicit = [local.zone_connection.is_some(), local.thermal_gap_nm.is_some(), local.thermal_spoke_width_nm.is_some()];
+                    (format!("footprint-{}:{}", footprint.id, pad.number), Projected { process, through_hole, explicit })
                 })
             })
         })

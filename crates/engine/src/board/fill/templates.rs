@@ -137,7 +137,8 @@ impl Spokes {
         Self { at: relative(self.at, origin), ..self }
     }
 
-    /// The four axis-aligned spoke rectangles, each starting inside the pad at its center.
+    /// The four spoke rectangles, each starting inside the pad at its center, turned by
+    /// `angle_mdeg` around that center (axis-aligned at zero).
     fn regions(self) -> [Result<Regions, String>; 4] {
         let Self { at: [x, y], length, width, angle_mdeg } = self;
         let lo = width / 2;
@@ -175,7 +176,6 @@ fn join(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ThermalPad {
-    /// The copper body; `None` when the contour has no reusable template placement.
     body: Option<ContourPlacement>,
     gap: Option<ContourPlacement>,
     spokes: Spokes,
@@ -200,6 +200,8 @@ pub(super) struct Thermal {
 
 impl Thermal {
     /// Prepare one pad's copper body, its clearance gap and its four candidate spokes.
+    /// A contour without a compact placement is built in absolute coordinates and never
+    /// uses a local template.
     pub(super) fn new(object: &Object, width: i64, gap: i64, angle_mdeg: u32, memo: &Memo) -> Result<Self, String> {
         let contour = &object.contour;
         let margin = gap + CLEARANCE_RESERVE_NM;
@@ -335,19 +337,19 @@ pub(super) fn recount_retained_spokes(
     retained: &[Island],
     canceled: Option<&AtomicBool>,
 ) -> Result<(), String> {
-    let mut gaps = None;
-    for ((thermal, index), count) in thermals.iter().zip(pad_indices).zip(counts) {
+    let gaps = std::sync::OnceLock::new();
+    let pending: Vec<_> = thermals.iter().zip(pad_indices).enumerate().filter(|(i, (_, index))| counts[*i] != 0 && removed.contains(index)).collect();
+    let results = batch::ordered(&pending, |&(_, (thermal, index))| {
         check_cancel(canceled)?;
-        if *count == 0 || !removed.contains(index) {
-            continue;
-        }
         let islands: Vec<_> = retained.iter().filter(|island| island.contacts.contains(index)).map(|island| &island.region).collect();
-        *count = if islands.is_empty() {
-            0
-        } else {
-            let gaps = gaps.get_or_insert_with(|| Cuts::new(thermals.iter().map(|pad| pad.gap.clone()).collect()));
-            retained_spokes(thermal, &islands, gaps, canceled)?
-        };
+        if islands.is_empty() {
+            return Ok(0);
+        }
+        let gaps = gaps.get_or_init(|| Cuts::new(thermals.iter().map(|pad| pad.gap.clone()).collect()));
+        retained_spokes(thermal, &islands, gaps, canceled)
+    });
+    for ((i, _), result) in pending.into_iter().zip(results) {
+        counts[i] = result?;
     }
     Ok(())
 }
@@ -447,6 +449,11 @@ mod tests {
     /// capsules, through the reusable local path (twice, the second time from the memo)
     /// and through the absolute path. All three counts must agree.
     fn hemmed_spokes(blocks: &[(Point, Point, f64)]) -> usize {
+        hemmed_spokes_at(0, blocks)
+    }
+
+    /// [`hemmed_spokes`] with the spokes turned by `angle_mdeg` around the pad center.
+    fn hemmed_spokes_at(angle_mdeg: u32, blocks: &[(Point, Point, f64)]) -> usize {
         let stock = Regions::polygon(&[[0, 0], [10_000_000, 0], [10_000_000, 10_000_000], [0, 10_000_000]]).unwrap();
         let pad = object(5_000_000, 5_000_000);
         let (width, gap) = (260_001, 300_000);
@@ -454,7 +461,7 @@ mod tests {
         let memo = Memo::default();
         let local = || {
             let keepouts = contours.iter().map(|contour| Keepout::physical(contour, 0, &memo).unwrap()).collect();
-            let thermal = Thermal::new(&pad, width, gap, 0, &memo).unwrap();
+            let thermal = Thermal::new(&pad, width, gap, angle_mdeg, &memo).unwrap();
             thermal_cuts(&stock, keepouts, &[thermal], &memo, None).unwrap().1
         };
         let first = local();
@@ -463,7 +470,7 @@ mod tests {
         let foreign = Cuts::new(contours.iter().map(|contour| region(contour, 0).unwrap()).collect());
         let gaps = vec![region(&pad.contour, gap + CLEARANCE_RESERVE_NM).unwrap()];
         let bodies = [region(&pad.contour, 0).unwrap()];
-        let spokes = [Spokes::new(&pad, width, gap, 0)];
+        let spokes = [Spokes::new(&pad, width, gap, angle_mdeg)];
         let (_, absolute) = cuts::thermal_gaps(Some(&stock), &foreign, gaps, &bodies, spoke_candidates(&spokes), None).unwrap();
         assert_eq!(absolute, first);
         assert_eq!(first.len(), 1);
@@ -484,6 +491,11 @@ mod tests {
         // The fill keeps that stub, but it no longer joins the pad, so it is not counted.
         let severed = (p(4.65, 4.4), p(4.65, 5.6), 50_000.);
         assert_eq!(hemmed_spokes(&[east, north, south, severed]), 0);
+    }
+
+    #[test]
+    fn turned_spokes_are_counted_alike_on_the_local_and_absolute_paths() {
+        assert_eq!(hemmed_spokes_at(45_000, &[]), 4);
     }
 
     #[test]
