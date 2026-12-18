@@ -223,9 +223,11 @@ impl Drc {
         if self.live { self.configure_live(false, self.selected) } else { self.abort() }
     }
 
-    /// Discard obsolete work without disabling automatic checks after an edit.
-    fn abort(&mut self) -> bool {
+    /// Stop pending work without disabling live checks or clearing completed markers.
+    pub(super) fn abort(&mut self) -> bool {
         if self.waiting {
+            // Input cancellation can interrupt a live check without changing the revision.
+            self.attempted_live = None;
             self.generation = self.generation.wrapping_add(1);
             self.waiting = false;
             self.notice = Some("Check canceled".into());
@@ -882,7 +884,9 @@ mod tests {
         let target = session.project().unwrap().board_target().unwrap();
         let top = session.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id;
         let outline = LiveChecks { outline: true, ..Default::default() };
-        let mut drc = Drc { open: true, ..Drc::default() };
+        let mut view = crate::editor_view::EditorView::default();
+        let drc = &mut view.board.drc;
+        drc.open = true;
         drc.configure_live(true, outline);
         let finish = |drc: &mut Drc, session: &Session| {
             for _ in 0..100 {
@@ -890,27 +894,40 @@ mod tests {
             }
             assert!(!drc.pending());
         };
-        finish(&mut drc, &session);
+        finish(drc, &session);
         assert_eq!(drc.status(Some(target), &session), "Live DRC: no selected findings");
         let points = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }];
         session
             .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":50_000,"points":points,"expected_revision":session.revision()}))
             .unwrap();
-        finish(&mut drc, &session);
+        finish(drc, &session);
         assert_eq!(drc.markers(Some(target), &session).len(), 1);
         let generation = drc.generation;
+        view.release_input();
+        let drc = &mut view.board.drc;
+        assert!(drc.live);
+        assert_eq!(drc.selected, outline);
+        assert_eq!(drc.markers(Some(target), &session).len(), 1);
         drc.poll(&session, Some(target));
         assert_eq!(drc.generation, generation);
+        drc.request(&session, target, Vec::new()).unwrap();
+        view.cancel_gesture();
+        let drc = &mut view.board.drc;
+        assert!(!drc.pending());
+        assert!(drc.live);
+        let aborted = drc.generation;
+        finish(drc, &session);
+        assert_ne!(drc.generation, aborted);
         session.open_snapshot(session.snapshot().unwrap());
         assert!(drc.markers(Some(target), &session).is_empty());
-        finish(&mut drc, &session);
+        finish(drc, &session);
         assert_eq!(drc.markers(Some(target), &session).len(), 1);
         drc.configure_live(true, LiveChecks { outline: false, courtyards: true, ..outline });
         assert!(drc.markers(Some(target), &session).is_empty());
-        finish(&mut drc, &session);
+        finish(drc, &session);
         assert_eq!(drc.status(Some(target), &session), "Live DRC: no selected findings");
         drc.run(&session, target).unwrap();
-        finish(&mut drc, &session);
+        finish(drc, &session);
         assert!(!drc.live);
         assert!(drc.report().unwrap().total > 1);
     }
