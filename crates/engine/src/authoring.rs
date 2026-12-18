@@ -63,8 +63,8 @@ const PAD_NET_AREA_ITEM_FORMAT: &str = "pcbcraft-library-item/17";
 const FINISHED_HOLE_ITEM_FORMAT: &str = "pcbcraft-library-item/18";
 /// Library item format 18 plus drawing-layer roles on footprint user layers and artwork or fields
 /// on the sided assembly, 3D body or courtyard layer, which it requires. Every format 18 feature
-/// is optional here. Older formats refuse this vocabulary, so a release that predates it reports a
-/// newer item instead of failing on an unknown field.
+/// is optional here. Earlier item headers refuse this vocabulary in this build. Releases that
+/// predate format 19 have no newer-item check, so they fail on the unknown field or variant.
 const ROLE_ITEM_FORMAT: &str = "pcbcraft-library-item/19";
 const HISTORY: usize = 64;
 

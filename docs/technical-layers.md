@@ -65,10 +65,11 @@ document the board as a whole and do not follow a part.
 | `dimensions` | board | Dimension lines and measurements | no | Fabrication drawing (#59) |
 | `assembly_notes` | board | Board or panel notes that are not part outlines | no | Assembly drawings (#59) |
 
-Roles and the new `assembly`, `body_3d` and `courtyard` technical purposes are
-stored, saved, reopened and reported today, but nothing reads them yet: no
-check, output or view uses a role, and artwork on these technical purposes does
-not reach the Gerber X3 layers or the 3D view. The uses above are planned. The
+Roles are stored, saved, reopened and reported today, but no check, output or
+view uses a role yet. Footprint artwork on the new `assembly`, `body_3d` and
+`courtyard` technical layers is drawn in the board view on the matching front or
+back drawing layer of the board setup, when the setup has one, but it does not
+reach the Gerber X3 layers or the 3D view. The uses above are planned. The
 courtyard check and the Gerber X3 output that exist today work from footprint
 courtyard outlines and part data, not from roles.
 
