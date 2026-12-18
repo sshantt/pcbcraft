@@ -311,16 +311,17 @@ fn dense_overlap_visits_at_most_one_pair_per_poll() {
 }
 
 async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option<i64>, sliver: Option<i64>, layer: &str, found: &mut Findings) {
-    // The outer probe catches one-nanometre shortfalls but can erase legal shoulders
-    // along with the bridge. If it found no neck, try one smaller opening to recover
-    // those contacts. Only the original limit decides the measured width verdict.
-    let mut found_neck = false;
+    // A whole-nanometre opening cannot separate a 149999 nm bridge from
+    // 150000 nm shoulders. Preserve such contacts directly on the source walls.
+    let mut markers = Vec::new();
+    if let Some(limit) = conn {
+        straight_necks(island, members, limit, layer, found, &mut markers).await;
+    }
+    // A smaller opening can recover other collapsed contacts. Suppress duplicates
+    // locally, not across the island: another bridge may still need that probe.
     let probes = [(conn, false), (sliver.filter(|_| sliver != conn), false), (conn, true)];
     for (limit, recover_contacts) in probes {
         let Some(limit) = limit else { continue };
-        if recover_contacts && found_neck {
-            continue;
-        }
         yield_unit().await;
         let radius = opening_radius(limit);
         let radius = if recover_contacts { radius - OPENING_RETRY_STEP_NM.min(radius / 2) } else { radius };
@@ -331,7 +332,18 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                 yield_unit().await;
                 let candidate = &d.component;
                 if let Some((width, at)) = measure_neck(island, opened, &result.opened_islands, candidate, members, limit).await {
-                    found_neck = true;
+                    let mut duplicate = false;
+                    for &marker in &markers {
+                        yield_unit().await;
+                        if candidate.signed_point_margin_nm(marker).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM) {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if duplicate {
+                        continue;
+                    }
+                    markers.push([at.x_nm as f64, at.y_nm as f64]);
                     let items = attribute_items(candidate, members).await;
                     publish(
                         found,
@@ -378,6 +390,94 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
             yield_unit().await;
         }
     }
+}
+
+/// Test the actual parallel span, including a step on only one wall. A disk
+/// of the rule diameter must fit immediately beyond each end, so an isolated
+/// strip, a free tip or an ordinary corner cannot count as a bridge.
+async fn straight_necks(island: &Regions, members: &[MemberRegion], limit: i64, layer: &str, found: &mut Findings, markers: &mut Vec<[f64; 2]>) {
+    yield_unit().await;
+    let Ok(boundaries) = island.boundaries() else { return };
+    let mut lines = Vec::new();
+    for boundary in &boundaries {
+        yield_unit().await;
+        for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
+            yield_unit().await;
+            for edge in GeomEdge::from_boundary_loop(edges) {
+                yield_unit().await;
+                if let GeomEdge::Line(a, b) = edge {
+                    for &(c, d) in &lines {
+                        yield_unit().await;
+                        let Some((width, mid)) = straight_throat(island, a, b, c, d, limit as f64).await else { continue };
+                        let mut names = BTreeSet::new();
+                        for member in members {
+                            yield_unit().await;
+                            if member.region.signed_point_margin_nm(mid).ok().flatten().is_some_and(|m| m <= ATTRIBUTION_GAP_NM) {
+                                names.insert(member.name.clone());
+                            }
+                        }
+                        let mut items = Vec::new();
+                        while let Some(name) = names.pop_first() {
+                            yield_unit().await;
+                            items.push(name);
+                        }
+                        markers.push(mid);
+                        publish(
+                            found,
+                            Violation {
+                                kind: Kind::ConnectionWidth,
+                                message: format!("Copper connection width {} on {layer} is below the {} rule", mm(width), mm(limit as f64)),
+                                at: point_round(mid),
+                                items,
+                                nets: Vec::new(),
+                            },
+                        )
+                        .await;
+                    }
+                    lines.push((a, b));
+                }
+            }
+        }
+    }
+    release_boundaries(boundaries).await;
+}
+
+async fn straight_throat(island: &Regions, a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], limit: f64) -> Option<(f64, [f64; 2])> {
+    let ab = sub(b, a);
+    let cd = sub(d, c);
+    let len = hypot(ab);
+    if dot(ab, cd) >= 0.0 || cross(ab, cd).abs() > 1e-6 * len.min(hypot(cd)) {
+        return None;
+    }
+    let u = [ab[0] / len, ab[1] / len];
+    let lo = dot(sub(d, a), u).max(0.0);
+    let hi = dot(sub(c, a), u).min(len);
+    let gap = cross(u, sub(c, a));
+    let width = gap.abs();
+    if hi <= lo || width <= WIDTH_TOL_NM || width + WIDTH_TOL_NM >= limit {
+        return None;
+    }
+    let point = |along: f64, across: f64| [a[0] + u[0] * along - u[1] * across, a[1] + u[1] * along + u[0] * across];
+    let mid = point((lo + hi) / 2.0, gap / 2.0);
+    yield_unit().await;
+    if -island.signed_point_margin_nm(mid).ok()?? + 1e-6 < width / 2.0 {
+        return None;
+    }
+    let radius = limit / 2.0;
+    for along in [lo - radius, hi + radius] {
+        let mut fits = false;
+        for across in [gap / 2.0, gap.signum() * radius, gap - gap.signum() * radius] {
+            yield_unit().await;
+            if -island.signed_point_margin_nm(point(along, across)).ok()?? + 1e-6 >= radius {
+                fits = true;
+                break;
+            }
+        }
+        if !fits {
+            return None;
+        }
+    }
+    Some((width, mid))
 }
 
 /// Compare canonical keys without a synchronous walk over a shared prefix of item names.

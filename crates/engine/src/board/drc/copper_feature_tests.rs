@@ -190,6 +190,52 @@ fn limit_width_shoulders_still_anchor_a_narrow_connection() {
     }
 }
 
+#[test]
+fn mixed_and_near_limit_necks_keep_independent_markers() {
+    for widths in [vec![400_000, 100_000, 400_000, 100_000, 150_000], vec![150_000, 149_000, 150_000], vec![150_000, 149_999, 150_000]] {
+        let (mut s, target) = board_with_net();
+        let top = copper_layers(&s)[0];
+        let mut outline = Vec::new();
+        for (i, &width) in widths.iter().enumerate() {
+            let x = (5 + i as i64) * MM;
+            let y = 5_075_000 - width / 2;
+            outline.extend([[x, y], [x + MM, y]]);
+        }
+        for (i, &width) in widths.iter().enumerate().rev() {
+            let x = (5 + i as i64) * MM;
+            let y = 5_075_000 - width / 2 + width;
+            if outline.last().unwrap()[1] == y {
+                outline.pop();
+            } else {
+                outline.push([x + MM, y]);
+            }
+            outline.push([x, y]);
+        }
+        let id = add_zone(
+            &mut s,
+            top,
+            &target,
+            &outline,
+            &[],
+            Options { connection: Connection::Solid, min_island_area_nm2: 0, min_width_nm: 0, ..Options::default() },
+        );
+        let params = json!({"min_connection_width_nm":150_000});
+        let report = check(&s, params.clone());
+        let found = findings(&report, "connection_width");
+        assert_eq!(found.len(), widths.len() / 2, "{widths:?}: {report:#}");
+        for i in (1..widths.len()).step_by(2) {
+            let x = (5 + i as i64) * MM + MM / 2;
+            assert!(
+                found.iter().any(|v| v["items"] == json!([id]) && v["at"]["x_nm"] == x && (v["at"]["y_nm"].as_i64().unwrap() - 5_075_000).abs() <= 1),
+                "{found:?}"
+            );
+        }
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+    }
+}
+
 /// A pad-to-pour thermal relief with 0.10 mm spokes fails a 0.15 mm minimum connection width
 /// rule and passes at 0.10 mm.
 #[test]
