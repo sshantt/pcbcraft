@@ -75,7 +75,7 @@ impl Default for Drc {
             generation: 0,
             waiting: false,
             live: false,
-            selected: LiveChecks { clearance: true, outline: true, courtyards: true },
+            selected: LiveChecks::ALL,
             attempted_live: None,
             notice: None,
             hidden_layers_hint: None,
@@ -497,6 +497,10 @@ impl Drc {
                 pcbcraft_chrome::controls::checkbox(ui, &mut selected.clearance, "Copper clearance");
                 pcbcraft_chrome::controls::checkbox(ui, &mut selected.outline, "Board outline and edges");
                 pcbcraft_chrome::controls::checkbox(ui, &mut selected.courtyards, "Courtyard overlap");
+                ui.horizontal_wrapped(|ui| {
+                    pcbcraft_chrome::controls::checkbox(ui, &mut selected.silkscreen, "Silkscreen");
+                    pcbcraft_chrome::controls::checkbox(ui, &mut selected.holes, "Hole spacing");
+                });
                 ui.label(shell::dim(if selected.any() { "Other checks run only in a full check." } else { "Select at least one live check." }));
             }
             cancel_deferred_frame |= self.configure_live(live, selected);
@@ -877,7 +881,7 @@ mod tests {
         session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
         let target = session.project().unwrap().board_target().unwrap();
         let top = session.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id;
-        let outline = LiveChecks { clearance: false, outline: true, courtyards: false };
+        let outline = LiveChecks { outline: true, ..Default::default() };
         let mut drc = Drc { open: true, ..Drc::default() };
         drc.configure_live(true, outline);
         let finish = |drc: &mut Drc, session: &Session| {

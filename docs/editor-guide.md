@@ -1351,8 +1351,13 @@ An edit removes the report, its navigation targets and its canvas markers. Choos
 **Run again** to check the new revision.
 
 For automatic updates, turn on **Live checks** in the card and choose copper clearance,
-board outline and edges, or courtyard overlap. The selected checks refresh after edits
-while the card is open. Clearing the selection stops live work and removes its markers.
+board outline and edges, courtyard overlap, silkscreen or hole spacing. Hole spacing
+uses the configured hole-to-hole and hole-to-copper limits. The selected checks refresh
+after edits while the card is open. Clearing the selection stops live work and removes
+its markers. Over MCP, pass `live_checks` to `pcb.check_design` with one or more of
+`clearance`, `outline`, `courtyards`, `silkscreen` and `holes` set to `true`. For example,
+`{"live_checks":{"courtyards":true,"holes":true}}` excludes silkscreen. Omit the
+object for a full check. Neither operation edits the board.
 A live result covers only the selected checks, not zone diagnostics, shorts, dimensions
 or unrouted connections. **Run full check** stops monitoring and checks the whole board.
 Canceling a live check or closing the card also stops monitoring.

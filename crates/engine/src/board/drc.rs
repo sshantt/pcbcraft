@@ -622,6 +622,7 @@ fn capture_class_rules(
     view: BoardView<'_>,
     geometry: &BoardGeometry,
     effective: &super::rules::Effective,
+    live: Option<LiveChecks>,
     found: &mut Findings,
 ) -> Option<super::class_rules::Context> {
     let captured =
@@ -653,11 +654,17 @@ fn capture_class_rules(
     let vias: std::collections::BTreeSet<_> = view.vias().iter().map(|via| via.id.to_string()).collect();
     let mut conflicts = BTreeMap::<(usize, String), Vec<String>>::new();
     for (name, &index) in &context.objects {
-        let mut needed = vec![ClearanceNm, EdgeClearanceNm];
-        if tracks.contains(name) {
+        let mut needed = Vec::new();
+        if live.is_none_or(|checks| checks.clearance) {
+            needed.push(ClearanceNm);
+        }
+        if live.is_none_or(|checks| checks.outline) {
+            needed.push(EdgeClearanceNm);
+        }
+        if live.is_none() && tracks.contains(name) {
             needed.push(MinTrackWidthNm);
         }
-        if vias.contains(name) {
+        if live.is_none() && vias.contains(name) {
             needed.extend([MinViaDiameterNm, MaxViaDiameterNm, MinViaDrillNm, MaxViaDrillNm, MinAnnularRingNm]);
         }
         if let Err(error) = context.policies[index].require(&needed) {
@@ -803,7 +810,7 @@ impl BoardView<'_> {
             }
         }
         let effective = self.effective_rules();
-        let class_rules = capture_class_rules(self, &geometry, &effective, &mut Findings::default());
+        let class_rules = capture_class_rules(self, &geometry, &effective, None, &mut Findings::default());
         let findings = geometry
             .clearance_pairs(effective.values.clearance_nm, class_rules.as_ref())
             .filter(|decision| [decision.first, Some(decision.second)].into_iter().flatten().any(|index| edited(&geometry.items[index].name)))
@@ -860,7 +867,7 @@ impl BoardView<'_> {
             Ok(geometry) => geometry,
             Err(message) => return self.unsupported_geometry(&effective, page, message),
         };
-        let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
+        let class_rules = capture_class_rules(self, &geometry, &effective, None, &mut found);
         let holes = holes::board_holes(self, &effective.hole_spacing);
         let items = &geometry.items;
         let (fill, problems) = super::fill::diagnostics_with_fill(self, &geometry, rules);
@@ -1845,6 +1852,11 @@ impl Session {
     /// Validate the board address, rules and optional `offset`/`limit` page, then report every
     /// finding's count and the requested page of the canonical order without editing anything.
     pub fn check_design(&self, params: &Value) -> Result<Value, CommandError> {
+        if params.get("live_checks").is_some() {
+            let mut job = self.design_check_job(params)?;
+            while !job.step(4096) {}
+            return Ok(json!(job.take_report()));
+        }
         let (view, effective, page) = self.design_check_inputs(params)?;
         Ok(json!(view.check_design_resolved(effective, page)))
     }
@@ -1869,7 +1881,7 @@ impl Session {
             overrides = json!({});
         }
         if let Some(fields) = overrides.as_object_mut() {
-            for name in ["board", "offset", "after", "limit", "fingerprint"] {
+            for name in ["board", "offset", "after", "limit", "fingerprint", "live_checks"] {
                 fields.remove(name);
             }
         }
