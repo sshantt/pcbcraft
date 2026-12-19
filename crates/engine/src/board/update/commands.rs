@@ -182,7 +182,7 @@ impl CachedPlan {
     /// Borrow the complete report for size checking or explicit preview inspection.
     fn report(&self) -> BoardUpdatePreview<'_> {
         let mut report = BoardUpdatePreview::native(&self.base, &self.accepted, &self.proposed, &self.changes, &self.selection.choices);
-        if !self.directives.messages.is_empty() || !self.directives.conflicts.is_empty() {
+        if !self.directives.messages.is_empty() || !self.directives.conflicts.is_empty() || self.directives.changed {
             report.directives = Some(&self.directives);
             report.can_apply &= self.directives.conflicts.is_empty();
         }
@@ -288,7 +288,10 @@ impl Session {
         let mut directives = super::DirectiveReview::default();
         let partial = !excluded.is_empty() || !changes.blockers.is_empty();
         let mut candidate = None;
-        if !snapshot.schematic_directives().is_empty() || !snapshot.board.electrical_targets.is_empty() {
+        if !snapshot.schematic_directives().is_empty()
+            || !snapshot.board.electrical_targets.is_empty()
+            || !snapshot.board.applied_directives.is_empty()
+        {
             if partial {
                 directives.deferred = true;
                 directives.messages.push("Schematic directives deferred until a complete board update.".into());

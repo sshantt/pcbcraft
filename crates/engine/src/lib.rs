@@ -9009,6 +9009,9 @@ impl Session {
                     if !p.board.electrical_targets.is_empty() {
                         value["electrical_targets"] = json!({"status":"UNRESOLVED","directives":p.board.electrical_targets.as_slice()});
                     }
+                    if !p.board.applied_directives.is_empty() {
+                        value["applied_directives"] = json!(p.board.applied_directives.as_ref());
+                    }
                     let groups = board.inspect_matching_groups();
                     if !groups.is_empty() { value["matching_groups"] = json!(groups); }
                     if board.keeps_layout() { value["dimension_follow"] = json!(board::relations::Follow::KeepLayout); }
@@ -11919,6 +11922,7 @@ impl Session {
         }
         if before.reference_intent == after.reference_intent
             && before.electrical_targets == after.electrical_targets
+            && before.applied_directives == after.applied_directives
             && before.dimension_follow == after.dimension_follow
             && before.rules == after.rules
         {
@@ -11927,6 +11931,7 @@ impl Session {
         let mut candidate = (**after).clone();
         candidate.reference_intent = before.reference_intent.clone();
         candidate.electrical_targets = before.electrical_targets.clone();
+        candidate.applied_directives = before.applied_directives.clone();
         candidate.dimension_follow = before.dimension_follow;
         let copper = |rules: &Option<board::rules::Settings>| {
             let rules = rules.as_ref();

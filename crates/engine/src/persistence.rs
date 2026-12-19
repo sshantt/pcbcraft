@@ -633,6 +633,7 @@ impl Encoder {
             || !project.design_rules.is_empty()
             || !project.schematic_directives.is_empty()
             || !project.board.electrical_targets.is_empty()
+            || !project.board.applied_directives.is_empty()
             || project.board.placement_origin.is_some()
             || !project.board.assembly_profiles.is_empty()
             || !project.assembly_profiles.is_empty()

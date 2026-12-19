@@ -1562,17 +1562,24 @@ or evidence of a filled plane. Selection copies do not carry them.
 Update PCB (`pcb.preview_update`) maps each persistent net through its component
 terminals to the proposed board. Check `directives.messages` and `conflicts`
 before `pcb.apply_update`. A complete update creates board-and-net scoped
-rules, assigns classes and creates pairs in the same undo step. A partial update
-defers directives. A conflicting rule at the same scope and priority must be
-reconciled first. Removing a request does not delete independent rules, class
-assignments or pairs; edit those explicitly.
+rules, assigns classes and creates pairs in the same undo step, and records
+those directive-created artifacts in the board's optional `applied_directives`
+object (omitted when empty, with optional nonempty `rules`, `classes` and
+`pairs` lists). Subsequent complete updates propagate schematic directive edits
+and deletions to unmodified directive-created rules, class bindings and pairs
+while keeping their rule and pair UUIDs stable across in-place edits. A partial
+update defers directive changes and deletions. Independent (manually authored
+or manually edited) rules, class assignments and pairs are never silently
+overwritten or removed; a conflicting rule at the same scope and priority must
+be reconciled first.
 
 The board's optional `electrical_targets` array retains the accepted pair gaps,
 reference requests and impedance targets in directive order, without duplicating
 rule or class entries. The next complete update replaces this list. Inspect
 `project.boards[].electrical_targets` for the accepted directives and their
-`UNRESOLVED` status. Transfer does not require a stackup or claim an impedance
-calculation or a connected reference plane.
+`UNRESOLVED` status, and `project.boards[].applied_directives` for managed
+directive-created rules, classes and pairs. Transfer does not require a stackup
+or claim an impedance calculation or a connected reference plane.
 
 ### Intentional no-connect records
 

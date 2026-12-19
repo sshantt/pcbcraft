@@ -920,6 +920,8 @@ struct BoardDocument {
     reference_intent: Option<crate::board::reference_intent::StoredReferenceIntent>,
     #[serde(default, deserialize_with = "present")]
     electrical_targets: Option<Vec<crate::directives::Directive>>,
+    #[serde(default, deserialize_with = "present")]
+    applied_directives: Option<crate::directives::AppliedDirectives>,
     /// The sticky pad-override compatibility marker, hidden by higher headers that choose
     /// their own format number. Only the reference formats 83 and 84, the curved-drawing
     /// format 85 and the stitch-group format 86 write it explicitly;
@@ -1918,6 +1920,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             format: BOARD_FORMAT.into(),
             reference_intent: None,
             electrical_targets: None,
+            applied_directives: None,
             pad_override_format: None,
             relations: None,
             dimension_follow: None,
@@ -3139,6 +3142,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         crate::directives::validate_targets(project_data, &targets)?;
         Arc::make_mut(&mut project_data.board).electrical_targets = Arc::new(targets);
     }
+    if let Some(applied) = board.applied_directives {
+        if applied.is_empty() || project_data.board_target().is_none() {
+            return Err("board.json: applied directives require a board and a nonempty record".into());
+        }
+        applied.validate(project_data).map_err(|e| format!("board.json: {e}"))?;
+        Arc::make_mut(&mut project_data.board).applied_directives = Arc::new(applied);
+    }
     if let Some(groups) = board.matching_groups {
         Arc::make_mut(&mut project_data.board).matching_groups = Arc::new(groups);
         crate::board::matching_groups::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
@@ -3878,6 +3888,7 @@ impl DocumentsEncoder {
                     let has_rules = !p.design_rules.is_empty();
                     crate::directives::validate(p, p.schematic_directives())?;
                     crate::directives::validate_targets(p, &p.board.electrical_targets)?;
+                    p.board.applied_directives.validate(p)?;
                     let recipes = p.output_recipes();
                     crate::board::output_recipe::validate_recipes(recipes, p.board_target().map(|target| target.board))?;
                     if p.pin_function_count() > crate::pin_functions::MAX_CHOICES {
@@ -5894,6 +5905,14 @@ impl BoardRows {
                 .saturating_add(list(board.reference_intent.reviewed_lineage().len()))
                 .saturating_add(2)
         };
+        let applied = if board.applied_directives.is_empty() {
+            0
+        } else {
+            list(board.applied_directives.rules.len())
+                .saturating_add(list(board.applied_directives.classes.len()))
+                .saturating_add(list(board.applied_directives.pairs.len()))
+                .saturating_add(2)
+        };
         1usize
             .saturating_add(graphics)
             .saturating_add(list(board.zones.len()))
@@ -5907,6 +5926,7 @@ impl BoardRows {
             .saturating_add(list(board.local_nets.rows().len()))
             .saturating_add(intent)
             .saturating_add(if board.electrical_targets.is_empty() { 0 } else { list(board.electrical_targets.len()) })
+            .saturating_add(applied)
             .saturating_add(1)
     }
 
@@ -6000,8 +6020,43 @@ impl BoardRows {
                 bytes.write_all(b"  },\n").map_err(|error| error.to_string())?;
                 self.advance();
             }
-            17 if !board.electrical_targets.is_empty() => self.optional_rows(bytes, b"  \"electrical_targets\": [\n", &board.electrical_targets)?,
-            17 | 18 => {
+            17 => {
+                if board.electrical_targets.is_empty() {
+                    self.phase = 18;
+                    return self.step(bytes, board);
+                }
+                self.optional_rows(bytes, b"  \"electrical_targets\": [\n", &board.electrical_targets)?;
+            }
+            18 => {
+                if board.applied_directives.is_empty() {
+                    self.phase = 23;
+                    return self.step(bytes, board);
+                }
+                bytes.write_all(b"  \"applied_directives\": {\n").map_err(|error| error.to_string())?;
+                self.advance();
+            }
+            19 => self.optional_rows_with_end(
+                bytes,
+                b"    \"rules\": [\n",
+                if board.applied_directives.classes.is_empty() && board.applied_directives.pairs.is_empty() {
+                    b"    ]\n"
+                } else {
+                    b"    ],\n"
+                },
+                &board.applied_directives.rules,
+            )?,
+            20 => self.optional_rows_with_end(
+                bytes,
+                b"    \"classes\": [\n",
+                if board.applied_directives.pairs.is_empty() { b"    ]\n" } else { b"    ],\n" },
+                &board.applied_directives.classes,
+            )?,
+            21 => self.optional_rows_with_end(bytes, b"    \"pairs\": [\n", b"    ]\n", &board.applied_directives.pairs)?,
+            22 => {
+                bytes.write_all(b"  },\n").map_err(|error| error.to_string())?;
+                self.advance();
+            }
+            23 => {
                 let open: &[u8] = if board.assignments.is_empty() { b"  \"footprints\": [\n" } else { b"  \"assignments\": [\n" };
                 bytes.write_all(open).map_err(|error| error.to_string())?;
                 return Ok(true);

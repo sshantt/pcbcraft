@@ -120,7 +120,22 @@ fn directive_transfer_only_update_rejects_stale_or_conflicting_review() {
     let current = plan(&mut s);
     assert_eq!(current["directives"]["changed"], true);
     edit(&mut s, APPLY_UPDATE, json!({"plan_token":current["plan_token"]}));
+    let created_rule = s.project().unwrap().design_rules()[0].clone();
+    // Editing an unmodified directive-owned rule propagates in place on Update PCB.
     request["directives"][0]["entries"][1]["value_nm"] = json!(270000);
+    edit(&mut s, crate::directives::SET, request.clone());
+    let updated = plan(&mut s);
+    assert_eq!(updated["can_apply"], true, "{updated}");
+    assert_eq!(updated["directives"]["changed"], true);
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":updated["plan_token"]}));
+    assert_eq!(s.project().unwrap().design_rules()[0].id, created_rule.id);
+    assert_eq!(s.project().unwrap().design_rules()[0].revision, 2);
+    assert_eq!(s.project().unwrap().design_rules()[0].value_nm, 270_000);
+    // Once a rule is manually edited on the board, a conflicting directive edit must block Apply.
+    let manual = json!({"name":"Manual override","kind":"clearance_nm","scope":created_rule.scope,"value_nm":260_000,"priority":7,
+        "enabled":{"live":true,"full":true}});
+    edit(&mut s, crate::design_rules::UPDATE, json!({"rule":created_rule.id,"definition":manual}));
+    request["directives"][0]["entries"][1]["value_nm"] = json!(280000);
     edit(&mut s, crate::directives::SET, request);
     let blocked = plan(&mut s);
     assert_eq!(blocked["can_apply"], false);
@@ -128,6 +143,265 @@ fn directive_transfer_only_update_rejects_stale_or_conflicting_review() {
     let before = s.snapshot().unwrap();
     assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":s.revision()})).is_err());
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+#[test]
+fn directive_edit_propagates_rules_classes_pairs_and_targets_across_save_and_undo() {
+    let (mut s, mut request) = directive_fixture();
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"HighSpeed","rules":{}}));
+    let class1 = s.project().unwrap().net_classes().definitions[0].id;
+    let class2 = s.project().unwrap().net_classes().definitions[1].id;
+    let net0: Uuid = serde_json::from_value(request["directives"][0]["net"].clone()).unwrap();
+    let net2: Uuid = serde_json::from_value(request["directives"][0]["entries"][2]["negative"].clone()).unwrap();
+    let net4: Uuid = serde_json::from_value(request["directives"][0]["entries"][3]["net"].clone()).unwrap();
+
+    edit(&mut s, crate::directives::SET, request.clone());
+    let first = plan(&mut s);
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":first["plan_token"]}));
+    let after_first = s.snapshot().unwrap();
+    let rule_id = after_first.design_rules()[0].id;
+    let pair_id = after_first.differential_pairs()[0].id;
+    assert_eq!(after_first.board.applied_directives.rules.len(), 1);
+    assert_eq!(after_first.board.applied_directives.classes.len(), 1);
+    assert_eq!(after_first.board.applied_directives.pairs.len(), 1);
+    assert_eq!(s.inspect()["project"]["boards"][0]["applied_directives"]["rules"][0]["rule"], json!(rule_id));
+
+    // Edit every entry kind on the same directive: value/priority + new rule, class replacement,
+    // pair rename + negative retarget + gap, reference net and impedance target.
+    request["directives"][0]["entries"] = json!([
+        {"kind":"class","class":class2},
+        {"kind":"rule","property":"clearance_nm","value_nm":300000,"priority":9},
+        {"kind":"rule","property":"min_track_width_nm","value_nm":180000,"priority":4},
+        {"kind":"pair","negative":net4,"name":"DiffA","gap_nm":175000},
+        {"kind":"reference","net":net2},
+        {"kind":"impedance","target_milliohms":90000}
+    ]);
+    edit(&mut s, crate::directives::SET, request);
+    assert_eq!(s.inspect()["project"]["directives_needing_review"], json!([]));
+    let before_edit_apply = encode_documents(s.snapshot().unwrap()).unwrap();
+    let review = plan(&mut s);
+    assert_eq!(review["can_apply"], true, "{review}");
+    assert_eq!(review["directives"]["changed"], true);
+    let msgs = review["directives"]["messages"].to_string();
+    assert!(msgs.contains("update rule") && msgs.contains("remove class") && msgs.contains("assign class") && msgs.contains("Update pair"), "{msgs}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":review["plan_token"]}));
+
+    let p = s.snapshot().unwrap();
+    assert_eq!(p.design_rules().len(), 2);
+    let clearance = p.design_rules().iter().find(|r| r.kind == crate::net_classes::Property::ClearanceNm).unwrap();
+    assert_eq!(clearance.id, rule_id);
+    assert_eq!(clearance.revision, 2);
+    assert_eq!(clearance.value_nm, 300_000);
+    assert_eq!(clearance.priority, 9);
+    let width = p.design_rules().iter().find(|r| r.kind == crate::net_classes::Property::MinTrackWidthNm).unwrap();
+    assert_eq!(width.value_nm, 180_000);
+    assert_eq!(width.priority, 4);
+    let bindings = &p.net_registry.record(net0).unwrap().class_bindings;
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].class, class2);
+    assert_ne!(bindings[0].class, class1);
+    assert_eq!(p.differential_pairs().len(), 1);
+    let pair = &p.differential_pairs()[0];
+    assert_eq!(pair.id, pair_id);
+    assert_eq!(pair.positive, net0);
+    assert_eq!(pair.negative, net4);
+    assert_eq!(pair.name, "DiffA");
+    assert_eq!(p.board.electrical_targets[0].entries.len(), 3);
+    let inspected_targets = &s.inspect()["project"]["boards"][0]["electrical_targets"];
+    assert_eq!(inspected_targets["directives"][0]["entries"][0]["gap_nm"], 175_000);
+    assert_eq!(inspected_targets["directives"][0]["entries"][1]["net"], json!(net2));
+    assert_eq!(inspected_targets["directives"][0]["entries"][2]["target_milliohms"], 90_000);
+
+    // Re-preview is a no-op, save/reopen preserves everything identically, and undo/redo restores exact bytes.
+    let noop = plan(&mut s);
+    assert_eq!(noop["directives"]["changed"], false);
+    let docs = encode_documents(p.clone()).unwrap();
+    let reopened = decode_documents(&docs).unwrap();
+    assert_eq!(reopened.design_rules(), p.design_rules());
+    assert_eq!(reopened.differential_pairs(), p.differential_pairs());
+    assert_eq!(reopened.board.electrical_targets, p.board.electrical_targets);
+    assert_eq!(reopened.board.applied_directives, p.board.applied_directives);
+    assert_eq!(decode_packed(&encode_packed(p.clone()).unwrap()).unwrap().project.board.applied_directives, p.board.applied_directives);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_edit_apply);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), docs);
+}
+
+#[test]
+fn directive_delete_propagates_and_preserves_manual_rules_classes_and_pairs() {
+    let (mut s, mut request) = directive_fixture();
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"ManualClass","rules":{}}));
+    let class_dir = s.project().unwrap().net_classes().definitions[0].id;
+    let class_manual = s.project().unwrap().net_classes().definitions[1].id;
+    let net0: Uuid = serde_json::from_value(request["directives"][0]["net"].clone()).unwrap();
+    let net2: Uuid = serde_json::from_value(request["directives"][0]["entries"][2]["negative"].clone()).unwrap();
+    let net4: Uuid = serde_json::from_value(request["directives"][0]["entries"][3]["net"].clone()).unwrap();
+    let project_id = s.project().unwrap().id();
+    let board_id = s.project().unwrap().board_target().unwrap().board;
+
+    // Add a second directive on net4 whose rule will later be manually modified on the board.
+    let d2_id = Uuid::from_u128(56);
+    request["directives"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":d2_id,"net":net4,"entries":[{"kind":"rule","property":"min_track_width_nm","value_nm":200000,"priority":3}]}));
+    edit(&mut s, crate::directives::SET, request.clone());
+    let initial = plan(&mut s);
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":initial["plan_token"]}));
+
+    // Add manual board rule, manual class binding on net0, manual pair? (net0/net2 are paired; test manual rule + manual class + manual edit of D2's rule).
+    let manual_rule = json!({"name":"Manual clearance","kind":"clearance_nm","scope":{"boards":[board_id],"nets":[net2]},"value_nm":320_000,"priority":1,
+        "enabled":{"live":true,"full":true}});
+    edit(&mut s, crate::design_rules::CREATE, json!({"definition":manual_rule}));
+    let target = json!({"kind":"persistent","project":project_id,"scope":s.project().unwrap().net_scope(),"net":net0});
+    edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class_dir, class_manual]}));
+    let d2_rule_id = s.project().unwrap().design_rules().iter().find(|r| r.kind == crate::net_classes::Property::MinTrackWidthNm).unwrap().id;
+    let d2_edited = json!({"name":"Board owned width","kind":"min_track_width_nm","scope":{"boards":[board_id],"nets":[net4]},"value_nm":220_000,"priority":3,
+        "enabled":{"live":true,"full":true}});
+    edit(&mut s, crate::design_rules::UPDATE, json!({"rule":d2_rule_id,"definition":d2_edited}));
+
+    // Step 1: Delete ONLY the rule and pair entries from D1 (partial entry deletion).
+    request["directives"][0]["entries"] = json!([
+        {"kind":"class","class":class_dir},
+        {"kind":"reference","net":net4},
+        {"kind":"impedance","target_milliohms":100000}
+    ]);
+    edit(&mut s, crate::directives::SET, request);
+    let partial_del = plan(&mut s);
+    assert_eq!(partial_del["can_apply"], true, "{partial_del}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":partial_del["plan_token"]}));
+    assert!(s.project().unwrap().differential_pairs().is_empty());
+    assert_eq!(s.project().unwrap().design_rules().len(), 2); // manual_rule + manually modified d2_rule
+    assert_eq!(s.project().unwrap().net_registry.record(net0).unwrap().class_bindings.len(), 2);
+
+    // Create a manual pair now that net0/net2 are free, so we verify full directive deletion preserves manual pairs too.
+    let manual_pair = crate::nets::new_pair_id().unwrap();
+    edit(&mut s, crate::nets::CREATE_PAIR, json!({"pair":manual_pair,"positive":net0,"negative":net2,"name":"ManualPair"}));
+
+    // Step 2: Delete ALL directives. First verify a partial physical update defers directive deletion.
+    edit(&mut s, crate::directives::SET, json!({"project":project_id,"directives":[]}));
+    edit(&mut s, PLACE_RESISTOR, json!({"x_nm":20_000_000,"y_nm":20_000_000}));
+    let deferred = plan(&mut s);
+    assert_eq!(deferred["directives"]["deferred"], true);
+    assert_eq!(s.project().unwrap().board.applied_directives.classes.len(), 1);
+    s.apply("edit.undo", &Value::Null).unwrap(); // undo extra unmapped resistor
+
+    // Now run complete update: D1's class and targets are removed, applied_directives empties,
+    // while manual_rule, manual_pair, class_manual on net0, and manually-edited d2_rule all survive!
+    let before_delete_apply = encode_documents(s.snapshot().unwrap()).unwrap();
+    let full_del = plan(&mut s);
+    assert_eq!(full_del["can_apply"], true, "{full_del}");
+    assert_eq!(full_del["directives"]["changed"], true);
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":full_del["plan_token"]}));
+
+    let p = s.snapshot().unwrap();
+    assert_eq!(p.design_rules().len(), 2);
+    assert!(p.design_rules().iter().any(|r| r.id == d2_rule_id && r.value_nm == 220_000));
+    assert!(p.design_rules().iter().any(|r| r.name == "Manual clearance"));
+    let bindings = &p.net_registry.record(net0).unwrap().class_bindings;
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].class, class_manual);
+    assert_eq!(p.differential_pairs().len(), 1);
+    assert_eq!(p.differential_pairs()[0].id, manual_pair);
+    assert!(p.board.electrical_targets.is_empty());
+    assert!(p.board.applied_directives.is_empty());
+    assert!(s.inspect()["project"]["boards"][0].get("electrical_targets").is_none());
+    assert!(s.inspect()["project"]["boards"][0].get("applied_directives").is_none());
+
+    // Board JSON omits empty applied_directives, re-preview is a pure no-op, and undo restores pre-delete state.
+    let docs = encode_documents(p.clone()).unwrap();
+    let board_path = docs.keys().find(|k| k.ends_with("board.json")).unwrap();
+    let board_text = std::str::from_utf8(&docs[board_path]).unwrap();
+    assert!(!board_text.contains("applied_directives") && !board_text.contains("electrical_targets"));
+    let again = plan(&mut s);
+    assert!(again.get("directives").is_none());
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_delete_apply);
+}
+
+#[test]
+fn directive_shared_classes_net_retarget_retired_delete_and_malformed_applied_records() {
+    let (mut s, mut request) = directive_fixture();
+    let project_id = s.project().unwrap().id();
+    let class1 = s.project().unwrap().net_classes().definitions[0].id;
+    let net0: Uuid = serde_json::from_value(request["directives"][0]["net"].clone()).unwrap();
+    let net2: Uuid = serde_json::from_value(request["directives"][0]["entries"][2]["negative"].clone()).unwrap();
+    let net4: Uuid = serde_json::from_value(request["directives"][0]["entries"][3]["net"].clone()).unwrap();
+    let d1_id = Uuid::from_u128(55);
+    let d2_id = Uuid::from_u128(56);
+
+    // Two directives share (net0, class1); deleting D1 must keep class1 on net0 until D2 is also deleted.
+    request["directives"] = json!([
+        {"id":d1_id,"net":net0,"entries":[{"kind":"class","class":class1},{"kind":"rule","property":"clearance_nm","value_nm":250000,"priority":5}]},
+        {"id":d2_id,"net":net0,"entries":[{"kind":"class","class":class1},{"kind":"pair","negative":net2,"name":"SharedPair","gap_nm":150000}]}
+    ]);
+    edit(&mut s, crate::directives::SET, request);
+    let r1 = plan(&mut s);
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":r1["plan_token"]}));
+    assert_eq!(s.project().unwrap().net_registry.record(net0).unwrap().class_bindings.len(), 1);
+    assert_eq!(s.project().unwrap().board.applied_directives.classes.len(), 2);
+
+    // Retarget D1 from net0 to net4: rule moves from net0 to net4 with no leak onto net0; class1 stays on net0 for D2 and is added on net4.
+    let orig_rule = s.project().unwrap().design_rules()[0].id;
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_id,"directives":[
+            {"id":d1_id,"net":net4,"entries":[{"kind":"class","class":class1},{"kind":"rule","property":"clearance_nm","value_nm":250000,"priority":5}]},
+            {"id":d2_id,"net":net0,"entries":[{"kind":"class","class":class1},{"kind":"pair","negative":net2,"name":"SharedPair","gap_nm":150000}]}
+        ]}),
+    );
+    let r2 = plan(&mut s);
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":r2["plan_token"]}));
+    let p2 = s.snapshot().unwrap();
+    assert_eq!(p2.design_rules().len(), 1);
+    assert_eq!(p2.design_rules()[0].id, orig_rule);
+    assert_eq!(p2.design_rules()[0].scope.nets, Some(vec![net4]));
+    assert_eq!(p2.net_registry.record(net0).unwrap().class_bindings.len(), 1);
+    assert_eq!(p2.net_registry.record(net4).unwrap().class_bindings.len(), 1);
+
+    // Test backward-compatible reopen when applied_directives is absent from an older board.json,
+    // and refusal of malformed applied_directives records.
+    let mut docs = encode_documents(p2.clone()).unwrap();
+    let board_path = docs.keys().find(|k| k.ends_with("board.json")).cloned().unwrap();
+    let stored: Value = serde_json::from_slice(&docs[&board_path]).unwrap();
+    let mut legacy = stored.clone();
+    legacy.as_object_mut().unwrap().remove("applied_directives");
+    docs.insert(board_path.clone(), serde_json::to_vec(&legacy).unwrap());
+    let legacy_reopened = decode_documents(&docs).unwrap();
+    assert!(legacy_reopened.board.applied_directives.is_empty());
+    for bad_applied in [
+        Value::Null,
+        json!({}),
+        json!({"rules":[]}),
+        json!({"classes":[]}),
+        json!({"pairs":[]}),
+        json!({"unknown":true}),
+        json!({"rules":[{"directive":Uuid::nil(),"property":"clearance_nm","rule":orig_rule,"net":net4,"value_nm":250000,"priority":5,"revision":1}]}),
+        json!({"classes":[{"directive":d1_id,"net":Uuid::from_u128(999999),"class":class1}]}),
+    ] {
+        let mut bad = stored.clone();
+        bad["applied_directives"] = bad_applied;
+        docs.insert(board_path.clone(), serde_json::to_vec(&bad).unwrap());
+        assert!(decode_documents(&docs).is_err());
+    }
+
+    // Delete the wire of net2 (retiring net2 and flagging D2's pair NeedsReview), then delete both directives
+    // and run Update PCB: all directive-owned rules, classes and NeedsReview pairs are cleanly removed.
+    let wire_id = s.project().unwrap().wires()[1].id();
+    edit(&mut s, crate::DELETE_WIRE, json!({"wire":wire_id}));
+    assert!(matches!(s.project().unwrap().differential_pairs()[0].state, crate::nets::PairState::NeedsReview { .. }));
+    edit(&mut s, crate::directives::SET, json!({"project":project_id,"directives":[]}));
+    let r3 = plan(&mut s);
+    assert_eq!(r3["can_apply"], true, "{r3}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":r3["plan_token"]}));
+    let p3 = s.snapshot().unwrap();
+    assert!(p3.design_rules().is_empty());
+    assert!(p3.differential_pairs().is_empty());
+    assert!(p3.net_registry.record(net0).unwrap().class_bindings.is_empty());
+    assert!(p3.net_registry.record(net4).unwrap().class_bindings.is_empty());
+    assert!(p3.board.applied_directives.is_empty());
 }
 
 /// Clipboard and board edits check a geometry copy without the net registry. Transferred

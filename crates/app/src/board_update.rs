@@ -626,7 +626,22 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
             rows.push(ReportRow::new(form::Kind::Error, message.clone(), [], None));
         }
         for message in &review.messages {
-            let kind = if review.deferred || message.contains("UNRESOLVED") { form::Kind::Warning } else { form::Kind::Info };
+            let kind = if review.deferred || message.contains("UNRESOLVED") {
+                form::Kind::Warning
+            } else if message.contains(": create rule ")
+                || message.contains(": update rule ")
+                || message.contains(": remove rule ")
+                || message.contains(": assign class ")
+                || message.contains(": remove class ")
+                || message.starts_with("Create pair ")
+                || message.starts_with("Update pair ")
+                || message.starts_with("Remove pair ")
+                || message.starts_with("Replace or clear ")
+            {
+                form::Kind::Action
+            } else {
+                form::Kind::Info
+            };
             rows.push(ReportRow::new(kind, message.clone(), [], None));
         }
     }

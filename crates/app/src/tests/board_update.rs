@@ -1274,3 +1274,73 @@ fn selective_apply_long_checkbox_row_wraps_and_toggles() {
     h.get_by_label(&long_label);
     assert!(h.query_by_label(short_label).is_none());
 }
+
+/// Directive-only edits and deletions enable Update PCB in the dialog, show change rows, and
+/// propagate to board rules, class bindings, pairs and targets in sync with MCP inspection.
+#[test]
+fn directive_edit_and_delete_propagate_through_update_pcb_dialog() {
+    let mut h = fixture(true);
+    add_assigned_resistor(&mut h);
+    let symbols: Vec<String> = h.state().session.project().unwrap().symbols().iter().map(|s| s.id()).collect();
+    edit(&mut h, pcbcraft_engine::CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}));
+    edit(&mut h, pcbcraft_engine::CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"2"},"to":{"symbol":symbols[1],"terminal":"2"}}));
+    edit(&mut h, pcbcraft_engine::net_classes::CREATE, json!({"name":"Fast","rules":{}}));
+    edit(&mut h, pcbcraft_engine::net_classes::CREATE, json!({"name":"HighSpeed","rules":{}}));
+    let project_id = h.state().session.project().unwrap().id();
+    let class1 = h.state().session.project().unwrap().net_classes().definitions[0].id;
+    let class2 = h.state().session.project().unwrap().net_classes().definitions[1].id;
+    let registry = h.state().session.project().unwrap().inspect_net_registry().unwrap();
+    let net0 = registry["nets"][0]["id"].as_str().unwrap().to_owned();
+    let net1 = registry["nets"][1]["id"].as_str().unwrap().to_owned();
+    let dir_id = "00000000-0000-4000-8000-000000000055";
+
+    // Initial transfer through the Update PCB dialog.
+    edit(
+        &mut h,
+        pcbcraft_engine::directives::SET,
+        json!({"project":project_id,"directives":[{"id":dir_id,"net":net0,"entries":[
+            {"kind":"class","class":class1},
+            {"kind":"rule","property":"clearance_nm","value_nm":250000,"priority":7},
+            {"kind":"pair","negative":net1,"name":"Link","gap_nm":150000}
+        ]}]}),
+    );
+    open(&mut h);
+    click(&mut h, "Place new footprints after updating");
+    click(&mut h, "Update PCB");
+    click(&mut h, "Close");
+    let rule_id = h.state().session.project().unwrap().design_rules()[0].id;
+    let pair_id = h.state().session.project().unwrap().differential_pairs()[0].id;
+
+    // Directive-only edit (no physical changes): Update PCB is enabled and propagates in place.
+    edit(
+        &mut h,
+        pcbcraft_engine::directives::SET,
+        json!({"project":project_id,"directives":[{"id":dir_id,"net":net0,"entries":[
+            {"kind":"class","class":class2},
+            {"kind":"rule","property":"clearance_nm","value_nm":300000,"priority":9},
+            {"kind":"pair","negative":net1,"name":"LinkEdited","gap_nm":175000}
+        ]}]}),
+    );
+    open(&mut h);
+    assert!(!h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    click(&mut h, "Update PCB");
+    click(&mut h, "Close");
+    let after_edit = h.state().session.project().unwrap();
+    assert_eq!(after_edit.design_rules().len(), 1);
+    assert_eq!(after_edit.design_rules()[0].id, rule_id);
+    assert_eq!(after_edit.design_rules()[0].value_nm, 300_000);
+    assert_eq!(after_edit.differential_pairs().len(), 1);
+    assert_eq!(after_edit.differential_pairs()[0].id, pair_id);
+    assert_eq!(after_edit.differential_pairs()[0].name, "LinkEdited");
+
+    // Directive-only deletion: Update PCB is enabled and removes directive-owned artifacts.
+    edit(&mut h, pcbcraft_engine::directives::SET, json!({"project":project_id,"directives":[]}));
+    open(&mut h);
+    assert!(!h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    click(&mut h, "Update PCB");
+    click(&mut h, "Close");
+    let after_delete = h.state().session.project().unwrap();
+    assert!(after_delete.design_rules().is_empty());
+    assert!(after_delete.differential_pairs().is_empty());
+    assert!(h.state().session.inspect()["project"]["boards"][0].get("applied_directives").is_none());
+}

@@ -557,6 +557,8 @@ pub(crate) struct Board {
     pub(crate) baseline: Option<Arc<update::Baseline>>,
     /// Accepted gap, reference and impedance requests, not measured results.
     pub(crate) electrical_targets: Arc<Vec<crate::directives::Directive>>,
+    /// Board-owned record of rules, class memberships and pairs created by Update PCB.
+    pub(crate) applied_directives: Arc<crate::directives::AppliedDirectives>,
     pub(crate) assignments: BTreeMap<u64, assignment::Assignment>,
     pub(crate) outline: Option<outline::Outline>,
     pub(crate) drawings: Option<drawing::Drawings>,
@@ -593,6 +595,7 @@ impl Board {
             dimension_follow: _,
             reference_intent: _,
             electrical_targets: _,
+            applied_directives: _,
             local_nets,
             zones,
             pour_keepouts,

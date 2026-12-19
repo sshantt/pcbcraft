@@ -195,6 +195,7 @@ async fn delete_candidate(project: &Project, tracks: &[Uuid], vias: &[Uuid]) -> 
         dimension_follow: source.dimension_follow,
         reference_intent: source.reference_intent.clone(),
         electrical_targets: source.electrical_targets.clone(),
+        applied_directives: source.applied_directives.clone(),
         local_nets: source.local_nets.clone(),
         zones: copy_items(&source.zones).await,
         pour_keepouts: copy_items(&source.pour_keepouts).await,

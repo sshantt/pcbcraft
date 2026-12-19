@@ -207,6 +207,9 @@ impl Session {
         if board_rules.is_some() {
             Arc::make_mut(&mut candidate.board).rules = board_rules;
         }
+        if command == REMOVE && candidate.board.applied_directives.classes.iter().any(|c| c.class == id) {
+            Arc::make_mut(&mut Arc::make_mut(&mut candidate.board).applied_directives).classes.retain(|c| c.class != id);
+        }
         if registry != *original.net_registry {
             candidate.net_registry = Arc::new(registry);
         }

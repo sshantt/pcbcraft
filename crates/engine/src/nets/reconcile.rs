@@ -93,6 +93,7 @@ fn collect_referenced_ids(before: &Project, registry: &Registry, old_scope: Scop
     for directive in before.schematic_directives().iter().chain(before.board.electrical_targets.iter()) {
         ids.extend(directive.targets());
     }
+    ids.extend(before.board.applied_directives.nets());
     for pair in registry.pairs.iter() {
         ids.insert(pair.positive);
         ids.insert(pair.negative);

@@ -840,6 +840,7 @@ pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, Comman
     board.pour_keepouts.clear();
     board.matching_groups = Arc::default();
     board.electrical_targets = Arc::default();
+    board.applied_directives = Arc::default();
     // The outer transaction validates the retained relations after reconciliation.
     board.relations = None;
     let documents = crate::persistence::encode_documents(Arc::new(geometry)).map_err(invalid)?;
