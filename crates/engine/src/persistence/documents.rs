@@ -6038,11 +6038,7 @@ impl BoardRows {
             19 => self.optional_rows_with_end(
                 bytes,
                 b"    \"rules\": [\n",
-                if board.applied_directives.classes.is_empty() && board.applied_directives.pairs.is_empty() {
-                    b"    ]\n"
-                } else {
-                    b"    ],\n"
-                },
+                if board.applied_directives.classes.is_empty() && board.applied_directives.pairs.is_empty() { b"    ]\n" } else { b"    ],\n" },
                 &board.applied_directives.rules,
             )?,
             20 => self.optional_rows_with_end(

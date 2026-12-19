@@ -314,8 +314,7 @@ impl DirectiveReview {
                         self.messages.push(format!("Remove pair {} {} (+{}, −{}).", old.name, old.pair, old.positive, old.negative));
                         self.changed = true;
                     } else {
-                        self.messages
-                            .push(format!("Keep manually modified pair {} after directive {} removed it.", existing.id, old.directive));
+                        self.messages.push(format!("Keep manually modified pair {} after directive {} removed it.", existing.id, old.directive));
                     }
                 }
             }

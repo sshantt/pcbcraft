@@ -285,8 +285,7 @@ impl PcbApp {
                         if let Some(preview) = preview.as_ref().filter(|_| current_plan) {
                             form::options(ui, &mut edit.place_new_footprints);
                             let unplaced = project.as_ref().map_or(0, |p| ready_to_place(p).len());
-                            let show_empty =
-                                preview.changes.is_noop() && !preview.directives.is_some_and(|d| d.changed || !d.conflicts.is_empty());
+                            let show_empty = preview.changes.is_noop() && !preview.directives.is_some_and(|d| d.changed || !d.conflicts.is_empty());
                             draw_report(ui, &mut edit, &mut action, show_empty || unplaced > 0, true, &report_scope);
                             draw_unplaced(ui, unplaced, &mut action, show_empty);
                         } else if edit.selection_needs_review {

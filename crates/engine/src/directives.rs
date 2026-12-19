@@ -328,11 +328,7 @@ impl AppliedDirectives {
 
     /// Persistent net identities referenced by any managed directive artifact on this board.
     pub(crate) fn nets(&self) -> impl Iterator<Item = Uuid> + '_ {
-        self.rules
-            .iter()
-            .map(|r| r.net)
-            .chain(self.classes.iter().map(|c| c.net))
-            .chain(self.pairs.iter().flat_map(|p| [p.positive, p.negative]))
+        self.rules.iter().map(|r| r.net).chain(self.classes.iter().map(|c| c.net)).chain(self.pairs.iter().flat_map(|p| [p.positive, p.negative]))
     }
 
     /// True if `binding` on `net` is the exact origin binding created by an applied directive.
@@ -344,14 +340,7 @@ impl AppliedDirectives {
     /// updated or removed by Update PCB: either it belongs to a directive that no longer requests
     /// a pair, or it belongs to `directive` itself and is active (or `directive` explicitly
     /// redirected its member nets to active targets).
-    pub(crate) fn pair_reconcilable_for(
-        &self,
-        project: &Project,
-        directive: Uuid,
-        positive: Uuid,
-        negative: Uuid,
-        pair: &crate::nets::Pair,
-    ) -> bool {
+    pub(crate) fn pair_reconcilable_for(&self, project: &Project, directive: Uuid, positive: Uuid, negative: Uuid, pair: &crate::nets::Pair) -> bool {
         self.pairs.iter().any(|applied| {
             if !applied.matches_pair_fields(pair) {
                 return false;
@@ -359,10 +348,7 @@ impl AppliedDirectives {
             if applied.directive == directive {
                 matches!(pair.state, crate::nets::PairState::Active {}) || applied.positive != positive || applied.negative != negative
             } else {
-                !project
-                    .schematic_directives()
-                    .iter()
-                    .any(|d| d.id == applied.directive && d.entries.iter().any(|e| matches!(e, Entry::Pair { .. })))
+                !project.schematic_directives().iter().any(|d| d.id == applied.directive && d.entries.iter().any(|e| matches!(e, Entry::Pair { .. })))
             }
         })
     }
