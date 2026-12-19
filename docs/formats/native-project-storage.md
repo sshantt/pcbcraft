@@ -822,8 +822,14 @@ Board format `pcbcraft-board/95` accepts every format 94 record, each optional
 (readable text included), and adds the drawing-layer vocabulary of the board
 setup: an optional `role` on a setup layer, the sided `assembly` and `body_3d`
 layer purposes, and a purpose kept from a file that this version does not know
-(see [Drawing layer purposes](#drawing-layer-purposes)). It is written only when a
-setup layer uses one of these, and it requires at least one; earlier headers
+(see [Drawing layer purposes](#drawing-layer-purposes)), and an optional nonempty
+`layer_pairs` list in the setup. Each pair is `role` (`assembly`, `body_3d`,
+`courtyard`, `fabrication`, `silkscreen`, `mask`, `paste`, `adhesive` or
+`mechanical`) with the `top` and `bottom` layer IDs; the writer orders pairs by role
+and then by top layer ID, and the reader refuses an unknown or repeated layer, a
+layer on the wrong side or unfit for the role, and more than 64 pairs (see
+[front/back pairs](../technical-layers.md#frontback-pairs)). It is written only when a
+setup layer uses one of these or the setup has a pair, and it requires at least one; earlier headers
 refuse them, so boards without them keep their earlier header and bytes. The
 writer checks for this vocabulary before every other record. Builds whose newest
 board format is 94 or lower report such a board as saved by a newer release.

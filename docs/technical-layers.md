@@ -73,24 +73,51 @@ reach the Gerber X3 layers or the 3D view. The uses above are planned. The
 courtyard check and the Gerber X3 output that exist today work from footprint
 courtyard outlines and part data, not from roles.
 
-## Front/back pairs (proposed)
+## Front/back pairs
 
-A pair is declared, never matched by name. Two layers with the same part role form
-a pair when each names the other's ID in an optional `partner` field. A pair is
-valid only when both layers belong to the same setup, name each other, have the
-same role, and one is `front` and the other `back`. A role has at most one pair
-and a layer belongs to at most one pair. A malformed pair is refused before any
-change. Board roles are not paired.
+A board setup keeps a table of front/back layer pairs. Each pair is a role and the
+IDs of two catalog layers: `top`, the front layer, and `bottom`, the back layer.
+A pair is declared, never matched by name, and it changes nothing about either
+layer's name, purpose, side or role.
 
-Purpose-only layers keep today's resolution by purpose and side and need no pair:
-mask, paste, silkscreen and the fabrication and courtyard layers used by artwork
-without a role.
+| Pair role | A layer can stand in it when |
+| --- | --- |
+| `assembly` | its purpose is `assembly`, or it is a mechanical or user layer with the `assembly` role |
+| `body_3d` | its purpose is `body_3d`, or it is a mechanical or user layer with the `body_3d` role |
+| `courtyard` | its purpose is `courtyard`, or it is a mechanical or user layer with the `courtyard` role |
+| `fabrication` | its purpose is `fabrication`, or it is a mechanical or user layer with the `fabrication_notes` role |
+| `silkscreen` | its purpose is `silkscreen` |
+| `mask` | its purpose is `mask` |
+| `paste` | its purpose is `paste` |
+| `adhesive` | its purpose is `adhesive`, or it is a mechanical or user layer with the `glue` role |
+| `mechanical` | it is a mechanical or user layer |
+
+Both layers must be in the catalog and differ. The top layer must not be a back
+layer and the bottom layer must not be a front layer; a mechanical or user layer
+without a side may stand on either side. A layer belongs to at most one pair, and
+a board keeps at most 64 pairs. A role may have several pairs. Anything else is
+refused before any change, naming the layer.
+
+`pcb.inspect_layer_pairs` lists the pairs, ordered by role and then by front
+layer ID, with both layer records. `pcb.add_layer_pair` takes `role`, `top` and
+`bottom`; `pcb.remove_layer_pair` takes either `layer` of a pair. Each change is
+one undo step and leaves both layers and their drawings in place. The pairs are
+also the optional `layer_pairs` list of the setup that `pcb.set_board_setup`
+takes: when the list is omitted, the pairs whose two layers remain are kept, and
+`[]` removes every pair. Removing a paired layer drops its pair. In the desktop
+editor, the **Layers** page of Board setup lists the pairs under **Top/bottom
+pairs**, with **Remove** beside each, and adds one from a role and a top and
+bottom layer; the change is applied with the rest of the draft.
+
+Pairs are saved in board format 95 and in the current setup profile format.
+Nothing uses them yet: when a part changes side, its artwork resolves by purpose
+and side as below. Pair-aware flipping is the next step.
 
 ## Which layer holds artwork (proposed)
 
 For artwork with a part role on a part placed on side S:
 
-1. If the role has a pair, the pair's layer on S.
+1. If the role's layer is in a pair, the pair's layer on S.
 2. Otherwise, the one layer with that role on S or with no side.
 3. Otherwise, no layer.
 
@@ -133,7 +160,7 @@ layers, then flips a resistor with silkscreen, fabrication, courtyard and paste 
 the back. The flip is accepted; the artwork is mirrored onto the back side; the
 paste is in the bottom paste file and the silkscreen in the bottom legend; the
 board drawings and layers are unchanged; and flipping back restores the saved
-bytes. When pairs land, the same fixture gains role artwork: assembly
+bytes. When flipping follows pairs, the same fixture gains role artwork: assembly
 artwork moves to the back layer of its pair, artwork whose role has no back layer
 reports no layer, and board-role artwork stays on its layer.
 
@@ -141,5 +168,5 @@ reports no layer, and board-role artwork stays on its layer.
 
 1. This note and the flip fixture.
 2. Roles on board layers and footprint artwork, with their storage.
-3. Front/back pairs.
+3. Front/back pairs, with their storage and commands.
 4. Role resolution when a part changes side, extending the fixture.

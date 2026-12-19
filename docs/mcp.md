@@ -17,6 +17,13 @@ Omitting `stackup.layer_groups` in a setup request preserves existing named grou
 Mixed copper belongs to plane and signal. Preview reports
 members of removed copper by proposed group UUID, even for newly added groups.
 See [layer groups](pcb/board-materials.md#layer-groups).
+`pcb.inspect_layer_pairs` lists the board's front/back layer pairs, each a role
+with its top and bottom layer records; it is read-only and also runs in a
+`--read-only` session. `pcb.add_layer_pair` (`role`, `top`, `bottom`) and
+`pcb.remove_layer_pair` (either `layer` of the pair) change one pair as one undo
+step. A layer can be in at most one pair. Omitting `layer_pairs` in a setup
+request keeps the pairs whose layers remain; an explicit `[]` removes them all.
+See [front/back pairs](technical-layers.md#frontback-pairs).
 
 The built-in Assistant instructions and the server instructions sent to external
 MCP clients ask agents working in a live editor to keep the area they are editing

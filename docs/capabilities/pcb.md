@@ -317,6 +317,10 @@
 - Front and back [solder mask entries](../pcb/board-materials.md#solder-mask-entries) with
   thickness, Dk, optional loss tangent, material label and source, edited on the Physical stackup
   page or through `pcb.set_board_setup` (board format 59 or later, setup profile 6).
+- Front/back [layer pairs](../technical-layers.md#frontback-pairs) by role (assembly, 3D body,
+  courtyard, fabrication, silkscreen, mask, paste, adhesive, mechanical), shown and edited in
+  Board setup and through `pcb.inspect_layer_pairs`, `pcb.add_layer_pair` and
+  `pcb.remove_layer_pair` (board format 95).
 - Sourced thermal conductivity, thermal expansion, dielectric strength and CTI material reports with
   read-only technical details and at least board format 25/setup profile 3 persistence.
 - Validated layer catalog and uniform rigid stackup, custom materials, sourced Tg/Dk/Df reports,
