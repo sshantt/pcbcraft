@@ -1,99 +1,205 @@
-//! Declared drawing-layer roles on board layers and footprint artwork.
-
+//! Drawing purposes and roles use the ordinary board and library codecs.
 use super::*;
-use crate::board::{
-    definition::{self, Artwork, FootprintDefinition, GraphicPurpose},
-    layer_role::LayerRole,
-};
-use crate::library_graphics::{Fill, Geometry, Graphic};
-use crate::schematic::Point;
+use crate::board::{definition, layer_role::LayerRole, user_artwork};
 
-/// The board header written for a setup with declared layer roles.
-const ROLE_BOARD: &str = "pcbcraft-board/54";
-/// The footprint header written for a definition with declared artwork roles.
-const ROLE_FOOTPRINT: &str = "pcbcraft-footprint/11";
-
-/// A board and a footprint, each with courtyard and assembly roles, save and load without loss;
-/// a file with an unknown role opens, keeps the role byte for byte on the next save, and reports
-/// it. Boards and footprints without roles keep their earlier formats.
 #[test]
-fn board_and_footprint_layer_roles_round_trip_and_unknown_roles_are_reported() {
-    // Board: roles are part of one ordinary, undoable setup edit.
+fn sided_layer_roles_round_trip_and_unknown_purposes_are_reported() {
     let mut s = session(2);
-    saved_board(&s, "pcbcraft-board/2");
-    let mut candidate = setup(&s);
-    layer(&mut candidate, "Front fabrication")["role"] = json!("assembly");
-    layer(&mut candidate, "Front courtyard")["role"] = json!("courtyard");
-    apply(&mut s, SET_BOARD_SETUP, json!({"setup":candidate}));
-    let board = &s.inspect()["project"]["board"];
-    let roles: Vec<_> = board["setup"]["layers"].as_array().unwrap().iter().filter_map(|layer| layer["role"].as_str()).collect();
-    assert_eq!(roles.len(), 2);
-    assert!(roles.contains(&"assembly") && roles.contains(&"courtyard"));
-    assert_eq!(board["unknown_layer_roles"], json!([]));
-    let documents = saved_board(&s, ROLE_BOARD);
+    let original = saved_board(&s);
+    let mut candidate = s.project().unwrap().board_setup().unwrap().clone();
+    for purpose in [LayerPurpose::Assembly, LayerPurpose::Body3d] {
+        assert!(candidate.with_added_technical_layer("Missing side".into(), purpose, None).is_err());
+        for side in [Side::Front, Side::Back] {
+            candidate = candidate.with_added_technical_layer(format!("{side:?} {purpose:?}"), purpose, Some(side)).unwrap();
+        }
+    }
+    let mut edit = json!(candidate);
+    layer(&mut edit, "Front fabrication")["role"] = json!("fabrication_notes");
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":edit}));
+    // `saved_board` checks the board is written in format 95 and reads back to the same bytes.
+    let documents = saved_board(&s);
     let reopened = persistence::decode_documents(&documents).unwrap();
-    assert_eq!(reopened.board_setup(), s.snapshot().unwrap().board_setup());
-
-    // A role this build does not know is kept and reported, never dropped.
-    let unknown = with_header(&documents, "\"assembly\"", "\"vendor_glue_2\"");
+    assert_eq!(reopened.board_setup(), s.project().unwrap().board_setup());
+    let path = persistence::test_board_path(&documents);
+    // The header the board had before refuses the new vocabulary, and format 95 requires it.
+    refused_because(&with_format(&documents, &path, persistence::CURRENT_BOARD_FORMAT), "require board format pcbcraft-board/95");
+    refused_because(&with_format(&original, &path, persistence::LAYER_ROLE_BOARD_FORMAT), "that format requires one");
+    let mut unknown = documents.clone();
+    let text = String::from_utf8(documents[&path].clone()).unwrap();
+    assert_eq!(text.matches("\"assembly\"").count(), 2);
+    assert_eq!(text.matches("\"body_3d\"").count(), 2);
+    // Purpose text this build cannot keep is refused on load, naming the layer.
+    for bad in [String::new(), " padded ".into(), "bell\\u0007".into(), "a".repeat(81)] {
+        let mut refused = documents.clone();
+        refused.insert(path.clone(), text.replace("\"assembly\"", &format!("\"{bad}\"")).into_bytes());
+        let error = persistence::decode_documents(&refused).unwrap_err();
+        assert!(error.contains("Assembly: an unknown purpose must contain 1 to 80 characters"), "{bad:?}: {error}");
+    }
+    unknown.insert(
+        path.clone(),
+        text.replace("\"assembly\"", "\"Vendor-Assembly.v2\"").replace("\"fabrication_notes\"", "\"vendor_notes\"").into_bytes(),
+    );
+    // Unknown purposes, like the rest of this vocabulary, belong to format 95 alone.
+    refused_because(&with_format(&unknown, &path, persistence::CURRENT_BOARD_FORMAT), "require board format pcbcraft-board/95");
     let reopened = persistence::decode_documents(&unknown).unwrap();
-    assert_eq!(reopened.board_setup().unwrap().unknown_layer_roles(), vec!["vendor_glue_2".to_owned()]);
+    let read = reopened.board_setup().unwrap();
+    for side in [Side::Front, Side::Back] {
+        let name = format!("{side:?} Assembly");
+        let saved = read.layers().iter().find(|l| l.name == name).unwrap();
+        assert_eq!(saved.purpose, LayerPurpose::User);
+        assert_eq!(saved.side, Some(side));
+        assert_eq!(saved.unknown_purpose.as_deref(), Some("Vendor-Assembly.v2"));
+        assert!(read.layer_warnings().iter().any(|w| w.contains(&name) && w.contains("Vendor-Assembly.v2")));
+    }
     assert_eq!(persistence::encode_documents(reopened.clone()).unwrap(), unknown);
     let mut opened = Session::default();
     opened.open_snapshot(reopened);
-    assert_eq!(opened.inspect()["project"]["board"]["unknown_layer_roles"], json!(["vendor_glue_2"]));
-
-    // Older board headers cannot carry roles, and the role header requires one.
-    refused_because(&with_header(&documents, ROLE_BOARD, "pcbcraft-board/2"), "drawing-layer roles require board format");
+    let warnings = opened.inspect()["project"]["board"]["layer_warnings"].clone();
+    assert_eq!(warnings.as_array().unwrap().len(), 3);
+    assert!(warnings.to_string().contains("vendor_notes"));
     s.apply("edit.undo", &json!({})).unwrap();
-    saved_board(&s, "pcbcraft-board/2");
+    assert_eq!(saved_board(&s), original);
 
-    // Roles never go on copper, and a courtyard layer takes only the courtyard role.
-    let mut copper = setup(&s);
-    layer(&mut copper, "Top")["role"] = json!("assembly");
-    let revision = s.revision();
-    reject_because(&mut s, SET_BOARD_SETUP, json!({"setup":copper,"expected_revision":revision}), "cannot have a role");
-    let mut courtyard = setup(&s);
-    layer(&mut courtyard, "Front courtyard")["role"] = json!("assembly");
-    let revision = s.revision();
-    reject_because(&mut s, SET_BOARD_SETUP, json!({"setup":courtyard,"expected_revision":revision}), "only have the courtyard role");
-    let mut malformed = setup(&s);
-    layer(&mut malformed, "Front fabrication")["role"] = json!("Assembly");
-    let revision = s.revision();
-    reject(&mut s, SET_BOARD_SETUP, json!({"setup":malformed,"expected_revision":revision}));
+    // A setup read back from inspection keeps its unknown purposes through an ordinary edit.
+    let mut inspected = setup(&opened);
+    layer(&mut inspected, "Front Assembly")["name"] = json!("Front Assembly Drawing");
+    apply(&mut opened, SET_BOARD_SETUP, json!({"setup":inspected}));
+    let edited = opened.project().unwrap().board_setup().unwrap();
+    let kept = edited.layers().iter().find(|l| l.name == "Front Assembly Drawing").unwrap();
+    assert_eq!((kept.purpose, kept.unknown_purpose.as_deref()), (LayerPurpose::User, Some("Vendor-Assembly.v2")));
+    let resaved = persistence::encode_documents(opened.snapshot().unwrap()).unwrap();
+    let board = String::from_utf8(resaved[&path].clone()).unwrap();
+    assert_eq!(board.matches("\"Vendor-Assembly.v2\"").count(), 2);
+    // Other text on that layer, or the same text on another layer, is new input and is refused.
+    let mut changed = setup(&opened);
+    layer(&mut changed, "Front Assembly Drawing")["purpose"] = json!("Vendor-Assembly.v3");
+    let revision = opened.revision();
+    reject_because(
+        &mut opened,
+        SET_BOARD_SETUP,
+        json!({"setup":changed,"expected_revision":revision}),
+        "layer Front Assembly Drawing: unknown purpose \"Vendor-Assembly.v3\"",
+    );
+    let mut moved = setup(&opened);
+    layer(&mut moved, "Front fabrication")["purpose"] = json!("Vendor-Assembly.v2");
+    reject_because(
+        &mut opened,
+        SET_BOARD_SETUP,
+        json!({"setup":moved,"expected_revision":revision}),
+        "layer Front fabrication: unknown purpose \"Vendor-Assembly.v2\"",
+    );
+}
 
-    // Footprint: courtyard and assembly artwork save in the role format and read back unchanged.
+/// The same documents with only the board header changed.
+fn with_format(documents: &persistence::Documents, path: &str, format: &str) -> persistence::Documents {
+    let mut board: Value = serde_json::from_slice(&documents[path]).unwrap();
+    board["format"] = json!(format);
+    let mut changed = documents.clone();
+    changed.insert(path.to_owned(), serde_json::to_vec_pretty(&board).unwrap());
+    changed
+}
+
+/// Every command that accepts a setup refuses a purpose outside the published list, naming the
+/// layer and the text, and leaves the project unchanged.
+#[test]
+fn commands_refuse_purposes_outside_the_list() {
+    let reason = "layer Front fabrication: unknown purpose \"vendor-glue\"";
+    let mut draft = setup(&session(2));
+    layer(&mut draft, "Front fabrication")["purpose"] = json!("vendor-glue");
+
+    let mut s = session(2);
+    let mut edit = setup(&s);
+    layer(&mut edit, "Front fabrication")["purpose"] = json!("vendor-glue");
+    let revision = s.revision();
+    reject_because(&mut s, SET_BOARD_SETUP, json!({"setup":edit.clone(),"expected_revision":revision}), reason);
+    reject_because(&mut s, crate::PREVIEW_BOARD_SETUP, json!({"setup":edit,"expected_revision":revision}), reason);
+
+    let mut fresh = Session::default();
+    fresh.apply("project.new", &json!({"create_board":true})).unwrap();
+    let revision = fresh.revision();
+    reject_because(&mut fresh, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"setup":draft.clone(),"expected_revision":revision}), reason);
+
+    let mut boardless = Session::default();
+    boardless.apply("project.new", &json!({})).unwrap();
+    let revision = boardless.revision();
+    reject_because(&mut boardless, crate::board::identity::CREATE_BOARD, json!({"setup":draft,"expected_revision":revision}), reason);
+}
+
+#[test]
+fn footprint_layer_roles_require_their_format_and_keep_unknown_tokens() {
     let mut footprint = (*definition::basic_components("resistor-0603").unwrap()).clone();
-    let plain = definition::write_saved(&footprint).unwrap();
-    let rectangle = |half| Graphic {
-        geometry: Geometry::Rectangle { min: Point { x_nm: -half, y_nm: -half }, max: Point { x_nm: half, y_nm: half } },
-        stroke_nm: 100_000,
-        fill: Fill::None,
-    };
-    footprint.artwork.push(Artwork { role: Some(LayerRole::Courtyard), ..Artwork::new(GraphicPurpose::Courtyard, rectangle(1_500_000)) });
-    footprint.artwork.push(Artwork { role: Some(LayerRole::Assembly), ..Artwork::new(GraphicPurpose::Fabrication, rectangle(1_000_000)) });
-    assert!(footprint.validate().is_err(), "a role needs the role footprint format");
-    footprint.format = FootprintDefinition::format_for(!footprint.non_plated_holes.is_empty(), &footprint.pads, &footprint.artwork).into();
-    assert_eq!(footprint.format, ROLE_FOOTPRINT);
+    for token in LayerRole::known_tokens().chain(["vendor_glue_2"]) {
+        footprint.user_layers.push(user_artwork::Layer {
+            id: token.replace('_', "-"),
+            name: token.into(),
+            visibility: user_artwork::Visibility::Board,
+            role: Some(LayerRole::parse(token).unwrap()),
+        });
+    }
+    assert!(definition::write_saved(&footprint).is_err());
+    footprint.format = definition::ROLE_FORMAT.into();
     let bytes = definition::write_saved(&footprint).unwrap();
     let read = definition::read_saved(&bytes).unwrap();
-    assert_eq!(*read, footprint);
+    assert_eq!(read.user_layers, footprint.user_layers);
     assert_eq!(definition::write_saved(&read).unwrap(), bytes);
-    assert!(read.unknown_layer_roles().is_empty());
-    assert!(!String::from_utf8(plain).unwrap().contains(ROLE_FOOTPRINT));
+    assert_eq!(crate::board::layer_role::unknown(read.user_layers.iter().map(|layer| layer.role.as_ref())), ["vendor_glue_2"]);
+}
 
-    // An unknown artwork role is kept and reported; older footprint headers refuse any role.
-    let text = String::from_utf8(bytes).unwrap();
-    let unknown = text.replace("\"assembly\"", "\"vendor_glue_2\"");
-    let read = definition::read_saved(unknown.as_bytes()).unwrap();
-    assert_eq!(read.unknown_layer_roles(), vec!["vendor_glue_2".to_owned()]);
-    assert_eq!(definition::write_saved(&read).unwrap(), unknown.as_bytes());
-    assert!(definition::read_saved(text.replace(ROLE_FOOTPRINT, "pcbcraft-footprint/1").as_bytes()).is_err());
-
-    // Silkscreen artwork takes no role; fabrication artwork cannot claim the courtyard role.
-    for (purpose, role) in [(GraphicPurpose::Silkscreen, LayerRole::Assembly), (GraphicPurpose::Fabrication, LayerRole::Courtyard)] {
-        let mut wrong = footprint.clone();
-        wrong.artwork.push(Artwork { role: Some(role), ..Artwork::new(purpose, rectangle(500_000)) });
-        assert!(wrong.validate().is_err());
+#[test]
+fn technical_layer_roles_keep_both_local_sides() {
+    use crate::board::user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose};
+    use crate::library_graphics::{Fill, Geometry, Graphic};
+    use crate::schematic::Point;
+    let mut footprint = (*definition::basic_components("resistor-0402").unwrap()).clone();
+    for purpose in [TechnicalPurpose::Assembly, TechnicalPurpose::Body3d, TechnicalPurpose::Courtyard] {
+        for side in [LocalSide::Mounting, LocalSide::Opposite] {
+            footprint.layer_artwork.push(Artwork::Shape {
+                layer: LayerRef::Technical { purpose, side },
+                shape: Graphic {
+                    geometry: Geometry::Line { from: Point { x_nm: 0, y_nm: 0 }, to: Point { x_nm: 1_000_000, y_nm: 0 } },
+                    stroke_nm: 100_000,
+                    fill: Fill::None,
+                },
+            });
+        }
     }
+    assert!(definition::write_saved(&footprint).is_err());
+    footprint.format = definition::ROLE_FORMAT.into();
+    let bytes = definition::write_saved(&footprint).unwrap();
+    assert_eq!(*definition::read_saved(&bytes).unwrap(), footprint);
+    library_item_needs_role_format(&footprint);
+}
+
+/// A library editor draft of a footprint with drawing-layer roles is written in library item
+/// format 19, reopens to the same bytes, and an earlier item header refuses it.
+fn library_item_needs_role_format(footprint: &definition::FootprintDefinition) {
+    let item = crate::authoring::Item::edit_footprint(footprint).unwrap();
+    let bytes = item.encode().unwrap();
+    let mut saved: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(saved["format"], "pcbcraft-library-item/19");
+    assert_eq!(crate::authoring::Item::decode(&bytes).unwrap().encode().unwrap(), bytes);
+    for older in ["pcbcraft-library-item/10", "pcbcraft-library-item/18"] {
+        saved["format"] = json!(older);
+        assert!(crate::authoring::Item::decode(&serde_json::to_vec(&saved).unwrap()).is_err(), "{older}");
+    }
+}
+
+#[test]
+fn library_items_with_user_layer_roles_need_their_format() {
+    let mut footprint = (*definition::basic_components("resistor-0603").unwrap()).clone();
+    let format = footprint.format.clone();
+    footprint.user_layers.push(user_artwork::Layer {
+        id: "notes".into(),
+        name: "Notes".into(),
+        visibility: user_artwork::Visibility::Board,
+        role: Some(LayerRole::parse("fabrication_notes").unwrap()),
+    });
+    footprint.format = definition::ROLE_FORMAT.into();
+    library_item_needs_role_format(&footprint);
+    // Without a role the same layer keeps an earlier item format.
+    footprint.user_layers[0].role = None;
+    footprint.format = format;
+    let item = crate::authoring::Item::edit_footprint(&footprint).unwrap();
+    let saved: Value = serde_json::from_slice(&item.encode().unwrap()).unwrap();
+    assert_ne!(saved["format"], "pcbcraft-library-item/19");
 }

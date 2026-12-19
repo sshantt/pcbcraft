@@ -176,6 +176,7 @@ pub(super) fn candidate(project: &crate::Project, value: &Value) -> Result<(Boar
             }
         }
     }
-    let setup = serde_json::from_value(value).map_err(|e| crate::CommandError::InvalidParams(e.to_string()))?;
+    let setup: BoardSetup = serde_json::from_value(value).map_err(|e| crate::CommandError::InvalidParams(e.to_string()))?;
+    setup.refuse_new_unknown_purposes(project.board_setup())?;
     Ok((setup, pruned))
 }

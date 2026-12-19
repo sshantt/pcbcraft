@@ -1,20 +1,18 @@
 # Technical layers: roles, front/back pairs and flipping
 
-November 23, 2026. Design note for [#568](https://github.com/tangency-labs/pcbcraft/issues/568),
-linked to footprint editing in [#79](https://github.com/tangency-labs/pcbcraft/issues/79) and
-fabrication outputs in [#59](https://github.com/tangency-labs/pcbcraft/issues/59). It extends
-[layer identity, purpose and physical order](pcb-representation.md#layer-identity-purpose-and-physical-order)
-for non-copper layers. Copper layers and the physical stackup are out of scope. The flip
-fixture below is implemented; roles, pairs and their resolution are proposed.
+Board Setup can add assembly drawings and 3D body outlines independently of
+fabrication artwork. Select **Assembly drawing** or **3D body outline**, choose a
+side and apply the draft. The same edit uses `pcb.set_board_setup` through the
+command API. See [board layer identity](design/pcb-representation.md#layer-identity-purpose-and-physical-order).
 
 ## Current behavior
 
 A board layer has a stable ID, a display name, a typed purpose and an optional
-`front` or `back` side. Mask, paste, silkscreen, adhesive, fabrication and
+`front` or `back` side. Mask, paste, silkscreen, adhesive, fabrication, assembly, 3D body and
 courtyard layers always have a side, outline layers never do, and mechanical and
 user layers may.
 
-Footprint artwork has one of three purposes: fabrication, silkscreen or
+Legacy footprint artwork has one of three purposes: fabrication, silkscreen or
 courtyard. Pads supply copper, mask and paste openings. Placement resolves both
 against the part's side, so a part on the back is mirrored about its origin, its
 artwork is drawn on the back side, its silkscreen goes to the bottom legend, and
@@ -33,19 +31,30 @@ Roles let a board carry several drawing layers of the same purpose, such as
 mechanical layers for assembly, 3D bodies and dimensions, and let a footprint say
 which of them each piece of artwork belongs on.
 
-A role is an optional field on a non-copper board layer and on footprint artwork.
-Copper and outline layers take no role. Courtyard layers and courtyard artwork
-take only `courtyard`. Silkscreen artwork takes no role, because the legend is
-already chosen by purpose and side. A role token this release does not know is
-kept as written, saved again unchanged and reported; it is never dropped or
-renamed.
+Board `purpose` values `assembly` and `body_3d` require a side. A purpose that
+a project file names but this version does not know opens as a user layer; the
+original string (1–80 characters, no surrounding whitespace or control
+characters) is written back, and `project.board.layer_warnings` names the layer
+and its purpose in project inspection. The desktop editor does not show that
+warning yet. Setup commands accept such a purpose only on the layer that already
+has it, unchanged, so an inspected setup can be sent back; any other purpose
+outside the published list is refused.
+
+The optional `role` on a board drawing layer or footprint `user_layers` entry
+uses the vocabulary below. Copper and outline layers take no role. Assembly,
+courtyard and body layers accept only their matching known role. Unknown tokens
+are kept and reported, not interpreted. A token is 1–40 lowercase ASCII letters,
+digits or underscores, starting with a letter. Footprint layer roles and new
+technical purposes use [format 26](libraries/footprint-schema.md) and, in the
+library editor, library item format 19. On a board, a role, the `assembly` or
+`body_3d` purpose, or a purpose kept from a file needs board format 95.
 
 ## Roles
 
 Part roles describe a part and follow it to the side it is placed on. Board roles
 document the board as a whole and do not follow a part.
 
-| Role | Kind | What it holds | Sided | Consumers |
+| Role | Kind | What it holds | Sided | Planned use |
 | --- | --- | --- | --- | --- |
 | `assembly` | part | Part outlines and reference designators for assembly | yes | Assembly drawings (#59) |
 | `courtyard` | part | Keep-clear area around a part | yes | Courtyard overlap check, Gerber X3 courtyard |
@@ -56,10 +65,15 @@ document the board as a whole and do not follow a part.
 | `dimensions` | board | Dimension lines and measurements | no | Fabrication drawing (#59) |
 | `assembly_notes` | board | Board or panel notes that are not part outlines | no | Assembly drawings (#59) |
 
-The courtyard check and the Gerber X3 layers exist today; the other consumers are
-planned.
+Roles are stored, saved, reopened and reported today, but no check, output or
+view uses a role yet. Footprint artwork on the new `assembly`, `body_3d` and
+`courtyard` technical layers is drawn in the board view on the matching front or
+back drawing layer of the board setup, when the setup has one, but it does not
+reach the Gerber X3 layers or the 3D view. The uses above are planned. The
+courtyard check and the Gerber X3 output that exist today work from footprint
+courtyard outlines and part data, not from roles.
 
-## Front/back pairs
+## Front/back pairs (proposed)
 
 A pair is declared, never matched by name. Two layers with the same part role form
 a pair when each names the other's ID in an optional `partner` field. A pair is
@@ -72,7 +86,7 @@ Purpose-only layers keep today's resolution by purpose and side and need no pair
 mask, paste, silkscreen and the fabrication and courtyard layers used by artwork
 without a role.
 
-## Which layer holds artwork
+## Which layer holds artwork (proposed)
 
 For artwork with a part role on a part placed on side S:
 
@@ -84,7 +98,7 @@ Artwork with a board role resolves to the one layer with that role and no side,
 whichever side the part is on; otherwise to no layer. Artwork without a role
 resolves by purpose and side, as today.
 
-## Flipping a footprint
+## Flipping a footprint (proposed for pairs)
 
 Flipping mirrors the part about its origin, moves its pads to the other side's
 copper, mask and paste, and resolves each piece of artwork again on the new side
@@ -119,7 +133,7 @@ layers, then flips a resistor with silkscreen, fabrication, courtyard and paste 
 the back. The flip is accepted; the artwork is mirrored onto the back side; the
 paste is in the bottom paste file and the silkscreen in the bottom legend; the
 board drawings and layers are unchanged; and flipping back restores the saved
-bytes. When roles and pairs land, the same fixture gains role artwork: assembly
+bytes. When pairs land, the same fixture gains role artwork: assembly
 artwork moves to the back layer of its pair, artwork whose role has no back layer
 reports no layer, and board-role artwork stays on its layer.
 

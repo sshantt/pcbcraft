@@ -1,0 +1,489 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pcbcraft:schema:footprint:26",
+  "title": "PCBcraft canonical published footprint definition, format 26",
+  "description": "Format 25 with optional finished holes and at least one user layer role or new sided technical purpose.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "library",
+    "id",
+    "revision",
+    "name",
+    "license",
+    "source",
+    "pads",
+    "graphics"
+  ],
+  "dependentRequired": {
+    "reference_offset": [
+      "reference"
+    ],
+    "reference_images": [
+      "assets"
+    ]
+  },
+  "properties": {
+    "format": {
+      "const": "pcbcraft-footprint/26"
+    },
+    "library": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/library"
+    },
+    "id": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/id"
+    },
+    "revision": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/revision"
+    },
+    "name": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/name"
+    },
+    "license": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/license"
+    },
+    "source": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/source"
+    },
+    "non_plated_holes": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/non_plated_holes"
+    },
+    "graphics": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/graphics"
+    },
+    "artwork": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/artwork"
+    },
+    "silkscreen": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/silkscreen"
+    },
+    "reference": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/reference"
+    },
+    "reference_offset": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/reference_offset"
+    },
+    "orientation": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/orientation"
+    },
+    "pads": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/pads"
+    },
+    "user_layers": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/user_layer"
+      }
+    },
+    "layer_artwork": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 512,
+      "items": {
+        "$ref": "#/$defs/artwork"
+      }
+    },
+    "outline_cutouts": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/outline_cutouts"
+    },
+    "outline_segments": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/outline_segments"
+    },
+    "mechanical_slots": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/mechanical_slots"
+    },
+    "fields": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/field"
+      }
+    },
+    "process": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/process"
+    },
+    "assets": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/assets"
+    },
+    "imported_body_models": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/imported_body_models"
+    },
+    "reference_images": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/reference_images"
+    },
+    "net_ties": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/net_ties"
+    },
+    "jumper_groups": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/jumper_groups"
+    },
+    "rule_areas": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/rule_areas"
+    },
+    "assembly_label": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/assembly_label"
+    },
+    "courtyard_required": {
+      "$ref": "urn:pcbcraft:schema:footprint:25#/properties/courtyard_required"
+    }
+  },
+  "anyOf": [
+    {
+      "required": [
+        "user_layers"
+      ],
+      "properties": {
+        "user_layers": {
+          "contains": {
+            "required": [
+              "role"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "required": [
+        "layer_artwork"
+      ],
+      "properties": {
+        "layer_artwork": {
+          "contains": {
+            "required": [
+              "layer"
+            ],
+            "properties": {
+              "layer": {
+                "required": [
+                  "purpose"
+                ],
+                "properties": {
+                  "purpose": {
+                    "enum": [
+                      "assembly",
+                      "body_3d",
+                      "courtyard"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "required": [
+        "fields"
+      ],
+      "properties": {
+        "fields": {
+          "contains": {
+            "required": [
+              "layer"
+            ],
+            "properties": {
+              "layer": {
+                "required": [
+                  "purpose"
+                ],
+                "properties": {
+                  "purpose": {
+                    "enum": [
+                      "assembly",
+                      "body_3d",
+                      "courtyard"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "user_layer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "visibility": {
+          "enum": [
+            "board",
+            "footprint_only"
+          ]
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[a-z][a-z0-9_]*$"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "visibility"
+      ]
+    },
+    "layer": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/user_layer_ref"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "technical"
+            },
+            "purpose": {
+              "enum": [
+                "mask",
+                "paste",
+                "adhesive",
+                "fabrication",
+                "assembly",
+                "body_3d",
+                "courtyard"
+              ]
+            },
+            "side": {
+              "enum": [
+                "mounting",
+                "opposite"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "purpose",
+            "side"
+          ]
+        },
+        {
+          "$ref": "#/$defs/outer_copper_layer"
+        }
+      ]
+    },
+    "artwork": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "shape"
+            },
+            "layer": {
+              "$ref": "#/$defs/layer"
+            },
+            "shape": {
+              "$ref": "#/$defs/shape_art"
+            }
+          },
+          "required": [
+            "kind",
+            "layer",
+            "shape"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "text"
+            },
+            "layer": {
+              "$ref": "#/$defs/layer"
+            },
+            "text": {
+              "$ref": "#/$defs/text"
+            }
+          },
+          "required": [
+            "kind",
+            "layer",
+            "text"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "dimension"
+            },
+            "layer": {
+              "$ref": "#/$defs/annotation_layer"
+            },
+            "dimension": {
+              "$ref": "#/$defs/dimension"
+            },
+            "style": {
+              "$ref": "#/$defs/text_style"
+            },
+            "units": {
+              "enum": [
+                "automatic",
+                "mm",
+                "mil",
+                "inch"
+              ]
+            },
+            "precision": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 6
+            },
+            "prefix": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "suffix": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "override_text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "label_at": {
+              "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+            }
+          },
+          "required": [
+            "kind",
+            "layer",
+            "dimension"
+          ]
+        }
+      ]
+    },
+    "field": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "layer": {
+          "$ref": "#/$defs/annotation_layer"
+        },
+        "at": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+        },
+        "style": {
+          "$ref": "#/$defs/text_style"
+        },
+        "visible": {
+          "type": "boolean"
+        },
+        "role": {
+          "enum": [
+            "reference",
+            "value",
+            "custom"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "value",
+        "visible",
+        "role"
+      ],
+      "dependentRequired": {
+        "at": [
+          "layer",
+          "style"
+        ],
+        "layer": [
+          "at",
+          "style"
+        ],
+        "style": [
+          "at",
+          "layer"
+        ]
+      }
+    },
+    "annotation_layer": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/user_layer_ref"
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/layer"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "purpose": {
+                  "enum": [
+                    "fabrication",
+                    "assembly",
+                    "body_3d",
+                    "courtyard"
+                  ]
+                }
+              },
+              "required": [
+                "purpose"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "user_layer_ref": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/user_layer_ref"
+    },
+    "outer_copper_layer": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/outer_copper_layer"
+    },
+    "shape_art": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/shape_art"
+    },
+    "text": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/text"
+    },
+    "text_style": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/text_style"
+    },
+    "dimension": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/dimension"
+    }
+  }
+}
