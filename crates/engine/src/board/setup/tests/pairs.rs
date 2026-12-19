@@ -147,6 +147,14 @@ fn a_layer_is_in_at_most_one_pair() {
     let mut doubled = setup(&s);
     doubled["layer_pairs"].as_array_mut().unwrap().push(json!({"role":"silkscreen","top":front,"bottom":second}));
     reject_because(&mut s, SET_BOARD_SETUP, json!({"setup":doubled,"expected_revision":revision}), twice);
+    // A saved board with the same layer in two pairs does not open.
+    let documents = saved_board(&s);
+    let path = persistence::test_board_path(&documents);
+    let mut board: Value = serde_json::from_slice(&documents[&path]).unwrap();
+    board["setup"]["layer_pairs"].as_array_mut().unwrap().push(json!({"role":"silkscreen","top":front,"bottom":second}));
+    let mut loaded = documents.clone();
+    loaded.insert(path, serde_json::to_vec_pretty(&board).unwrap());
+    refused_because(&loaded, twice);
     // Unknown layers, unknown roles and unpaired layers change nothing either.
     for (command, params, code) in [
         (ADD_LAYER_PAIR, pair("silkscreen", Uuid::from_u128(77), second), crate::error_codes::ErrorCode::NotFound),
