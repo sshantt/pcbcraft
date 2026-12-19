@@ -687,3 +687,181 @@ fn resumable_job_agrees_across_budgets_and_stays_read_only() {
     assert_eq!(s.revision(), before_rev);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_bytes);
 }
+
+/// Free-ended dead-end stubs and protruding fingers separated from nearby copper by an air gap
+/// must not produce false-positive `connection_width` findings even when `width < limit / 2`.
+#[test]
+fn free_ended_stubs_across_air_gaps_do_not_flag_connection_width() {
+    for stub_end_x in [6_030_000_i64, 7_000_000_i64] {
+        let (mut s, target) = board_with_net();
+        let top = copper_layers(&s)[0];
+        let outline = [
+            [5_000_000, 5_000_000],
+            [5_990_000, 5_000_000],
+            [5_990_000, 5_025_000],
+            [stub_end_x, 5_025_000],
+            [stub_end_x, 5_020_000],
+            [6_000_000, 5_020_000],
+            [6_000_000, 5_000_000],
+            [8_000_000, 5_000_000],
+            [8_000_000, 6_000_000],
+            [5_000_000, 6_000_000],
+        ];
+        add_zone(
+            &mut s,
+            top,
+            &target,
+            &outline,
+            &[],
+            Options { connection: Connection::Solid, min_island_area_nm2: 0, min_width_nm: 0, ..Options::default() },
+        );
+        let params = json!({"min_connection_width_nm":150_000});
+        let report = check(&s, params.clone());
+        assert!(findings(&report, "connection_width").is_empty(), "stub_end_x={stub_end_x}: {report:#}");
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+    }
+}
+
+/// Near-limit bridges anchored by circular vias (including a 1 nm shortfall) report one
+/// `connection_width` finding in both hosts and stay quiet at exact equality.
+#[test]
+fn near_limit_track_between_limit_width_vias_flags_connection_width() {
+    for bridge_width in [149_000_i64, 149_999_i64] {
+        let (mut s, _target) = board_with_net();
+        let top = copper_layers(&s)[0];
+        for x in [5 * MM, 7 * MM] {
+            s.apply(ADD_VIA, &json!({"at":{"x_nm":x,"y_nm":5 * MM},"via_diameter_nm":150_000,"via_drill_nm":50_000,"expected_revision":s.revision()}))
+                .unwrap();
+        }
+        s.apply(
+            ADD_TRACKS,
+            &json!({
+                "layer":top,
+                "width_nm":bridge_width,
+                "points":[{"x_nm":5 * MM,"y_nm":5 * MM},{"x_nm":7 * MM,"y_nm":5 * MM}],
+                "expected_revision":s.revision()
+            }),
+        )
+        .unwrap();
+        for (limit, count) in [(150_000, 1), (bridge_width, 0)] {
+            let params = json!({"min_connection_width_nm":limit});
+            let report = check(&s, params.clone());
+            let found = findings(&report, "connection_width");
+            assert_eq!(found.len(), count, "bridge_width={bridge_width}, limit={limit}: {report:#}");
+            if let Some(v) = found.first() {
+                assert_eq!(v["at"], json!({"x_nm":6 * MM,"y_nm":5 * MM}));
+            }
+            let mut job = s.design_check_job(&params).unwrap();
+            while !job.step(1) {}
+            assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+        }
+    }
+}
+
+/// Near-limit bridges anchored by 45-degree legal-width tracks or beveled/stepped pours report
+/// one `connection_width` finding in both hosts and stay quiet at exact equality.
+#[test]
+fn near_limit_bridge_with_angled_and_beveled_stepped_shoulders() {
+    // (a) Two 150000 nm 45-degree tracks joined by a 149000 nm horizontal track.
+    {
+        let (mut s, _target) = board_with_net();
+        let top = copper_layers(&s)[0];
+        for pts in [
+            [Point { x_nm: 4 * MM, y_nm: 4 * MM }, Point { x_nm: 5 * MM, y_nm: 5 * MM }],
+            [Point { x_nm: 7 * MM, y_nm: 5 * MM }, Point { x_nm: 8 * MM, y_nm: 6 * MM }],
+        ] {
+            s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":150_000,"points":pts,"expected_revision":s.revision()})).unwrap();
+        }
+        s.apply(
+            ADD_TRACKS,
+            &json!({
+                "layer":top,
+                "width_nm":149_000,
+                "points":[{"x_nm":5 * MM,"y_nm":5 * MM},{"x_nm":7 * MM,"y_nm":5 * MM}],
+                "expected_revision":s.revision()
+            }),
+        )
+        .unwrap();
+        for (limit, count) in [(150_000, 1), (149_000, 0)] {
+            let params = json!({"min_connection_width_nm":limit});
+            let report = check(&s, params.clone());
+            let found = findings(&report, "connection_width");
+            assert_eq!(found.len(), count, "45-deg limit={limit}: {report:#}");
+            if let Some(v) = found.first() {
+                assert_eq!(v["message"], "Copper connection width 0.149 mm on Top is below the 0.150 mm rule");
+            }
+            let mut job = s.design_check_job(&params).unwrap();
+            while !job.step(1) {}
+            assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+        }
+    }
+
+    // (b) Beveled/tapered 150000 nm pour and stepped 149500 nm shelf into a 149000 nm bridge.
+    let outlines = [
+        // 100 um beveled taper on both ends.
+        vec![
+            [5_000_000, 5_000_000],
+            [6_000_000, 5_000_000],
+            [6_100_000, 5_000_500],
+            [7_000_000, 5_000_500],
+            [7_100_000, 5_000_000],
+            [8_100_000, 5_000_000],
+            [8_100_000, 5_150_000],
+            [7_100_000, 5_150_000],
+            [7_000_000, 5_149_500],
+            [6_100_000, 5_149_500],
+            [6_000_000, 5_150_000],
+            [5_000_000, 5_150_000],
+        ],
+        // 149500 nm shelf stepping into a 149000 nm bridge.
+        vec![
+            [5_000_000, 5_000_000],
+            [6_000_000, 5_000_000],
+            [6_000_000, 5_000_250],
+            [6_200_000, 5_000_250],
+            [6_200_000, 5_000_500],
+            [7_200_000, 5_000_500],
+            [7_200_000, 5_000_250],
+            [7_400_000, 5_000_250],
+            [7_400_000, 5_000_000],
+            [8_400_000, 5_000_000],
+            [8_400_000, 5_150_000],
+            [7_400_000, 5_150_000],
+            [7_400_000, 5_149_750],
+            [7_200_000, 5_149_750],
+            [7_200_000, 5_149_500],
+            [6_200_000, 5_149_500],
+            [6_200_000, 5_149_750],
+            [6_000_000, 5_149_750],
+            [6_000_000, 5_150_000],
+            [5_000_000, 5_150_000],
+        ],
+    ];
+    for outline in outlines {
+        let (mut s, target) = board_with_net();
+        let top = copper_layers(&s)[0];
+        let id = add_zone(
+            &mut s,
+            top,
+            &target,
+            &outline,
+            &[],
+            Options { connection: Connection::Solid, min_island_area_nm2: 0, min_width_nm: 0, ..Options::default() },
+        );
+        for (limit, count) in [(150_000, 1), (149_000, 0)] {
+            let params = json!({"min_connection_width_nm":limit});
+            let report = check(&s, params.clone());
+            let found = findings(&report, "connection_width");
+            assert_eq!(found.len(), count, "{report:#}");
+            if let Some(v) = found.first() {
+                assert_eq!(v["items"], json!([id]));
+                assert_eq!(v["message"], "Copper connection width 0.149 mm on Top is below the 0.150 mm rule");
+            }
+            let mut job = s.design_check_job(&params).unwrap();
+            while !job.step(1) {}
+            assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+        }
+    }
+}

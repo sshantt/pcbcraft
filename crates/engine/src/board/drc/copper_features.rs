@@ -311,39 +311,49 @@ fn dense_overlap_visits_at_most_one_pair_per_poll() {
 }
 
 async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option<i64>, sliver: Option<i64>, layer: &str, found: &mut Findings) {
-    // A whole-nanometre opening cannot separate a 149999 nm bridge from
-    // 150000 nm shoulders. Preserve such contacts directly on the source walls.
     let mut markers = Vec::new();
-    if let Some(limit) = conn {
-        straight_necks(island, members, limit, layer, found, &mut markers).await;
-    }
-    // A smaller opening can recover other collapsed contacts. Suppress duplicates
-    // locally, not across the island: another bridge may still need that probe.
+    let mut reported_regions = Vec::new();
+    let mut conn_primary_empty = false;
+    let mut conn_primary_large_diff = false;
+    let mut conn_fallback_non_empty = false;
+    let mut conn_probe_failed = false;
+
+    // Run primary and standard recovery openings first. Suppress duplicates locally,
+    // not across the island: another bridge on the same island may need a smaller probe.
     let probes = [(conn, false), (sliver.filter(|_| sliver != conn), false), (conn, true)];
     for (limit, recover_contacts) in probes {
         let Some(limit) = limit else { continue };
         yield_unit().await;
-        let radius = opening_radius(limit);
-        let radius = if recover_contacts { radius - OPENING_RETRY_STEP_NM.min(radius / 2) } else { radius };
-        let Some(mut result) = open_and_diff(island, radius).await else { continue };
+        let primary_radius = opening_radius(limit);
+        let radius = if recover_contacts { primary_radius - OPENING_RETRY_STEP_NM.min(primary_radius / 2) } else { primary_radius };
+        let Some(mut result) = open_and_diff(island, radius, OPENING_RETRIES).await else {
+            if conn == Some(limit) {
+                conn_probe_failed = true;
+            }
+            continue;
+        };
         let opened = &result.opened;
         if conn == Some(limit) {
+            if !recover_contacts {
+                conn_primary_empty = opened.is_empty();
+            } else {
+                conn_fallback_non_empty = !opened.is_empty();
+            }
             for d in &result.diff {
                 yield_unit().await;
                 let candidate = &d.component;
+                if !recover_contacts
+                    && !conn_primary_large_diff
+                    && candidate.bounds_nm().is_some_and(|b| b[2] - b[0] + 1.0 >= limit as f64 && b[3] - b[1] + 1.0 >= limit as f64)
+                {
+                    conn_primary_large_diff = true;
+                }
                 if let Some((width, at)) = measure_neck(island, opened, &result.opened_islands, candidate, members, limit).await {
-                    let mut duplicate = false;
-                    for &marker in &markers {
-                        yield_unit().await;
-                        if candidate.signed_point_margin_nm(marker).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM) {
-                            duplicate = true;
-                            break;
-                        }
-                    }
-                    if duplicate {
+                    if is_duplicate_marker(candidate, &markers).await {
                         continue;
                     }
                     markers.push([at.x_nm as f64, at.y_nm as f64]);
+                    reported_regions.push(candidate.clone());
                     let items = attribute_items(candidate, members).await;
                     publish(
                         found,
@@ -390,69 +400,228 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
             yield_unit().await;
         }
     }
-}
 
-/// Test the actual parallel span, including a step on only one wall. A disk
-/// of the rule diameter must fit immediately beyond each end, so an isolated
-/// strip, a free tip or an ordinary corner cannot count as a bridge.
-async fn straight_necks(island: &Regions, members: &[MemberRegion], limit: i64, layer: &str, found: &mut Findings, markers: &mut Vec<[f64; 2]>) {
-    yield_unit().await;
-    let Ok(boundaries) = island.boundaries() else { return };
-    let mut lines = Vec::new();
-    for boundary in &boundaries {
-        yield_unit().await;
-        for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
-            yield_unit().await;
-            for edge in GeomEdge::from_boundary_loop(edges) {
+    if let Some(limit) = conn {
+        let primary_radius = opening_radius(limit);
+        let fallback_radius = primary_radius - OPENING_RETRY_STEP_NM.min(primary_radius / 2);
+        let max_inner = (limit - 1) / 2;
+        // Near-limit bridges (>= 2 nm below limit) between legal-width shoulders of any shape
+        // (circular pads/vias, 45° tracks, beveled/stepped pours) separate cleanly under whole-nm
+        // openings strictly between bridge half-width and limit / 2.
+        if conn_fallback_non_empty && (conn_primary_empty || conn_primary_large_diff) && max_inner > fallback_radius {
+            let mut prev = i64::MAX;
+            for offset in [0_i64, 9, 49, 249] {
+                let radius = max_inner - offset;
+                if radius <= fallback_radius || radius >= prev {
+                    continue;
+                }
+                prev = radius;
                 yield_unit().await;
-                if let GeomEdge::Line(a, b) = edge {
-                    for &(c, d) in &lines {
-                        yield_unit().await;
-                        let Some((width, mid)) = straight_throat(island, &boundaries, (a, b), (c, d), limit as f64).await else { continue };
-                        let mut names = BTreeSet::new();
-                        for member in members {
-                            yield_unit().await;
-                            if member.region.signed_point_margin_nm(mid).ok().flatten().is_some_and(|m| m <= ATTRIBUTION_GAP_NM) {
-                                names.insert(member.name.clone());
-                            }
+                let Some(mut result) = open_and_diff(island, radius, 0).await else {
+                    conn_probe_failed = true;
+                    continue;
+                };
+                let opened = &result.opened;
+                for d in &result.diff {
+                    yield_unit().await;
+                    let candidate = &d.component;
+                    if let Some((width, at)) = measure_neck(island, opened, &result.opened_islands, candidate, members, limit).await {
+                        if is_duplicate_marker(candidate, &markers).await {
+                            continue;
                         }
-                        let mut items = Vec::new();
-                        while let Some(name) = names.pop_first() {
-                            yield_unit().await;
-                            items.push(name);
-                        }
-                        markers.push(mid);
+                        markers.push([at.x_nm as f64, at.y_nm as f64]);
+                        reported_regions.push(candidate.clone());
+                        let items = attribute_items(candidate, members).await;
                         publish(
                             found,
                             Violation {
                                 kind: Kind::ConnectionWidth,
                                 message: format!("Copper connection width {} on {layer} is below the {} rule", mm(width), mm(limit as f64)),
-                                at: point_round(mid),
+                                at,
                                 items,
                                 nets: Vec::new(),
                             },
                         )
                         .await;
                     }
-                    lines.push((a, b));
+                }
+                while result.diff.pop().is_some() {
+                    yield_unit().await;
+                }
+                while result.opened_islands.pop().is_some() {
+                    yield_unit().await;
                 }
             }
         }
+
+        // Sub-nanometre shortfalls (e.g. 149999 nm under 150000 nm) or cores near kernel tolerance
+        // cannot be separated by a whole-nanometre opening; inspect opposing straight walls
+        // directly while requiring continuous copper into legal shoulders at both ends.
+        let maybe_collapsed = conn_probe_failed
+            || conn_primary_large_diff
+            || (conn_primary_empty && (conn_fallback_non_empty || fallback_radius >= limit / 2 || fallback_radius <= 0));
+        if maybe_collapsed {
+            let min_width = if conn_probe_failed { WIDTH_TOL_NM } else { (2 * fallback_radius).max(0) as f64 };
+            let ctx = StraightNeckContext { island, members, limit, min_width, layer, reported_regions: &reported_regions };
+            straight_necks(&ctx, found, &mut markers).await;
+        }
+    }
+
+    while reported_regions.pop().is_some() {
+        yield_unit().await;
+    }
+}
+
+async fn is_duplicate_marker(candidate: &Regions, markers: &[[f64; 2]]) -> bool {
+    for &marker in markers {
+        yield_unit().await;
+        if candidate.signed_point_margin_nm(marker).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM) {
+            return true;
+        }
+    }
+    false
+}
+
+struct StraightNeckContext<'a> {
+    island: &'a Regions,
+    members: &'a [MemberRegion],
+    limit: i64,
+    min_width: f64,
+    layer: &'a str,
+    reported_regions: &'a [Regions],
+}
+
+struct ShoulderProbe {
+    end: [f64; 2],
+    dir: [f64; 2],
+    axis: [f64; 2],
+    radius: f64,
+    travel: f64,
+}
+
+/// Test opposing straight walls when whole-nanometre openings cannot separate a near-limit
+/// bridge from legal-width shoulders. Each end must connect continuously through island copper
+/// to a legal shoulder disk on the outgoing side of the throat, rejecting dead-end stubs,
+/// air-gap jumps, and free tips.
+async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut Findings, markers: &mut Vec<[f64; 2]>) {
+    yield_unit().await;
+    let Ok(boundaries) = ctx.island.boundaries() else { return };
+    let limit = ctx.limit as f64;
+    let radius = limit / 2.0;
+    let mut lines = Vec::new();
+    let mut shoulder_centers = Vec::new();
+    for boundary in &boundaries {
+        yield_unit().await;
+        for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
+            yield_unit().await;
+            for edge in GeomEdge::from_boundary_loop(edges) {
+                yield_unit().await;
+                match edge {
+                    GeomEdge::Line(a, b) => lines.push((a, b)),
+                    GeomEdge::Arc { center, radius: r, .. } if r + 1e-6 >= radius => {
+                        yield_unit().await;
+                        if ctx.island.signed_point_margin_nm(center).ok().flatten().is_some_and(|m| -m + 1e-6 >= radius) {
+                            shoulder_centers.push(center);
+                        }
+                    }
+                    GeomEdge::Arc { .. } => {}
+                }
+            }
+        }
+    }
+    // Pre-collect legal shoulder disk centers from opposing parallel walls (handles rotated
+    // tracks, beveled pours and stepped shoulders without re-scanning per throat).
+    for i in 0..lines.len() {
+        yield_unit().await;
+        let (a, b) = lines[i];
+        let ab = sub(b, a);
+        let len = hypot(ab);
+        if len <= 1e-9 {
+            continue;
+        }
+        let u = [ab[0] / len, ab[1] / len];
+        for &(c, d) in &lines[i + 1..] {
+            yield_unit().await;
+            let cd = sub(d, c);
+            let cd_len = hypot(cd);
+            if cd_len <= 1e-9 || dot(ab, cd) >= 0.0 || cross(ab, cd).abs() > 1e-6 * len.min(cd_len) {
+                continue;
+            }
+            let lo = dot(sub(d, a), u).max(0.0);
+            let hi = dot(sub(c, a), u).min(len);
+            let gap = cross(u, sub(c, a));
+            if hi <= lo || gap.abs() + 1e-6 < limit {
+                continue;
+            }
+            let at = |along: f64| [a[0] + u[0] * along - u[1] * (gap * 0.5), a[1] + u[1] * along + u[0] * (gap * 0.5)];
+            let candidates = if hi - lo >= 2.0 * radius {
+                [Some(at((lo + hi) * 0.5)), Some(at(lo + radius)), Some(at(hi - radius))]
+            } else {
+                [Some(at((lo + hi) * 0.5)), None, None]
+            };
+            for cand in candidates.into_iter().flatten() {
+                yield_unit().await;
+                if ctx.island.signed_point_margin_nm(cand).ok().flatten().is_some_and(|m| -m + 1e-6 >= radius) {
+                    shoulder_centers.push(cand);
+                }
+            }
+        }
+    }
+    for i in 0..lines.len() {
+        yield_unit().await;
+        let (a, b) = lines[i];
+        for &(c, d) in &lines[i + 1..] {
+            yield_unit().await;
+            let Some((width, mid)) = straight_throat(ctx, &boundaries, &shoulder_centers, (a, b), (c, d), markers).await else { continue };
+            let mut names = BTreeSet::new();
+            for member in ctx.members {
+                yield_unit().await;
+                if member.region.signed_point_margin_nm(mid).ok().flatten().is_some_and(|m| m <= ATTRIBUTION_GAP_NM) {
+                    names.insert(member.name.clone());
+                }
+            }
+            let mut items = Vec::new();
+            while let Some(name) = names.pop_first() {
+                yield_unit().await;
+                items.push(name);
+            }
+            markers.push(mid);
+            publish(
+                found,
+                Violation {
+                    kind: Kind::ConnectionWidth,
+                    message: format!("Copper connection width {} on {} is below the {} rule", mm(width), ctx.layer, mm(limit)),
+                    at: point_round(mid),
+                    items,
+                    nets: Vec::new(),
+                },
+            )
+            .await;
+        }
+    }
+    while shoulder_centers.pop().is_some() {
+        yield_unit().await;
+    }
+    while lines.pop().is_some() {
+        yield_unit().await;
     }
     release_boundaries(boundaries).await;
 }
 
 async fn straight_throat(
-    island: &Regions,
+    ctx: &StraightNeckContext<'_>,
     boundaries: &[Boundary],
+    shoulder_centers: &[[f64; 2]],
     (a, b): ([f64; 2], [f64; 2]),
     (c, d): ([f64; 2], [f64; 2]),
-    limit: f64,
+    markers: &[[f64; 2]],
 ) -> Option<(f64, [f64; 2])> {
+    let limit = ctx.limit as f64;
     let ab = sub(b, a);
     let cd = sub(d, c);
     let len = hypot(ab);
-    if dot(ab, cd) >= 0.0 || cross(ab, cd).abs() > 1e-6 * len.min(hypot(cd)) {
+    let cd_len = hypot(cd);
+    if len <= 1e-9 || cd_len <= 1e-9 || dot(ab, cd) >= 0.0 || cross(ab, cd).abs() > 1e-6 * len.min(cd_len) {
         return None;
     }
     let u = [ab[0] / len, ab[1] / len];
@@ -460,36 +629,91 @@ async fn straight_throat(
     let hi = dot(sub(c, a), u).min(len);
     let gap = cross(u, sub(c, a));
     let width = gap.abs();
-    if hi <= lo || width <= WIDTH_TOL_NM || width + WIDTH_TOL_NM >= limit {
+    if hi <= lo || width <= ctx.min_width || width <= WIDTH_TOL_NM || width + WIDTH_TOL_NM >= limit {
         return None;
     }
     let point = |along: f64, across: f64| [a[0] + u[0] * along - u[1] * across, a[1] + u[1] * along + u[0] * across];
     let mid = point((lo + hi) / 2.0, gap / 2.0);
+    for &marker in markers {
+        yield_unit().await;
+        let along = dot(sub(marker, a), u);
+        let across = cross(u, sub(marker, a));
+        if along >= lo - CONTACT_TOL_NM && along <= hi + CONTACT_TOL_NM && (across - gap * 0.5).abs() <= width * 0.5 + CONTACT_TOL_NM {
+            return None;
+        }
+    }
+    for region in ctx.reported_regions {
+        yield_unit().await;
+        if region.signed_point_margin_nm(mid).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM) {
+            return None;
+        }
+    }
     yield_unit().await;
-    if -island.signed_point_margin_nm(mid).ok()?? + 1e-6 < width / 2.0 {
+    if -ctx.island.signed_point_margin_nm(mid).ok()?? + 1e-6 < width / 2.0 {
         return None;
     }
     let radius = limit / 2.0;
-    for along in [lo - radius, hi + radius] {
-        if !shoulder_fits(island, boundaries, point(along, gap / 2.0), [-u[1], u[0]], radius, radius - width / 2.0).await {
+    let axis = [-u[1], u[0]];
+    let ends = [(point(lo, gap / 2.0), [-u[0], -u[1]]), (point(hi, gap / 2.0), u)];
+    for (end, dir) in ends {
+        let probe = ShoulderProbe { end, dir, axis, radius, travel: radius - width / 2.0 };
+        if !connected_shoulder_fits(ctx.island, boundaries, shoulder_centers, &probe).await {
             return None;
         }
     }
     Some((width, mid))
 }
 
-/// Slide the disk transversely while its projection still covers the throat. If neither
-/// extreme fits, a feasible interval (even a single point) must end at a tangency to a
-/// line, arc or vertex. Test the supporting curves; the island margin rejects extensions
-/// outside the actual edges and accounts for holes and other nearby walls.
-async fn shoulder_fits(island: &Regions, boundaries: &[Boundary], origin: [f64; 2], axis: [f64; 2], radius: f64, travel: f64) -> bool {
-    let fits = |t: f64| {
+/// Find a legal shoulder disk (`clearance >= radius`) on the outgoing side of `probe.end`
+/// connected continuously through `island` copper without crossing air or cutouts.
+async fn connected_shoulder_fits(island: &Regions, boundaries: &[Boundary], shoulder_centers: &[[f64; 2]], probe: &ShoulderProbe) -> bool {
+    let plane_origin = [probe.end[0] + probe.dir[0] * probe.radius, probe.end[1] + probe.dir[1] * probe.radius];
+    if shoulder_fits_on_plane(island, boundaries, probe, plane_origin, probe.travel).await {
+        return true;
+    }
+    for &center in shoulder_centers {
+        yield_unit().await;
+        if dot(sub(center, probe.end), probe.dir) > 1e-6 && segment_inside_island(island, boundaries, probe.end, center).await {
+            return true;
+        }
+    }
+    if let Some(s_hit) = ray_first_hit(boundaries, probe.end, probe.dir).await
+        && s_hit > probe.radius + 1e-6
+    {
+        for s in [s_hit * 0.5, s_hit - probe.radius] {
+            let p = [probe.end[0] + probe.dir[0] * s, probe.end[1] + probe.dir[1] * s];
+            yield_unit().await;
+            if island.signed_point_margin_nm(p).ok().flatten().is_some_and(|m| -m + 1e-6 >= probe.radius)
+                && segment_inside_island(island, boundaries, probe.end, p).await
+            {
+                return true;
+            }
+        }
+        let far_origin = [probe.end[0] + probe.dir[0] * (s_hit - probe.radius), probe.end[1] + probe.dir[1] * (s_hit - probe.radius)];
+        if shoulder_fits_on_plane(island, boundaries, probe, far_origin, probe.radius).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Slide the disk transversely on one plane while its projection still covers the throat. If
+/// neither extreme fits, a feasible interval (even a single point) must end at a tangency to a
+/// line, arc or vertex. Every accepted disk must also connect continuously through copper to `probe.end`.
+async fn shoulder_fits_on_plane(island: &Regions, boundaries: &[Boundary], probe: &ShoulderProbe, origin: [f64; 2], travel: f64) -> bool {
+    let (end, axis, radius) = (probe.end, probe.axis, probe.radius);
+    let candidate = |t: f64| -> Option<[f64; 2]> {
+        if t.abs() > travel + 1e-6 {
+            return None;
+        }
         let p = [origin[0] + axis[0] * t, origin[1] + axis[1] * t];
-        t.abs() <= travel + 1e-6 && island.signed_point_margin_nm(p).ok().flatten().is_some_and(|m| -m + 1e-6 >= radius)
+        island.signed_point_margin_nm(p).ok().flatten().is_some_and(|m| -m + 1e-6 >= radius).then_some(p)
     };
     for t in [0.0, -travel, travel] {
         yield_unit().await;
-        if fits(t) {
+        if let Some(p) = candidate(t)
+            && segment_inside_island(island, boundaries, end, p).await
+        {
             return true;
         }
     }
@@ -525,7 +749,9 @@ async fn shoulder_fits(island: &Regions, boundaries: &[Boundary], origin: [f64; 
                 };
                 for t in offsets.into_iter().flatten().flatten() {
                     yield_unit().await;
-                    if fits(t) {
+                    if let Some(p) = candidate(t)
+                        && segment_inside_island(island, boundaries, end, p).await
+                    {
                         return true;
                     }
                 }
@@ -533,6 +759,148 @@ async fn shoulder_fits(island: &Regions, boundaries: &[Boundary], origin: [f64; 
         }
     }
     false
+}
+
+/// Whether the closed segment `p..q` stays continuously within `island` copper (never crossing
+/// exterior air or cutouts). Splits the segment at every boundary intersection and verifies each
+/// sub-segment midpoint lies inside or on the island boundary.
+async fn segment_inside_island(island: &Regions, boundaries: &[Boundary], p: [f64; 2], q: [f64; 2]) -> bool {
+    let d = sub(q, p);
+    let seg_len = hypot(d);
+    if seg_len <= 1e-6 {
+        yield_unit().await;
+        return island.signed_point_margin_nm(p).ok().flatten().is_some_and(|m| m <= 1e-3);
+    }
+    let mut ts = BTreeSet::new();
+    let insert = |set: &mut BTreeSet<(u64, u64)>, t: f64| {
+        set.insert((f64_order_key(t), t.to_bits()));
+    };
+    insert(&mut ts, 0.0);
+    insert(&mut ts, 1.0);
+    let u = [d[0] / seg_len, d[1] / seg_len];
+    for boundary in boundaries {
+        yield_unit().await;
+        for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
+            yield_unit().await;
+            for edge in GeomEdge::from_boundary_loop(edges) {
+                yield_unit().await;
+                match edge {
+                    GeomEdge::Line(a, b) => {
+                        let ab = sub(b, a);
+                        let ab_len = hypot(ab);
+                        let denom = cross(d, ab);
+                        if ab_len > 1e-9 && denom.abs() > 1e-12 * seg_len * ab_len {
+                            let ap = sub(a, p);
+                            let t = cross(ap, ab) / denom;
+                            let s = cross(ap, d) / denom;
+                            if t > 1e-9 && t < 1.0 - 1e-9 && (-1e-9..=1.0 + 1e-9).contains(&s) {
+                                insert(&mut ts, t);
+                            }
+                        } else {
+                            for ep in [a, b] {
+                                let rel = sub(ep, p);
+                                if cross(u, rel).abs() <= 1e-3 {
+                                    let t = dot(rel, u) / seg_len;
+                                    if t > 1e-9 && t < 1.0 - 1e-9 {
+                                        insert(&mut ts, t);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    GeomEdge::Arc { center, radius, start_angle, sweep, .. } => {
+                        let pc = sub(p, center);
+                        let proj = dot(pc, u);
+                        let perp_sq = dot(pc, pc) - proj * proj;
+                        let disc = radius * radius - perp_sq;
+                        if disc >= -1e-6 {
+                            let root = disc.max(0.0).sqrt();
+                            for dist_along in [-proj - root, -proj + root] {
+                                let t = dist_along / seg_len;
+                                if t > 1e-9 && t < 1.0 - 1e-9 {
+                                    let hit = [p[0] + d[0] * t, p[1] + d[1] * t];
+                                    if arc_accepts(sub(hit, center), start_angle, sweep) {
+                                        insert(&mut ts, t);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let Some((_, first_bits)) = ts.pop_first() else { return false };
+    let mut prev = f64::from_bits(first_bits);
+    while let Some((_, bits)) = ts.pop_first() {
+        yield_unit().await;
+        let next = f64::from_bits(bits);
+        if next - prev > 1e-9 {
+            let tm = 0.5 * (prev + next);
+            let pt = [p[0] + d[0] * tm, p[1] + d[1] * tm];
+            yield_unit().await;
+            if !island.signed_point_margin_nm(pt).ok().flatten().is_some_and(|m| m <= 1e-3) {
+                while ts.pop_first().is_some() {
+                    yield_unit().await;
+                }
+                return false;
+            }
+        }
+        prev = next;
+    }
+    true
+}
+
+/// Shortest positive distance `s > 0` along unit ray `origin + s * dir` to any boundary edge.
+async fn ray_first_hit(boundaries: &[Boundary], origin: [f64; 2], dir: [f64; 2]) -> Option<f64> {
+    let mut best = f64::INFINITY;
+    for boundary in boundaries {
+        yield_unit().await;
+        for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
+            yield_unit().await;
+            for edge in GeomEdge::from_boundary_loop(edges) {
+                yield_unit().await;
+                match edge {
+                    GeomEdge::Line(a, b) => {
+                        let ab = sub(b, a);
+                        let ab_len = hypot(ab);
+                        let denom = cross(dir, ab);
+                        if ab_len > 1e-9 && denom.abs() > 1e-12 * ab_len {
+                            let ao = sub(a, origin);
+                            let s = cross(ao, ab) / denom;
+                            let u_seg = cross(ao, dir) / denom;
+                            if s > 1e-6 && (-1e-9..=1.0 + 1e-9).contains(&u_seg) {
+                                best = best.min(s);
+                            }
+                        }
+                    }
+                    GeomEdge::Arc { center, radius, start_angle, sweep, .. } => {
+                        let oc = sub(origin, center);
+                        let proj = dot(oc, dir);
+                        let perp_sq = dot(oc, oc) - proj * proj;
+                        let disc = radius * radius - perp_sq;
+                        if disc >= -1e-6 {
+                            let root = disc.max(0.0).sqrt();
+                            for s in [-proj - root, -proj + root] {
+                                if s > 1e-6 {
+                                    let hit = [origin[0] + dir[0] * s, origin[1] + dir[1] * s];
+                                    if arc_accepts(sub(hit, center), start_angle, sweep) {
+                                        best = best.min(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best.is_finite().then_some(best)
+}
+
+fn f64_order_key(x: f64) -> u64 {
+    let bits = x.to_bits();
+    if x.is_sign_negative() { !bits } else { bits ^ (1 << 63) }
 }
 
 /// Compare canonical keys without a synchronous walk over a shared prefix of item names.
@@ -853,12 +1221,12 @@ fn opening_radius(limit_nm: i64) -> i64 {
 }
 
 /// Morphologically open `island` at `radius` and compute its difference `island \ opened`.
-async fn open_and_diff(island: &Regions, radius: i64) -> Option<OpenedIsland> {
+async fn open_and_diff(island: &Regions, radius: i64, retries: i64) -> Option<OpenedIsland> {
     if radius <= 0 {
         return None;
     }
     let mut opened = None;
-    for attempt in 0..=OPENING_RETRIES {
+    for attempt in 0..=retries {
         let r = radius - attempt * OPENING_RETRY_STEP_NM;
         if r <= 0 {
             break;
@@ -1349,9 +1717,7 @@ async fn interior_point(region: &Regions) -> Option<[f64; 2]> {
                     yield_unit().await;
                     horizontal_crossings(edge, y, &mut crossings);
                     for x in crossings.drain(..) {
-                        let bits = x.to_bits();
-                        let key = if x.is_sign_negative() { !bits } else { bits ^ (1 << 63) };
-                        xs.insert((key, xs.len(), bits));
+                        xs.insert((f64_order_key(x), xs.len(), x.to_bits()));
                     }
                 }
             }
