@@ -671,7 +671,7 @@ stored displacement.
 
 ## Drawing layer roles
 
-Format 26 adds an optional [role](../technical-layers.md#roles) on each user layer
+Format 27 adds an optional [role](../technical-layers.md#roles) on each user layer
 and `assembly`, `body_3d` and `courtyard` to technical layer references with
 `mounting` or `opposite` side. It requires at least one of these additions.
 Unknown user-layer role tokens survive save and appear in `unknown_layer_roles`
