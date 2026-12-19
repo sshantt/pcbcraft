@@ -61,11 +61,13 @@ const PAD_NET_AREA_ITEM_FORMAT: &str = "pcbcraft-library-item/17";
 /// Library item format 13 plus a finished-hole tolerance or press-fit, which it requires. Filled
 /// silkscreen artwork and rule areas that allow pad nets are optional here.
 const FINISHED_HOLE_ITEM_FORMAT: &str = "pcbcraft-library-item/18";
-/// Library item format 18 plus drawing-layer roles on footprint user layers and artwork or fields
-/// on the sided assembly, 3D body or courtyard layer, which it requires. Every format 18 feature
+/// Format 19 requires a castellated pad and allows all format 18 features.
+const CASTELLATED_ITEM_FORMAT: &str = "pcbcraft-library-item/19";
+/// Library item format 19 plus drawing-layer roles on footprint user layers and artwork or fields
+/// on the sided assembly, 3D body or courtyard layer, which it requires. Every format 19 feature
 /// is optional here. Earlier item headers refuse this vocabulary in this build. Releases that
-/// predate format 19 have no newer-item check, so they fail on the unknown field or variant.
-const ROLE_ITEM_FORMAT: &str = "pcbcraft-library-item/19";
+/// predate format 20 have no newer-item check, so they fail on the unknown field or variant.
+const ROLE_ITEM_FORMAT: &str = "pcbcraft-library-item/20";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -750,6 +752,7 @@ impl Item {
                             opposite_copper: None,
                             pad_stack: None,
                             process: None,
+                            castellated: false,
                             finished_hole: None,
                         },
                     },
@@ -966,8 +969,9 @@ impl Item {
         self.objects.values().any(courtyard::is_courtyard_primitive)
     }
 
-    /// Whether the draft records a courtyard height band or requires a courtyard; only
-    /// [`COURTYARD_HEIGHT_ITEM_FORMAT`] carries these fields.
+    /// Whether the draft records a courtyard height band or requires a courtyard;
+    /// [`COURTYARD_HEIGHT_ITEM_FORMAT`], [`FILLED_SILK_ITEM_FORMAT`],
+    /// [`PAD_NET_AREA_ITEM_FORMAT`], [`FINISHED_HOLE_ITEM_FORMAT`] and [`CASTELLATED_ITEM_FORMAT`] carry these fields.
     fn has_courtyard_height_content(&self) -> bool {
         self.courtyard_required
             || self.objects.values().any(|object| match object {
@@ -980,7 +984,8 @@ impl Item {
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     /// Choose the authoring format that can retain the complete definition, including analytic lands and pad groups.
     /// A drawing-layer role, or artwork or a field on the assembly, 3D body or courtyard layer,
-    /// selects format 19, which keeps every other feature.
+    /// selects format 20, which keeps every other feature.
+    /// Castellated pads select format 19. Otherwise use the first applicable format below.
     /// A hole tolerance or press-fit selects format 18, which keeps every other feature.
     /// A rule area that allows pad nets selects format 17, which keeps every other feature.
     /// Filled silkscreen artwork selects format 16, which keeps every format 13 feature. Courtyard height content
@@ -989,6 +994,9 @@ impl Item {
     fn footprint_format(&self) -> &'static str {
         if footprint::has_layer_roles(&self.user_layers, &self.layer_artwork, &self.fields) {
             return ROLE_ITEM_FORMAT;
+        }
+        if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.castellated)) {
+            return CASTELLATED_ITEM_FORMAT;
         }
         if self.objects.values().any(|object| match object {
             Primitive::Pad { pad } => pad.finished_hole.is_some(),
@@ -1174,7 +1182,7 @@ impl Item {
                 }
             }
             // Upgrade any legacy opposite-face land into a per-layer pad stack before writing
-            // format 22 to 25; an invalid pad carrying both representations stays untouched for validation.
+            // format 22 to 26; an invalid pad carrying both representations stays untouched for validation.
             for pad in &mut pads {
                 pad.adopt_legacy_stack();
             }
@@ -1182,7 +1190,8 @@ impl Item {
                 // Every footprint the editor writes is a new revision in the current format, including
                 // a fork of a footprint saved in an earlier one: format 23 when it has filled
                 // artwork, format 24 when a rule area allows pad nets, format 25 when a hole has a
-                // tolerance or press-fit, otherwise format 22. Existing files keep their format.
+                // tolerance or press-fit, format 26 for castellated pads, format 27 for layer roles,
+                // otherwise format 22. Existing files keep their format.
                 format: if footprint::has_layer_roles(&self.user_layers, &self.layer_artwork, &self.fields) {
                     footprint::ROLE_FORMAT
                 } else {
@@ -1289,6 +1298,7 @@ impl Item {
                 | FILLED_SILK_ITEM_FORMAT
                 | PAD_NET_AREA_ITEM_FORMAT
                 | FINISHED_HOLE_ITEM_FORMAT
+                | CASTELLATED_ITEM_FORMAT
                 | ROLE_ITEM_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
             || (self.kind == Kind::Symbol
@@ -1308,6 +1318,7 @@ impl Item {
                         | FILLED_SILK_ITEM_FORMAT
                         | PAD_NET_AREA_ITEM_FORMAT
                         | FINISHED_HOLE_ITEM_FORMAT
+                        | CASTELLATED_ITEM_FORMAT
                         | ROLE_ITEM_FORMAT
                 ))
             || (self.kind != Kind::Footprint
@@ -1427,8 +1438,15 @@ impl Item {
         let scope = footprint::HeightKeyScope::enter();
         let mut item: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         // Formats that keep courtyard heights; earlier ones do not know the keys at all.
-        let heights = [COURTYARD_HEIGHT_ITEM_FORMAT, FILLED_SILK_ITEM_FORMAT, PAD_NET_AREA_ITEM_FORMAT, FINISHED_HOLE_ITEM_FORMAT, ROLE_ITEM_FORMAT]
-            .contains(&item.format.as_str());
+        let heights = [
+            COURTYARD_HEIGHT_ITEM_FORMAT,
+            FILLED_SILK_ITEM_FORMAT,
+            PAD_NET_AREA_ITEM_FORMAT,
+            FINISHED_HOLE_ITEM_FORMAT,
+            CASTELLATED_ITEM_FORMAT,
+            ROLE_ITEM_FORMAT,
+        ]
+        .contains(&item.format.as_str());
         if scope.saw_null() && (item.kind != Kind::Footprint || !heights) {
             return Err("Invalid or oversized native library item.".into());
         }

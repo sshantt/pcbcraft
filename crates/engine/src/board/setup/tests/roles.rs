@@ -171,14 +171,14 @@ fn technical_layer_roles_keep_both_local_sides() {
 }
 
 /// A library editor draft of a footprint with drawing-layer roles is written in library item
-/// format 19, reopens to the same bytes, and an earlier item header refuses it.
+/// format 20, reopens to the same bytes, and an earlier item header refuses it.
 fn library_item_needs_role_format(footprint: &definition::FootprintDefinition) {
     let item = crate::authoring::Item::edit_footprint(footprint).unwrap();
     let bytes = item.encode().unwrap();
     let mut saved: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(saved["format"], "pcbcraft-library-item/19");
+    assert_eq!(saved["format"], "pcbcraft-library-item/20");
     assert_eq!(crate::authoring::Item::decode(&bytes).unwrap().encode().unwrap(), bytes);
-    for older in ["pcbcraft-library-item/10", "pcbcraft-library-item/18"] {
+    for older in ["pcbcraft-library-item/10", "pcbcraft-library-item/18", "pcbcraft-library-item/19"] {
         saved["format"] = json!(older);
         assert!(crate::authoring::Item::decode(&serde_json::to_vec(&saved).unwrap()).is_err(), "{older}");
     }
@@ -201,5 +201,5 @@ fn library_items_with_user_layer_roles_need_their_format() {
     footprint.format = format;
     let item = crate::authoring::Item::edit_footprint(&footprint).unwrap();
     let saved: Value = serde_json::from_slice(&item.encode().unwrap()).unwrap();
-    assert_ne!(saved["format"], "pcbcraft-library-item/19");
+    assert_ne!(saved["format"], "pcbcraft-library-item/20");
 }
