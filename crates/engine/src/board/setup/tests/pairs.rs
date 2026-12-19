@@ -301,11 +301,7 @@ fn empty_layer_pairs_hatched_zone_pad_override_and_metered_save() {
     apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
     apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":25_400_000,"y_nm":0}));
     let symbols: Vec<String> = s.project().unwrap().symbols().iter().map(|symbol| symbol.id().to_owned()).collect();
-    apply(
-        &mut s,
-        crate::CONNECT_PINS,
-        json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}),
-    );
+    apply(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}));
     let copper = s.project().unwrap().board_setup().unwrap().copper_stack().next().unwrap().layer;
     let anchor = s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
     let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0},{"x_nm":10_000_000,"y_nm":10_000_000},{"x_nm":0,"y_nm":10_000_000}]);
