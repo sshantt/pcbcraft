@@ -260,14 +260,22 @@ impl Session {
         let record =
             records.iter_mut().find(|record| record.id == id).ok_or_else(|| CommandError::InvalidParams("Missing assignment identity.".into()))?;
         let wanted: BTreeSet<_> = classes.into_iter().collect();
+        let mut revoked: BTreeSet<(Uuid, Uuid)> = record
+            .class_bindings
+            .iter()
+            .filter(|binding| binding.origin == id && !wanted.contains(&binding.class))
+            .map(|binding| (id, binding.class))
+            .collect();
         record.class_bindings.retain(|binding| wanted.contains(&binding.class));
         for class in wanted {
             if !record.class_bindings.iter().any(|binding| binding.class == class) {
                 record.class_bindings.push(ClassBinding { class, origin: id });
+                revoked.insert((id, class));
             }
         }
         record.class_bindings.sort();
         records.sort_by_key(|record| record.id);
+        crate::directives::AppliedDirectives::revoke_class_on_net(&mut candidate.board, records, &revoked);
         candidate.net_registry = Arc::new(registry);
         candidate.net_registry.validate(&candidate).map_err(CommandError::InvalidParams)?;
         self.change(candidate)

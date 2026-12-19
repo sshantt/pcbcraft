@@ -254,27 +254,65 @@ impl DirectiveReview {
         (kept, reusable)
     }
 
-    /// Remove directive-created net-class memberships when no live directive still requests them.
-    /// Manual class assignments (never recorded in `prior.classes`) are preserved untouched.
+    /// Remove directive-created net-class memberships across their origin net and any active
+    /// split/merge descendants when no live directive still requests `(origin, class)`, and prune
+    /// inherited non-origin copies even when the origin retains its directive.
+    /// Manual class assignments (different origin or revoked ownership) are preserved untouched.
     fn release_classes(&mut self, next: &mut Project, prior: &AppliedDirectives, desired: &BTreeSet<(Uuid, Uuid)>) -> BTreeSet<(Uuid, Uuid)> {
-        let owned: BTreeSet<(Uuid, Uuid)> = prior.classes.iter().map(|c| (c.net, c.class)).collect();
-        let to_remove: Vec<(Uuid, Uuid)> = owned.iter().copied().filter(|pair| !desired.contains(pair)).collect();
-        if !to_remove.is_empty() {
+        let mut owned_all: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
+        let mut owned_on_origin: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
+        for applied in &prior.classes {
+            owned_all.insert((applied.net, applied.class));
+            if !applied.origin_detached {
+                owned_on_origin.insert((applied.net, applied.class));
+            }
+        }
+        if owned_all.is_empty() {
+            return owned_on_origin;
+        }
+        let should_remove = |net: Uuid, binding: &ClassBinding| {
+            let key = (binding.origin, binding.class);
+            if !owned_all.contains(&key) {
+                return false;
+            }
+            if binding.origin == net { owned_on_origin.contains(&key) && !desired.contains(&key) } else { true }
+        };
+        let has_removals = next.net_registry.records.iter().any(|record| {
+            matches!(record.state, crate::nets::State::Active {}) && record.class_bindings.iter().any(|binding| should_remove(record.id, binding))
+        });
+        if has_removals {
             let registry = Arc::make_mut(&mut next.net_registry);
             let records = Arc::make_mut(&mut registry.records);
-            for (net, class) in to_remove {
-                if let Ok(index) = records.binary_search_by_key(&net, |r| r.id) {
-                    let bindings = &mut records[index].class_bindings;
-                    let before = bindings.len();
-                    bindings.retain(|b| !(b.class == class && b.origin == net));
-                    if bindings.len() != before {
-                        self.messages.push(format!("{net}: remove class {class}."));
-                        self.changed = true;
+            for record in records.iter_mut() {
+                if !matches!(record.state, crate::nets::State::Active {}) || record.class_bindings.is_empty() {
+                    continue;
+                }
+                let net = record.id;
+                let mut removed = Vec::new();
+                record.class_bindings.retain(|binding| {
+                    if should_remove(net, binding) {
+                        removed.push((binding.class, binding.origin));
+                        false
+                    } else {
+                        true
                     }
+                });
+                if removed.is_empty() {
+                    continue;
+                }
+                let remaining_classes: BTreeSet<Uuid> = record.class_bindings.iter().map(|binding| binding.class).collect();
+                let mut announced = BTreeSet::new();
+                for (class, origin) in removed {
+                    if remaining_classes.contains(&class) {
+                        self.messages.push(format!("{net}: remove class {class} from origin {origin} (other origin kept)."));
+                    } else if announced.insert(class) {
+                        self.messages.push(format!("{net}: remove class {class}."));
+                    }
+                    self.changed = true;
                 }
             }
         }
-        owned
+        owned_on_origin
     }
 
     /// Release directive-created differential pairs whose owning directive was deleted, dropped the
@@ -444,13 +482,13 @@ impl DirectiveReview {
             if (prior_owned.contains(&(net, class)) || newly_created.contains(&(net, class)))
                 && bindings.iter().any(|b| b.class == class && b.origin == net)
             {
-                next_applied.push(AppliedClass { directive, net, class });
+                next_applied.push(AppliedClass { directive, net, class, origin_detached: false });
             }
         } else {
             bindings.push(ClassBinding { class, origin: net });
             bindings.sort();
             newly_created.insert((net, class));
-            next_applied.push(AppliedClass { directive, net, class });
+            next_applied.push(AppliedClass { directive, net, class, origin_detached: false });
             self.messages.push(format!("{net}: assign class {class}."));
             self.changed = true;
         }

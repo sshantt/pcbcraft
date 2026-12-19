@@ -189,6 +189,9 @@ impl PairDraft {
         }
         let mut candidate = original.clone();
         candidate.net_registry = Arc::new(Registry { records: registry.records.clone(), pairs: Arc::new(std::mem::take(&mut self.pairs)) });
+        if let Some(pair_id) = edit.before.as_ref().or(edit.after.as_ref()).map(|pair| pair.id) {
+            crate::directives::AppliedDirectives::revoke_pair(&mut candidate.board, pair_id);
+        }
         edit.replacement = Some(Arc::new(candidate));
         Ok(true)
     }
@@ -346,7 +349,8 @@ impl PairEditJob {
                 return Ok(None);
             };
             let has_pairs = candidate.net_registry.has_pairs();
-            let cached = self.cached.filter(|budget| budget.has_pairs == has_pairs && row_bytes <= budget.pair_rows);
+            let board_changed = !Arc::ptr_eq(&candidate.board, &self.source.project.board);
+            let cached = self.cached.filter(|budget| !board_changed && budget.has_pairs == has_pairs && row_bytes <= budget.pair_rows);
             if cached.is_none() {
                 let probe = Box::new(PairDocumentProbe::new(candidate.clone(), row_bytes));
                 self.probe = Some((edit, probe));
