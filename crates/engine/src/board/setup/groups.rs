@@ -140,6 +140,8 @@ fn prune_removed_members(layers: &mut Vec<Uuid>, removed: &BTreeSet<Uuid>) -> Re
 /// Preview and Apply preserve existing named groups when `stackup.layer_groups` is omitted,
 /// treat an explicit `[]` as clearing them, and validate submitted memberships before pruning
 /// removed copper. The separate pruning list includes submitted memberships of new groups as well.
+/// Front/back layer pairs follow the same rule: an omitted `layer_pairs` keeps the current pairs
+/// whose two layers both remain in the candidate, and an explicit `[]` removes them all.
 pub(super) fn candidate(project: &crate::Project, value: &Value) -> Result<(BoardSetup, Vec<PrunedGroupMembership>), crate::CommandError> {
     let mut value = value.clone();
     let mut pruned = Vec::new();
@@ -151,6 +153,22 @@ pub(super) fn candidate(project: &crate::Project, value: &Value) -> Result<(Boar
             .filter(|l| l["purpose"] == "copper")
             .filter_map(|l| l["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()))
             .collect();
+        if let Some(setup) = value.as_object_mut()
+            && !setup.contains_key("layer_pairs")
+            && !before.layer_pairs.is_empty()
+        {
+            let kept: BTreeSet<_> = setup
+                .get("layers")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|l| l["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()))
+                .collect();
+            let pairs: Vec<_> = before.layer_pairs.iter().filter(|pair| kept.contains(&pair.top) && kept.contains(&pair.bottom)).cloned().collect();
+            if !pairs.is_empty() {
+                setup.insert("layer_pairs".into(), json!(pairs));
+            }
+        }
         let removed: BTreeSet<_> =
             before.layers.iter().filter(|l| l.purpose == LayerPurpose::Copper && !current.contains(&l.id)).map(|l| l.id).collect();
         if let Some(stackup) = value.get_mut("stackup").and_then(Value::as_object_mut) {

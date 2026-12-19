@@ -55,8 +55,13 @@ impl BoardSetup {
             }
         }
         let materials = retain_template(&self.materials, material)?;
-        Self::try_from(SetupRecords { materials, layers: self.layers.clone(), stackup: self.stackup.with_strata(strata) })
-            .map_err(CommandError::InvalidParams)
+        Self::try_from(SetupRecords {
+            materials,
+            layers: self.layers.clone(),
+            stackup: self.stackup.with_strata(strata),
+            layer_pairs: self.layer_pairs.clone(),
+        })
+        .map_err(CommandError::InvalidParams)
     }
 }
 
@@ -73,7 +78,8 @@ impl BoardSetup {
             *construction = Some(Construction::Core { material: Some(material.reference()), glass_construction: None });
         }
         let materials = retain_template(&self.materials, material)?;
-        Self::try_from(SetupRecords { materials, layers: self.layers.clone(), stackup }).map_err(CommandError::InvalidParams)
+        Self::try_from(SetupRecords { materials, layers: self.layers.clone(), stackup, layer_pairs: self.layer_pairs.clone() })
+            .map_err(CommandError::InvalidParams)
     }
 }
 
@@ -94,7 +100,13 @@ impl BoardSetup {
             *label = Some(material.name.clone());
             *construction = Some(Construction::Core { material: Some(reference), glass_construction: None });
         }
-        Self::try_from(SetupRecords { materials: self.materials.clone(), layers: self.layers.clone(), stackup }).map_err(CommandError::InvalidParams)
+        Self::try_from(SetupRecords {
+            materials: self.materials.clone(),
+            layers: self.layers.clone(),
+            stackup,
+            layer_pairs: self.layer_pairs.clone(),
+        })
+        .map_err(CommandError::InvalidParams)
     }
 }
 

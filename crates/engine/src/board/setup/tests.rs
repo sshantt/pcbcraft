@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 mod enums;
 mod integers;
+mod pairs;
 mod roles;
 mod solder_mask;
 

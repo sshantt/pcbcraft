@@ -1889,11 +1889,14 @@ fn a_eco_compat_exact_base_command_contracts() {
             assert!(params.remove("then").is_some());
         }
         let props = now["params"]["properties"].as_object_mut().unwrap();
-        // Only the two new sided purposes and the optional drawing role extend layer records (#1696).
+        // Only the two new sided purposes and the optional drawing role extend layer records, and
+        // the optional front/back layer pairs extend the setup (#1696).
         if matches!(
             name.as_str(),
             board::identity::CREATE_BOARD | crate::INITIALIZE_BOARD_SETUP | crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP
         ) {
+            let setup = props["setup"]["properties"].as_object_mut().unwrap();
+            assert!(setup.remove("layer_pairs").is_some_and(|pairs| pairs["type"] == "array"), "{name}");
             let layer = props["setup"]["properties"]["layers"]["items"]["properties"].as_object_mut().unwrap();
             assert_eq!(layer.remove("role"), Some(board::layer_role::LayerRole::schema()), "{name}");
             let purposes = layer["purpose"]["enum"].as_array_mut().unwrap();

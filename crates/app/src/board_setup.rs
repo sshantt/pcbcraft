@@ -5,6 +5,7 @@ use pcbcraft_chrome::board_setup::{self as form, Page};
 use pcbcraft_engine::board::materials::{Construction, Material, MaterialRef, PrepregPly};
 use std::collections::BTreeSet;
 mod materials;
+mod pairs;
 pub(crate) mod profile_io;
 mod profiles;
 #[cfg(not(target_arch = "wasm32"))]
@@ -12,7 +13,7 @@ mod reference;
 mod solder_mask;
 use pcbcraft_chrome::{properties, units};
 use pcbcraft_engine::board::{
-    setup::{BoardSetup, CopperRole, LayerPurpose, Side, Stratum, groups::UserLayerGroup},
+    setup::{BoardSetup, CopperRole, LayerPair, LayerPurpose, Side, Stratum, groups::UserLayerGroup},
     view::BoardTarget,
 };
 use serde_json::json;
@@ -69,6 +70,8 @@ struct Candidate {
     constructions: Vec<Option<Construction>>,
     roles: Vec<Option<CopperRole>>,
     groups: Vec<UserLayerGroup>,
+    /// Front/back layer pairs; a pair whose layer is taken out of use is left out on Apply.
+    pairs: Vec<LayerPair>,
     tolerance: Vec<Length>,
     materials: Vec<Material>,
     plies: std::collections::BTreeMap<String, PlyFields>,
@@ -113,8 +116,9 @@ impl Candidate {
             .collect();
         let roles = setup.stackup().strata.iter().map(|s| if let Stratum::Copper { role, .. } = s { *role } else { None }).collect();
         let groups = setup.stackup().layer_groups.clone();
+        let pairs = setup.layer_pairs().to_vec();
         let masks = [Side::Front, Side::Back].map(|side| solder_mask::Fields::new(setup.solder_mask(side), unit));
-        Self { setup, names, thickness, material_labels, enabled, constructions, roles, groups, tolerance, materials, plies, masks }
+        Self { setup, names, thickness, material_labels, enabled, constructions, roles, groups, pairs, tolerance, materials, plies, masks }
     }
     /// Build and validate the complete candidate, preserving layer identities, pinned materials,
     /// construction, tolerances and fields not edited by this first graphical form.
@@ -132,6 +136,7 @@ impl Candidate {
         });
         value["materials"] = json!(self.materials);
         value["stackup"]["layer_groups"] = json!(self.groups);
+        value["layer_pairs"] = json!(self.kept_pairs());
         for (fields, side) in self.masks.iter().zip(["front", "back"]) {
             let stackup = value["stackup"].as_object_mut().ok_or("Invalid stackup draft")?;
             match fields.value(side, unit)? {
@@ -224,6 +229,7 @@ pub(super) struct Edit {
     new_name: String,
     new_purpose: LayerPurpose,
     new_side: Option<Side>,
+    new_pair: pairs::Draft,
     error: Option<String>,
 }
 
@@ -335,6 +341,7 @@ impl PcbApp {
             new_name: String::new(),
             new_purpose: LayerPurpose::User,
             new_side: None,
+            new_pair: pairs::Draft::default(),
             error: None,
         }));
     }
@@ -547,6 +554,10 @@ impl PcbApp {
                 let mut value = serde_json::to_value(&setup).map_err(|e| e.to_string())?;
                 if command == pcbcraft_engine::SET_BOARD_SETUP && setup.stackup().layer_groups.is_empty() {
                     value["stackup"]["layer_groups"] = json!([]);
+                }
+                // An explicit empty list removes every pair; omission would keep them.
+                if command == pcbcraft_engine::SET_BOARD_SETUP && setup.layer_pairs().is_empty() {
+                    value["layer_pairs"] = json!([]);
                 }
                 let params = json!({"setup":value,"silkscreen":silkscreen});
                 #[cfg(not(target_arch = "wasm32"))]

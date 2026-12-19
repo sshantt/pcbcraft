@@ -105,7 +105,7 @@ impl SetupProfile {
         }
         if self.format != CURRENT_FORMAT && self.setup.requires_role_format() {
             return Err(format!(
-                "Layer roles, the assembly and body_3d purposes and purposes this version does not know require setup profile format {CURRENT_FORMAT}."
+                "Layer roles, layer pairs, the assembly and body_3d purposes and purposes this version does not know require setup profile format {CURRENT_FORMAT}."
             ));
         }
         if self.format != CURRENT_FORMAT && !self.silkscreen.text_readability.is_default() {
@@ -137,6 +137,7 @@ impl BoardSetup {
     /// The profile's declared finished board thickness, tolerance, minimum and solder mask entries
     /// replace the board's, so a profile without a mask clears it.
     /// The profile replaces the target group's list with its own (even if empty) and rebases member IDs.
+    /// Its front/back layer pairs replace the target's the same way, rebased onto the target's layer IDs.
     pub fn with_profile(&self, profile: &SetupProfile) -> Result<Self, CommandError> {
         profile.validate().map_err(CommandError::InvalidParams)?;
         let incoming = &profile.setup;
@@ -215,7 +216,12 @@ impl BoardSetup {
                 *layer = ids.get(layer).copied().unwrap_or(*layer);
             }
         }
-        Self::try_from(SetupRecords { materials, layers, stackup }).map_err(CommandError::InvalidParams)
+        let mut layer_pairs = incoming.layer_pairs.clone();
+        for pair in &mut layer_pairs {
+            pair.top = ids.get(&pair.top).copied().unwrap_or(pair.top);
+            pair.bottom = ids.get(&pair.bottom).copied().unwrap_or(pair.bottom);
+        }
+        Self::try_from(SetupRecords { materials, layers, stackup, layer_pairs }).map_err(CommandError::InvalidParams)
     }
 }
 

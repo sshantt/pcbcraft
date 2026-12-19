@@ -17,10 +17,12 @@ use crate::{CommandError, SET_BOARD_SETUP, Session, fresh_id};
 mod tests;
 
 pub mod groups;
+pub mod pairs;
 mod presets;
 pub mod preview;
 pub mod profile;
 mod solder_mask;
+pub use pairs::{LayerPair, PairRole};
 pub use presets::StackupPreset;
 pub use solder_mask::SolderMask;
 
@@ -346,6 +348,9 @@ pub struct BoardSetup {
     materials: Vec<Material>,
     layers: Vec<Layer>,
     stackup: Stackup,
+    /// Front/back layer pairs by role and then front layer; omitted when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    layer_pairs: Vec<LayerPair>,
 }
 
 #[derive(Deserialize)]
@@ -355,6 +360,8 @@ struct SetupRecords {
     materials: Vec<Material>,
     layers: Vec<Layer>,
     stackup: Stackup,
+    #[serde(default)]
+    layer_pairs: Vec<LayerPair>,
 }
 
 impl TryFrom<SetupRecords> for BoardSetup {
@@ -518,7 +525,8 @@ impl TryFrom<SetupRecords> for BoardSetup {
         }
         groups::validate(&mut records.stackup, &mut ids, &copper)?;
         records.layers.sort_unstable_by_key(|layer| layer.id);
-        Ok(Self { materials: records.materials, layers: records.layers, stackup: records.stackup })
+        pairs::validate(&mut records.layer_pairs, &records.layers)?;
+        Ok(Self { materials: records.materials, layers: records.layers, stackup: records.stackup, layer_pairs: records.layer_pairs })
     }
 }
 
@@ -547,7 +555,13 @@ impl BoardSetup {
         }
         let mut layers = self.layers.clone();
         layers.push(Layer { id, name, purpose, side, role: None, unknown_purpose: None });
-        Self::try_from(SetupRecords { materials: self.materials.clone(), layers, stackup: self.stackup.clone() }).map_err(CommandError::InvalidParams)
+        Self::try_from(SetupRecords {
+            materials: self.materials.clone(),
+            layers,
+            stackup: self.stackup.clone(),
+            layer_pairs: self.layer_pairs.clone(),
+        })
+        .map_err(CommandError::InvalidParams)
     }
 
     /// Resize the physical copper stack while retaining surface IDs, surviving inner-layer IDs,
@@ -596,8 +610,13 @@ impl BoardSetup {
                 layers.push(layer);
             }
         }
-        Self::try_from(SetupRecords { materials: self.materials.clone(), layers, stackup: self.stackup.with_strata(preset.stackup.strata) })
-            .map_err(CommandError::InvalidParams)
+        Self::try_from(SetupRecords {
+            materials: self.materials.clone(),
+            layers,
+            stackup: self.stackup.with_strata(preset.stackup.strata),
+            layer_pairs: self.layer_pairs.clone(),
+        })
+        .map_err(CommandError::InvalidParams)
     }
 
     /// Fit finished laminate thickness by dividing the exact residual among unlocked dielectric
@@ -635,12 +654,19 @@ impl BoardSetup {
                 *thickness_nm = Some(remaining / adjustable.len() as i64 + i64::from((n as i64) < remaining % adjustable.len() as i64));
             }
         }
-        Self::try_from(SetupRecords { materials: self.materials.clone(), layers: self.layers.clone(), stackup }).map_err(CommandError::InvalidParams)
+        Self::try_from(SetupRecords {
+            materials: self.materials.clone(),
+            layers: self.layers.clone(),
+            stackup,
+            layer_pairs: self.layer_pairs.clone(),
+        })
+        .map_err(CommandError::InvalidParams)
     }
 
     /// Adopt physical declarations while keeping the already allocated layer catalog.
     pub(crate) fn with_physical_stackup(&self, stackup: Stackup, materials: Vec<Material>) -> Result<Self, CommandError> {
-        Self::try_from(SetupRecords { materials, layers: self.layers.clone(), stackup }).map_err(CommandError::InvalidParams)
+        Self::try_from(SetupRecords { materials, layers: self.layers.clone(), stackup, layer_pairs: self.layer_pairs.clone() })
+            .map_err(CommandError::InvalidParams)
     }
 
     /// Explicit pad-resolution consent permits membership changes only when retained layer IDs
@@ -740,12 +766,14 @@ impl BoardSetup {
         &self.layers
     }
 
-    /// Whether any layer uses the vocabulary of board format 95: a role, the assembly or body_3d
-    /// purpose, or a purpose kept from a file because this build does not know it.
+    /// Whether the setup uses the vocabulary of board format 95: a layer role, the assembly or
+    /// body_3d purpose, a purpose kept from a file because this build does not know it, or a
+    /// front/back layer pair.
     pub(crate) fn requires_role_format(&self) -> bool {
-        self.layers.iter().any(|layer| {
-            layer.role.is_some() || layer.unknown_purpose.is_some() || matches!(layer.purpose, LayerPurpose::Assembly | LayerPurpose::Body3d)
-        })
+        !self.layer_pairs.is_empty()
+            || self.layers.iter().any(|layer| {
+                layer.role.is_some() || layer.unknown_purpose.is_some() || matches!(layer.purpose, LayerPurpose::Assembly | LayerPurpose::Body3d)
+            })
     }
 
     /// Command input names only the purposes this build knows. A purpose kept from a file is
@@ -806,7 +834,8 @@ impl BoardSetup {
         // Without a setup the resolved catalog holds only technical layers, and always one outline.
         setup.layers.retain(|layer| layer.purpose != LayerPurpose::Outline);
         setup.layers.extend(view.layers());
-        Self::try_from(SetupRecords { materials: setup.materials, layers: setup.layers, stackup: setup.stackup }).map_err(CommandError::InvalidParams)
+        Self::try_from(SetupRecords { materials: setup.materials, layers: setup.layers, stackup: setup.stackup, layer_pairs: setup.layer_pairs })
+            .map_err(CommandError::InvalidParams)
     }
 
     /// Initialize any supported even copper-layer count without inventing material or thickness.
@@ -871,7 +900,7 @@ impl BoardSetup {
             role: None,
             unknown_purpose: None,
         });
-        Self::try_from(SetupRecords { materials: Vec::new(), layers, stackup: Stackup::new(fresh_id()?, strata) })
+        Self::try_from(SetupRecords { materials: Vec::new(), layers, stackup: Stackup::new(fresh_id()?, strata), layer_pairs: Vec::new() })
             .map_err(CommandError::InvalidParams)
     }
 
@@ -923,7 +952,8 @@ impl BoardSetup {
                         "thickness_tolerance_nm":tolerance
                     }}
                 ]}}
-            }}
+            }},
+            "layer_pairs":pairs::schema()
         }})
     }
 }

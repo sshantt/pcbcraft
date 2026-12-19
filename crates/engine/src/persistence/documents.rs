@@ -2681,11 +2681,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             "board.json: relation witnesses on slanted edges require {SLANTED_RELATION_BOARD_FORMAT}, {MASK_RULE_BOARD_FORMAT}, {PATH_MEMBER_BOARD_FORMAT}, {DIMENSION_FOLLOW_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT} or {LAYER_ROLE_BOARD_FORMAT}, and {SLANTED_RELATION_BOARD_FORMAT} requires one"
         ));
     }
-    // Format 95 exists for drawing-layer vocabulary and requires it; every earlier format refuses
-    // it, so a release that predates a purpose meets the newer-format refusal instead.
+    // Format 95 exists for drawing-layer vocabulary and layer pairs and requires one of them;
+    // every earlier format refuses them, so a release that predates a purpose meets the
+    // newer-format refusal instead.
     if layer_role_format != setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_role_format) {
         return Err(format!(
-            "board.json: layer roles, the assembly and body_3d purposes and purposes this version does not know require board format {LAYER_ROLE_BOARD_FORMAT}, and that format requires one"
+            "board.json: layer roles, layer pairs, the assembly and body_3d purposes and purposes this version does not know require board format {LAYER_ROLE_BOARD_FORMAT}, and that format requires one"
         ));
     }
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);

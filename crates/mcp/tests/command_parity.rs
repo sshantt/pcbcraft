@@ -940,6 +940,25 @@ fn board_cases(coverage: &mut Coverage) {
     coverage.run(&s, &[("pcb.set_via_stitch_group", Edit, json!({"board":board,"vias":[via],"group":stitch_group,"expected_revision":null}))]);
     seed(&mut s, "pcb.set_via_stitch_group", json!({"board":board,"vias":[via],"group":stitch_group}));
     coverage.run(&s, &[("pcb.remove_stitch_group", Edit, json!({"board":board,"group":stitch_group,"expected_revision":null}))]);
+    // The initialized setup's front and back silkscreen make one front/back pair.
+    let silkscreen = |side| {
+        use pcbcraft_engine::board::setup::LayerPurpose;
+        let layers = s.project().unwrap().board_setup().unwrap().layers();
+        layers.iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side)).unwrap().id
+    };
+    let (top, bottom) = (silkscreen(pcbcraft_engine::board::setup::Side::Front), silkscreen(pcbcraft_engine::board::setup::Side::Back));
+    let pair = json!({"board":board,"role":"silkscreen","top":top,"bottom":bottom});
+    let mut add = pair.clone();
+    add["expected_revision"] = Value::Null;
+    coverage.run(&s, &[("pcb.add_layer_pair", Edit, add)]);
+    seed(&mut s, "pcb.add_layer_pair", pair);
+    coverage.run(
+        &s,
+        &[
+            ("pcb.inspect_layer_pairs", Payload("layer_pairs"), json!({"board":board})),
+            ("pcb.remove_layer_pair", Edit, json!({"board":board,"layer":bottom,"expected_revision":null})),
+        ],
+    );
     // A signal path through a named series resistor: pad 1 of the first resistor shares a net
     // with pad 1 of the series part, whose pad 2 shares another net with pad 1 of the last one.
     let mut parts = vec![(symbol.clone(), footprint.clone())];

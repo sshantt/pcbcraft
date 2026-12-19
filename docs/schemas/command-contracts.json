@@ -5123,6 +5123,50 @@
         "type": "object"
       }
     },
+    "pcb.add_layer_pair": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "bottom": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "role": {
+            "enum": [
+              "assembly",
+              "body_3d",
+              "courtyard",
+              "fabrication",
+              "silkscreen",
+              "mask",
+              "paste",
+              "adhesive",
+              "mechanical"
+            ],
+            "type": "string"
+          },
+          "top": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "role",
+          "top",
+          "bottom"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.add_relation": {
       "params": {
         "additionalProperties": false,
@@ -11603,6 +11647,43 @@
           "setup": {
             "additionalProperties": false,
             "properties": {
+              "layer_pairs": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "bottom": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "role": {
+                      "enum": [
+                        "assembly",
+                        "body_3d",
+                        "courtyard",
+                        "fabrication",
+                        "silkscreen",
+                        "mask",
+                        "paste",
+                        "adhesive",
+                        "mechanical"
+                      ],
+                      "type": "string"
+                    },
+                    "top": {
+                      "format": "uuid",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "role",
+                    "top",
+                    "bottom"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
               "layers": {
                 "items": {
                   "additionalProperties": false,
@@ -14503,6 +14584,43 @@
           "setup": {
             "additionalProperties": false,
             "properties": {
+              "layer_pairs": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "bottom": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "role": {
+                      "enum": [
+                        "assembly",
+                        "body_3d",
+                        "courtyard",
+                        "fabrication",
+                        "silkscreen",
+                        "mask",
+                        "paste",
+                        "adhesive",
+                        "mechanical"
+                      ],
+                      "type": "string"
+                    },
+                    "top": {
+                      "format": "uuid",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "role",
+                    "top",
+                    "bottom"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
               "layers": {
                 "items": {
                   "additionalProperties": false,
@@ -15552,6 +15670,19 @@
       }
     },
     "pcb.inspect_layer_groups": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "pcb.inspect_layer_pairs": {
       "params": {
         "additionalProperties": false,
         "properties": {
@@ -17222,6 +17353,43 @@
           "setup": {
             "additionalProperties": false,
             "properties": {
+              "layer_pairs": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "bottom": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "role": {
+                      "enum": [
+                        "assembly",
+                        "body_3d",
+                        "courtyard",
+                        "fabrication",
+                        "silkscreen",
+                        "mask",
+                        "paste",
+                        "adhesive",
+                        "mechanical"
+                      ],
+                      "type": "string"
+                    },
+                    "top": {
+                      "format": "uuid",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "role",
+                    "top",
+                    "bottom"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
               "layers": {
                 "items": {
                   "additionalProperties": false,
@@ -21121,6 +21289,30 @@
           }
         },
         "required": [],
+        "type": "object"
+      }
+    },
+    "pcb.remove_layer_pair": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "layer": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "layer"
+        ],
         "type": "object"
       }
     },
@@ -26137,6 +26329,43 @@
           "setup": {
             "additionalProperties": false,
             "properties": {
+              "layer_pairs": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "bottom": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "role": {
+                      "enum": [
+                        "assembly",
+                        "body_3d",
+                        "courtyard",
+                        "fabrication",
+                        "silkscreen",
+                        "mask",
+                        "paste",
+                        "adhesive",
+                        "mechanical"
+                      ],
+                      "type": "string"
+                    },
+                    "top": {
+                      "format": "uuid",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "role",
+                    "top",
+                    "bottom"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
               "layers": {
                 "items": {
                   "additionalProperties": false,

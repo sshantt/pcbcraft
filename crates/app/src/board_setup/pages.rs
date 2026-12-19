@@ -257,6 +257,7 @@ impl Edit {
         if let Some(candidate) = added {
             self.candidate = candidate;
         }
+        self.pairs(ui);
     }
 
     /// Finished thickness is derived from all strata. Fitting changes only unlocked dielectric

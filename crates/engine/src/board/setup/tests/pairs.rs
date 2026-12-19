@@ -1,0 +1,271 @@
+//! Front/back layer pairs through the shared commands, board setup and the native codecs.
+use super::*;
+use crate::board::setup::profile::SetupProfile;
+use crate::{ADD_LAYER_PAIR, INSPECT_LAYER_PAIRS, REMOVE_LAYER_PAIR};
+
+/// A two-layer board whose catalog has a front and a back layer for every pair role: the preset
+/// mask, paste, silkscreen, fabrication and courtyard layers, plus assembly, 3D body, adhesive
+/// and mechanical layers added through the setup command.
+fn paired_board() -> Session {
+    let mut s = session(2);
+    let mut candidate = s.project().unwrap().board_setup().unwrap().clone();
+    for (purpose, name) in [
+        (LayerPurpose::Assembly, "assembly"),
+        (LayerPurpose::Body3d, "3D body"),
+        (LayerPurpose::Adhesive, "adhesive"),
+        (LayerPurpose::Mechanical, "mechanical"),
+    ] {
+        for (side, prefix) in [(Side::Front, "Front"), (Side::Back, "Back")] {
+            candidate = candidate.with_added_technical_layer(format!("{prefix} {name}"), purpose, Some(side)).unwrap();
+        }
+    }
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":candidate}));
+    s
+}
+
+/// The ID of the layer called `name`, found by name only to arrange the test.
+fn id(s: &Session, name: &str) -> Uuid {
+    s.project().unwrap().board_setup().unwrap().layers().iter().find(|layer| layer.name == name).unwrap().id
+}
+
+/// The one front and one back layer of the catalog that suit `role`.
+fn sides(s: &Session, role: PairRole) -> (Uuid, Uuid) {
+    let layers = s.project().unwrap().board_setup().unwrap().layers();
+    let one = |side| {
+        let found: Vec<_> = layers.iter().filter(|layer| role.accepts(layer) && layer.side == Some(side)).collect();
+        assert_eq!(found.len(), 1, "{role} {side:?}");
+        found[0].id
+    };
+    (one(Side::Front), one(Side::Back))
+}
+
+/// The listed pairs as (role, top, bottom), read through the inspect command.
+fn listed(s: &mut Session) -> Vec<(String, Uuid, Uuid)> {
+    let reply = s.execute(INSPECT_LAYER_PAIRS, &json!({})).unwrap();
+    assert_eq!(reply["revision"], s.revision());
+    reply["layer_pairs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pair| {
+            let layer = |side: &str| serde_json::from_value(pair[side]["id"].clone()).unwrap();
+            (pair["role"].as_str().unwrap().to_owned(), layer("top"), layer("bottom"))
+        })
+        .collect()
+}
+
+/// The same documents with only the board header changed.
+fn with_board_format(documents: &persistence::Documents, format: &str) -> persistence::Documents {
+    let path = persistence::test_board_path(documents);
+    let mut board: Value = serde_json::from_slice(&documents[&path]).unwrap();
+    board["format"] = json!(format);
+    let mut changed = documents.clone();
+    changed.insert(path, serde_json::to_vec_pretty(&board).unwrap());
+    changed
+}
+
+/// Each pair kind is created as one undo step, listed, saved and reopened unchanged, and removed
+/// as one undo step; removing every pair gives back the board's original bytes.
+#[test]
+fn every_pair_kind_is_created_listed_removed_and_round_tripped() {
+    let mut s = paired_board();
+    let original = saved_board(&s);
+    assert!(listed(&mut s).is_empty());
+    let mut expected = Vec::new();
+    for role in PairRole::all() {
+        let (top, bottom) = sides(&s, role);
+        let revision = s.revision();
+        let before = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+        apply(&mut s, ADD_LAYER_PAIR, json!({"role":role.as_str(),"top":top,"bottom":bottom}));
+        assert_eq!(s.revision(), revision + 1, "{role}");
+        expected.push((role.as_str().to_owned(), top, bottom));
+        assert_eq!(listed(&mut s), expected, "{role}");
+        // One undo takes back exactly this pair, and redo restores it.
+        let after = saved_board(&s);
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), before, "{role}");
+        s.apply("edit.redo", &json!({})).unwrap();
+        assert_eq!(saved_board(&s), after, "{role}");
+    }
+    assert_eq!(expected.len(), 9);
+    // All nine kinds save and reopen unchanged, in the setup and in the listing.
+    let documents = saved_board(&s);
+    let reopened = persistence::decode_documents(&documents).unwrap();
+    assert_eq!(reopened.board_setup(), s.project().unwrap().board_setup());
+    assert_eq!(reopened.board_setup().unwrap().layer_pairs().len(), 9);
+    let mut opened = Session::default();
+    opened.open_snapshot(reopened);
+    assert_eq!(listed(&mut opened), expected);
+    let board: Value = serde_json::from_slice(&documents[&persistence::test_board_path(&documents)]).unwrap();
+    let saved: Vec<_> = board["setup"]["layer_pairs"].as_array().unwrap().iter().map(|pair| pair["role"].as_str().unwrap()).collect();
+    assert_eq!(saved, PairRole::all().map(PairRole::as_str).collect::<Vec<_>>());
+    // Inspection shows the pairs with the setup.
+    assert_eq!(s.inspect()["project"]["board"]["setup"]["layer_pairs"].as_array().map(Vec::len), Some(9));
+    // Removal by either layer of a pair takes out that pair alone, as one undo step.
+    for (index, (role, top, bottom)) in expected.clone().into_iter().enumerate() {
+        let layer = if index % 2 == 0 { bottom } else { top };
+        let revision = s.revision();
+        apply(&mut s, REMOVE_LAYER_PAIR, json!({"layer":layer}));
+        assert_eq!(s.revision(), revision + 1, "{role}");
+        assert_eq!(listed(&mut s), expected[index + 1..], "{role}");
+        saved_board(&s);
+    }
+    assert_eq!(saved_board(&s), original);
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(listed(&mut s), expected[8..]);
+}
+
+/// A layer can be in at most one pair; that, a layer unfit for the role, a layer on the wrong
+/// side, a layer paired with itself and unknown layers are refused and change nothing.
+#[test]
+fn a_layer_is_in_at_most_one_pair() {
+    let mut s = paired_board();
+    let candidate = s.project().unwrap().board_setup().unwrap().with_added_technical_layer(
+        "Back silkscreen 2".into(),
+        LayerPurpose::Silkscreen,
+        Some(Side::Back),
+    );
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":candidate.unwrap()}));
+    let (front, back, second) = (id(&s, "Front silkscreen"), id(&s, "Back silkscreen"), id(&s, "Back silkscreen 2"));
+    apply(&mut s, ADD_LAYER_PAIR, json!({"role":"silkscreen","top":front,"bottom":back}));
+    let revision = s.revision();
+    let pair = |role: &str, top: Uuid, bottom: Uuid| json!({"role":role,"top":top,"bottom":bottom,"expected_revision":revision});
+    let twice = "layer Front silkscreen is already in a layer pair; a layer can be in at most one pair";
+    reject_because(&mut s, ADD_LAYER_PAIR, pair("silkscreen", front, second), twice);
+    reject_because(&mut s, ADD_LAYER_PAIR, pair("silkscreen", front, back), twice);
+    let back_mechanical = id(&s, "Back mechanical");
+    reject_because(
+        &mut s,
+        ADD_LAYER_PAIR,
+        pair("mechanical", id(&s, "Front mechanical"), back),
+        "layer Back silkscreen cannot stand in a mechanical pair",
+    );
+    reject_because(&mut s, ADD_LAYER_PAIR, pair("mechanical", back_mechanical, id(&s, "Front mechanical")), "the top layer must be a front layer");
+    reject_because(&mut s, ADD_LAYER_PAIR, pair("mechanical", back_mechanical, back_mechanical), "a layer cannot be paired with itself");
+    reject_because(&mut s, ADD_LAYER_PAIR, pair("paste", id(&s, "Front paste"), id(&s, "Back mask")), "layer Back mask cannot stand in a paste pair");
+    // The setup command refuses the same pair list.
+    let mut doubled = setup(&s);
+    doubled["layer_pairs"].as_array_mut().unwrap().push(json!({"role":"silkscreen","top":front,"bottom":second}));
+    reject_because(&mut s, SET_BOARD_SETUP, json!({"setup":doubled,"expected_revision":revision}), twice);
+    // Unknown layers, unknown roles and unpaired layers change nothing either.
+    for (command, params, code) in [
+        (ADD_LAYER_PAIR, pair("silkscreen", Uuid::from_u128(77), second), crate::error_codes::ErrorCode::NotFound),
+        (ADD_LAYER_PAIR, pair("legend", front, second), crate::error_codes::ErrorCode::InvalidParams),
+        (REMOVE_LAYER_PAIR, json!({"layer":second,"expected_revision":revision}), crate::error_codes::ErrorCode::NotFound),
+    ] {
+        let saved = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+        let error = s.apply(command, &params).unwrap_err();
+        assert_eq!(error.code(), code, "{params}: {error}");
+        assert_eq!(s.revision(), revision);
+        assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+    }
+    assert_eq!(listed(&mut s), [("silkscreen".to_owned(), front, back)]);
+}
+
+/// A setup edit that omits the pairs keeps them while both layers remain, drops a pair whose
+/// layer it removes, and an explicit empty list removes them all; each is one undo step.
+#[test]
+fn setup_edits_keep_pairs_unless_their_layers_go() {
+    let mut s = paired_board();
+    let (front, back) = (id(&s, "Front mechanical"), id(&s, "Back mechanical"));
+    apply(&mut s, ADD_LAYER_PAIR, json!({"role":"mechanical","top":front,"bottom":back}));
+    apply(&mut s, ADD_LAYER_PAIR, json!({"role":"silkscreen","top":id(&s, "Front silkscreen"),"bottom":id(&s, "Back silkscreen")}));
+    let pairs = s.project().unwrap().board_setup().unwrap().layer_pairs().to_vec();
+    let mut renamed = setup(&s);
+    renamed.as_object_mut().unwrap().remove("layer_pairs");
+    layer(&mut renamed, "Front mechanical")["name"] = json!("Front dimensions");
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":renamed}));
+    assert_eq!(s.project().unwrap().board_setup().unwrap().layer_pairs(), pairs);
+    let mut removed = setup(&s);
+    removed.as_object_mut().unwrap().remove("layer_pairs");
+    removed["layers"].as_array_mut().unwrap().retain(|layer| layer["name"] != "Back mechanical");
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":removed}));
+    assert_eq!(listed(&mut s).iter().map(|pair| pair.0.as_str()).collect::<Vec<_>>(), ["silkscreen"]);
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.project().unwrap().board_setup().unwrap().layer_pairs(), pairs);
+    let mut cleared = setup(&s);
+    cleared["layer_pairs"] = json!([]);
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":cleared}));
+    assert!(listed(&mut s).is_empty());
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.project().unwrap().board_setup().unwrap().layer_pairs(), pairs);
+}
+
+/// Pairs alone need board format 95, which every earlier board format refuses.
+#[test]
+fn pairs_are_saved_in_board_format_95() {
+    let mut s = session(2);
+    // `saved_board` checks the header: the current format without pairs, format 95 with them.
+    let plain = saved_board(&s);
+    apply(&mut s, ADD_LAYER_PAIR, json!({"role":"paste","top":id(&s, "Front paste"),"bottom":id(&s, "Back paste")}));
+    let documents = saved_board(&s);
+    refused_because(&with_board_format(&documents, persistence::CURRENT_BOARD_FORMAT), "layer pairs");
+    refused_because(&with_board_format(&plain, persistence::LAYER_ROLE_BOARD_FORMAT), "that format requires one");
+}
+
+/// A synthetic board with fifteen role-bearing layers and six pairs, among them pairs of
+/// mechanical layers that declare their role, reads and writes back byte for byte, and a setup
+/// profile carries the same pairs.
+#[test]
+fn fifteen_roles_and_six_pairs_round_trip_unchanged() {
+    let mut s = session(2);
+    let mut candidate = setup(&s);
+    let mut next = 0x5e70_0000_u128;
+    let mut layer_id = || {
+        next += 1;
+        Uuid::from_u128(next)
+    };
+    let mut pairs = Vec::new();
+    for (role, pair) in [
+        ("assembly", Some("assembly")),
+        ("courtyard", Some("courtyard")),
+        ("body_3d", Some("body_3d")),
+        ("fabrication_notes", Some("fabrication")),
+        ("glue", Some("adhesive")),
+        ("dimensions", Some("mechanical")),
+        ("keep_out", None),
+    ] {
+        let (top, bottom) = (layer_id(), layer_id());
+        for (id, side) in [(top, "front"), (bottom, "back")] {
+            candidate["layers"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":id,"name":format!("Mechanical {side} {role}"),"purpose":"mechanical","side":side,"role":role}));
+        }
+        if let Some(pair) = pair {
+            pairs.push(json!({"role":pair,"top":top,"bottom":bottom}));
+        }
+    }
+    candidate["layers"].as_array_mut().unwrap().push(json!({"id":layer_id(),"name":"Assembly notes","purpose":"user","role":"assembly_notes"}));
+    candidate["layer_pairs"] = json!(pairs);
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":candidate}));
+    let setup = s.project().unwrap().board_setup().unwrap().clone();
+    assert_eq!(setup.layers().iter().filter(|layer| layer.role.is_some()).count(), 15);
+    assert_eq!(setup.layer_pairs().len(), 6);
+    let documents = saved_board(&s);
+    let reopened = persistence::decode_documents(&documents).unwrap();
+    assert_eq!(reopened.board_setup(), Some(&setup));
+    assert_eq!(persistence::encode_documents(reopened).unwrap(), documents);
+    let profile = SetupProfile::new("Paired".into(), setup.clone(), crate::board::silkscreen::Settings::default()).unwrap();
+    let encoded = profile.encode().unwrap();
+    let read = SetupProfile::decode(&encoded).unwrap();
+    assert_eq!(read.setup, setup);
+    assert_eq!(read.encode().unwrap(), encoded);
+}
+
+/// Saved role tokens are the published list; maps and other spellings are refused.
+#[test]
+fn pair_role_tokens_are_strict() {
+    let tokens: Vec<_> = PairRole::all().map(PairRole::as_str).collect();
+    assert_eq!(tokens, PairRole::tokens().collect::<Vec<_>>());
+    assert_eq!(PairRole::schema()["enum"], json!(tokens));
+    for role in PairRole::all() {
+        assert_eq!(PairRole::parse(role.as_str()), Some(role));
+        assert_eq!(serde_json::from_value::<PairRole>(json!(role.as_str())).unwrap(), role);
+        assert!(serde_json::from_value::<PairRole>(json!({(role.as_str()):null})).is_err());
+    }
+    for other in ["", "Assembly", "legend", "body3d"] {
+        assert!(PairRole::parse(other).is_none(), "{other}");
+    }
+    assert_eq!(BoardSetup::schema()["properties"]["layer_pairs"]["items"]["properties"]["role"], PairRole::schema());
+}

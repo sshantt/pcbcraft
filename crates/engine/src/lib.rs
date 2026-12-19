@@ -614,6 +614,8 @@ enum ParamKind {
     Locked,
     /// A non-nil stitch group UUID.
     StitchGroupId,
+    /// What a front/back layer pair is for.
+    LayerPairRole,
     BoardId,
     SheetId,
     CopperLayers,
@@ -1025,6 +1027,7 @@ impl ParamKind {
             Self::NetPropertyChanges => nets::property_changes_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
             Self::StitchGroupId => non_nil_uuid_schema(),
+            Self::LayerPairRole => board::setup::PairRole::schema(),
             Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
                 "pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"}),
             Self::PairName => nets::pair_name_schema(),
@@ -1532,6 +1535,8 @@ impl ParamKind {
             Self::Closed | Self::Locked if value.is_boolean() => Ok(()),
             Self::StitchGroupId if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => Ok(()),
             Self::StitchGroupId => Err("must be a non-nil UUID"),
+            Self::LayerPairRole if value.as_str().and_then(board::setup::PairRole::parse).is_some() => Ok(()),
+            Self::LayerPairRole => Err("must be assembly, body_3d, courtyard, fabrication, silkscreen, mask, paste, adhesive or mechanical"),
             Self::DragMode => {
                 if matches!(value.as_str(), Some("shove" | "shove_vias" | "walkaround" | "highlight")) {
                     Ok(())
@@ -2586,6 +2591,7 @@ pub const INITIALIZE_BOARD_SETUP: &str = "pcb.initialize_board_setup";
 /// Atomically replace a validated board setup while retaining its profile identity.
 pub const SET_BOARD_SETUP: &str = "pcb.set_board_setup";
 pub use board::setup::groups::INSPECT_LAYER_GROUPS;
+pub use board::setup::pairs::{ADD_LAYER_PAIR, INSPECT_LAYER_PAIRS, REMOVE_LAYER_PAIR};
 pub use board::setup::preview::{CANCEL_BOARD_SETUP_PREVIEW, PREVIEW_BOARD_SETUP};
 /// Set board-local physical silkscreen text height, stroke width and pad clearance.
 pub const SET_SILKSCREEN: &str = "pcb.set_silkscreen";
@@ -4430,6 +4436,36 @@ const CATALOG: &[Command] = &[
         title: "Inspect Layer Groups",
         summary: "Read computed physical/role groups and authored named groups in physical order.",
         params: &[BOARD],
+    },
+    Command {
+        id: INSPECT_LAYER_PAIRS,
+        title: "Inspect Layer Pairs",
+        summary: "List the board's front/back layer pairs by role, each with its top and bottom layer records. Changes nothing.",
+        params: &[BOARD],
+    },
+    Command {
+        id: ADD_LAYER_PAIR,
+        title: "Add Layer Pair",
+        summary: "Pair a front layer with a back layer for one role: assembly, body_3d, courtyard, fabrication, silkscreen, mask, paste, \
+adhesive or mechanical. One undo step. A layer can be in at most one pair; a layer already paired, a layer that does not suit \
+the role, or layers on the wrong sides refuse the change.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "role", required: true, summary: "What the pair is for", kind: ParamKind::LayerPairRole },
+            Param { name: "top", required: true, summary: "Front layer UUID from board setup", kind: ParamKind::DrawingId },
+            Param { name: "bottom", required: true, summary: "Back layer UUID from board setup", kind: ParamKind::DrawingId },
+        ],
+    },
+    Command {
+        id: REMOVE_LAYER_PAIR,
+        title: "Remove Layer Pair",
+        summary: "Remove the front/back pair that holds a layer. One undo step; both layers and their drawings stay. A layer in no pair is not found.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "layer", required: true, summary: "Either layer UUID of the pair", kind: ParamKind::DrawingId },
+        ],
     },
     Command {
         id: board::impedance::CALCULATE_IMPEDANCE,
@@ -8704,7 +8740,9 @@ impl Session {
             | board::matching_groups::INSPECT
             | board::matching_groups::report::REPORT => self.project.as_ref().is_some_and(|p| p.board_target().is_some()),
             INITIALIZE_BOARD_SETUP => self.project.as_ref().is_some_and(|p| p.board.setup.is_none()),
-            SET_BOARD_SETUP | PREVIEW_BOARD_SETUP | INSPECT_LAYER_GROUPS => self.project.as_ref().is_some_and(|p| p.board.setup.is_some()),
+            SET_BOARD_SETUP | PREVIEW_BOARD_SETUP | INSPECT_LAYER_GROUPS | INSPECT_LAYER_PAIRS | ADD_LAYER_PAIR | REMOVE_LAYER_PAIR => {
+                self.project.as_ref().is_some_and(|p| p.board.setup.is_some())
+            }
             CANCEL_BOARD_SETUP_PREVIEW => self.board_setup_preview().is_some(),
             "edit.undo" => !self.undo.is_empty(),
             "edit.redo" => !self.redo.is_empty(),
@@ -9087,6 +9125,10 @@ impl Session {
         if id == COMPARE_BOM {
             self.validate_project_command(id, params)?;
             return self.bom_changes(params);
+        }
+        if id == INSPECT_LAYER_PAIRS {
+            self.validate_project_command(id, params)?;
+            return self.inspect_layer_pairs(params);
         }
         if id == INSPECT_LAYER_GROUPS {
             self.validate_project_command(id, params)?;
@@ -9910,6 +9952,9 @@ impl Session {
             && !matches!(
                 id,
                 INSPECT_LAYER_GROUPS
+                    | INSPECT_LAYER_PAIRS
+                    | ADD_LAYER_PAIR
+                    | REMOVE_LAYER_PAIR
                     | SET_OUTPUT_RECIPE
                     | CHECK_ASSEMBLY
                     | board::drc::capability::CHECK_CAPABILITY
@@ -9982,6 +10027,9 @@ impl Session {
                 | PREVIEW_BOARD_SETUP
                 | CANCEL_BOARD_SETUP_PREVIEW
                 | INSPECT_LAYER_GROUPS
+                | INSPECT_LAYER_PAIRS
+                | ADD_LAYER_PAIR
+                | REMOVE_LAYER_PAIR
                 | board::impedance::CALCULATE_IMPEDANCE
                 | SET_RULES
                 | SET_PLACEMENT_ORIGIN
@@ -10530,9 +10578,11 @@ impl Session {
             TIDY_FOOTPRINT_REFERENCES => self.tidy_footprint_references(params)?,
             DELETE_FOOTPRINTS => self.delete_footprints(params)?,
             INITIALIZE_BOARD_SETUP => self.initialize_board_setup(params)?,
-            INSPECT_LAYER_GROUPS => {
+            INSPECT_LAYER_GROUPS | INSPECT_LAYER_PAIRS => {
                 self.execute(id, params)?;
             }
+            ADD_LAYER_PAIR => self.add_layer_pair(params)?,
+            REMOVE_LAYER_PAIR => self.remove_layer_pair(params)?,
             board::impedance::CALCULATE_IMPEDANCE => {
                 self.board_calculate_impedance(params)?;
             }
