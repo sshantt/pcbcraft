@@ -1324,7 +1324,9 @@ fn directive_edit_and_delete_propagate_through_update_pcb_dialog() {
     );
     open(&mut h);
     assert!(!h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    click(&mut h, "Place new footprints after updating");
     click(&mut h, "Update PCB");
+    h.get_by_label("PCB updated.");
     click(&mut h, "Close");
     let after_edit = h.state().session.project().unwrap();
     assert_eq!(after_edit.design_rules().len(), 1);
@@ -1338,7 +1340,9 @@ fn directive_edit_and_delete_propagate_through_update_pcb_dialog() {
     edit(&mut h, pcbcraft_engine::directives::SET, json!({"project":project_id,"directives":[]}));
     open(&mut h);
     assert!(!h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    click(&mut h, "Place new footprints after updating");
     click(&mut h, "Update PCB");
+    h.get_by_label("PCB updated.");
     click(&mut h, "Close");
     let after_delete = h.state().session.project().unwrap();
     assert!(after_delete.design_rules().is_empty());
