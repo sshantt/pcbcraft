@@ -1083,14 +1083,14 @@ fn top_bottom_layer_pairs_add_apply_reopen_remove_and_undo() {
     h.run();
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Top layer").click();
     h.run();
-    h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "Front silkscreen").click();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Front silkscreen").click();
     h.run();
 
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Pair role").scroll_to_me();
     h.run();
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Pair role").click();
     h.run();
-    h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "Solder paste").click();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Solder paste").click();
     h.run();
 
     // Clicking Add pair without re-choosing Top layer refuses cleanly instead of submitting silkscreen.
@@ -1098,7 +1098,7 @@ fn top_bottom_layer_pairs_add_apply_reopen_remove_and_undo() {
     h.run();
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Bottom layer").click();
     h.run();
-    h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "Back paste").click();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Back paste").click();
     h.run();
     h.get_by_label("Add pair").scroll_to_me();
     h.run();
@@ -1110,7 +1110,7 @@ fn top_bottom_layer_pairs_add_apply_reopen_remove_and_undo() {
     h.run();
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Top layer").click();
     h.run();
-    h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "Front paste").click();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Front paste").click();
     h.run();
     h.get_by_label("Add pair").scroll_to_me();
     h.run();
