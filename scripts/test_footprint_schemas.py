@@ -574,6 +574,50 @@ for (const item of cases) {
             result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 1)
 
+    def test_role_format_27_schema(self):
+        """Format 27 requires a user-layer role or sided role purpose and allows optional castellated pads."""
+        import tempfile
+        value = copy.deepcopy(self.definition)
+        value["format"] = "pcbcraft-footprint/27"
+        value["user_layers"] = [{"id": "notes", "name": "Notes", "visibility": "board", "role": "fabrication_notes"}]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "roles.json"
+            path.write_text(json.dumps(value))
+            result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            combined = copy.deepcopy(value)
+            combined["pads"] = [
+                {
+                    "number": "1",
+                    "center": {"x_nm": 0, "y_nm": 0},
+                    "width_nm": 1500000,
+                    "height_nm": 1500000,
+                    "rotation": 0,
+                    "shape": "circle",
+                    "copper": "all_copper",
+                    "drill_nm": 800000,
+                    "castellated": True,
+                }
+            ]
+            path.write_text(json.dumps(combined))
+            result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            # Format 26 rejects user-layer roles even when a castellated pad is present.
+            combined_v26 = copy.deepcopy(combined)
+            combined_v26["format"] = "pcbcraft-footprint/26"
+            path.write_text(json.dumps(combined_v26))
+            result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+
+            # Format 27 requires at least one role or sided assembly/body_3d/courtyard layer reference.
+            without_role = copy.deepcopy(value)
+            del without_role["user_layers"][0]["role"]
+            path.write_text(json.dumps(without_role))
+            result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+
     def test_missing_dependency_has_a_setup_message(self):
         """A Python environment without site packages receives an installation hint."""
         result = subprocess.run([sys.executable, "-S", str(CHECKER)], capture_output=True, text=True)

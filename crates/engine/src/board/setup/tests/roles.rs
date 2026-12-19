@@ -203,3 +203,24 @@ fn library_items_with_user_layer_roles_need_their_format() {
     let saved: Value = serde_json::from_slice(&item.encode().unwrap()).unwrap();
     assert_ne!(saved["format"], "pcbcraft-library-item/20");
 }
+
+#[test]
+fn castellated_footprint_with_layer_role_uses_role_format() {
+    let mut footprint = (*definition::basic_components("header-1x02-254").unwrap()).clone();
+    footprint.pads[0].castellated = true;
+    footprint.user_layers.push(user_artwork::Layer {
+        id: "assembly-notes".into(),
+        name: "Assembly notes".into(),
+        visibility: user_artwork::Visibility::Board,
+        role: Some(LayerRole::parse("assembly_notes").unwrap()),
+    });
+    footprint.format = definition::CASTELLATED_FORMAT.into();
+    assert!(definition::write_saved(&footprint).is_err());
+    footprint.format = definition::ROLE_FORMAT.into();
+    let bytes = definition::write_saved(&footprint).unwrap();
+    assert_eq!(*definition::read_saved(&bytes).unwrap(), footprint);
+    let item = crate::authoring::Item::edit_footprint(&footprint).unwrap();
+    let exported = item.export_native().unwrap();
+    assert_eq!(exported["format"], definition::ROLE_FORMAT);
+    library_item_needs_role_format(&footprint);
+}

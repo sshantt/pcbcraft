@@ -1,7 +1,7 @@
 //! Front/back layer pairs staged with the layer catalog and published by the same Apply.
 use super::*;
 use pcbcraft_chrome::automation;
-use pcbcraft_engine::board::setup::{Layer, LayerPair, PairRole};
+use pcbcraft_engine::board::setup::{LayerPair, PairRole};
 use uuid::Uuid;
 
 /// The pair being composed before it joins the draft.
@@ -34,15 +34,15 @@ pub(super) fn role_name(role: PairRole) -> &'static str {
 }
 
 /// One layer choice over the layers that can stand on this side of a pair of the role.
-fn layer_choice(ui: &mut Ui, label: &str, handle: &str, value: &mut Option<Uuid>, layers: &[&Layer]) {
+fn layer_choice(ui: &mut Ui, label: &str, handle: &str, value: &mut Option<Uuid>, layers: &[(Uuid, &str)]) {
     form::field(ui, label, |ui| {
-        let selected = value.and_then(|id| layers.iter().find(|layer| layer.id == id)).map_or("Choose a layer", |layer| layer.name.as_str());
+        let selected = value.and_then(|id| layers.iter().find(|(layer_id, _)| *layer_id == id)).map_or("Choose a layer", |(_, name)| *name);
         let trigger = pcbcraft_chrome::controls::Choice::from_id_salt(handle)
             .selected_text(selected)
             .show_ui(ui, |ui| {
-                for layer in layers {
-                    let option = ui.selectable_value(value, Some(layer.id), layer.name.as_str());
-                    automation::publish(ui, &option, format!("{handle}:{}", layer.id));
+                for &(id, name) in layers {
+                    let option = ui.selectable_value(value, Some(id), name);
+                    automation::publish(ui, &option, format!("{handle}:{id}"));
                 }
             })
             .response;
@@ -65,7 +65,16 @@ impl Edit {
     pub(super) fn pairs(&mut self, ui: &mut Ui) {
         properties::section(ui, "Top/bottom pairs");
         let candidate = &mut self.candidate;
-        let name = |id: Uuid| candidate.setup.layers().iter().find(|layer| layer.id == id).map_or_else(|| id.to_string(), |layer| layer.name.clone());
+        let name = |id: Uuid| {
+            candidate
+                .setup
+                .layers()
+                .iter()
+                .position(|layer| layer.id == id)
+                .and_then(|index| candidate.names.get(index))
+                .cloned()
+                .unwrap_or_else(|| id.to_string())
+        };
         let mut removed = None;
         form::card(ui, |ui| {
             let pairs = candidate.kept_pairs();
@@ -107,21 +116,21 @@ impl Edit {
                 trigger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Pair role"));
                 automation::publish(ui, &trigger, "board_setup:pairs:new:role");
             });
-            let (setup, enabled, paired, role) = (&candidate.setup, &candidate.enabled, &paired, draft.role);
+            let (setup, names, enabled, paired, role) = (&candidate.setup, &candidate.names, &candidate.enabled, &paired, draft.role);
             let side_layers = move |side: Side| {
                 setup
                     .layers()
                     .iter()
-                    .zip(enabled)
-                    .filter(|(layer, used)| **used && !paired.contains(&layer.id) && role.accepts(layer) && layer.side != Some(side))
-                    .map(|(layer, _)| layer)
+                    .enumerate()
+                    .filter(|(index, layer)| enabled[*index] && !paired.contains(&layer.id) && role.accepts(layer) && layer.side != Some(side))
+                    .map(|(index, layer)| (layer.id, names.get(index).map_or(layer.name.as_str(), String::as_str)))
                     .collect::<Vec<_>>()
             };
             let (fronts, backs) = (side_layers(Side::Back), side_layers(Side::Front));
-            if draft.top.is_some_and(|id| !fronts.iter().any(|layer| layer.id == id)) {
+            if draft.top.is_some_and(|id| !fronts.iter().any(|(layer_id, _)| *layer_id == id)) {
                 draft.top = None;
             }
-            if draft.bottom.is_some_and(|id| !backs.iter().any(|layer| layer.id == id)) {
+            if draft.bottom.is_some_and(|id| !backs.iter().any(|(layer_id, _)| *layer_id == id)) {
                 draft.bottom = None;
             }
             layer_choice(ui, "Top layer", "board_setup:pairs:new:top", &mut draft.top, &fronts);

@@ -1141,3 +1141,91 @@ fn top_bottom_layer_pairs_add_apply_reopen_remove_and_undo() {
     click(&mut h, "Undo");
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
+
+/// Pair choosers and rows follow draft layer renames on the Layers page so selecting by visible
+/// name pairs the renamed layer's UUID rather than the layer that originally carried that name.
+#[test]
+fn top_bottom_layer_pairs_follow_swapped_draft_layer_names() {
+    use pcbcraft_engine::board::setup::{LayerPair, LayerPurpose, PairRole, Side};
+
+    let mut h = harness(1200.);
+    click(&mut h, "Board setup");
+    click(&mut h, "Apply board setup");
+
+    // Add two same-side front mechanical layers and one back mechanical layer.
+    let setup = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .board_setup()
+        .unwrap()
+        .clone()
+        .with_added_technical_layer("Mech A".into(), LayerPurpose::Mechanical, Some(Side::Front))
+        .unwrap()
+        .with_added_technical_layer("Mech B".into(), LayerPurpose::Mechanical, Some(Side::Front))
+        .unwrap()
+        .with_added_technical_layer("Mech Back".into(), LayerPurpose::Mechanical, Some(Side::Back))
+        .unwrap();
+    let id_a = setup.layers().iter().find(|layer| layer.name == "Mech A").unwrap().id;
+    let id_b = setup.layers().iter().find(|layer| layer.name == "Mech B").unwrap().id;
+    let id_back = setup.layers().iter().find(|layer| layer.name == "Mech Back").unwrap().id;
+    let revision = h.state().session.revision();
+    h.state_mut().session.apply(pcbcraft_engine::SET_BOARD_SETUP, &json!({ "setup": setup, "expected_revision": revision })).unwrap();
+    h.run();
+
+    click(&mut h, "Board setup");
+    page(&mut h, "Board editor layers");
+
+    // Swap the draft names of Mech A and Mech B before applying.
+    replace(&mut h, "Layer name Mech A", "Mech B");
+    replace(&mut h, "Layer name Mech B", "Mech A");
+
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Pair role").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Pair role").click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Mechanical").click();
+    h.run();
+
+    // Select "Mech A" by its visible renamed label: it must resolve to id_b, not id_a.
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Top layer").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Top layer").click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Mech A").click();
+    h.run();
+
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Bottom layer").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Bottom layer").click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Mech Back").click();
+    h.run();
+
+    h.get_by_label("Add pair").scroll_to_me();
+    h.run();
+    click(&mut h, "Add pair");
+
+    // Staged pair row displays the current draft names and updates immediately on further renames.
+    h.get_by_role_and_label(egui::accesskit::Role::Label, "Mech A");
+    h.get_by_role_and_label(egui::accesskit::Role::Label, "Mech Back");
+    replace(&mut h, "Layer name Mech Back", "Mech Bottom");
+    h.get_by_role_and_label(egui::accesskit::Role::Label, "Mech Bottom");
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Label, "Mech Back").is_none());
+
+    click(&mut h, "Apply board setup");
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    let saved = h.state().session.project().unwrap().board_setup().unwrap();
+    assert_eq!(saved.layer_pairs(), &[LayerPair { role: PairRole::Mechanical, top: id_b, bottom: id_back }]);
+    assert_eq!(saved.layers().iter().find(|layer| layer.id == id_b).unwrap().name, "Mech A");
+    assert_eq!(saved.layers().iter().find(|layer| layer.id == id_a).unwrap().name, "Mech B");
+    assert_eq!(saved.layers().iter().find(|layer| layer.id == id_back).unwrap().name, "Mech Bottom");
+
+    // Reopening shows the saved pair with the renamed layer names.
+    click(&mut h, "Board setup");
+    page(&mut h, "Board editor layers");
+    h.get_by_role_and_label(egui::accesskit::Role::Label, "Mech A");
+    h.get_by_role_and_label(egui::accesskit::Role::Label, "Mech Bottom");
+}
