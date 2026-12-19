@@ -133,16 +133,12 @@ fn a_layer_is_in_at_most_one_pair() {
     let twice = "layer Front silkscreen is already in a layer pair; a layer can be in at most one pair";
     reject_because(&mut s, ADD_LAYER_PAIR, pair("silkscreen", front, second), twice);
     reject_because(&mut s, ADD_LAYER_PAIR, pair("silkscreen", front, back), twice);
-    let back_mechanical = id(&s, "Back mechanical");
-    reject_because(
-        &mut s,
-        ADD_LAYER_PAIR,
-        pair("mechanical", id(&s, "Front mechanical"), back),
-        "layer Back silkscreen cannot stand in a mechanical pair",
-    );
-    reject_because(&mut s, ADD_LAYER_PAIR, pair("mechanical", back_mechanical, id(&s, "Front mechanical")), "the top layer must be a front layer");
+    let (front_mechanical, back_mechanical) = (id(&s, "Front mechanical"), id(&s, "Back mechanical"));
+    let (front_paste, back_mask) = (id(&s, "Front paste"), id(&s, "Back mask"));
+    reject_because(&mut s, ADD_LAYER_PAIR, pair("mechanical", front_mechanical, back), "layer Back silkscreen cannot stand in a mechanical pair");
+    reject_because(&mut s, ADD_LAYER_PAIR, pair("mechanical", back_mechanical, front_mechanical), "the top layer must be a front layer");
     reject_because(&mut s, ADD_LAYER_PAIR, pair("mechanical", back_mechanical, back_mechanical), "a layer cannot be paired with itself");
-    reject_because(&mut s, ADD_LAYER_PAIR, pair("paste", id(&s, "Front paste"), id(&s, "Back mask")), "layer Back mask cannot stand in a paste pair");
+    reject_because(&mut s, ADD_LAYER_PAIR, pair("paste", front_paste, back_mask), "layer Back mask cannot stand in a paste pair");
     // The setup command refuses the same pair list.
     let mut doubled = setup(&s);
     doubled["layer_pairs"].as_array_mut().unwrap().push(json!({"role":"silkscreen","top":front,"bottom":second}));
@@ -177,7 +173,8 @@ fn setup_edits_keep_pairs_unless_their_layers_go() {
     let mut s = paired_board();
     let (front, back) = (id(&s, "Front mechanical"), id(&s, "Back mechanical"));
     apply(&mut s, ADD_LAYER_PAIR, json!({"role":"mechanical","top":front,"bottom":back}));
-    apply(&mut s, ADD_LAYER_PAIR, json!({"role":"silkscreen","top":id(&s, "Front silkscreen"),"bottom":id(&s, "Back silkscreen")}));
+    let (front_silkscreen, back_silkscreen) = (id(&s, "Front silkscreen"), id(&s, "Back silkscreen"));
+    apply(&mut s, ADD_LAYER_PAIR, json!({"role":"silkscreen","top":front_silkscreen,"bottom":back_silkscreen}));
     let pairs = s.project().unwrap().board_setup().unwrap().layer_pairs().to_vec();
     let mut renamed = setup(&s);
     renamed.as_object_mut().unwrap().remove("layer_pairs");
@@ -205,7 +202,8 @@ fn pairs_are_saved_in_board_format_95() {
     let mut s = session(2);
     // `saved_board` checks the header: the current format without pairs, format 95 with them.
     let plain = saved_board(&s);
-    apply(&mut s, ADD_LAYER_PAIR, json!({"role":"paste","top":id(&s, "Front paste"),"bottom":id(&s, "Back paste")}));
+    let (front, back) = (id(&s, "Front paste"), id(&s, "Back paste"));
+    apply(&mut s, ADD_LAYER_PAIR, json!({"role":"paste","top":front,"bottom":back}));
     let documents = saved_board(&s);
     refused_because(&with_board_format(&documents, persistence::CURRENT_BOARD_FORMAT), "layer pairs");
     refused_because(&with_board_format(&plain, persistence::LAYER_ROLE_BOARD_FORMAT), "that format requires one");
