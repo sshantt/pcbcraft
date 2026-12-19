@@ -407,6 +407,283 @@ fn directive_shared_classes_net_retarget_retired_delete_and_malformed_applied_re
     assert!(p3.board.applied_directives.is_empty());
 }
 
+/// F1: Inherited directive class bindings across split and merge reconcile by `(origin, class)`
+/// on deletion and retargeting without dropping unrelated origins or manual bindings.
+#[test]
+fn directive_class_reconciles_across_split_and_merge_on_delete_and_retarget() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let ids = stage_parts(&mut s, 8, true);
+    let symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|sym| sym.id()).collect();
+    // Build net A across symbols 0-1-2-3 (middle wire 1-2 will be deleted to split A -> A, B),
+    // net C across symbols 4-5, and net D across symbols 6-7.
+    edit(&mut s, CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}));
+    edit(&mut s, CONNECT_PINS, json!({"from":{"symbol":symbols[1],"terminal":"1"},"to":{"symbol":symbols[2],"terminal":"1"}}));
+    let split_wire = s.project().unwrap().wires().last().unwrap().id();
+    edit(&mut s, CONNECT_PINS, json!({"from":{"symbol":symbols[2],"terminal":"1"},"to":{"symbol":symbols[3],"terminal":"1"}}));
+    edit(&mut s, CONNECT_PINS, json!({"from":{"symbol":symbols[4],"terminal":"1"},"to":{"symbol":symbols[5],"terminal":"1"}}));
+    edit(&mut s, CONNECT_PINS, json!({"from":{"symbol":symbols[6],"terminal":"1"},"to":{"symbol":symbols[7],"terminal":"1"}}));
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"Fast","rules":{}}));
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"Manual","rules":{}}));
+    let class_by_name = |s: &Session, name: &str| s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == name).unwrap().id;
+    let fast = class_by_name(&s, "Fast");
+    let manual = class_by_name(&s, "Manual");
+    let project_id = s.project().unwrap().id();
+    let net_of = |s: &Session, part_idx: usize| s.project().unwrap().persistent_terminal_nets().unwrap()[&(ids[part_idx], "1".into())];
+    let net_a = net_of(&s, 0);
+    let net_c = net_of(&s, 4);
+    let net_d = net_of(&s, 6);
+    let dir_id = Uuid::from_u128(701);
+
+    // Apply directive assigning Fast to net A.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_id,"directives":[{"id":dir_id,"net":net_a,"entries":[{"kind":"class","class":fast}]}]}),
+    );
+    let r0 = plan(&mut s);
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":r0["plan_token"]}));
+
+    // Split net A -> surviving A (symbols 0-1) and new branch B (symbols 2-3).
+    edit(&mut s, crate::DELETE_WIRE, json!({"wire":split_wire}));
+    let net_b = net_of(&s, 2);
+    assert_eq!(net_of(&s, 0), net_a);
+    assert_ne!(net_b, net_a);
+    assert_eq!(
+        s.project().unwrap().net_registry.record(net_b).unwrap().class_bindings,
+        vec![crate::nets::ClassBinding { class: fast, origin: net_a }]
+    );
+    // Add an unrelated manual class on B so we prove it survives directive cleanup.
+    let scope = s.project().unwrap().net_scope();
+    edit(
+        &mut s,
+        crate::nets::SET_CLASSES,
+        json!({"target":{"kind":"persistent","project":project_id,"scope":scope,"net":net_b},"classes":[fast, manual]}),
+    );
+    let after_split = s.snapshot().unwrap();
+
+    // Case 1: Split followed by directive deletion removes (Fast, origin: A) from BOTH A and B,
+    // while keeping B's manual class.
+    edit(&mut s, crate::directives::SET, json!({"project":project_id,"directives":[]}));
+    let del_split = plan(&mut s);
+    assert_eq!(del_split["can_apply"], true, "{del_split}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":del_split["plan_token"]}));
+    let p_del = s.snapshot().unwrap();
+    assert!(p_del.net_registry.record(net_a).unwrap().class_bindings.is_empty());
+    assert_eq!(p_del.net_registry.record(net_b).unwrap().class_bindings, vec![crate::nets::ClassBinding { class: manual, origin: net_b }]);
+    assert!(p_del.board.applied_directives.is_empty());
+
+    // Case 2: Split followed by retargeting D1 to net D removes (Fast, origin: A) from BOTH A and B
+    // and assigns (Fast, origin: D) to D.
+    s.open_snapshot(after_split.clone());
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_id,"directives":[{"id":dir_id,"net":net_d,"entries":[{"kind":"class","class":fast}]}]}),
+    );
+    let retarget_split = plan(&mut s);
+    assert_eq!(retarget_split["can_apply"], true, "{retarget_split}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":retarget_split["plan_token"]}));
+    let p_ret = s.snapshot().unwrap();
+    assert!(p_ret.net_registry.record(net_a).unwrap().class_bindings.is_empty());
+    assert_eq!(p_ret.net_registry.record(net_b).unwrap().class_bindings, vec![crate::nets::ClassBinding { class: manual, origin: net_b }]);
+    assert_eq!(p_ret.net_registry.record(net_d).unwrap().class_bindings, vec![crate::nets::ClassBinding { class: fast, origin: net_d }]);
+
+    // Case 3: Merge A with C (where C carries manual (Fast, origin: C)) into a fresh surviving net M.
+    // Deleting or retargeting D1 removes ONLY (Fast, origin: A) from M and B while preserving
+    // unrelated origin (Fast, origin: C) on M!
+    s.open_snapshot(after_split);
+    edit(&mut s, crate::nets::SET_CLASSES, json!({"target":{"kind":"persistent","project":project_id,"scope":scope,"net":net_c},"classes":[fast]}));
+    edit(&mut s, CONNECT_PINS, json!({"from":{"symbol":symbols[1],"terminal":"1"},"to":{"symbol":symbols[4],"terminal":"1"}}));
+    let net_m = net_of(&s, 0);
+    assert_ne!(net_m, net_a);
+    assert_ne!(net_m, net_c);
+    assert_eq!(s.project().unwrap().net_registry.record(net_m).unwrap().class_bindings.len(), 2);
+    let after_merge = s.snapshot().unwrap();
+
+    // 3a: Merge + delete D1.
+    edit(&mut s, crate::directives::SET, json!({"project":project_id,"directives":[]}));
+    let del_merge = plan(&mut s);
+    assert_eq!(del_merge["can_apply"], true, "{del_merge}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":del_merge["plan_token"]}));
+    let p_mdel = s.snapshot().unwrap();
+    assert_eq!(p_mdel.net_registry.record(net_m).unwrap().class_bindings, vec![crate::nets::ClassBinding { class: fast, origin: net_c }]);
+    assert_eq!(p_mdel.net_registry.record(net_b).unwrap().class_bindings, vec![crate::nets::ClassBinding { class: manual, origin: net_b }]);
+    assert!(p_mdel.board.applied_directives.is_empty());
+
+    // 3b: Merge + retarget D1 to net D.
+    s.open_snapshot(after_merge);
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_id,"directives":[{"id":dir_id,"net":net_d,"entries":[{"kind":"class","class":fast}]}]}),
+    );
+    let retarget_merge = plan(&mut s);
+    assert_eq!(retarget_merge["can_apply"], true, "{retarget_merge}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":retarget_merge["plan_token"]}));
+    let p_mret = s.snapshot().unwrap();
+    assert_eq!(p_mret.net_registry.record(net_m).unwrap().class_bindings, vec![crate::nets::ClassBinding { class: fast, origin: net_c }]);
+    assert_eq!(p_mret.net_registry.record(net_b).unwrap().class_bindings, vec![crate::nets::ClassBinding { class: manual, origin: net_b }]);
+    assert_eq!(p_mret.net_registry.record(net_d).unwrap().class_bindings, vec![crate::nets::ClassBinding { class: fast, origin: net_d }]);
+}
+
+/// F2: Manually removing and re-adding a directive-assigned class via either `nets.set_classes`
+/// or `nets.set_properties` revokes directive ownership atomically (including across undo, reopen,
+/// and split descendants) so subsequent directive deletion preserves the manual assignment.
+#[test]
+fn manual_class_remove_and_readd_detaches_directive_ownership_across_reopen() {
+    for use_bulk in [false, true] {
+        let (mut s, mut request) = directive_fixture();
+        let project_id = s.project().unwrap().id();
+        let class1 = s.project().unwrap().net_classes().definitions[0].id;
+        let net0: Uuid = serde_json::from_value(request["directives"][0]["net"].clone()).unwrap();
+        let dir_id = Uuid::from_u128(55);
+        request["directives"] = json!([{"id":dir_id,"net":net0,"entries":[{"kind":"class","class":class1}]}]);
+        edit(&mut s, crate::directives::SET, request);
+        let r1 = plan(&mut s);
+        edit(&mut s, APPLY_UPDATE, json!({"plan_token":r1["plan_token"]}));
+        assert_eq!(s.project().unwrap().board.applied_directives.classes.len(), 1);
+
+        let before_manual_remove = encode_documents(s.snapshot().unwrap()).unwrap();
+        let target = json!({"kind":"persistent","project":project_id,"scope":s.project().unwrap().net_scope(),"net":net0});
+        if use_bulk {
+            edit(&mut s, crate::nets::SET_PROPERTIES, json!({"targets":[target],"changes":{"remove_classes":[class1]}}));
+        } else {
+            edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[]}));
+        }
+        assert!(s.project().unwrap().board.applied_directives.classes.is_empty());
+        // Undo restores both the class binding and directive ownership atomically.
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_manual_remove);
+        s.apply("edit.redo", &Value::Null).unwrap();
+        assert!(s.project().unwrap().board.applied_directives.classes.is_empty());
+
+        // Manually re-add the same class on the same net, then reopen from disk before deleting D1.
+        if use_bulk {
+            edit(&mut s, crate::nets::SET_PROPERTIES, json!({"targets":[target],"changes":{"add_classes":[class1]}}));
+        } else {
+            edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class1]}));
+        }
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        let reopened = decode_documents(&saved).unwrap();
+        assert_eq!(
+            decode_packed(&encode_packed(reopened.clone()).unwrap()).unwrap().project.board.applied_directives,
+            reopened.board.applied_directives
+        );
+        s.open_snapshot(reopened);
+
+        // Delete the directive and run Update PCB: the manually re-added binding must survive!
+        edit(&mut s, crate::directives::SET, json!({"project":project_id,"directives":[]}));
+        let r2 = plan(&mut s);
+        assert_eq!(r2["can_apply"], true, "{r2}");
+        edit(&mut s, APPLY_UPDATE, json!({"plan_token":r2["plan_token"]}));
+        let p = s.snapshot().unwrap();
+        assert_eq!(p.net_registry.record(net0).unwrap().class_bindings, vec![crate::nets::ClassBinding { class: class1, origin: net0 }]);
+        assert!(p.board.applied_directives.is_empty());
+    }
+
+    // Also verify split + manual remove/re-add on origin A preserves A's new manual binding
+    // while still cleaning up branch B's inherited directive copy across save/reopen.
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let ids = stage_parts(&mut s, 4, true);
+    let symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|sym| sym.id()).collect();
+    edit(&mut s, CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}));
+    edit(&mut s, CONNECT_PINS, json!({"from":{"symbol":symbols[1],"terminal":"1"},"to":{"symbol":symbols[2],"terminal":"1"}}));
+    let split_wire = s.project().unwrap().wires().last().unwrap().id();
+    edit(&mut s, CONNECT_PINS, json!({"from":{"symbol":symbols[2],"terminal":"1"},"to":{"symbol":symbols[3],"terminal":"1"}}));
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"Fast","rules":{}}));
+    let fast = s.project().unwrap().net_classes().definitions[0].id;
+    let project_id = s.project().unwrap().id();
+    let net_of = |s: &Session, part_idx: usize| s.project().unwrap().persistent_terminal_nets().unwrap()[&(ids[part_idx], "1".into())];
+    let net_a = net_of(&s, 0);
+    let dir_id = Uuid::from_u128(702);
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_id,"directives":[{"id":dir_id,"net":net_a,"entries":[{"kind":"class","class":fast}]}]}),
+    );
+    let r1 = plan(&mut s);
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":r1["plan_token"]}));
+    edit(&mut s, crate::DELETE_WIRE, json!({"wire":split_wire}));
+    let net_b = net_of(&s, 2);
+    let target_a = json!({"kind":"persistent","project":project_id,"scope":s.project().unwrap().net_scope(),"net":net_a});
+    edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target_a,"classes":[]}));
+    assert!(s.project().unwrap().board.applied_directives.classes[0].origin_detached);
+    edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target_a,"classes":[fast]}));
+    let reopened = decode_documents(&encode_documents(s.snapshot().unwrap()).unwrap()).unwrap();
+    assert!(reopened.board.applied_directives.classes[0].origin_detached);
+    s.open_snapshot(reopened);
+    edit(&mut s, crate::directives::SET, json!({"project":project_id,"directives":[]}));
+    let r2 = plan(&mut s);
+    assert_eq!(r2["can_apply"], true, "{r2}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":r2["plan_token"]}));
+    let p = s.snapshot().unwrap();
+    assert_eq!(p.net_registry.record(net_a).unwrap().class_bindings, vec![crate::nets::ClassBinding { class: fast, origin: net_a }]);
+    assert!(p.net_registry.record(net_b).unwrap().class_bindings.is_empty());
+    assert!(p.board.applied_directives.is_empty());
+}
+
+/// F3: Explicitly removing (or manually updating) a directive-created pair detaches its directive
+/// ownership atomically so recreating the pair with the same UUID, name and members survives
+/// subsequent directive deletion.
+#[test]
+fn manual_pair_remove_and_recreate_same_id_detaches_directive_ownership() {
+    let (mut s, mut request) = directive_fixture();
+    let project_id = s.project().unwrap().id();
+    let net0: Uuid = serde_json::from_value(request["directives"][0]["net"].clone()).unwrap();
+    let net2: Uuid = serde_json::from_value(request["directives"][0]["entries"][2]["negative"].clone()).unwrap();
+    let dir_id = Uuid::from_u128(55);
+    request["directives"] = json!([{"id":dir_id,"net":net0,"entries":[{"kind":"pair","negative":net2,"name":"Link","gap_nm":150000}]}]);
+    edit(&mut s, crate::directives::SET, request);
+    let r1 = plan(&mut s);
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":r1["plan_token"]}));
+    let pair_id = s.project().unwrap().differential_pairs()[0].id;
+    assert_eq!(s.project().unwrap().board.applied_directives.pairs.len(), 1);
+
+    // Case 1: Remove managed pair via nets.remove_pair, verify atomic undo, then manually recreate
+    // with the exact same UUID, name and members.
+    let before_remove = encode_documents(s.snapshot().unwrap()).unwrap();
+    edit(&mut s, crate::nets::REMOVE_PAIR, json!({"pair":pair_id}));
+    assert!(s.project().unwrap().board.applied_directives.pairs.is_empty());
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_remove);
+    let after_apply = s.snapshot().unwrap();
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert!(s.project().unwrap().board.applied_directives.pairs.is_empty());
+
+    edit(&mut s, crate::nets::CREATE_PAIR, json!({"pair":pair_id,"positive":net0,"negative":net2,"name":"Link"}));
+    let reopened = decode_documents(&encode_documents(s.snapshot().unwrap()).unwrap()).unwrap();
+    assert!(reopened.board.applied_directives.pairs.is_empty());
+    s.open_snapshot(reopened);
+
+    edit(&mut s, crate::directives::SET, json!({"project":project_id,"directives":[]}));
+    let r2 = plan(&mut s);
+    assert_eq!(r2["can_apply"], true, "{r2}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":r2["plan_token"]}));
+    let p = s.snapshot().unwrap();
+    assert_eq!(p.differential_pairs().len(), 1);
+    assert_eq!(p.differential_pairs()[0].id, pair_id);
+    assert_eq!(p.differential_pairs()[0].name, "Link");
+    assert_eq!((p.differential_pairs()[0].positive, p.differential_pairs()[0].negative), (net0, net2));
+    assert!(p.board.applied_directives.is_empty());
+
+    // Case 2: Manually updating a managed pair (even if later renamed back to its original name)
+    // also detaches ownership so deleting the directive preserves the user's pair.
+    s.open_snapshot(after_apply);
+    edit(&mut s, crate::nets::UPDATE_PAIR, json!({"pair":pair_id,"positive":net0,"negative":net2,"name":"ManualTemp"}));
+    assert!(s.project().unwrap().board.applied_directives.pairs.is_empty());
+    edit(&mut s, crate::nets::UPDATE_PAIR, json!({"pair":pair_id,"positive":net0,"negative":net2,"name":"Link"}));
+    edit(&mut s, crate::directives::SET, json!({"project":project_id,"directives":[]}));
+    let r3 = plan(&mut s);
+    assert_eq!(r3["can_apply"], true, "{r3}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":r3["plan_token"]}));
+    let p2 = s.snapshot().unwrap();
+    assert_eq!(p2.differential_pairs().len(), 1);
+    assert_eq!(p2.differential_pairs()[0].id, pair_id);
+    assert!(p2.board.applied_directives.is_empty());
+}
+
 /// Clipboard and board edits check a geometry copy without the net registry. Transferred
 /// electrical targets and rules scoped to exact nets must not refuse them, and survive unchanged.
 #[test]

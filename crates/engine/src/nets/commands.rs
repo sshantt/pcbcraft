@@ -103,7 +103,19 @@ impl Session {
         } else {
             original.net_registry.pairs.clone()
         };
-        project.net_registry = Arc::new(Registry { records: Arc::new(records.into_values().collect()), pairs });
+        let next_records: Vec<_> = records.into_values().collect();
+        let revoked: BTreeSet<(Uuid, Uuid)> = project
+            .board
+            .applied_directives
+            .classes
+            .iter()
+            .filter(|applied| {
+                applied.net == id && !selected.class_bindings.iter().any(|binding| binding.class == applied.class && binding.origin == id)
+            })
+            .map(|applied| (id, applied.class))
+            .collect();
+        crate::directives::AppliedDirectives::revoke_class_on_net(&mut project.board, &next_records, &revoked);
+        project.net_registry = Arc::new(Registry { records: Arc::new(next_records), pairs });
         project.net_registry.validate(&project).map_err(CommandError::InvalidParams)?;
         self.change(project)
     }

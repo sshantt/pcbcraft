@@ -227,6 +227,11 @@ pub struct AppliedClass {
     pub directive: Uuid,
     pub net: Uuid,
     pub class: Uuid,
+    /// True when the user manually removed or replaced `(class, origin: net)` on `net` itself
+    /// while another active net still carries an inherited `(class, origin: net)` copy from a
+    /// split/merge. Update PCB then cleans up only those inherited non-origin copies.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub origin_detached: bool,
 }
 
 impl<'de> Deserialize<'de> for AppliedClass {
@@ -237,9 +242,11 @@ impl<'de> Deserialize<'de> for AppliedClass {
             directive: Uuid,
             net: Uuid,
             class: Uuid,
+            #[serde(default)]
+            origin_detached: bool,
         }
-        let Raw { directive, net, class } = design_rules::object(deserializer)?;
-        Ok(Self { directive, net, class })
+        let Raw { directive, net, class, origin_detached } = design_rules::object(deserializer)?;
+        Ok(Self { directive, net, class, origin_detached })
     }
 }
 
@@ -331,9 +338,60 @@ impl AppliedDirectives {
         self.rules.iter().map(|r| r.net).chain(self.classes.iter().map(|c| c.net)).chain(self.pairs.iter().flat_map(|p| [p.positive, p.negative]))
     }
 
-    /// True if `binding` on `net` is the exact origin binding created by an applied directive.
+    /// True if `binding` on `net` is owned by an applied directive (directly on its origin net,
+    /// unless detached on that origin, or inherited from that origin across a split/merge).
     pub(crate) fn owns_class_binding(&self, net: Uuid, binding: &crate::nets::ClassBinding) -> bool {
-        binding.origin == net && self.classes.iter().any(|c| c.net == net && c.class == binding.class)
+        self.classes.iter().any(|c| c.net == binding.origin && c.class == binding.class && !(c.origin_detached && net == c.net))
+    }
+
+    /// Revoke board ownership of `(net, class)` on `net` itself when a manual edit removes or
+    /// replaces that binding. If another active net still carries an inherited `(class, origin: net)`
+    /// copy from a split/merge, retain the entry with `origin_detached = true` so the next
+    /// complete Update PCB can clean up those inherited copies without touching `net`.
+    /// Also prune any `origin_detached` entries that no active non-origin net still carries.
+    pub(crate) fn revoke_class_on_net(board: &mut Arc<crate::board::Board>, records: &[crate::nets::Record], revoked: &BTreeSet<(Uuid, Uuid)>) {
+        if board.applied_directives.classes.is_empty() {
+            return;
+        }
+        let has_other_active_descendant = |origin: Uuid, class: Uuid| {
+            records.iter().any(|record| {
+                record.id != origin
+                    && matches!(record.state, State::Active {})
+                    && record.class_bindings.iter().any(|binding| binding.class == class && binding.origin == origin)
+            })
+        };
+        let mut next = board.applied_directives.classes.clone();
+        let mut changed = false;
+        next.retain_mut(|applied| {
+            if revoked.contains(&(applied.net, applied.class)) {
+                if has_other_active_descendant(applied.net, applied.class) {
+                    if !applied.origin_detached {
+                        applied.origin_detached = true;
+                        changed = true;
+                    }
+                    true
+                } else {
+                    changed = true;
+                    false
+                }
+            } else if applied.origin_detached && !has_other_active_descendant(applied.net, applied.class) {
+                changed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if changed {
+            Arc::make_mut(&mut Arc::make_mut(board).applied_directives).classes = next;
+        }
+    }
+
+    /// Detach directive ownership of `pair` when a manual pair command removes, updates or
+    /// creates that pair UUID. Leaves `board` shared and untouched when not managed.
+    pub(crate) fn revoke_pair(board: &mut Arc<crate::board::Board>, pair: Uuid) {
+        if board.applied_directives.pairs.iter().any(|applied| applied.pair == pair) {
+            Arc::make_mut(&mut Arc::make_mut(board).applied_directives).pairs.retain(|applied| applied.pair != pair);
+        }
     }
 
     /// True if `pair` was created by a directive with unchanged fields and will be cleanly
@@ -382,7 +440,10 @@ impl AppliedDirectives {
             if item.directive.is_nil() || item.net.is_nil() || item.class.is_nil() || project.net_registry.canonical_record(item.net).is_none() {
                 return Err("Invalid applied directive class record.".into());
             }
-            if index > 0 && self.classes[index - 1] >= *item {
+            if index > 0
+                && (self.classes[index - 1].directive, self.classes[index - 1].net, self.classes[index - 1].class)
+                    >= (item.directive, item.net, item.class)
+            {
                 return Err("Applied directive classes must be strictly ordered without duplicates.".into());
             }
         }

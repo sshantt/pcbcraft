@@ -1568,8 +1568,12 @@ object (omitted when empty, with optional nonempty `rules`, `classes` and
 `pairs` lists). Subsequent complete updates propagate schematic directive edits
 and deletions to unmodified directive-created rules, class bindings and pairs
 while keeping their rule and pair UUIDs stable across in-place edits. A partial
-update defers directive changes and deletions. Independent (manually authored
-or manually edited) rules, class assignments and pairs are never silently
+update defers directive changes and deletions. Managed class memberships are
+reconciled across active split and merge descendants by `(origin, class)` while
+preserving unrelated origins, and manually removing or replacing a managed
+class assignment or editing/removing a managed differential pair detaches its
+directive ownership in the same undo step. Independent (manually authored or
+manually edited) rules, class assignments and pairs are never silently
 overwritten or removed; a conflicting rule at the same scope and priority must
 be reconciled first.
 

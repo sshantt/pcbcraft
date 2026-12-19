@@ -152,6 +152,7 @@ impl Session {
         let mut registry = (*original.net_registry).clone();
         let mut ids = registry.reserved_ids();
         let mut changed = false;
+        let mut revoked = BTreeSet::new();
         for (target, (network, existing)) in targets.iter().zip(resolved) {
             let saved = existing.and_then(|id| original.net_registry.record(id));
             let saved_appearance = saved.and_then(|record| record.appearance);
@@ -161,6 +162,13 @@ impl Session {
             let additions: Vec<_> = changes.add.iter().filter(|id| !bindings.iter().any(|binding| binding.class == **id)).collect();
             if appearance == saved_appearance && additions.is_empty() && saved.is_none_or(|record| record.class_bindings == bindings) {
                 continue;
+            }
+            if let Some(saved) = saved {
+                for binding in &saved.class_bindings {
+                    if binding.origin == saved.id && changes.remove.contains(&binding.class) {
+                        revoked.insert((saved.id, binding.class));
+                    }
+                }
             }
             let records = Arc::make_mut(&mut registry.records);
             let record = if let Some(id) = existing {
@@ -172,6 +180,9 @@ impl Session {
                 let id = allocate(records.len(), &mut ids)?;
                 records.push_mut(graph.networks[network].record(id, Some(anchor)).map_err(CommandError::InvalidParams)?)
             };
+            for &&class in &additions {
+                revoked.insert((record.id, class));
+            }
             bindings.extend(additions.into_iter().map(|class| ClassBinding { class: *class, origin: record.id }));
             bindings.sort();
             record.class_bindings = bindings;
@@ -186,7 +197,11 @@ impl Session {
         if !candidate.has_sheet_occurrences() {
             candidate = candidate.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
         }
-        Arc::make_mut(&mut registry.records).sort_by_key(|record| record.id);
+        let records = Arc::make_mut(&mut registry.records);
+        records.sort_by_key(|record| record.id);
+        if !changes.remove.is_empty() || !changes.add.is_empty() {
+            crate::directives::AppliedDirectives::revoke_class_on_net(&mut candidate.board, records, &revoked);
+        }
         candidate.net_registry = Arc::new(registry);
         candidate.net_registry.validate(&candidate).map_err(CommandError::InvalidParams)?;
         self.change(candidate)
