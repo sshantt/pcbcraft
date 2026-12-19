@@ -130,6 +130,43 @@ fn directive_transfer_only_update_rejects_stale_or_conflicting_review() {
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }
 
+/// Clipboard and board edits check a geometry copy without the net registry. Transferred
+/// electrical targets and rules scoped to exact nets must not refuse them, and survive unchanged.
+#[test]
+fn directive_transfer_keeps_clipboard_and_board_deletion_available() {
+    let (mut s, request) = directive_fixture();
+    edit(&mut s, crate::directives::SET, request);
+    let review = plan(&mut s);
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":review["plan_token"]}));
+    let negative = s.project().unwrap().differential_pairs()[0].negative;
+    let rule = json!({"name":"Negative clearance","kind":"clearance_nm","scope":{"nets":[negative]},"value_nm":200_000,"priority":0,
+        "enabled":{"live":true,"full":true}});
+    edit(&mut s, crate::design_rules::CREATE, json!({"definition":rule}));
+    let transferred = s.snapshot().unwrap();
+    assert_eq!(transferred.design_rules().iter().filter(|rule| rule.scope.nets.is_some()).count(), 2);
+    assert!(!transferred.board.electrical_targets.is_empty());
+    let sheet = transferred.sheet_target();
+    let texts = |s: &Session| s.project().unwrap().for_sheet(sheet).unwrap().inspect_schematic()["texts"].as_array().cloned().unwrap_or_default();
+    edit(&mut s, "schematic.place_text", json!({"text":"Note","x_nm":0,"y_nm":0}));
+    let items = json!({"symbols":[],"wires":[],"texts":[texts(&s)[0]["id"]]});
+    let copied = s.execute(crate::clipboard::COPY, &json!({"items":items,"expected_revision":s.revision()})).unwrap();
+    edit(&mut s, crate::clipboard::PASTE, json!({"text":copied["clipboard"],"x_nm":0,"y_nm":10_000_000}));
+    assert_eq!(texts(&s).len(), 2);
+    edit(&mut s, crate::clipboard::CUT, json!({"items":items}));
+    assert_eq!(texts(&s).len(), 1);
+    let component = *s.project().unwrap().components.first_key_value().unwrap().0;
+    edit(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component":format!("component-{component}"),"x_nm":0,"y_nm":0}));
+    let placed = s.project().unwrap().board.footprints().len();
+    assert_eq!(placed, transferred.board.footprints().len() + 1);
+    let footprint = s.project().unwrap().board.footprints().iter().find(|footprint| footprint.component == component).unwrap().id;
+    edit(&mut s, crate::board::clipboard::DELETE, json!({"items":{"footprints":[format!("footprint-{footprint}")]}}));
+    let after = s.snapshot().unwrap();
+    assert_eq!(after.board.footprints().len(), transferred.board.footprints().len());
+    assert_eq!(after.design_rules(), transferred.design_rules());
+    assert_eq!(after.board.electrical_targets, transferred.board.electrical_targets);
+    assert_eq!(after.differential_pairs(), transferred.differential_pairs());
+}
+
 /// Update PCB keeps a local override across a revision whose pad is unchanged.
 /// The preview identifies overrides that Apply cannot carry and leaves the board untouched.
 #[test]

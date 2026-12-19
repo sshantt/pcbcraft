@@ -823,17 +823,23 @@ impl Session {
 /// The previous net registry can still name removed anchors; publication reconciles its successor.
 /// Validate zone geometry/references before omitting them with the temporary registry; the real
 /// candidate retains both, and publication rechecks zones against the reconciled identities.
-/// Matching groups also name registry nets, so the geometry check omits them too.
+/// Matching groups, schematic directives, the board's accepted electrical targets and rules
+/// scoped to exact nets also name registry nets, so the geometry check omits them too; the real
+/// candidate keeps them, reconciliation retains the records they name, and save rechecks them.
 pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, CommandError> {
     project.prepare_no_connect_metadata().map_err(invalid)?;
     crate::board::zones::validate(&project).map_err(invalid)?;
     let mut geometry = project.clone();
     geometry.net_registry = Arc::default();
     geometry.schematic_directives = Arc::default();
+    if geometry.design_rules.iter().any(|rule| rule.scope.nets.is_some()) {
+        geometry.design_rules = Arc::new(geometry.design_rules.iter().filter(|rule| rule.scope.nets.is_none()).cloned().collect());
+    }
     let board = Arc::make_mut(&mut geometry.board);
     board.zones.clear();
     board.pour_keepouts.clear();
     board.matching_groups = Arc::default();
+    board.electrical_targets = Arc::default();
     // The outer transaction validates the retained relations after reconciliation.
     board.relations = None;
     let documents = crate::persistence::encode_documents(Arc::new(geometry)).map_err(invalid)?;
