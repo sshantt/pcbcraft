@@ -1,0 +1,510 @@
+//! Resolve requests against proposed terminal membership, never display names. Only the
+//! complete board proposal can accept directives; narrower ECOs leave them for another review.
+use super::Baseline;
+use crate::{
+    CommandError, Project,
+    design_rules::{self, Enabled, Rule, Scope},
+    directives::{AppliedClass, AppliedDirectives, AppliedPair, AppliedRule, Directive, Entry},
+    net_classes::Property,
+    nets::{ClassBinding, Pair},
+};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+use uuid::Uuid;
+
+type AppliedRuleMap = BTreeMap<(Uuid, Property), AppliedRule>;
+type DesiredRuleMap = BTreeMap<(Uuid, Property), (Uuid, i64, u32)>;
+type AppliedPairMap = BTreeMap<Uuid, AppliedPair>;
+
+/// Native and command views share the same messages and exact candidate identities.
+#[derive(Debug, Default, Serialize)]
+pub struct DirectiveReview {
+    pub messages: Vec<String>,
+    pub conflicts: Vec<String>,
+    pub changed: bool,
+    pub deferred: bool,
+}
+
+impl DirectiveReview {
+    /// Build only detached state. The caller discards the entire draft on any conflict.
+    pub(super) fn stage(&mut self, project: &Project, proposed: &Baseline, next: &mut Project) -> Result<(), CommandError> {
+        let terminals = project.persistent_terminal_nets()?;
+        let mut mapping = BTreeMap::new();
+        for (index, net) in proposed.nets.iter().enumerate() {
+            for pin in &net.terminals {
+                if let Some(id) = terminals.get(&(pin.component, pin.terminal.clone())) {
+                    mapping.insert(*id, index);
+                }
+            }
+        }
+
+        // First validate all current schematic directives against proposed terminals and review gates.
+        let mut ready = Vec::new();
+        for directive in project.schematic_directives() {
+            let id = directive.id;
+            for net in directive.targets() {
+                if let Some(index) = mapping.get(&net) {
+                    let label = proposed.resolved_net_name(*index).unwrap_or_else(|| format!("connection {}", index + 1));
+                    self.messages.push(format!("Directive {id}: {net} → {label} (board net {}).", index + 1));
+                } else {
+                    self.conflicts.push(format!("Directive {id}: no proposed board terminals for net {net}."));
+                }
+            }
+            if directive.needs_review(project) {
+                self.conflicts.push(format!("Directive {id}: reconcile topology, inactive targets, existing class or pair membership before Apply."));
+                continue;
+            }
+            ready.push(directive);
+        }
+
+        // Collect desired artifacts from ready directives so Phase 1 can release retired or edited
+        // directive-owned artifacts before Phase 2 stages updated/new ones.
+        let mut desired_rules: BTreeMap<(Uuid, Property), (Uuid, i64, u32)> = BTreeMap::new();
+        let mut desired_classes: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
+        let mut desired_pairs: BTreeMap<Uuid, (Uuid, Uuid, &str)> = BTreeMap::new();
+        for directive in &ready {
+            for entry in &directive.entries {
+                match entry {
+                    Entry::Rule { property, value_nm, priority } => {
+                        desired_rules.insert((directive.id, *property), (directive.net, *value_nm, *priority));
+                    }
+                    Entry::Class { class } => {
+                        desired_classes.insert((directive.net, *class));
+                    }
+                    Entry::Pair { negative, name, .. } => {
+                        desired_pairs.insert(directive.id, (directive.net, *negative, name.as_str()));
+                    }
+                    Entry::Reference { .. } | Entry::Impedance { .. } => {}
+                }
+            }
+        }
+
+        let prior = project.board.applied_directives.as_ref();
+        let (kept_rules, mut reusable_rules) = self.release_rules(next, proposed.board, prior, &desired_rules);
+        let prior_owned_classes = self.release_classes(next, prior, &desired_classes);
+        let (kept_pairs, mut reusable_pairs) = self.release_pairs(next, prior, &desired_pairs);
+
+        let mut next_applied = AppliedDirectives::default();
+        let mut newly_created_classes: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
+        let mut affected_class_nets: BTreeSet<Uuid> = BTreeSet::new();
+        let mut targets = Vec::new();
+        let mut requested = BTreeMap::new();
+
+        for directive in &ready {
+            let mut electrical = (*directive).clone();
+            electrical.entries.clear();
+            for entry in &directive.entries {
+                match entry {
+                    Entry::Rule { property, value_nm, priority } => {
+                        self.rule(
+                            next,
+                            proposed.board,
+                            directive,
+                            *property,
+                            *value_nm,
+                            *priority,
+                            kept_rules.get(&(directive.id, *property)),
+                            reusable_rules.remove(&(directive.id, *property)),
+                            &mut next_applied.rules,
+                        )?;
+                    }
+                    Entry::Class { class } => {
+                        self.membership(
+                            next,
+                            directive.id,
+                            directive.net,
+                            *class,
+                            &prior_owned_classes,
+                            &mut newly_created_classes,
+                            &mut next_applied.classes,
+                        );
+                        affected_class_nets.insert(directive.net);
+                    }
+                    Entry::Pair { negative, name, gap_nm } => {
+                        self.pair(
+                            next,
+                            directive.id,
+                            directive.net,
+                            *negative,
+                            name,
+                            *gap_nm,
+                            kept_pairs.get(&directive.id),
+                            reusable_pairs.remove(&directive.id),
+                            &mut next_applied.pairs,
+                        )?;
+                        self.electrical(&mut requested, &mut electrical, "pair", entry);
+                    }
+                    Entry::Reference { net } => {
+                        self.messages.push(format!("{}: reference {net} UNRESOLVED — connected return copper not verified.", directive.net));
+                        self.electrical(&mut requested, &mut electrical, "reference", entry);
+                    }
+                    Entry::Impedance { target_milliohms } => {
+                        self.messages.push(format!(
+                            "{}: {target_milliohms} mΩ UNRESOLVED — requires a layer, dielectric data, reference and trace geometry.",
+                            directive.net
+                        ));
+                        self.electrical(&mut requested, &mut electrical, "impedance", entry);
+                    }
+                }
+            }
+            if !electrical.entries.is_empty() {
+                targets.push(electrical);
+            }
+        }
+
+        for net in affected_class_nets {
+            if let Some(record) = next.net_registry.canonical_record(net) {
+                let mut classes: Vec<_> = record.class_bindings.iter().map(|b| b.class).collect();
+                classes.dedup();
+                match next.resolve_net_classes(&classes, next.board_target()) {
+                    Ok(result) => self.conflicts.extend(result.conflicts.iter().map(|c| format!("{net}: {}", c.message))),
+                    Err(error) => self.conflicts.push(error.to_string()),
+                }
+            }
+        }
+
+        if targets != *project.board.electrical_targets {
+            for old in project.board.electrical_targets.iter() {
+                if !targets.contains(old) {
+                    self.messages
+                        .push(format!("Replace or clear previous electrical targets for directive {} on {}: {:?}.", old.id, old.net, old.entries));
+                }
+            }
+            Arc::make_mut(&mut next.board).electrical_targets = Arc::new(targets);
+            self.changed = true;
+        }
+
+        next_applied.rules.sort_by_key(|r| (r.directive, r.property));
+        next_applied.classes.sort();
+        next_applied.classes.dedup();
+        next_applied.pairs.sort_by_key(|p| p.directive);
+        if next_applied != *project.board.applied_directives {
+            Arc::make_mut(&mut next.board).applied_directives = Arc::new(next_applied);
+            self.changed = true;
+        }
+
+        if let Err(reason) = design_rules::validate(next, next.design_rules()) {
+            self.conflicts.push(reason);
+        }
+        if let Err(reason) = next.board.applied_directives.validate(next) {
+            self.conflicts.push(reason);
+        }
+        Ok(())
+    }
+
+    /// Release unmodified directive-created rules whose owning directive was deleted, dropped the
+    /// property, or changed its parameters/target net. Unchanged rules remain in place; manually
+    /// modified rules are preserved untouched on the board.
+    fn release_rules(
+        &mut self,
+        next: &mut Project,
+        board: Uuid,
+        prior: &AppliedDirectives,
+        desired: &DesiredRuleMap,
+    ) -> (AppliedRuleMap, AppliedRuleMap) {
+        let mut kept = BTreeMap::new();
+        let mut reusable = BTreeMap::new();
+        let mut detach = BTreeSet::new();
+        for old in &prior.rules {
+            let Some(existing) = next.design_rules().iter().find(|r| r.id == old.rule) else {
+                continue;
+            };
+            let key = (old.directive, old.property);
+            if !old.matches_rule(existing, board) {
+                if !desired.contains_key(&key) {
+                    self.messages.push(format!(
+                        "{}: keep manually modified rule {} ({} {} nm) after directive {} removed it.",
+                        old.net,
+                        existing.id,
+                        existing.kind.as_str(),
+                        existing.value_nm,
+                        old.directive
+                    ));
+                }
+                continue;
+            }
+            match desired.get(&key) {
+                Some(&(net, value_nm, priority)) if net == old.net && value_nm == old.value_nm && priority == old.priority => {
+                    kept.insert(key, old.clone());
+                }
+                Some(_) => {
+                    detach.insert(old.rule);
+                    reusable.insert(key, old.clone());
+                }
+                None => {
+                    detach.insert(old.rule);
+                    self.messages.push(format!(
+                        "{}: remove rule {} ({} {} nm, priority {}).",
+                        old.net,
+                        old.rule,
+                        old.property.as_str(),
+                        old.value_nm,
+                        old.priority
+                    ));
+                    self.changed = true;
+                }
+            }
+        }
+        if !detach.is_empty() {
+            Arc::make_mut(&mut next.design_rules).retain(|r| !detach.contains(&r.id));
+        }
+        (kept, reusable)
+    }
+
+    /// Remove directive-created net-class memberships when no live directive still requests them.
+    /// Manual class assignments (never recorded in `prior.classes`) are preserved untouched.
+    fn release_classes(&mut self, next: &mut Project, prior: &AppliedDirectives, desired: &BTreeSet<(Uuid, Uuid)>) -> BTreeSet<(Uuid, Uuid)> {
+        let owned: BTreeSet<(Uuid, Uuid)> = prior.classes.iter().map(|c| (c.net, c.class)).collect();
+        let to_remove: Vec<(Uuid, Uuid)> = owned.iter().copied().filter(|pair| !desired.contains(pair)).collect();
+        if !to_remove.is_empty() {
+            let registry = Arc::make_mut(&mut next.net_registry);
+            let records = Arc::make_mut(&mut registry.records);
+            for (net, class) in to_remove {
+                if let Ok(index) = records.binary_search_by_key(&net, |r| r.id) {
+                    let bindings = &mut records[index].class_bindings;
+                    let before = bindings.len();
+                    bindings.retain(|b| !(b.class == class && b.origin == net));
+                    if bindings.len() != before {
+                        self.messages.push(format!("{net}: remove class {class}."));
+                        self.changed = true;
+                    }
+                }
+            }
+        }
+        owned
+    }
+
+    /// Release directive-created differential pairs whose owning directive was deleted, dropped the
+    /// pair entry, or edited its name/members. Manually edited pairs are preserved untouched.
+    fn release_pairs(
+        &mut self,
+        next: &mut Project,
+        prior: &AppliedDirectives,
+        desired: &BTreeMap<Uuid, (Uuid, Uuid, &str)>,
+    ) -> (AppliedPairMap, AppliedPairMap) {
+        let mut kept = BTreeMap::new();
+        let mut reusable = BTreeMap::new();
+        let mut detach = BTreeSet::new();
+        for old in &prior.pairs {
+            let Some(existing) = next.differential_pairs().iter().find(|p| p.id == old.pair) else {
+                continue;
+            };
+            match desired.get(&old.directive) {
+                Some(&(positive, negative, name)) => {
+                    if old.matches_pair(existing) {
+                        if positive == old.positive && negative == old.negative && name == old.name {
+                            kept.insert(old.directive, old.clone());
+                        } else {
+                            detach.insert(old.pair);
+                            reusable.insert(old.directive, old.clone());
+                        }
+                    } else if old.matches_pair_fields(existing) && (positive != old.positive || negative != old.negative) {
+                        // A topology change put the directive-owned pair into NeedsReview and the
+                        // directive was explicitly redirected to active nets.
+                        detach.insert(old.pair);
+                        reusable.insert(old.directive, old.clone());
+                    }
+                }
+                None => {
+                    if old.matches_pair_fields(existing) {
+                        detach.insert(old.pair);
+                        self.messages.push(format!("Remove pair {} {} (+{}, −{}).", old.name, old.pair, old.positive, old.negative));
+                        self.changed = true;
+                    } else {
+                        self.messages.push(format!("Keep manually modified pair {} after directive {} removed it.", existing.id, old.directive));
+                    }
+                }
+            }
+        }
+        if !detach.is_empty() {
+            Arc::make_mut(&mut Arc::make_mut(&mut next.net_registry).pairs).retain(|p| !detach.contains(&p.id));
+        }
+        (kept, reusable)
+    }
+
+    /// Keep one electrical target per net and kind; a differing repeat is a conflict.
+    fn electrical<'a>(
+        &mut self,
+        requested: &mut BTreeMap<(Uuid, &'static str), &'a Entry>,
+        electrical: &mut Directive,
+        kind: &'static str,
+        entry: &'a Entry,
+    ) {
+        if requested.insert((electrical.net, kind), entry).is_some_and(|old| old != entry) {
+            self.conflicts.push(format!("Conflicting {kind} targets on net {}.", electrical.net));
+        }
+        electrical.entries.push(entry.clone());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rule(
+        &mut self,
+        next: &mut Project,
+        board: Uuid,
+        directive: &Directive,
+        kind: Property,
+        value_nm: i64,
+        priority: u32,
+        kept: Option<&AppliedRule>,
+        reusable: Option<AppliedRule>,
+        next_applied: &mut Vec<AppliedRule>,
+    ) -> Result<(), CommandError> {
+        let net = directive.net;
+        if let Some(old) = kept {
+            self.messages.push(format!("{net}: keep rule {} ({} {value_nm} nm, priority {priority}).", old.rule, kind.as_str()));
+            next_applied.push(old.clone());
+            return Ok(());
+        }
+        let scope = Scope { boards: Some(vec![board]), nets: Some(vec![net]), net_classes: None };
+        let mut found = None;
+        for rule in next.design_rules().iter().filter(|r| {
+            r.kind == kind
+                && r.priority == priority
+                && r.scope.nets.as_ref().is_some_and(|ids| ids.binary_search(&net).is_ok())
+                && r.scope.boards.as_ref().is_none_or(|ids| ids.binary_search(&board).is_ok())
+                && r.scope.net_classes.is_none()
+        }) {
+            if rule.value_nm != value_nm || !rule.enabled.live || !rule.enabled.full {
+                self.conflicts.push(format!(
+                    "{net}: {} {value_nm} nm conflicts with rule {} ({} nm, priority {priority}); review its value and enablement.",
+                    kind.as_str(),
+                    rule.id,
+                    rule.value_nm
+                ));
+                return Ok(());
+            }
+            if rule.scope == scope {
+                found = Some(rule.id);
+            }
+        }
+        if let Some(id) = found {
+            if let Some(old) = reusable {
+                self.messages.push(format!(
+                    "{}: remove rule {} ({} {} nm, priority {}).",
+                    old.net,
+                    old.rule,
+                    old.property.as_str(),
+                    old.value_nm,
+                    old.priority
+                ));
+                self.changed = true;
+            }
+            self.messages.push(format!("{net}: keep rule {id} ({} {value_nm} nm, priority {priority}).", kind.as_str()));
+        } else if let Some(old) = reusable {
+            let Some(revision) = old.revision.checked_add(1) else {
+                self.conflicts.push(format!("{net}: design rule {} revision exhausted.", old.rule));
+                return Ok(());
+            };
+            let id = old.rule;
+            let name = format!("Schematic {} {}", directive.id, kind.as_str());
+            let rule = Rule { id, revision, name, kind, scope, value_nm, priority, enabled: Enabled { live: true, full: true } };
+            let rules = Arc::make_mut(&mut next.design_rules);
+            rules.insert(rules.partition_point(|r| r.id < id), Arc::new(rule));
+            next_applied.push(AppliedRule { directive: directive.id, property: kind, rule: id, net, value_nm, priority, revision });
+            self.messages.push(format!("{net}: update rule {id} ({} {value_nm} nm, priority {priority}).", kind.as_str()));
+            self.changed = true;
+        } else if next.design_rules().len() >= design_rules::MAX_RULES {
+            self.conflicts.push(format!("{net}: no space for another design rule."));
+        } else {
+            let id = crate::fresh_id()?;
+            let name = format!("Schematic {} {}", directive.id, kind.as_str());
+            let rule = Rule { id, revision: 1, name, kind, scope, value_nm, priority, enabled: Enabled { live: true, full: true } };
+            let rules = Arc::make_mut(&mut next.design_rules);
+            rules.insert(rules.partition_point(|r| r.id < id), Arc::new(rule));
+            next_applied.push(AppliedRule { directive: directive.id, property: kind, rule: id, net, value_nm, priority, revision: 1 });
+            self.messages.push(format!("{net}: create rule {id} ({} {value_nm} nm, priority {priority}).", kind.as_str()));
+            self.changed = true;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn membership(
+        &mut self,
+        next: &mut Project,
+        directive: Uuid,
+        net: Uuid,
+        class: Uuid,
+        prior_owned: &BTreeSet<(Uuid, Uuid)>,
+        newly_created: &mut BTreeSet<(Uuid, Uuid)>,
+        next_applied: &mut Vec<AppliedClass>,
+    ) {
+        let registry = Arc::make_mut(&mut next.net_registry);
+        let records = Arc::make_mut(&mut registry.records);
+        let Ok(index) = records.binary_search_by_key(&net, |r| r.id) else {
+            self.conflicts.push(format!("Missing net {net} for class {class}."));
+            return;
+        };
+        let bindings = &mut records[index].class_bindings;
+        if bindings.iter().any(|b| b.class == class) {
+            self.messages.push(format!("{net}: keep class {class}."));
+            if (prior_owned.contains(&(net, class)) || newly_created.contains(&(net, class)))
+                && bindings.iter().any(|b| b.class == class && b.origin == net)
+            {
+                next_applied.push(AppliedClass { directive, net, class });
+            }
+        } else {
+            bindings.push(ClassBinding { class, origin: net });
+            bindings.sort();
+            newly_created.insert((net, class));
+            next_applied.push(AppliedClass { directive, net, class });
+            self.messages.push(format!("{net}: assign class {class}."));
+            self.changed = true;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pair(
+        &mut self,
+        next: &mut Project,
+        directive: Uuid,
+        positive: Uuid,
+        negative: Uuid,
+        name: &str,
+        gap: i64,
+        kept: Option<&AppliedPair>,
+        reusable: Option<AppliedPair>,
+        next_applied: &mut Vec<AppliedPair>,
+    ) -> Result<(), CommandError> {
+        if let Some(old) = kept {
+            self.messages.push(format!("Keep pair {name} {} (+{positive}, −{negative}); target gap {gap} nm.", old.pair));
+            next_applied.push(old.clone());
+            return Ok(());
+        }
+        let members = [positive, negative];
+        if let Some(pair) = next.differential_pairs().iter().find(|p| members.contains(&p.positive) || members.contains(&p.negative)) {
+            if pair.positive != positive || pair.negative != negative || pair.name != name || !matches!(pair.state, crate::nets::PairState::Active {})
+            {
+                self.conflicts.push(format!("{name} (+{positive}, −{negative}) conflicts with pair {}.", pair.id));
+            } else {
+                if let Some(old) = reusable {
+                    self.messages.push(format!("Remove pair {} {} (+{}, −{}).", old.name, old.pair, old.positive, old.negative));
+                    self.changed = true;
+                }
+                self.messages.push(format!("Keep pair {name} {} (+{positive}, −{negative}); target gap {gap} nm.", pair.id));
+            }
+        } else if let Some(old) = reusable {
+            let id = old.pair;
+            let pairs = Arc::make_mut(&mut Arc::make_mut(&mut next.net_registry).pairs);
+            let pair = Pair { id, positive, negative, name: name.into(), state: Default::default() };
+            pairs.insert(pairs.partition_point(|p| p.id < id), Arc::new(pair));
+            next_applied.push(AppliedPair { directive, pair: id, positive, negative, name: name.into() });
+            self.messages.push(format!("Update pair {name} {id} (+{positive}, −{negative}); target gap {gap} nm."));
+            self.changed = true;
+        } else if next.differential_pairs().len() >= crate::nets::MAX_PAIRS {
+            self.conflicts.push(format!("{name}: differential pair registry is full."));
+        } else {
+            let id = crate::nets::new_pair_id()?;
+            let pairs = Arc::make_mut(&mut Arc::make_mut(&mut next.net_registry).pairs);
+            let pair = Pair { id, positive, negative, name: name.into(), state: Default::default() };
+            pairs.insert(pairs.partition_point(|p| p.id < id), Arc::new(pair));
+            next_applied.push(AppliedPair { directive, pair: id, positive, negative, name: name.into() });
+            self.messages.push(format!("Create pair {name} {id} (+{positive}, −{negative}); target gap {gap} nm."));
+            self.changed = true;
+        }
+        Ok(())
+    }
+}

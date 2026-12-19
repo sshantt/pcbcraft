@@ -28,8 +28,36 @@ pub(super) struct EditorWindows {
     root_title: Option<String>,
 }
 
+impl EditorWindows {
+    /// Whether an in-process pane drag or queued view-layout transition is still active.
+    pub(super) fn has_active_drag(&self) -> bool {
+        self.drag.is_some() || !self.pending.is_empty()
+    }
+}
+
 /// The application name in native window titles, shown alone or after the window's document.
 pub const APP_TITLE: &str = "PCBCraft";
+
+/// The desktop application ID shared by every native PCBcraft window.
+///
+/// It names the Linux desktop entry (`io.tangencylabs.pcbcraft.desktop`) and its icon, so it is
+/// the Wayland `app_id` and the X11 `WM_CLASS` class that compositors and task managers use to
+/// match a window to the launcher, its icon and its pinned entry.
+pub const APP_ID: &str = "io.tangencylabs.pcbcraft";
+
+/// The PCBcraft mark as a 256 px PNG, the same artwork as the installed hicolor icon.
+#[cfg(not(target_arch = "wasm32"))]
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon/io.tangencylabs.pcbcraft-256.png");
+
+/// The window icon for the main viewport; child viewports inherit it in eframe.
+///
+/// Decodes the embedded PNG once. Returns `None` only if that bundled image is invalid, in which
+/// case the caller keeps eframe's default icon.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn app_icon() -> Option<std::sync::Arc<egui::IconData>> {
+    static ICON: std::sync::OnceLock<Option<std::sync::Arc<egui::IconData>>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| eframe::icon_data::from_png_bytes(APP_ICON_PNG).ok().map(std::sync::Arc::new)).clone()
+}
 
 /// Give a native editor viewport the application's integrated title bar.
 pub fn desktop_window_chrome(viewport: egui::ViewportBuilder) -> egui::ViewportBuilder {
@@ -66,6 +94,15 @@ fn desktop_chrome_hides_the_system_title_bar_and_retains_macos_resize() {
     assert_eq!(client.title, viewport.title);
 }
 
+/// The bundled window icon decodes to the 256 px mark that the desktop packages install.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn app_icon_decodes_the_bundled_mark() {
+    let icon = app_icon().expect("the bundled icon is a valid PNG");
+    assert_eq!((icon.width, icon.height), (256, 256));
+    assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+}
+
 /// The smallest client size of the main native window, in logical points.
 pub const MAIN_WINDOW_MIN_SIZE: [f32; 2] = [640.0, 400.0];
 
@@ -84,7 +121,13 @@ fn window_title(document: &str) -> String {
 #[derive(Clone, Debug)]
 pub(super) enum ViewAction {
     Browse(crate::project_browser::Action),
-    Workspace { workspace: crate::editor_view::Workspace, placement: pcbcraft_chrome::workspace::Placement },
+    Workspace {
+        workspace: crate::editor_view::Workspace,
+        placement: pcbcraft_chrome::workspace::Placement,
+    },
+    /// New window: a native host laid out like the addressed view's window.
+    NewWindow,
+    /// Open in new window: the addressed view alone in a new native host.
     OpenWindow,
     Detach,
     Dock,
@@ -141,6 +184,10 @@ pub(super) struct HostPanels {
     pub(super) nets: bool,
     pub(super) properties: bool,
     pub(super) ribbon: usize,
+    /// Whether the schematic Browser card is folded to its header.
+    pub(super) browser_collapsed: bool,
+    /// Whether the Net Inspector card is folded to its header.
+    pub(super) nets_collapsed: bool,
 }
 
 /// A viewport's identity belongs to its host, independently of the views displayed inside it.
@@ -149,6 +196,28 @@ pub(super) fn viewport(host: HostId) -> ViewportId {
 }
 
 impl PcbApp {
+    /// Whether the addressed host's catalog owns modal input, without rebinding the render slot.
+    pub(super) fn host_catalog_is_modal(&self, host: HostId) -> bool {
+        if host == self.views.host {
+            return self.parts.is_modal();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.windows.panels.get(&host).is_some_and(|panels| panels.parts.is_modal());
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
+    /// Whether the addressed host's compact catalog header is currently being dragged.
+    pub(super) fn host_catalog_is_dragging(&self, host: HostId) -> bool {
+        if host == self.views.host {
+            return self.parts.is_dragging();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.windows.panels.get(&host).is_some_and(|panels| panels.parts.is_dragging());
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
     /// Read host presentation without exchanging its render slot or cached document objects.
     pub(super) fn saved_editor_panels(&self, host: HostId) -> crate::arrangements::PanelState {
         if host == self.views.host {
@@ -253,7 +322,12 @@ impl PcbApp {
             || (IN_BROWSER
                 && matches!(
                     action,
-                    ViewAction::OpenWindow | ViewAction::Detach | ViewAction::Dock | ViewAction::MoveBeside(_) | ViewAction::DetachAt(_)
+                    ViewAction::NewWindow
+                        | ViewAction::OpenWindow
+                        | ViewAction::Detach
+                        | ViewAction::Dock
+                        | ViewAction::MoveBeside(_)
+                        | ViewAction::DetachAt(_)
                 ))
         {
             return;
@@ -273,9 +347,10 @@ impl PcbApp {
         self.queue_view_action(ctx, self.views.active.id(), action);
     }
 
-    /// Create another native view directly, with no intermediate split or movement of a view.
+    /// Create another native window laid out like the current one, with no intermediate split
+    /// or movement of a view.
     pub(super) fn open_editor_window(&mut self, ctx: &Context) {
-        self.queue_view_action(ctx, self.views.active.id(), ViewAction::OpenWindow);
+        self.queue_view_action(ctx, self.views.active.id(), ViewAction::NewWindow);
     }
 
     /// Apply queued layout actions after every child restores the current main host's slots and panels.
@@ -302,12 +377,17 @@ impl PcbApp {
         match action {
             ViewAction::Browse(crate::project_browser::Action::CloseProject) => self.message = self.request_close_document(ctx).err(),
             ViewAction::Browse(action) => {
-                self.apply_browser_action(id, action);
+                self.apply_browser_action(ctx, id, action);
                 if matches!(self.dialog, Dialog::Sheet(_) | Dialog::Hierarchy(_) | Dialog::BoardUpdate(_)) {
                     ctx.send_viewport_cmd_to(viewport(self.views.main), ViewportCommand::Focus);
                 }
             }
             ViewAction::Workspace { workspace, placement } => self.apply_workspace(id, workspace, placement),
+            ViewAction::NewWindow => {
+                if let Some((_, copies)) = self.views.open_window_like(id) {
+                    self.seed_copied_library_views(&copies);
+                }
+            }
             ViewAction::OpenWindow => {
                 self.views.open_window(id);
             }
@@ -391,6 +471,8 @@ impl PcbApp {
                 nets: self.net_inspector.open,
                 properties: self.properties_open,
                 ribbon: self.ribbon_tab,
+                browser_collapsed: self.browser.collapsed,
+                nets_collapsed: self.net_inspector.collapsed,
             };
         }
         let fresh = Panels::default();
@@ -403,6 +485,8 @@ impl PcbApp {
             nets: panels.nets.open,
             properties: panels.properties,
             ribbon: panels.ribbon,
+            browser_collapsed: panels.browser.collapsed,
+            nets_collapsed: panels.nets.collapsed,
         }
     }
 
@@ -479,6 +563,9 @@ impl PcbApp {
             self.views.bind(source.view());
         }
         match &self.dialog {
+            Dialog::BoardProperties(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::NativePart(edit) => {
                 self.views.bind(edit.source.view());
             }
@@ -486,6 +573,9 @@ impl PcbApp {
                 self.views.bind(edit.source.view());
             }
             Dialog::NetLabel(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::Text(edit) => {
                 self.views.bind(edit.source.view());
             }
             Dialog::Footprint(edit) => {
@@ -496,6 +586,53 @@ impl PcbApp {
             }
             Dialog::SplitSheet(edit) => {
                 self.views.bind(edit.source.view());
+            }
+            Dialog::MergeSheet(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::CommandSearch(search) => {
+                if let Some(view) = search.view {
+                    self.views.bind(view);
+                }
+            }
+            Dialog::ReplaceText(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::LabelPins(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::WireCleanup(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::DetachBranch(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::OutlineCorners(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::StraightenTracks(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::SelectMatching(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::Code(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::ArtworkImport(edit) => {
+                self.views.bind(edit.view);
+            }
+            Dialog::CopyLayout(edit) => {
+                self.views.bind(edit.view);
+            }
+            Dialog::SchematicPdf(edit) => {
+                self.views.bind(edit.view);
+            }
+            Dialog::ArrangeCircle(edit) => {
+                self.views.bind(edit.view());
+            }
+            Dialog::ViaZoneNet(choice) => {
+                self.views.bind(choice.source().view());
             }
             _ => {}
         }
@@ -575,7 +712,7 @@ impl PcbApp {
             let title = window_title(&self.view_title(id));
             let integrated_titlebar = self.integrated_titlebar;
             let panels = self.windows.panels.entry(host).or_default();
-            let builder = egui::ViewportBuilder::default().with_title(title).with_min_inner_size(DETACHED_WINDOW_MIN_SIZE);
+            let builder = egui::ViewportBuilder::default().with_title(title).with_app_id(APP_ID).with_min_inner_size(DETACHED_WINDOW_MIN_SIZE);
             let mut builder = if integrated_titlebar { desktop_window_chrome(builder) } else { builder.with_decorations(true) };
             if !panels.placed {
                 builder = builder.with_inner_size([1100.0, 760.0]);
@@ -634,8 +771,9 @@ impl PcbApp {
         self.sync_library_focus();
     }
 
-    /// Close just the addressed native window and discard its unfinished arrangement form while
-    /// another survives. The final window uses the shared unsaved-changes controller; neither
+    /// Close just the addressed native window and discard its unfinished arrangement form or its
+    /// board report while another survives. An open problem report moves to the surviving main window.
+    /// The final window uses the shared unsaved-changes controller; neither
     /// dismissal nor promotion changes the project.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn close_editor_host(&mut self, host: HostId, ctx: &Context) {
@@ -646,12 +784,23 @@ impl PcbApp {
             self.begin_project_close(ctx);
             return;
         }
-        let close_dialog = self.rule_dialog_host() == Some(host) || self.render_browse_host() == Some(host);
+        let report = match &self.dialog {
+            Dialog::Statistics(report) => Some(report.view),
+            Dialog::FabricationCheck(edit) => Some(edit.view),
+            _ => None,
+        };
+        let report = report.is_some_and(|view| self.views.owner(view) == Some(host));
+        let close_dialog = report || self.rule_dialog_host() == Some(host) || self.render_browse_host() == Some(host);
         let next = if host == self.views.main { self.views.hosts.keys().copied().find(|id| *id != host) } else { Some(self.views.main) };
         if let Some(next) = next {
             self.bind_editor_host(next);
         }
         self.views.close_host(host);
+        if let Dialog::Report(draft) = &mut self.dialog
+            && draft.host == host
+        {
+            draft.host = self.views.main;
+        }
         if close_dialog || self.arrangement_dialog_host() == Some(host) {
             self.dialog = Dialog::None;
         }

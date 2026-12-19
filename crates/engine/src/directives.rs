@@ -1,0 +1,484 @@
+//! Schematic declarations, not effective board rules. Targets are persistent net identities in
+//! the owning project. A retired identity remains readable, never followed by name or successor.
+
+use crate::{CommandError, Project, Session, design_rules, net_classes::Property, nets::State};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, sync::Arc};
+use uuid::Uuid;
+
+/// Replace all schematic requests in the inspected project.
+pub const SET: &str = "schematic.set_directives";
+
+/// Maximum number of declarations in a project.
+pub const MAX_DIRECTIVES: usize = 1024;
+/// Maximum number of entries sharing a source net and directive identity.
+pub const MAX_ENTRIES: usize = 16;
+
+/// One authored requirement. A pair's positive member is the directive's target net.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Entry {
+    /// Dimensional rule using the same units and value limits as a project design rule.
+    Rule {
+        #[serde(deserialize_with = "design_rules::rule_kind")]
+        property: Property,
+        value_nm: i64,
+        priority: u32,
+    },
+    /// Requested membership in an existing project net class.
+    Class { class: Uuid },
+    /// Requested differential relationship and edge-to-edge separation, not a created pair.
+    Pair { negative: Uuid, name: String, gap_nm: i64 },
+    /// Target only; calculation still needs a stackup, reference and geometry.
+    Impedance { target_milliohms: u32 },
+    /// Required reference conductor, not evidence of connected or filled copper.
+    Reference { net: Uuid },
+}
+
+/// Stable project-local identity, schematic target and ordered authored intent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Directive {
+    pub id: Uuid,
+    pub net: Uuid,
+    pub entries: Vec<Entry>,
+    /// An authored target split or merged since review, even if its UUID survived.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub topology_changed: bool,
+}
+
+impl<'de> Deserialize<'de> for Directive {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct NamedEntry(#[serde(deserialize_with = "design_rules::object")] Entry);
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            id: Uuid,
+            net: Uuid,
+            entries: Vec<NamedEntry>,
+            #[serde(default)]
+            topology_changed: bool,
+        }
+        let Raw { id, net, entries, topology_changed } = design_rules::object(deserializer)?;
+        Ok(Self { id, net, entries: entries.into_iter().map(|entry| entry.0).collect(), topology_changed })
+    }
+}
+
+impl Directive {
+    pub(crate) fn targets(&self) -> impl Iterator<Item = Uuid> + '_ {
+        std::iter::once(self.net).chain(self.entries.iter().filter_map(|entry| match entry {
+            Entry::Pair { negative, .. } => Some(*negative),
+            Entry::Reference { net } => Some(*net),
+            _ => None,
+        }))
+    }
+
+    /// Inactive targets need explicit reconciliation. Even a live target does not imply that
+    /// the requirement has been applied or electrically verified.
+    pub fn has_inactive_target(&self, project: &Project) -> bool {
+        self.targets().any(|net| !project.net_registry.canonical_record(net).is_some_and(|r| matches!(r.state, State::Active {})))
+    }
+
+    /// Existing relationships remain authoritative. A request can precede assignment, but
+    /// cannot silently override different membership, polarity, name or pending pair review.
+    /// Bindings and pairs created by schematic directives and still unmodified on the board are
+    /// reconciled by the next complete Update PCB rather than treated as external conflicts.
+    pub fn needs_review(&self, project: &Project) -> bool {
+        if self.topology_changed || self.has_inactive_target(project) {
+            return true;
+        }
+        let applied = project.board.applied_directives.as_ref();
+        self.entries.iter().any(|entry| match entry {
+            Entry::Class { class } => project.net_registry.canonical_record(self.net).is_some_and(|record| {
+                !record.class_bindings.iter().any(|binding| binding.class == *class)
+                    && record.class_bindings.iter().any(|binding| !applied.owns_class_binding(self.net, binding))
+            }),
+            Entry::Pair { negative, name, .. } => project.differential_pairs().iter().any(|pair| {
+                let members = [pair.positive, pair.negative];
+                (members.contains(&self.net) || members.contains(negative))
+                    && !applied.pair_reconcilable_for(project, self.id, self.net, *negative, pair)
+                    && (pair.positive != self.net
+                        || pair.negative != *negative
+                        || pair.name != *name
+                        || !matches!(pair.state, crate::nets::PairState::Active {}))
+            }),
+            Entry::Reference { .. } | Entry::Rule { .. } | Entry::Impedance { .. } => false,
+        })
+    }
+
+    fn validate(&self, project: &Project) -> Result<(), String> {
+        if self.id.is_nil() || self.entries.is_empty() || self.entries.len() > MAX_ENTRIES {
+            return Err(format!("A schematic directive requires a non-nil UUID and 1 to {MAX_ENTRIES} entries."));
+        }
+        if let Some(net) = self.targets().find(|net| project.net_registry.canonical_record(*net).is_none()) {
+            return Err(format!("Directive {} names unknown net {net}.", self.id));
+        }
+        let mut properties = BTreeSet::new();
+        let mut classes = BTreeSet::new();
+        let mut pair = None;
+        let mut reference = None;
+        let mut impedance = None;
+        for entry in &self.entries {
+            match entry {
+                Entry::Rule { property, value_nm, .. } => {
+                    let (min, max) = property.range();
+                    if !properties.insert(property) || !(min..=max).contains(value_nm) {
+                        return Err(format!("Repeated or out-of-range {} in directive {}.", property.as_str(), self.id));
+                    }
+                }
+                Entry::Class { class } => {
+                    if !classes.insert(class) || project.net_classes().get(*class).is_none() {
+                        return Err(format!("Repeated or unknown class {class} in directive {}.", self.id));
+                    }
+                }
+                Entry::Pair { name, negative, gap_nm } => {
+                    crate::named_catalog::validate_name("pair", name)?;
+                    if pair.replace(*negative).is_some() || *negative == self.net || !(1..=Property::ClearanceNm.range().1).contains(gap_nm) {
+                        return Err(format!("Invalid pair members, gap or repeated pair in directive {}.", self.id));
+                    }
+                }
+                Entry::Impedance { target_milliohms } => {
+                    if *target_milliohms == 0 || impedance.replace(*target_milliohms).is_some() {
+                        return Err(format!("Repeated or zero impedance target in directive {}.", self.id));
+                    }
+                }
+                Entry::Reference { net } => {
+                    if reference.replace(*net).is_some() || *net == self.net {
+                        return Err(format!("Repeated or self reference in directive {}.", self.id));
+                    }
+                }
+            }
+        }
+        if pair.is_some() && pair == reference {
+            return Err(format!("Directive {} uses a pair member as its reference.", self.id));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate(project: &Project, directives: &[Directive]) -> Result<(), String> {
+    if directives.len() > MAX_DIRECTIVES || directives.windows(2).any(|d| d[0].id >= d[1].id) {
+        return Err(format!("List at most {MAX_DIRECTIVES} schematic directives in strictly increasing UUID order."));
+    }
+    for directive in directives {
+        directive.validate(project)?;
+    }
+    Ok(())
+}
+
+/// Board targets retain only requirements without a standalone dimensional rule or membership.
+pub(crate) fn validate_targets(project: &Project, targets: &[Directive]) -> Result<(), String> {
+    if targets.iter().flat_map(|d| &d.entries).any(|entry| matches!(entry, Entry::Rule { .. } | Entry::Class { .. })) {
+        return Err("Unexpected rule or class in board electrical targets.".into());
+    }
+    validate(project, targets)
+}
+
+/// One board-and-net scoped design rule created and managed by a schematic directive.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct AppliedRule {
+    pub directive: Uuid,
+    pub property: Property,
+    pub rule: Uuid,
+    pub net: Uuid,
+    pub value_nm: i64,
+    pub priority: u32,
+    pub revision: u32,
+}
+
+impl<'de> Deserialize<'de> for AppliedRule {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            directive: Uuid,
+            #[serde(deserialize_with = "design_rules::rule_kind")]
+            property: Property,
+            rule: Uuid,
+            net: Uuid,
+            value_nm: i64,
+            priority: u32,
+            revision: u32,
+        }
+        let Raw { directive, property, rule, net, value_nm, priority, revision } = design_rules::object(deserializer)?;
+        Ok(Self { directive, property, rule, net, value_nm, priority, revision })
+    }
+}
+
+impl AppliedRule {
+    /// True only while the board rule still matches the exact fields and revision last written by
+    /// Update PCB, so manual edits via `rules.update` are never silently overwritten or deleted.
+    pub(crate) fn matches_rule(&self, rule: &design_rules::Rule, board: Uuid) -> bool {
+        rule.id == self.rule
+            && rule.revision == self.revision
+            && rule.kind == self.property
+            && rule.value_nm == self.value_nm
+            && rule.priority == self.priority
+            && rule.enabled == design_rules::Enabled { live: true, full: true }
+            && rule.scope == design_rules::Scope { boards: Some(vec![board]), nets: Some(vec![self.net]), net_classes: None }
+    }
+}
+
+/// One net-class membership created and managed by a schematic directive on this board.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct AppliedClass {
+    pub directive: Uuid,
+    pub net: Uuid,
+    pub class: Uuid,
+}
+
+impl<'de> Deserialize<'de> for AppliedClass {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            directive: Uuid,
+            net: Uuid,
+            class: Uuid,
+        }
+        let Raw { directive, net, class } = design_rules::object(deserializer)?;
+        Ok(Self { directive, net, class })
+    }
+}
+
+/// One differential pair created and managed by a schematic directive on this board.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct AppliedPair {
+    pub directive: Uuid,
+    pub pair: Uuid,
+    pub positive: Uuid,
+    pub negative: Uuid,
+    pub name: String,
+}
+
+impl<'de> Deserialize<'de> for AppliedPair {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            directive: Uuid,
+            pair: Uuid,
+            positive: Uuid,
+            negative: Uuid,
+            name: String,
+        }
+        let Raw { directive, pair, positive, negative, name } = design_rules::object(deserializer)?;
+        Ok(Self { directive, pair, positive, negative, name })
+    }
+}
+
+impl AppliedPair {
+    /// True while the registry pair still has the exact identity, members and name last written
+    /// by Update PCB (independent of whether topology reconciliation later marked it NeedsReview).
+    pub(crate) fn matches_pair_fields(&self, pair: &crate::nets::Pair) -> bool {
+        pair.id == self.pair && pair.positive == self.positive && pair.negative == self.negative && pair.name == self.name
+    }
+
+    /// True only while the registry pair still matches the exact active record last written by
+    /// Update PCB, so manual edits or unreviewed `NeedsReview` states are never silently overwritten.
+    pub(crate) fn matches_pair(&self, pair: &crate::nets::Pair) -> bool {
+        self.matches_pair_fields(pair) && matches!(pair.state, crate::nets::PairState::Active {})
+    }
+}
+
+/// Board-owned record of rules, class memberships and differential pairs created by reviewed
+/// Update PCB transfers, enabling directive edits and deletions to propagate without touching
+/// manually authored board rules, memberships or pairs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AppliedDirectives {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<AppliedRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub classes: Vec<AppliedClass>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pairs: Vec<AppliedPair>,
+}
+
+fn non_empty_list<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Vec<T>, D::Error> {
+    let items = Vec::<T>::deserialize(deserializer)?;
+    if items.is_empty() {
+        return Err(serde::de::Error::custom("Applied directive lists must be omitted when empty."));
+    }
+    Ok(items)
+}
+
+impl<'de> Deserialize<'de> for AppliedDirectives {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            #[serde(default, deserialize_with = "non_empty_list")]
+            rules: Vec<AppliedRule>,
+            #[serde(default, deserialize_with = "non_empty_list")]
+            classes: Vec<AppliedClass>,
+            #[serde(default, deserialize_with = "non_empty_list")]
+            pairs: Vec<AppliedPair>,
+        }
+        let Raw { rules, classes, pairs } = design_rules::object(deserializer)?;
+        Ok(Self { rules, classes, pairs })
+    }
+}
+
+impl AppliedDirectives {
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty() && self.classes.is_empty() && self.pairs.is_empty()
+    }
+
+    /// Persistent net identities referenced by any managed directive artifact on this board.
+    pub(crate) fn nets(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.rules.iter().map(|r| r.net).chain(self.classes.iter().map(|c| c.net)).chain(self.pairs.iter().flat_map(|p| [p.positive, p.negative]))
+    }
+
+    /// True if `binding` on `net` is the exact origin binding created by an applied directive.
+    pub(crate) fn owns_class_binding(&self, net: Uuid, binding: &crate::nets::ClassBinding) -> bool {
+        binding.origin == net && self.classes.iter().any(|c| c.net == net && c.class == binding.class)
+    }
+
+    /// True if `pair` was created by a directive with unchanged fields and will be cleanly
+    /// updated or removed by Update PCB: either it belongs to a directive that no longer requests
+    /// a pair, or it belongs to `directive` itself and is active (or `directive` explicitly
+    /// redirected its member nets to active targets).
+    pub(crate) fn pair_reconcilable_for(&self, project: &Project, directive: Uuid, positive: Uuid, negative: Uuid, pair: &crate::nets::Pair) -> bool {
+        self.pairs.iter().any(|applied| {
+            if !applied.matches_pair_fields(pair) {
+                return false;
+            }
+            if applied.directive == directive {
+                matches!(pair.state, crate::nets::PairState::Active {}) || applied.positive != positive || applied.negative != negative
+            } else {
+                !project.schematic_directives().iter().any(|d| d.id == applied.directive && d.entries.iter().any(|e| matches!(e, Entry::Pair { .. })))
+            }
+        })
+    }
+
+    /// Validate canonical ordering, bounds, field ranges and net registry references.
+    pub(crate) fn validate(&self, project: &Project) -> Result<(), String> {
+        if self.rules.len() > design_rules::MAX_RULES
+            || self.classes.len() > MAX_DIRECTIVES * MAX_ENTRIES
+            || self.pairs.len() > crate::nets::MAX_PAIRS
+        {
+            return Err("Applied directive record exceeds capacity.".into());
+        }
+        let mut rule_ids = BTreeSet::new();
+        for (index, item) in self.rules.iter().enumerate() {
+            let (min, max) = item.property.range();
+            if item.directive.is_nil()
+                || item.rule.is_nil()
+                || item.net.is_nil()
+                || item.revision == 0
+                || !(min..=max).contains(&item.value_nm)
+                || !rule_ids.insert(item.rule)
+                || project.net_registry.canonical_record(item.net).is_none()
+            {
+                return Err("Invalid applied directive rule record.".into());
+            }
+            if index > 0 && (self.rules[index - 1].directive, self.rules[index - 1].property) >= (item.directive, item.property) {
+                return Err("Applied directive rules must be strictly ordered by directive and property.".into());
+            }
+        }
+        for (index, item) in self.classes.iter().enumerate() {
+            if item.directive.is_nil() || item.net.is_nil() || item.class.is_nil() || project.net_registry.canonical_record(item.net).is_none() {
+                return Err("Invalid applied directive class record.".into());
+            }
+            if index > 0 && self.classes[index - 1] >= *item {
+                return Err("Applied directive classes must be strictly ordered without duplicates.".into());
+            }
+        }
+        let mut pair_ids = BTreeSet::new();
+        for (index, item) in self.pairs.iter().enumerate() {
+            crate::named_catalog::validate_name("pair", &item.name)?;
+            if item.directive.is_nil()
+                || item.pair.is_nil()
+                || item.positive.is_nil()
+                || item.negative.is_nil()
+                || item.positive == item.negative
+                || !pair_ids.insert(item.pair)
+                || project.net_registry.canonical_record(item.positive).is_none()
+                || project.net_registry.canonical_record(item.negative).is_none()
+            {
+                return Err("Invalid applied directive pair record.".into());
+            }
+            if index > 0 && self.pairs[index - 1].directive >= item.directive {
+                return Err("Applied directive pairs must be strictly ordered by directive.".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Project {
+    /// Authored schematic intent, independent of board update or electrical qualification.
+    pub fn schematic_directives(&self) -> &[Directive] {
+        &self.schematic_directives
+    }
+}
+
+/// Authoring schema shares the design-rule ranges and the native record's closed variants.
+pub(crate) fn schema() -> Value {
+    let id = crate::non_nil_uuid_schema();
+    let (property, dimension, ranges) = design_rules::dimension_schema("property");
+    let rule = json!({"type":"object","additionalProperties":false,"required":["kind","property","value_nm","priority"],
+        "properties":{"kind":{"const":"rule"},"property":property,"value_nm":dimension,"priority":{"type":"integer","minimum":0,"maximum":u32::MAX}},
+        "allOf":ranges});
+    json!({"type":"array","maxItems":MAX_DIRECTIVES,"items":{
+        "type":"object","additionalProperties":false,"required":["id","net","entries"],
+        "properties":{"id":id,"net":id,"topology_changed":{"type":"boolean"},
+        "entries":{"type":"array","minItems":1,"maxItems":MAX_ENTRIES,"items":{"oneOf":[rule,
+            {"type":"object","additionalProperties":false,"required":["kind","class"],"properties":{"kind":{"const":"class"},"class":id}},
+            {"type":"object","additionalProperties":false,"required":["kind","negative","name","gap_nm"],"properties":{
+                "kind":{"const":"pair"},"negative":id,"name":{"type":"string","minLength":1,"maxLength":crate::nets::MAX_PAIR_NAME_CHARS},
+                "gap_nm":{"type":"integer","minimum":1,"maximum":Property::ClearanceNm.range().1}}},
+            {"type":"object","additionalProperties":false,"required":["kind","net"],"properties":{"kind":{"const":"reference"},"net":id}},
+            {"type":"object","additionalProperties":false,"required":["kind","target_milliohms"],"properties":{
+                "kind":{"const":"impedance"},"target_milliohms":{"type":"integer","minimum":1,"maximum":u32::MAX}}}
+        ]}}}
+    }})
+}
+
+impl Session {
+    /// Decode the command through the same record codec used for reopening projects.
+    pub(crate) fn edit_directives(&mut self, params: &Value) -> Result<(), CommandError> {
+        self.check_revision(params)?;
+        let project = serde_json::from_value(params["project"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+        let list = serde_json::from_value(params["directives"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+        self.set_schematic_directives(project, self.revision(), list)
+    }
+
+    /// Replace the project's schematic declarations in one undo step. Keep unchanged historical
+    /// declarations during other edits, but don't author new intent against inactive nets.
+    ///
+    /// # Errors
+    /// Reject stale project snapshots, invalid records and unresolved new targets.
+    pub fn set_schematic_directives(&mut self, project_id: Uuid, expected_revision: u64, mut directives: Vec<Directive>) -> Result<(), CommandError> {
+        if self.scope() == crate::SessionScope::ReadOnly {
+            return Err(CommandError::OutOfScope { command: SET });
+        }
+        let project = self.open_project()?;
+        if project.id() != project_id || self.revision() != expected_revision {
+            return Err(CommandError::StaleRevision { current: self.revision() });
+        }
+        directives.sort_by_key(|d| d.id);
+        validate(project, &directives).map_err(CommandError::InvalidParams)?;
+        let old = project.schematic_directives();
+        if old == directives {
+            return Ok(());
+        }
+        for directive in &directives {
+            if directive.has_inactive_target(project) && !old.binary_search_by_key(&directive.id, |d| d.id).is_ok_and(|i| old[i] == *directive) {
+                return Err(CommandError::InvalidParams(format!("Directive {} requires active net targets.", directive.id)));
+            }
+        }
+        let mut candidate = project.clone();
+        candidate.prepare_storage_metadata().map_err(CommandError::InvalidParams)?;
+        candidate.schematic_directives = Arc::new(directives);
+        let prepared = self.prepare_change(candidate)?;
+        crate::persistence::check_documents_size(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
+        self.publish(prepared);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
