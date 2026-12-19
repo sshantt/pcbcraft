@@ -196,16 +196,16 @@ fn setup_edits_keep_pairs_unless_their_layers_go() {
     assert_eq!(s.project().unwrap().board_setup().unwrap().layer_pairs(), pairs);
 }
 
-/// Pairs alone need board format 95, which every earlier board format refuses.
+/// Pairs alone need board format 96, which every earlier board format refuses.
 #[test]
-fn pairs_are_saved_in_board_format_95() {
+fn pairs_are_saved_in_board_format_96() {
     let mut s = session(2);
-    // `saved_board` checks the header: the current format without pairs, format 95 with them.
+    // `saved_board` checks the header: the current format without pairs, format 96 with them.
     let plain = saved_board(&s);
     let (front, back) = (id(&s, "Front paste"), id(&s, "Back paste"));
     apply(&mut s, ADD_LAYER_PAIR, json!({"role":"paste","top":front,"bottom":back}));
     let documents = saved_board(&s);
-    refused_because(&with_board_format(&documents, persistence::CURRENT_BOARD_FORMAT), "layer pairs");
+    refused_because(&with_board_format(&documents, persistence::CURRENT_BOARD_FORMAT), "layer_pairs requires board format pcbcraft-board/96");
     refused_because(&with_board_format(&plain, persistence::LAYER_ROLE_BOARD_FORMAT), "that format requires one");
 }
 

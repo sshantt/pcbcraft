@@ -766,7 +766,7 @@ impl BoardSetup {
         &self.layers
     }
 
-    /// Whether the setup uses the vocabulary of board format 95: a layer role, the assembly or
+    /// Whether the setup uses the vocabulary of board format 96: a layer role, the assembly or
     /// body_3d purpose, a purpose kept from a file because this build does not know it, or a
     /// front/back layer pair.
     pub(crate) fn requires_role_format(&self) -> bool {

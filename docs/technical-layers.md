@@ -47,7 +47,7 @@ are kept and reported, not interpreted. A token is 1–40 lowercase ASCII letter
 digits or underscores, starting with a letter. Footprint layer roles and new
 technical purposes use [format 26](libraries/footprint-schema.md) and, in the
 library editor, library item format 19. On a board, a role, the `assembly` or
-`body_3d` purpose, or a purpose kept from a file needs board format 95.
+`body_3d` purpose, or a purpose kept from a file needs board format 96.
 
 ## Roles
 
@@ -109,7 +109,7 @@ editor, the **Layers** page of Board setup lists the pairs under **Top/bottom
 pairs**, with **Remove** beside each, and adds one from a role and a top and
 bottom layer; the change is applied with the rest of the draft.
 
-Pairs are saved in board format 95 and in the current setup profile format.
+Pairs are saved in board format 96 and in the current setup profile format.
 Nothing uses them yet: when a part changes side, its artwork resolves by purpose
 and side as below. Pair-aware flipping is the next step.
 
