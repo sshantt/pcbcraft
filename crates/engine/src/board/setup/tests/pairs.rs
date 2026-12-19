@@ -275,3 +275,73 @@ fn pair_role_tokens_are_strict() {
     }
     assert_eq!(BoardSetup::schema()["properties"]["layer_pairs"]["items"]["properties"]["role"], PairRole::schema());
 }
+
+/// Empty `layer_pairs` arrays are refused on load, hatched zones coexist with pairs in format 96
+/// and step back to format 95 when the last pair is removed, `pad_override_format` stays preserved
+/// through format 96, and metered encoding matches direct document encoding byte for byte.
+#[test]
+fn empty_layer_pairs_hatched_zone_pad_override_and_metered_save() {
+    let mut s = session(2);
+    let plain = saved_board(&s);
+    let path = persistence::test_board_path(&plain);
+
+    // An empty layer_pairs array in board.json is refused under both format 96 and earlier headers.
+    let mut empty_in_59 = plain.clone();
+    let mut board_json: Value = serde_json::from_slice(&plain[&path]).unwrap();
+    board_json["setup"]["layer_pairs"] = json!([]);
+    empty_in_59.insert(path.clone(), serde_json::to_vec(&board_json).unwrap());
+    refused_because(&empty_in_59, "layer_pairs requires board format pcbcraft-board/96");
+
+    let mut empty_in_96 = plain.clone();
+    board_json["format"] = json!(persistence::LAYER_ROLE_BOARD_FORMAT);
+    empty_in_96.insert(path.clone(), serde_json::to_vec(&board_json).unwrap());
+    refused_because(&empty_in_96, "layer_pairs must be omitted when empty");
+
+    // Add a hatched copper zone (format 95) and a layer pair (format 96), then remove the pair.
+    apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":25_400_000,"y_nm":0}));
+    let symbols: Vec<String> = s.project().unwrap().symbols().iter().map(|symbol| symbol.id().to_owned()).collect();
+    apply(
+        &mut s,
+        crate::CONNECT_PINS,
+        json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}),
+    );
+    let copper = s.project().unwrap().board_setup().unwrap().copper_stack().next().unwrap().layer;
+    let anchor = s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0},{"x_nm":10_000_000,"y_nm":10_000_000},{"x_nm":0,"y_nm":10_000_000}]);
+    apply(&mut s, crate::board::zones::ADD_ZONE, json!({"layer":copper,"points":points,"target":{"kind":"derived","anchor":anchor}}));
+    let zone = s.project().unwrap().board.zones[0].clone();
+    let options = crate::board::zones::Options {
+        hatch: Some(crate::board::zones::Hatch { line_width_nm: 250_000, gap_nm: 1_000_000, angle_mdeg: 45_000 }),
+        ..zone.options
+    };
+    apply(&mut s, crate::board::zones::SET_ZONE, json!({"zone":zone.id,"options":options}));
+    let hatched_only = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&hatched_only[&path]).unwrap()["format"], persistence::HATCHED_ZONE_BOARD_FORMAT);
+
+    let (front, back) = (id(&s, "Front paste"), id(&s, "Back paste"));
+    apply(&mut s, ADD_LAYER_PAIR, json!({"role":"paste","top":front,"bottom":back}));
+    let both = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&both[&path]).unwrap()["format"], persistence::LAYER_ROLE_BOARD_FORMAT);
+    let reopened = persistence::decode_documents(&both).unwrap();
+    assert_eq!(persistence::encode_documents(reopened).unwrap(), both);
+
+    // Metered DocumentsEncoder steps one record at a time and emits identical bytes for format 96 pairs.
+    let mut encoder = persistence::DocumentsEncoder::new(s.snapshot().unwrap());
+    let metered = loop {
+        if let Some(done) = encoder.step(1).unwrap() {
+            break done;
+        }
+    };
+    assert_eq!(metered, both);
+
+    // pad_override_format stays true when a pair lifts the board to format 96.
+    let mut marked = (*s.snapshot().unwrap()).clone();
+    std::sync::Arc::make_mut(&mut marked.board).pad_override_format = true;
+    let marked_docs = persistence::encode_documents(std::sync::Arc::new(marked)).unwrap();
+    assert!(persistence::decode_documents(&marked_docs).unwrap().board.pad_override_format);
+
+    // Removing the pair returns the board to format 95 with the hatched zone intact.
+    apply(&mut s, REMOVE_LAYER_PAIR, json!({"layer":front}));
+    assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), hatched_only);
+}

@@ -45,8 +45,8 @@ fn layer_choice(ui: &mut Ui, label: &str, handle: &str, value: &mut Option<Uuid>
                     automation::publish(ui, &option, format!("{handle}:{}", layer.id));
                 }
             })
-            .response
-            .accessible_name(label);
+            .response;
+        trigger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, label));
         automation::publish(ui, &trigger, handle);
     });
 }
@@ -103,8 +103,8 @@ impl Edit {
                             automation::publish(ui, &option, format!("board_setup:pairs:new:role:{role}"));
                         }
                     })
-                    .response
-                    .accessible_name("Pair role");
+                    .response;
+                trigger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Pair role"));
                 automation::publish(ui, &trigger, "board_setup:pairs:new:role");
             });
             let (setup, enabled, paired, role) = (&candidate.setup, &candidate.enabled, &paired, draft.role);
@@ -118,6 +118,12 @@ impl Edit {
                     .collect::<Vec<_>>()
             };
             let (fronts, backs) = (side_layers(Side::Back), side_layers(Side::Front));
+            if draft.top.is_some_and(|id| !fronts.iter().any(|layer| layer.id == id)) {
+                draft.top = None;
+            }
+            if draft.bottom.is_some_and(|id| !backs.iter().any(|layer| layer.id == id)) {
+                draft.bottom = None;
+            }
             layer_choice(ui, "Top layer", "board_setup:pairs:new:top", &mut draft.top, &fronts);
             layer_choice(ui, "Bottom layer", "board_setup:pairs:new:bottom", &mut draft.bottom, &backs);
             let add = pcbcraft_chrome::controls::button(ui, "Add pair");

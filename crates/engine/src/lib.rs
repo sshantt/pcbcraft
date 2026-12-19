@@ -4512,13 +4512,13 @@ const CATALOG: &[Command] = &[
     Command {
         id: INSPECT_LAYER_PAIRS,
         title: "Inspect Layer Pairs",
-        summary: "List the board's front/back layer pairs by role, each with its top and bottom layer records. Changes nothing.",
+        summary: "List the board's front/back layer pairs by role. Returns each pair with its top and bottom layer records. Changes nothing.",
         params: &[BOARD],
     },
     Command {
         id: ADD_LAYER_PAIR,
         title: "Add Layer Pair",
-        summary: "Pair a front layer with a back layer for one role: assembly, body_3d, courtyard, fabrication, silkscreen, mask, paste, \
+        summary: "Pair a front and back layer for one role. Supported roles: assembly, body_3d, courtyard, fabrication, silkscreen, mask, paste, \
 adhesive or mechanical. One undo step. A layer can be in at most one pair; a layer already paired, a layer that does not suit \
 the role, or layers on the wrong sides refuse the change.",
         params: &[

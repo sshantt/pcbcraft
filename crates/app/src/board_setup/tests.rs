@@ -1063,3 +1063,78 @@ fn silkscreen_text_readability_selector_applies_undoes_and_imports_from_profile(
     click(&mut h, "Apply board setup");
     assert_eq!(current(&h), TextReadability::BottomOrRight);
 }
+
+/// The Layers page shows, adds, applies, reopens, removes and undoes front/back layer pairs, and
+/// clears stale layer selections when the pair role changes.
+#[test]
+fn top_bottom_layer_pairs_add_apply_reopen_remove_and_undo() {
+    use pcbcraft_engine::board::setup::PairRole;
+
+    let mut h = harness(1200.);
+    click(&mut h, "Board setup");
+    click(&mut h, "Apply board setup");
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+    click(&mut h, "Board setup");
+    page(&mut h, "Layers");
+
+    // Pick a top layer for Silkscreen, then switch Role to Solder paste; stale top selection clears.
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Top layer").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Top layer").click();
+    h.run();
+    click(&mut h, "Front silkscreen");
+
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Pair role").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Pair role").click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "Solder paste").click();
+    h.run();
+
+    // Clicking Add pair without re-choosing Top layer refuses cleanly instead of submitting silkscreen.
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Bottom layer").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Bottom layer").click();
+    h.run();
+    click(&mut h, "Back paste");
+    h.get_by_label("Add pair").scroll_to_me();
+    h.run();
+    click(&mut h, "Add pair");
+    assert!(h.state().session.project().unwrap().board_setup().unwrap().layer_pairs().is_empty());
+
+    // Choose the matching Front paste layer, stage the pair, and Apply atomically.
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Top layer").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Top layer").click();
+    h.run();
+    click(&mut h, "Front paste");
+    h.get_by_label("Add pair").scroll_to_me();
+    h.run();
+    click(&mut h, "Add pair");
+    click(&mut h, "Apply board setup");
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    let setup = h.state().session.project().unwrap().board_setup().unwrap();
+    assert_eq!(setup.layer_pairs().len(), 1);
+    assert_eq!(setup.layer_pairs()[0].role, PairRole::Paste);
+    let paired = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&paired).unwrap();
+    assert_eq!(reopened.board_setup().unwrap().layer_pairs(), setup.layer_pairs());
+
+    // Reopen Board setup -> Layers, remove the pair, apply, and verify Undo steps back cleanly.
+    click(&mut h, "Board setup");
+    page(&mut h, "Layers");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Remove Solder paste pair").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Remove Solder paste pair").click();
+    h.run();
+    click(&mut h, "Apply board setup");
+    assert!(h.state().session.project().unwrap().board_setup().unwrap().layer_pairs().is_empty());
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    click(&mut h, "Undo");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), paired);
+    click(&mut h, "Undo");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
