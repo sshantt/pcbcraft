@@ -1287,8 +1287,9 @@ fn directive_edit_and_delete_propagate_through_update_pcb_dialog() {
     edit(&mut h, pcbcraft_engine::net_classes::CREATE, json!({"name":"Fast","rules":{}}));
     edit(&mut h, pcbcraft_engine::net_classes::CREATE, json!({"name":"HighSpeed","rules":{}}));
     let project_id = h.state().session.project().unwrap().id();
-    let class1 = h.state().session.project().unwrap().net_classes().definitions[0].id;
-    let class2 = h.state().session.project().unwrap().net_classes().definitions[1].id;
+    let class_by_name = |name: &str| h.state().session.project().unwrap().net_classes().definitions.iter().find(|c| c.name == name).unwrap().id;
+    let class1 = class_by_name("Fast");
+    let class2 = class_by_name("HighSpeed");
     let registry = h.state().session.project().unwrap().inspect_net_registry().unwrap();
     let net0 = registry["nets"][0]["id"].as_str().unwrap().to_owned();
     let net1 = registry["nets"][1]["id"].as_str().unwrap().to_owned();

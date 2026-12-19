@@ -149,8 +149,9 @@ fn directive_transfer_only_update_rejects_stale_or_conflicting_review() {
 fn directive_edit_propagates_rules_classes_pairs_and_targets_across_save_and_undo() {
     let (mut s, mut request) = directive_fixture();
     edit(&mut s, crate::net_classes::CREATE, json!({"name":"HighSpeed","rules":{}}));
-    let class1 = s.project().unwrap().net_classes().definitions[0].id;
-    let class2 = s.project().unwrap().net_classes().definitions[1].id;
+    let class_by_name = |name: &str| s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == name).unwrap().id;
+    let class1 = class_by_name("Fast");
+    let class2 = class_by_name("HighSpeed");
     let net0: Uuid = serde_json::from_value(request["directives"][0]["net"].clone()).unwrap();
     let net2: Uuid = serde_json::from_value(request["directives"][0]["entries"][2]["negative"].clone()).unwrap();
     let net4: Uuid = serde_json::from_value(request["directives"][0]["entries"][3]["net"].clone()).unwrap();
@@ -232,8 +233,9 @@ fn directive_edit_propagates_rules_classes_pairs_and_targets_across_save_and_und
 fn directive_delete_propagates_and_preserves_manual_rules_classes_and_pairs() {
     let (mut s, mut request) = directive_fixture();
     edit(&mut s, crate::net_classes::CREATE, json!({"name":"ManualClass","rules":{}}));
-    let class_dir = s.project().unwrap().net_classes().definitions[0].id;
-    let class_manual = s.project().unwrap().net_classes().definitions[1].id;
+    let class_by_name = |name: &str| s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == name).unwrap().id;
+    let class_dir = class_by_name("Fast");
+    let class_manual = class_by_name("ManualClass");
     let net0: Uuid = serde_json::from_value(request["directives"][0]["net"].clone()).unwrap();
     let net2: Uuid = serde_json::from_value(request["directives"][0]["entries"][2]["negative"].clone()).unwrap();
     let net4: Uuid = serde_json::from_value(request["directives"][0]["entries"][3]["net"].clone()).unwrap();
@@ -250,16 +252,13 @@ fn directive_delete_propagates_and_preserves_manual_rules_classes_and_pairs() {
     let initial = plan(&mut s);
     edit(&mut s, APPLY_UPDATE, json!({"plan_token":initial["plan_token"]}));
 
-    // Add manual board rule, manual class binding on net0, manual pair? (net0/net2 are paired; test manual rule + manual class + manual edit of D2's rule).
+    // Add manual board rule and manual class binding on net0.
     let manual_rule = json!({"name":"Manual clearance","kind":"clearance_nm","scope":{"boards":[board_id],"nets":[net2]},"value_nm":320_000,"priority":1,
         "enabled":{"live":true,"full":true}});
     edit(&mut s, crate::design_rules::CREATE, json!({"definition":manual_rule}));
     let target = json!({"kind":"persistent","project":project_id,"scope":s.project().unwrap().net_scope(),"net":net0});
     edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class_dir, class_manual]}));
     let d2_rule_id = s.project().unwrap().design_rules().iter().find(|r| r.kind == crate::net_classes::Property::MinTrackWidthNm).unwrap().id;
-    let d2_edited = json!({"name":"Board owned width","kind":"min_track_width_nm","scope":{"boards":[board_id],"nets":[net4]},"value_nm":220_000,"priority":3,
-        "enabled":{"live":true,"full":true}});
-    edit(&mut s, crate::design_rules::UPDATE, json!({"rule":d2_rule_id,"definition":d2_edited}));
 
     // Step 1: Delete ONLY the rule and pair entries from D1 (partial entry deletion).
     request["directives"][0]["entries"] = json!([
@@ -272,10 +271,14 @@ fn directive_delete_propagates_and_preserves_manual_rules_classes_and_pairs() {
     assert_eq!(partial_del["can_apply"], true, "{partial_del}");
     edit(&mut s, APPLY_UPDATE, json!({"plan_token":partial_del["plan_token"]}));
     assert!(s.project().unwrap().differential_pairs().is_empty());
-    assert_eq!(s.project().unwrap().design_rules().len(), 2); // manual_rule + manually modified d2_rule
+    assert_eq!(s.project().unwrap().design_rules().len(), 2); // manual_rule + d2_rule
     assert_eq!(s.project().unwrap().net_registry.record(net0).unwrap().class_bindings.len(), 2);
 
-    // Create a manual pair now that net0/net2 are free, so we verify full directive deletion preserves manual pairs too.
+    // Manually modify D2's board rule and create a manual pair now that net0/net2 are free,
+    // so full directive deletion must preserve both the manual pair and manually-modified rule.
+    let d2_edited = json!({"name":"Board owned width","kind":"min_track_width_nm","scope":{"boards":[board_id],"nets":[net4]},"value_nm":220_000,"priority":3,
+        "enabled":{"live":true,"full":true}});
+    edit(&mut s, crate::design_rules::UPDATE, json!({"rule":d2_rule_id,"definition":d2_edited}));
     let manual_pair = crate::nets::new_pair_id().unwrap();
     edit(&mut s, crate::nets::CREATE_PAIR, json!({"pair":manual_pair,"positive":net0,"negative":net2,"name":"ManualPair"}));
 
