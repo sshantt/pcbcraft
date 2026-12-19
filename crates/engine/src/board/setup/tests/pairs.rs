@@ -317,7 +317,7 @@ fn empty_layer_pairs_hatched_zone_pad_override_and_metered_save() {
     };
     apply(&mut s, crate::board::zones::SET_ZONE, json!({"zone":zone.id,"options":options}));
     let hatched_only = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&hatched_only[&path]).unwrap()["format"], persistence::HATCHED_ZONE_BOARD_FORMAT);
+    assert_eq!(serde_json::from_slice::<Value>(&hatched_only[&path]).unwrap()["format"], "pcbcraft-board/95");
 
     let (front, back) = (id(&s, "Front paste"), id(&s, "Back paste"));
     apply(&mut s, ADD_LAYER_PAIR, json!({"role":"paste","top":front,"bottom":back}));
