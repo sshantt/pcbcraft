@@ -1076,14 +1076,15 @@ fn top_bottom_layer_pairs_add_apply_reopen_remove_and_undo() {
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
 
     click(&mut h, "Board setup");
-    page(&mut h, "Layers");
+    page(&mut h, "Board editor layers");
 
     // Pick a top layer for Silkscreen, then switch Role to Solder paste; stale top selection clears.
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Top layer").scroll_to_me();
     h.run();
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Top layer").click();
     h.run();
-    click(&mut h, "Front silkscreen");
+    h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "Front silkscreen").click();
+    h.run();
 
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Pair role").scroll_to_me();
     h.run();
@@ -1097,7 +1098,8 @@ fn top_bottom_layer_pairs_add_apply_reopen_remove_and_undo() {
     h.run();
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Bottom layer").click();
     h.run();
-    click(&mut h, "Back paste");
+    h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "Back paste").click();
+    h.run();
     h.get_by_label("Add pair").scroll_to_me();
     h.run();
     click(&mut h, "Add pair");
@@ -1108,7 +1110,8 @@ fn top_bottom_layer_pairs_add_apply_reopen_remove_and_undo() {
     h.run();
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Top layer").click();
     h.run();
-    click(&mut h, "Front paste");
+    h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "Front paste").click();
+    h.run();
     h.get_by_label("Add pair").scroll_to_me();
     h.run();
     click(&mut h, "Add pair");
@@ -1122,9 +1125,9 @@ fn top_bottom_layer_pairs_add_apply_reopen_remove_and_undo() {
     let reopened = decode_documents(&paired).unwrap();
     assert_eq!(reopened.board_setup().unwrap().layer_pairs(), setup.layer_pairs());
 
-    // Reopen Board setup -> Layers, remove the pair, apply, and verify Undo steps back cleanly.
+    // Reopen Board setup -> Board editor layers, remove the pair, apply, and verify Undo steps back cleanly.
     click(&mut h, "Board setup");
-    page(&mut h, "Layers");
+    page(&mut h, "Board editor layers");
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Remove Solder paste pair").scroll_to_me();
     h.run();
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Remove Solder paste pair").click();
