@@ -15,6 +15,10 @@ use std::{
 };
 use uuid::Uuid;
 
+type AppliedRuleMap = BTreeMap<(Uuid, Property), AppliedRule>;
+type DesiredRuleMap = BTreeMap<(Uuid, Property), (Uuid, i64, u32)>;
+type AppliedPairMap = BTreeMap<Uuid, AppliedPair>;
+
 /// Native and command views share the same messages and exact candidate identities.
 #[derive(Debug, Default, Serialize)]
 pub struct DirectiveReview {
@@ -199,8 +203,8 @@ impl DirectiveReview {
         next: &mut Project,
         board: Uuid,
         prior: &AppliedDirectives,
-        desired: &BTreeMap<(Uuid, Property), (Uuid, i64, u32)>,
-    ) -> (BTreeMap<(Uuid, Property), AppliedRule>, BTreeMap<(Uuid, Property), AppliedRule>) {
+        desired: &DesiredRuleMap,
+    ) -> (AppliedRuleMap, AppliedRuleMap) {
         let mut kept = BTreeMap::new();
         let mut reusable = BTreeMap::new();
         let mut detach = BTreeSet::new();
@@ -280,7 +284,7 @@ impl DirectiveReview {
         next: &mut Project,
         prior: &AppliedDirectives,
         desired: &BTreeMap<Uuid, (Uuid, Uuid, &str)>,
-    ) -> (BTreeMap<Uuid, AppliedPair>, BTreeMap<Uuid, AppliedPair>) {
+    ) -> (AppliedPairMap, AppliedPairMap) {
         let mut kept = BTreeMap::new();
         let mut reusable = BTreeMap::new();
         let mut detach = BTreeSet::new();
