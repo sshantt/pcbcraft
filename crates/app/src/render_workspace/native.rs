@@ -1603,6 +1603,8 @@ mod tests {
             Some(enclosure::Job { request: original.clone(), receiver, progress: Progress::new(&ctx, host, "test"), cancel: Arc::clone(&cancel) });
 
         h.state_mut().enter_workspace(&ctx, "board", Placement::Here).unwrap();
+        // Workspace changes are queued until the current frame finishes on all hosts.
+        h.step();
         assert!(h.state().views.active.render.is_none());
         h.state_mut().enter_workspace(&ctx, "render", Placement::Here).unwrap();
         wait_for_preview(&mut h);
