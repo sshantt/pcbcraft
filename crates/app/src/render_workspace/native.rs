@@ -962,6 +962,7 @@ impl PcbApp {
             _ => {}
         }
         if let Some(action) = enclosure_action {
+            let host = self.views.host;
             if action == 2 {
                 self.render_worker.cancel_enclosure_for_view(id);
                 if let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) {
@@ -977,7 +978,7 @@ impl PcbApp {
                 && let Some(request) = state.enclosure_request(id)
             {
                 let placement = StepPlacement { y_up: action == 1, ..StepPlacement::default() };
-                match enclosure::Job::start(ui.ctx(), self.views.host, request, placement, Arc::clone(&self.render_worker.picker_open)) {
+                match enclosure::Job::start(ui.ctx(), host, request, placement, Arc::clone(&self.render_worker.picker_open)) {
                     Ok(job) => {
                         state.enclosure_error = None;
                         self.render_worker.enclosure = Some(job);
