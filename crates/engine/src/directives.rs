@@ -229,9 +229,12 @@ pub struct AppliedClass {
     pub class: Uuid,
     /// True when the user manually removed or replaced `(class, origin: net)` on `net` itself
     /// while another active net still carries an inherited `(class, origin: net)` copy from a
-    /// split/merge. Update PCB then cleans up only those inherited non-origin copies.
+    /// split/merge. Only copies still owned by the directive may be cleaned up.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub origin_detached: bool,
+    /// Active successors that inherited a manual replacement with the same origin and class.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub detached_descendants: BTreeSet<Uuid>,
 }
 
 impl<'de> Deserialize<'de> for AppliedClass {
@@ -244,9 +247,11 @@ impl<'de> Deserialize<'de> for AppliedClass {
             class: Uuid,
             #[serde(default)]
             origin_detached: bool,
+            #[serde(default)]
+            detached_descendants: BTreeSet<Uuid>,
         }
-        let Raw { directive, net, class, origin_detached } = design_rules::object(deserializer)?;
-        Ok(Self { directive, net, class, origin_detached })
+        let Raw { directive, net, class, origin_detached, detached_descendants } = design_rules::object(deserializer)?;
+        Ok(Self { directive, net, class, origin_detached, detached_descendants })
     }
 }
 
@@ -341,7 +346,46 @@ impl AppliedDirectives {
     /// True if `binding` on `net` is owned by an applied directive (directly on its origin net,
     /// unless detached on that origin, or inherited from that origin across a split/merge).
     pub(crate) fn owns_class_binding(&self, net: Uuid, binding: &crate::nets::ClassBinding) -> bool {
-        self.classes.iter().any(|c| c.net == binding.origin && c.class == binding.class && !(c.origin_detached && net == c.net))
+        self.classes.iter().any(|c| {
+            c.net == binding.origin && c.class == binding.class && !(c.origin_detached && net == c.net) && !c.detached_descendants.contains(&net)
+        })
+    }
+
+    /// Follow manual copies along the same edges used to inherit class bindings. A merge
+    /// deduplicates identical bindings, so any manual contributor protects the result.
+    pub(crate) fn inherit_detachments(
+        board: &mut Arc<crate::board::Board>,
+        before: &Project,
+        continuations: &std::collections::BTreeMap<Uuid, Vec<Uuid>>,
+    ) {
+        let classes = &board.applied_directives.classes;
+        if !classes.iter().any(|c| c.origin_detached || !c.detached_descendants.is_empty()) {
+            return;
+        }
+        let destinations: BTreeSet<_> = continuations.values().flatten().copied().collect();
+        let mut next = classes.clone();
+        for item in &mut next {
+            let mut detached = BTreeSet::new();
+            for source in item.detached_descendants.iter().copied().chain(item.origin_detached.then_some(item.net)) {
+                let Some(record) = before.net_registry.canonical_record(source) else { continue };
+                if matches!(record.state, State::Active {}) && record.class_bindings.iter().any(|b| b.origin == item.net && b.class == item.class) {
+                    if let Some(branches) = continuations.get(&source) {
+                        detached.extend(branches.iter().copied());
+                    } else {
+                        detached.insert(source);
+                    }
+                }
+            }
+            if detached.remove(&item.net) {
+                item.origin_detached = true;
+            } else if destinations.contains(&item.net) {
+                item.origin_detached = false;
+            }
+            item.detached_descendants = detached;
+        }
+        if next != *classes {
+            Arc::make_mut(&mut Arc::make_mut(board).applied_directives).classes = next;
+        }
     }
 
     /// Revoke board ownership of `(net, class)` on `net` itself when a manual edit removes or
@@ -353,18 +397,19 @@ impl AppliedDirectives {
         if board.applied_directives.classes.is_empty() {
             return;
         }
-        let has_other_active_descendant = |origin: Uuid, class: Uuid| {
+        let has_other_active_descendant = |applied: &AppliedClass| {
             records.iter().any(|record| {
-                record.id != origin
+                record.id != applied.net
+                    && !applied.detached_descendants.contains(&record.id)
                     && matches!(record.state, State::Active {})
-                    && record.class_bindings.iter().any(|binding| binding.class == class && binding.origin == origin)
+                    && record.class_bindings.iter().any(|binding| binding.class == applied.class && binding.origin == applied.net)
             })
         };
         let mut next = board.applied_directives.classes.clone();
         let mut changed = false;
         next.retain_mut(|applied| {
             if revoked.contains(&(applied.net, applied.class)) {
-                if has_other_active_descendant(applied.net, applied.class) {
+                if has_other_active_descendant(applied) {
                     if !applied.origin_detached {
                         applied.origin_detached = true;
                         changed = true;
@@ -374,7 +419,7 @@ impl AppliedDirectives {
                     changed = true;
                     false
                 }
-            } else if applied.origin_detached && !has_other_active_descendant(applied.net, applied.class) {
+            } else if applied.origin_detached && !has_other_active_descendant(applied) {
                 changed = true;
                 false
             } else {
@@ -437,7 +482,12 @@ impl AppliedDirectives {
             }
         }
         for (index, item) in self.classes.iter().enumerate() {
-            if item.directive.is_nil() || item.net.is_nil() || item.class.is_nil() || project.net_registry.canonical_record(item.net).is_none() {
+            if item.directive.is_nil()
+                || item.net.is_nil()
+                || item.class.is_nil()
+                || project.net_registry.canonical_record(item.net).is_none()
+                || item.detached_descendants.iter().any(|&id| id == item.net || project.net_registry.canonical_record(id).is_none())
+            {
                 return Err("Invalid applied directive class record.".into());
             }
             if index > 0
