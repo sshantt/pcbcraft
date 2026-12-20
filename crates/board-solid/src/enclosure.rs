@@ -1,6 +1,8 @@
 //! Load a temporary STEP reference into the board/1 frame. No project state is read or written.
 
+use pcbcraft_engine::library::parts::{Geometry, GeometryKind};
 use pcbcraft_geometry::{BoundingBox, StepReadLimits, Transform, read_step_bounded, substrate::BoardMesh};
+use sha2::{Digest, Sha256};
 
 /// Per-preview limits, not STEP format limits or engineering tolerances.
 pub const MAX_STEP_BYTES: usize = 8 * 1024 * 1024;
@@ -29,6 +31,12 @@ impl Placement {
 /// Display-only evidence, not a clearance solid or part of a saved project.
 #[derive(Debug)]
 pub struct Preview {
+    /// The same content identity as a STEP model record, independent of path or pose.
+    pub source: Geometry,
+    /// STEP world to board/1; applied after each file occurrence transform.
+    pub board_transform: Transform,
+    /// File body index and transform for each mesh, in the reader's occurrence order.
+    pub occurrences: Vec<pcbcraft_geometry::Placement>,
     pub bounds: BoundingBox,
     pub meshes: Vec<BoardMesh>,
 }
@@ -121,7 +129,13 @@ fn preview_with_limits(
         bounds = Some(bounds.map_or(body_bounds, |bounds| bounds.union(&body_bounds)));
         meshes.push(mesh);
     }
-    Ok(Some(Preview { bounds: bounds.ok_or("No supported bodies were placed in the STEP preview.")?, meshes }))
+    Ok(Some(Preview {
+        source: Geometry { kind: GeometryKind::Step, sha256: format!("{:x}", Sha256::digest(bytes)), size_bytes: bytes.len() as u64 },
+        board_transform: transform,
+        occurrences: read.placements,
+        bounds: bounds.ok_or("No supported bodies were placed in the STEP preview.")?,
+        meshes,
+    }))
 }
 
 /// Check the native nanometre grid before either renderer sees the mesh. Wide arithmetic keeps
@@ -154,6 +168,11 @@ mod tests {
         let preview = preview(&bytes, Placement { y_up: true, offset_nm: [8 * MM, 24 * MM, 2 * MM] }).unwrap();
         let expected = BoundingBox { min_nm: [8 * MM, 4 * MM, 2 * MM], max_nm: [108 * MM, 24 * MM, 62 * MM] };
         assert!(preview.bounds.max_deviation_nm(&expected) <= MAX_ERROR_NM, "{:?}", preview.bounds);
+        assert_eq!(preview.source.sha256, format!("{:x}", Sha256::digest(&bytes)));
+        assert_eq!(preview.source.size_bytes, bytes.len() as u64);
+        assert_eq!(preview.board_transform.translation_nm, [8 * MM, 24 * MM, 2 * MM]);
+        assert_eq!(preview.occurrences.len(), 1);
+        assert_eq!(preview.occurrences[0].body, 0);
         assert_eq!(preview.meshes.len(), 1);
         let mesh = &preview.meshes[0];
         assert!(mesh.triangles.len() >= 12);
@@ -212,7 +231,30 @@ mod tests {
         assert!(cap_error.contains("at most 128 bodies or occurrences"), "{cap_error}");
     }
 
-    /// Release-profile timing of the worst single uncancellable steps allowed by the preview caps:
+    /// Verify occurrence identity and order independently of scene placement and mesh bounds.
+    #[test]
+    fn step_enclosure_keeps_repeated_occurrences_in_the_board_frame() {
+        use pcbcraft_geometry::{AssemblyPart, Occurrence, write_step_assembly};
+        let body = Body::cuboid("Block", [0; 3], [1_000_000; 3]).unwrap();
+        let parts = [AssemblyPart { name: "Block", bodies: &[&body] }];
+        let uses = [
+            Occurrence { part: 0, name: "left", transform: Transform::IDENTITY },
+            Occurrence { part: 0, name: "right", transform: Transform::translation([3_000_000, 0, 0]) },
+        ];
+        let bytes = write_step_assembly("Pair", &parts, &uses).unwrap();
+        let placed = preview(&bytes, Placement { offset_nm: [2_000_000, 0, 0], ..Placement::default() }).unwrap();
+        assert_eq!(placed.meshes.len(), 2);
+        assert_eq!(placed.occurrences.len(), 2);
+        for (index, occurrence) in placed.occurrences.iter().enumerate() {
+            assert_eq!(occurrence.body, 0);
+            assert_eq!(occurrence.transform, uses[index].transform);
+            let left = placed.meshes[index].positions_nm.iter().map(|p| p[0]).min().unwrap();
+            assert_eq!(left, 2_000_000 + occurrence.transform.translation_nm[0]);
+        }
+        assert!(preview_with_limits(&bytes, Placement::default(), 1, MAX_TRIANGLES, &|| false).unwrap_err().contains("occurrences"));
+    }
+
+    /// Release-profile samples of single uncancellable steps under the preview caps:
     /// (1) `p21::parse` near the 8 MiB file cap, (2) per-body B-rep decode and single-body
     /// tessellation (`plan` + `welded`) near the 150,000-triangle cap, and (3) a 128-occurrence
     /// assembly preview.

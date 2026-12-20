@@ -323,12 +323,14 @@ pub(crate) fn write_with<B, R>(
     })
 }
 
+type BodyPlacements = Vec<(usize, [[f64; 4]; 4])>;
+
 /// What a file holds: its named bodies, their placements and the solid items refused.
 pub(crate) struct Read {
     pub(crate) bodies: Vec<(String, KernelBody)>,
     /// Each use of a body (index into `bodies`) with its matrix into the world frame, in
     /// millimetres.
-    pub(crate) placements: Vec<(usize, [[f64; 4]; 4])>,
+    pub(crate) placements: BodyPlacements,
     pub(crate) refused: Vec<RefusedItem>,
 }
 
@@ -631,7 +633,7 @@ fn placements_bounded(
     placement_limit: u64,
     work_limit: u64,
     cancelled: &dyn Fn() -> bool,
-) -> Result<Option<Vec<(usize, [[f64; 4]; 4])>>> {
+) -> Result<Option<BodyPlacements>> {
     const PLACEMENT_BATCH: usize = 256;
     let unreadable = |e: String| GeometryError::new(ErrorCode::ModelUnreadable, format!("assembly structure: {e}"));
     let mut bodies: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
@@ -694,7 +696,7 @@ fn placements(
     structure: ProductStructure,
     body_of_item: &BTreeMap<u64, usize>,
     count: usize,
-) -> Result<Vec<(usize, [[f64; 4]; 4])>> {
+) -> Result<BodyPlacements> {
     let unreadable = |e: String| GeometryError::new(ErrorCode::ModelUnreadable, format!("assembly structure: {e}"));
 
     let mut bodies: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
