@@ -1,13 +1,11 @@
 //! Bridge the disposable board mesh to SolidCraft's GPU renderer.
 use std::{
     collections::{BTreeMap, btree_map::Entry},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Weak},
 };
 
 use super::scene::{self, Colors, Material, Selection};
-use eframe::egui_wgpu::{self, RenderState, wgpu};
-use egui::{Rect, Ui};
-use pcbcraft_board_solid::{Thickness, display_board, enclosure::Preview};
+use pcbcraft_board_solid::{Thickness, display_board};
 use pcbcraft_chrome::render_workspace::Visibility;
 use pcbcraft_engine::{
     Project,
@@ -18,58 +16,44 @@ use pcbcraft_engine::{
 };
 use pcbcraft_geometry::substrate::BoardMesh;
 use solidcore_record::Vec3;
-use solidcraft_viewport::{Camera, vec::Bounds};
-use solidcraft_viewport_gpu::view::{Frame, GpuScene, GpuTarget, Palette, PaletteIndex, Renderer, SceneSlot};
+use solidcraft_viewport::vec::Bounds;
+use solidcraft_viewport_gpu::view::{GpuScene, Palette, PaletteIndex};
 
-pub(super) type Pipeline = Arc<Mutex<Renderer>>;
-
-/// Build a renderer with its own offscreen depth buffer. Each pane has a separate picture and
-/// camera, because the shared callback resource supports only one prepared frame per render pass.
-pub(super) fn pipeline(rs: &RenderState) -> Pipeline {
-    let window = GpuTarget { format: rs.target_format, depth: None, samples: 1, tess: false, oit: false, edges: false };
-    let scene = GpuTarget { depth: Some(wgpu::TextureFormat::Depth24Plus), ..window };
-    Arc::new(Mutex::new(Renderer::with_window_target(&rs.device, scene, window, None)))
-}
+pub(super) use crate::native_viewport::{Pipeline, paint, pipeline};
 
 /// Pack the shared board surface triangles into SolidCraft's shaded viewport buffers.
-/// Returns `Ok(None)` when `cancelled` stops the geometry pass early.
 fn scene(
     mesh: &BoardMesh,
     board: BoardView<'_>,
     thickness_nm: i64,
     selection: Selection<'_>,
     slots: &BTreeMap<uuid::Uuid, PaletteIndex>,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<Option<(Bounds, GpuScene)>, String> {
+) -> Result<(Bounds, GpuScene), String> {
     let mut gpu = GpuScene::default();
-    let Some(bounds) =
-        scene::visit(mesh, board, thickness_nm, super::copper::RASTER_OFFSET_MM, selection, None, cancelled, |material, layer, points, normals| {
-            let color = layer.and_then(|id| slots.get(&id)).map_or(PaletteIndex(material as u32), |index| {
-                PaletteIndex(index.0 + if material == Material::MaskOverCopper { slots.len() as u32 } else { 0 })
-            });
-            for (p, normal) in points.into_iter().zip(normals) {
-                gpu.tri(vector(p), vector(normal), color);
-            }
-        })?
-    else {
-        return Ok(None);
-    };
-    Ok(Some((bounds, gpu)))
+    let bounds = scene::visit(mesh, board, thickness_nm, super::copper::RASTER_OFFSET_MM, selection, |material, layer, points, normals| {
+        let color = layer.and_then(|id| slots.get(&id)).map_or(PaletteIndex(material as u32), |index| {
+            PaletteIndex(index.0 + if material == Material::MaskOverCopper { slots.len() as u32 } else { 0 })
+        });
+        for (p, normal) in points.into_iter().zip(normals) {
+            gpu.tri(vector(p), vector(normal), color);
+        }
+    })?;
+    Ok((bounds, gpu))
 }
 
 /// Retain one immutable board snapshot. Copper and substrate share a pass, and each exterior
-/// face, artwork purpose, and temporary STEP enclosure has its own slot so toggling any one
-/// reuses the other surfaces.
+/// face and artwork purpose has its own slot so toggling it can reuse the other surfaces.
 pub(super) struct PreviewCache {
     project: Weak<Project>,
     target: BoardTarget,
     revision: u64,
     pub(super) thickness: Thickness,
-    stock: BoardMesh,
+    pub(super) stock: BoardMesh,
+    pub(super) meshes: Option<super::components::MeshCache>,
+    bodies: Option<(u64, Arc<super::components::Bodies>)>,
     base: Option<(u128, Visibility, Bounds, GpuScene)>,
     artwork: [Option<(ArtworkKey, Vec<u8>)>; 4],
     pours: Option<PackedPours>,
-    enclosure: Option<(Weak<Preview>, Bounds, Vec<u8>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,35 +79,59 @@ impl PreviewCache {
             revision,
             thickness,
             stock,
+            meshes: super::components::MeshCache::open(),
+            bodies: None,
             base: None,
             artwork: Default::default(),
             pours: None,
-            enclosure: None,
         })
     }
 
     /// Reject cache entries after edits, project replacement, or a different board target.
-    pub(super) fn matches(&self, project: &Arc<Project>, request: &super::native::Request) -> bool {
+    pub(super) fn matches(&self, project: &Arc<Project>, request: super::native::Request) -> bool {
         self.project.as_ptr() == Arc::as_ptr(project) && self.target == request.target && self.revision == request.revision
+    }
+
+    /// Reuse STEP geometry when only board colors, fills or visibility change.
+    pub(super) fn components(
+        &mut self,
+        project: &Project,
+        catalog: &pcbcraft_engine::library::sources::Catalog,
+        previous: Option<&super::components::Bodies>,
+        progress: impl FnMut(&super::components::Bodies),
+    ) -> Arc<super::components::Bodies> {
+        if let Some((generation, bodies)) = &self.bodies
+            && *generation == catalog.generation()
+        {
+            return Arc::clone(bodies);
+        }
+        let bodies = Arc::new(super::components::Bodies::build(
+            project,
+            Some(catalog),
+            &self.stock,
+            self.thickness.nm(),
+            previous,
+            self.meshes.as_ref(),
+            progress,
+        ));
+        if bodies.skipped > 0 {
+            crate::diagnostics::skipped_models(self.revision, bodies.skipped);
+        }
+        self.bodies = Some((catalog.generation(), Arc::clone(&bodies)));
+        bodies
     }
 
     /// Reuse packed triangles for unchanged passes. Every pass writes the same palette in the
     /// same order, which lets the renderer upload a single scene with shared depth.
-    /// Returns `Ok(None)` when `cancelled` stops the geometry pass early.
     pub(super) fn scene(
         &mut self,
         board: BoardView<'_>,
-        request: &super::native::Request,
+        request: super::native::Request,
         fill: Option<&pcbcraft_engine::board::fill::Fill>,
         colors: &Colors,
-        enclosure: Option<&Arc<Preview>>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Option<(Bounds, GpuScene)>, String> {
-        if cancelled() {
-            return Ok(None);
-        }
+    ) -> Result<(Bounds, GpuScene), String> {
         let visible = request.visible_layers;
-        let visibility = Visibility { pours: false, ..request.visibility };
+        let visibility = Visibility { pours: false, components: false, ..request.visibility };
         let mut copper = 0;
         let mut artwork = [0; 4];
         let mut exterior = [(0, None); 2];
@@ -148,21 +156,23 @@ impl PreviewCache {
         let slots = colors.0.keys().enumerate().map(|(index, &id)| (id, PaletteIndex((Material::ALL.len() + index) as u32))).collect();
         let thickness = self.thickness.nm();
         if self.base.as_ref().is_none_or(|(layers, filters, _, _)| (*layers, *filters) != (copper, visibility)) {
-            let Some((bounds, gpu)) =
-                scene(&self.stock, board, thickness, Selection { layers: copper, visibility, fill: None, artwork_only: false }, &slots, cancelled)?
-            else {
-                return Ok(None);
-            };
+            let (bounds, gpu) =
+                scene(&self.stock, board, thickness, Selection { layers: copper, visibility, fill: None, artwork_only: false }, &slots)?;
             self.base = Some((copper, visibility, bounds, gpu));
         }
-        let (_, _, base_bounds, base) = self.base.as_ref().ok_or("Board geometry is unavailable.")?;
-        let mut bounds = *base_bounds;
+        let (_, _, bounds, base) = self.base.as_ref().ok_or("Board geometry is unavailable.")?;
         let mut merged = base.clone();
-        let no_copper = Visibility { substrate: false, tracks: false, pours: false, smd: false, through_hole: false, vias: false, plating: false };
+        let no_copper = Visibility {
+            substrate: false,
+            tracks: false,
+            pours: false,
+            smd: false,
+            through_hole: false,
+            vias: false,
+            plating: false,
+            components: false,
+        };
         for (index, (slot, bits)) in self.artwork.iter_mut().zip(artwork).enumerate() {
-            if cancelled() {
-                return Ok(None);
-            }
             if bits == 0 {
                 continue;
             }
@@ -181,9 +191,7 @@ impl PreviewCache {
                     fill: face_fill,
                     artwork_only: true,
                 };
-                let Some((_, gpu)) = scene(&self.stock, board, thickness, selection, &slots, cancelled)? else {
-                    return Ok(None);
-                };
+                let (_, gpu) = scene(&self.stock, board, thickness, selection, &slots)?;
                 *slot = Some((key, gpu.tris));
             }
             if let Some((_, tris)) = slot {
@@ -196,9 +204,6 @@ impl PreviewCache {
             }
             if let Some(cached) = &mut self.pours {
                 for (index, layer) in super::copper::layers(board).iter().enumerate() {
-                    if cancelled() {
-                        return Ok(None);
-                    }
                     let bit = super::scene::layer_bit(index);
                     if copper & bit == 0 || !fill.zones.iter().any(|zone| zone.layer == layer.id) {
                         continue;
@@ -207,36 +212,13 @@ impl PreviewCache {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
                             let selection = Selection { layers: bit, visibility: no_copper, fill: Some(fill), artwork_only: false };
-                            let Some((_, gpu)) = scene(&self.stock, board, thickness, selection, &slots, cancelled)? else {
-                                return Ok(None);
-                            };
+                            let (_, gpu) = scene(&self.stock, board, thickness, selection, &slots)?;
                             entry.insert(gpu.tris)
                         }
                     };
                     merged.tris.extend_from_slice(tris);
                 }
             }
-        }
-        if let Some(enclosure) = enclosure {
-            if self.enclosure.as_ref().is_none_or(|(cached, _, _)| !std::ptr::eq(cached.as_ptr(), Arc::as_ptr(enclosure))) {
-                let mut gpu = GpuScene::default();
-                let color = PaletteIndex(Material::Enclosure as u32);
-                let Some(combined) = scene::visit_enclosure(&self.stock, enclosure, cancelled, |points, normals| {
-                    for (p, normal) in points.into_iter().zip(normals) {
-                        gpu.tri(vector(p), vector(normal), color);
-                    }
-                }) else {
-                    return Ok(None);
-                };
-                self.enclosure = Some((Arc::downgrade(enclosure), combined, gpu.tris));
-            }
-            if let Some((_, combined, tris)) = &self.enclosure {
-                bounds = *combined;
-                merged.tris.extend_from_slice(tris);
-            }
-        }
-        if cancelled() {
-            return Ok(None);
         }
         merged.palette = Arc::new(Palette::with_stable(
             Material::ALL
@@ -246,94 +228,11 @@ impl PreviewCache {
                 .chain(colors.0.values().copied().map(scene::mask_copper_tint))
                 .collect(),
         ));
-        Ok(Some((bounds, merged)))
+        Ok((*bounds, merged))
     }
 }
 
 /// Convert the shared camera/geometry vector to the GPU's vertex layout.
-fn vector(v: Vec3) -> [f32; 3] {
+pub(super) fn vector(v: Vec3) -> [f32; 3] {
     [v.x as f32, v.y as f32, v.z as f32]
-}
-
-/// Pass a pane's camera and the current mesh to the shared offscreen renderer.
-pub(super) fn paint(ui: &Ui, rect: Rect, camera: &Camera, bounds: &Bounds, key: u64, slot: &SceneSlot, pipeline: &Pipeline) {
-    let projection = camera.view_proj_bounds(f64::from(rect.width() / rect.height()), bounds);
-    let eye = vector(camera.eye());
-    let empty = Arc::new(Mutex::new(None));
-    let frame = Frame {
-        product_lights: None,
-        product: false,
-        upload_error: None,
-        key,
-        slot: slot.clone(),
-        sketch_key: 0,
-        sketch_slot: empty.clone(),
-        hl_key: 0,
-        hl_slot: empty.clone(),
-        hover_body: None,
-        pv_key: 0,
-        pv_slot: empty,
-        pv_hide: false,
-        preview_bounds: None,
-        view_proj: projection.to_f32(),
-        turned_depth: None,
-        back: vector(camera.back()),
-        size_px: (rect.size() * ui.ctx().pixels_per_point()).into(),
-        // No section planes: the board preview never cuts the substrate.
-        clip: [[0.0; 4]; solidcraft_viewport::MAX_SECTION_PLANES],
-        clip_hatch: [0; solidcraft_viewport::MAX_SECTION_PLANES],
-        selection_all: false,
-        cap: [0.0; 4],
-        images: Vec::new(),
-        clouds: Vec::new(),
-        analysis: [0.0; 8],
-        analysis_colors: [0.0; 36],
-        access: None,
-        outline: false,
-        eye: [eye[0], eye[1], eye[2], 0.0],
-        ao_radius: 0.0,
-        ao_samples: 0,
-        edge_px: solidcraft_viewport_gpu::view::EDGE_PX,
-        occlusion: false,
-        // The shared viewport falls back to native resolution when the target budget is exceeded.
-        ssaa: 2.0,
-        hover_tint: [0.0; 3],
-        selection_tint: [0.0; 3],
-        hatch: Default::default(),
-        sky: [0.0; 4],
-        moving: None,
-        motions: Default::default(),
-        ground: None,
-    };
-    ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, Callback { pipeline: pipeline.clone(), frame }));
-}
-
-struct Callback {
-    pipeline: Pipeline,
-    frame: Frame,
-}
-
-impl egui_wgpu::CallbackTrait for Callback {
-    /// Prepare the offscreen picture belonging to this pane; sibling callbacks have separate renderers.
-    fn prepare(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        _screen: &egui_wgpu::ScreenDescriptor,
-        encoder: &mut wgpu::CommandEncoder,
-        _resources: &mut egui_wgpu::CallbackResources,
-    ) -> Vec<wgpu::CommandBuffer> {
-        if let Ok(mut renderer) = self.pipeline.lock() {
-            renderer.prepare(device, queue, encoder, &self.frame);
-        }
-        Vec::new()
-    }
-
-    /// Composite this pane's picture in the egui pass at its DPI-adjusted rectangle.
-    fn paint(&self, info: egui::PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>, _resources: &egui_wgpu::CallbackResources) {
-        let vp = info.viewport_in_pixels();
-        if let Ok(renderer) = self.pipeline.lock() {
-            renderer.paint(&self.frame, pass, [vp.left_px as f32, vp.top_px as f32, vp.width_px as f32, vp.height_px as f32]);
-        }
-    }
 }

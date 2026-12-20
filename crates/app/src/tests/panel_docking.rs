@@ -65,10 +65,14 @@ fn card_headers_keep_grips_near_the_edge_without_hover_fill() {
     }
 }
 
-/// Browser headers used to register three tooltips at once. Both workspace hosts must show
-/// just the collapse action and leave the title background unchanged while hovered.
+/// Browser headers used to register three tooltips at once. Both workspace hosts keep the title
+/// background unchanged and tooltip-free while hovered; only the disclosure names its action.
 #[test]
 fn browser_headers_have_one_action_tooltip_and_no_hover_fill() {
+    /// Count the text shapes in the last frame whose whole text is `text`.
+    fn painted(h: &Harness<'_, PcbApp>, text: &str) -> usize {
+        h.output().shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == text)).count()
+    }
     for board in [false, true] {
         let mut h = fixture(board);
         h.ctx.global_style_mut(|style| {
@@ -76,24 +80,31 @@ fn browser_headers_have_one_action_tooltip_and_no_hover_fill() {
             style.interaction.show_tooltips_only_when_still = false;
         });
         let before = document(&h);
-        let header = h.get_by_role_and_label(egui::Role::Button, "Collapse Browser").rect();
-        h.hover_at(header.center());
+        let disclosure = h.get_by_role_and_label(egui::Role::Button, "Collapse Browser").rect();
+        // The header band from its painted title (and the grip before it) to the disclosure.
+        let text = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(glyphs) if glyphs.galley.job.text == "Browser" && disclosure.y_range().contains(glyphs.pos.y) => {
+                    Some(glyphs.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("the Browser header paints its title");
+        let title = egui::Rect::from_min_max(egui::pos2(text.left() - 18.0, disclosure.top()), disclosure.left_bottom());
+        assert!(title.contains_rect(text) && title.width() > text.width());
+        h.hover_at(text.center());
         h.run_steps(3);
-        let painted = |text: &str| {
-            h.output()
-                .shapes
-                .iter()
-                .filter(|shape| {
-                    matches!(&shape.shape,
-            egui::Shape::Text(glyphs) if glyphs.galley.job.text == text)
-                })
-                .count()
-        };
-        assert_eq!(painted("Browser"), 1, "the visible title must not be repeated as a tooltip");
-        assert_eq!(painted("Collapse Browser"), 1, "the header has exactly one action tooltip");
-        assert_eq!(painted("Collapse panel"), 0);
+        assert_eq!(painted(&h, "Browser"), 1, "the visible title must not be repeated as a tooltip");
+        assert_eq!(painted(&h, "Collapse Browser"), 0, "the title is not an action");
         assert!(!h.output().shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Rect(tile) if header.contains_rect(tile.rect) && tile.fill != egui::Color32::TRANSPARENT)));
+            egui::Shape::Rect(tile) if title.contains_rect(tile.rect) && tile.fill != egui::Color32::TRANSPARENT)));
+        h.hover_at(disclosure.center());
+        h.run_steps(3);
+        assert_eq!(painted(&h, "Collapse Browser"), 1, "the header has exactly one action tooltip");
+        assert_eq!(painted(&h, "Collapse panel"), 0);
         assert_eq!(document(&h), before);
     }
 }
@@ -407,6 +418,29 @@ fn net_inspector_reserves_space_above_filters_without_moving_properties() {
     }
 }
 
+/// In PCB Layout the Net Inspector also takes a right-docked slot above Selection filters,
+/// whatever the stored Properties position, and closing it restores that position.
+#[test]
+fn board_net_inspector_reserves_space_above_filters_without_moving_properties() {
+    for position in [Position::Left, Position::Floating, Position::Right] {
+        let mut h = fixture(true);
+        h.state_mut().views.active.panels[PROPERTIES].set_position(position, None);
+        let before = document(&h);
+        h.state_mut().net_inspector.open = true;
+        h.run();
+        assert!(h.query_by_label("Move Properties").is_none());
+        let inspector = h.state().net_inspector.rect;
+        let filters = h.get_by_label("Move Selection filters").rect();
+        assert!(inspector.is_positive());
+        assert!(inspector.bottom() <= filters.top(), "{position:?}: {inspector:?} {filters:?}");
+        h.state_mut().net_inspector.open = false;
+        h.run();
+        h.get_by_label("Move Properties");
+        assert_eq!(h.state().views.active.panels[PROPERTIES].position(), position);
+        assert_eq!(document(&h), before);
+    }
+}
+
 /// Exhausting a short Compact column hides DRC without changing its open state or dock intent.
 #[test]
 fn compact_short_column_does_not_overlay_filters_and_drc() {
@@ -461,4 +495,118 @@ fn board_cards_receive_pointer_input_beside_3d_render() {
 
     click_canvas_at(&mut h, render_pane.center());
     assert_eq!(h.state().views.active.id(), render, "the unobstructed 3D canvas must still take focus");
+}
+
+/// Each floating card's header toggle and `window.set_panel`'s `collapsed` reach the same state,
+/// which `inspect_editor` reports per window for the focused view's cards. Neither touches the
+/// document, its revision, dirty state or history.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn live_card_collapse_matches_the_header_toggles_and_leaves_the_document_alone() {
+    for board in [false, true] {
+        let mut h = fixture(board);
+        let before = document(&h);
+        let history = (h.state().session.available("edit.undo"), h.state().session.available("edit.redo"));
+        let ctx = h.ctx.clone();
+        let window = h.state().views.main.0;
+        // PCB Layout has its own board Net Inspector, so both workspaces collapse all three cards.
+        let cards = [("Browser", "browser"), ("Properties", "properties"), ("Net Inspector", "nets")];
+        for (title, key) in cards {
+            if key == "nets" {
+                h.state_mut().net_inspector.open = true;
+                h.run();
+            }
+            let collapsed =
+                |h: &Harness<'_, PcbApp>| crate::window_commands::inspect_editor(h.state())["windows"][0]["panels_collapsed"][key].clone();
+            h.state_mut().run_window_command(&ctx, "window.set_panel", &json!({"window":window,"panel":key,"collapsed":true})).unwrap();
+            h.run();
+            assert_eq!(collapsed(&h), true, "{board} {key}");
+            click(&mut h, &format!("Expand {title}"));
+            assert_eq!(collapsed(&h), false, "{board} {key}");
+            click(&mut h, &format!("Collapse {title}"));
+            assert_eq!(collapsed(&h), true, "{board} {key}");
+            h.state_mut().run_window_command(&ctx, "window.set_panel", &json!({"window":window,"panel":key,"collapsed":false})).unwrap();
+            h.run();
+            assert_eq!(collapsed(&h), false, "{board} {key}");
+            h.get_by_label(&format!("Collapse {title}"));
+        }
+        for (params, reason) in [
+            (json!({"window":window,"panel":"parts","collapsed":true}), "Parts Catalog"),
+            (json!({"window":window,"panel":"browser"}), "`open`, `collapsed` or both"),
+        ] {
+            let refused = h.state_mut().run_window_command(&ctx, "window.set_panel", &params).unwrap_err();
+            assert!(refused.contains(reason), "{refused}");
+        }
+        assert_eq!(document(&h), before);
+        assert_eq!((h.state().session.available("edit.undo"), h.state().session.available("edit.redo")), history);
+    }
+}
+
+/// Automatic Manufacturing review must wait out an active panel header drag or floating edge
+/// resize, letting the drop, resize or Escape finish before opening the saved ZIP once.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn automatic_review_waits_for_a_panel_drag_and_resize() {
+    for cancel in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = fixture(true);
+        manufacturing::prepare_resistor_board_for_export(&mut h);
+        manufacturing::queue_canvas_export(&mut h);
+        let editor = h.state().views.active.id();
+        assert_eq!(h.state().views.active.panels[FILTERS].position(), Position::Right);
+        let from = h.get_by_label("Move Selection filters").rect().center();
+        let canvas = h.get_by_label("PCB canvas").rect();
+        let to = egui::pos2(canvas.left() + 20., canvas.center().y);
+        h.drag_at(from);
+        h.run();
+        h.hover_at(to);
+        h.run();
+        assert!(h.state().views.active.panels[FILTERS].is_dragging());
+        assert_eq!(h.state().views.active.panels[FILTERS].position(), Position::Floating);
+        manufacturing::finish_canvas_export(&mut h, dir.path());
+        assert!(h.state().views.active.panels[FILTERS].is_dragging());
+        assert_eq!(h.state().views.active.panels[FILTERS].position(), Position::Floating);
+        if cancel {
+            h.key_press(Key::Escape);
+            h.run();
+            assert!(!h.state().views.active.panels[FILTERS].is_dragging());
+            assert_eq!(h.state().views.active.panels[FILTERS].position(), Position::Right);
+            assert!(h.state().fabrication_exports.auto_open_pending());
+            h.drop_at(to);
+            h.run();
+            assert_eq!(h.state().views.view(editor).unwrap().panels[FILTERS].position(), Position::Right);
+        } else {
+            h.drop_at(to);
+            h.run();
+            assert_eq!(h.state().views.view(editor).unwrap().panels[FILTERS].position(), Position::Left);
+        }
+        manufacturing::assert_canvas_review(&mut h, editor);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = fixture(true);
+    h.set_size(egui::vec2(1800., 950.));
+    h.run();
+    manufacturing::prepare_resistor_board_for_export(&mut h);
+    manufacturing::queue_canvas_export(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().place_library_workspace(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.run();
+    let editor = h.state().views.active.id();
+    click(&mut h, "Preview position");
+    click(&mut h, "Float");
+    let before = h.get_by_label("Resize Preview width").rect().right() - h.get_by_label("Resize Preview width from left").rect().left();
+    let edge = h.get_by_label("Resize Preview width").rect().center();
+    let target = edge - egui::vec2(80., 0.);
+    h.drag_at(edge);
+    h.run();
+    h.hover_at(target);
+    h.run();
+    assert!(h.state().views.active.panels[PROPERTIES].is_dragging());
+    manufacturing::finish_canvas_export(&mut h, dir.path());
+    assert!(h.state().views.active.panels[PROPERTIES].is_dragging());
+    h.drop_at(target);
+    h.run();
+    let width = h.state().views.view(editor).unwrap().panels[PROPERTIES].saved_state().size.unwrap()[0];
+    assert!(width < before - 40.0, "floating resize must commit before review opens: before={before} width={width}");
+    manufacturing::assert_canvas_review(&mut h, editor);
 }
