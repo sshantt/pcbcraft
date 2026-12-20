@@ -178,6 +178,23 @@ impl DirectiveReview {
         }
 
         next_applied.rules.sort_by_key(|r| (r.directive, r.property));
+        // After release, remaining non-origin copies are manual. Protect them even if an
+        // assignment on the original net has just been created again by a new directive.
+        if !next_applied.classes.is_empty() {
+            let mut manual = BTreeMap::<_, BTreeSet<_>>::new();
+            for record in next.net_registry.records.iter().filter(|r| matches!(r.state, crate::nets::State::Active {})) {
+                for binding in &record.class_bindings {
+                    if binding.origin != record.id {
+                        manual.entry((binding.origin, binding.class)).or_default().insert(record.id);
+                    }
+                }
+            }
+            for item in &mut next_applied.classes {
+                if let Some(copies) = manual.get(&(item.net, item.class)) {
+                    item.detached_descendants.clone_from(copies);
+                }
+            }
+        }
         next_applied.classes.sort();
         next_applied.classes.dedup();
         next_applied.pairs.sort_by_key(|p| p.directive);
@@ -261,7 +278,9 @@ impl DirectiveReview {
     fn release_classes(&mut self, next: &mut Project, prior: &AppliedDirectives, desired: &BTreeSet<(Uuid, Uuid)>) -> BTreeSet<(Uuid, Uuid)> {
         let mut owned_all: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
         let mut owned_on_origin: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
+        let mut detached = BTreeSet::new();
         for applied in &prior.classes {
+            detached.extend(applied.detached_descendants.iter().map(|&net| (net, applied.net, applied.class)));
             owned_all.insert((applied.net, applied.class));
             if !applied.origin_detached {
                 owned_on_origin.insert((applied.net, applied.class));
@@ -272,7 +291,7 @@ impl DirectiveReview {
         }
         let should_remove = |net: Uuid, binding: &ClassBinding| {
             let key = (binding.origin, binding.class);
-            if !owned_all.contains(&key) {
+            if !owned_all.contains(&key) || detached.contains(&(net, binding.origin, binding.class)) {
                 return false;
             }
             if binding.origin == net { owned_on_origin.contains(&key) && !desired.contains(&key) } else { true }
@@ -482,13 +501,13 @@ impl DirectiveReview {
             if (prior_owned.contains(&(net, class)) || newly_created.contains(&(net, class)))
                 && bindings.iter().any(|b| b.class == class && b.origin == net)
             {
-                next_applied.push(AppliedClass { directive, net, class, origin_detached: false });
+                next_applied.push(AppliedClass { directive, net, class, origin_detached: false, detached_descendants: BTreeSet::new() });
             }
         } else {
             bindings.push(ClassBinding { class, origin: net });
             bindings.sort();
             newly_created.insert((net, class));
-            next_applied.push(AppliedClass { directive, net, class, origin_detached: false });
+            next_applied.push(AppliedClass { directive, net, class, origin_detached: false, detached_descendants: BTreeSet::new() });
             self.messages.push(format!("{net}: assign class {class}."));
             self.changed = true;
         }

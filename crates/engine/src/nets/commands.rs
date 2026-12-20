@@ -103,6 +103,7 @@ impl Session {
         } else {
             original.net_registry.pairs.clone()
         };
+        crate::directives::AppliedDirectives::inherit_detachments(&mut project.board, original, &BTreeMap::from([(selected.id, vec![id])]));
         let next_records: Vec<_> = records.into_values().collect();
         let revoked: BTreeSet<(Uuid, Uuid)> = project
             .board
