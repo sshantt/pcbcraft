@@ -222,7 +222,7 @@ pub fn render_notice(ui: &mut Ui, canvas: Rect, message: &str, busy: bool) {
             });
         })
         .response;
-    notice.interact(response.rect, notice.id().with("hover"), egui::Sense::hover()).on_hover_text(message);
+    notice.interact(response.rect, notice.scope_id().with("hover"), egui::Sense::hover()).on_hover_text(message);
 }
 
 #[cfg(test)]

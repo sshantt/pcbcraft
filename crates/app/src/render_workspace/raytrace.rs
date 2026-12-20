@@ -502,6 +502,44 @@ mod tests {
     }
 
     #[test]
+    fn step_enclosure_is_independent_of_component_visibility_and_cancellable() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dual-led.pc");
+        let project = pcbcraft_storage::preview(&path).unwrap();
+        let board = project.boards().next().unwrap();
+        let request = Request {
+            view: ViewId(0),
+            target: board.target,
+            scene: 1,
+            revision: 0,
+            fill_generation: None,
+            library_generation: 0,
+            color_generation: 0,
+            visible_layers: u128::MAX,
+            visibility: pcbcraft_chrome::render_workspace::Visibility { components: false, ..pcbcraft_chrome::render_workspace::Visibility::ALL },
+        };
+        let body = pcbcraft_geometry::Body::cuboid("Reference", [0; 3], [100_000_000, 60_000_000, 20_000_000]).unwrap();
+        let bytes = pcbcraft_geometry::write_step("Reference", &[body]).unwrap();
+        let reference = pcbcraft_board_solid::enclosure::preview(&bytes, Default::default()).unwrap();
+        let cancel = CancelToken::default();
+        let traced = build_scene_with_reference(&project, request, None, &Colors::default(), None, Some(&reference), &cancel).unwrap();
+        let rendered = traced.meshes.iter().find(|mesh| mesh.name == "STEP reference").unwrap();
+        assert_eq!(rendered.mesh.triangles.len(), reference.meshes[0].triangles.len());
+        let (stock, _) = pcbcraft_board_solid::display_board(board, super::super::copper::CHORD_NM).unwrap();
+        let mut emitted = 0;
+        let result = scene::visit_enclosure(
+            &stock,
+            &reference,
+            || cancel.check().is_err(),
+            |_, _| {
+                emitted += 1;
+                cancel.cancel();
+            },
+        );
+        assert!(result.is_none());
+        assert!((1..=1024).contains(&emitted));
+    }
+
+    #[test]
     fn preview_and_trace_use_independent_layout_colors_on_both_faces() {
         use pcbcraft_engine::board::setup::{LayerPurpose, Side};
         use solidcraft_viewport_gpu::view::PaletteIndex;
