@@ -25,7 +25,7 @@ pub use presets::StackupPreset;
 pub use solder_mask::SolderMask;
 
 /// Resource limits for the first format, not identities or fixed layer-number assignments.
-const MAX_LAYERS: usize = 128;
+pub(crate) const MAX_LAYERS: usize = 128;
 pub(crate) const MAX_COPPER: usize = 64;
 pub(super) const MAX_NAME: usize = 80;
 /// Maximum supported laminate thickness, in nanometers (100 mm).
@@ -740,7 +740,7 @@ impl BoardSetup {
         &self.layers
     }
 
-    /// Whether any layer uses the vocabulary of board format 95: a role, the assembly or body_3d
+    /// Whether any layer uses the vocabulary of board format 97: a role, the assembly or body_3d
     /// purpose, or a purpose kept from a file because this build does not know it.
     pub(crate) fn requires_role_format(&self) -> bool {
         self.layers.iter().any(|layer| {
