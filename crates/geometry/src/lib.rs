@@ -260,21 +260,7 @@ impl Body {
         Ok(BoundingBox { min_nm: point_nm(lo)?, max_nm: point_nm(hi)? })
     }
 
-    /// Tessellate the body without changing it. Positions are rounded to nanometres in the
-    /// body's frame. Refuse incomplete meshes and tolerances finer than the kernel supports.
-    ///
-    /// # Errors
-    ///
-    /// [`ErrorCode::InvalidParams`] for an unsupported chord error in nanometres;
-    /// otherwise the kernel's failure.
-    pub fn tessellate(&self, chord_nm: i64) -> Result<substrate::BoardMesh> {
-        if !(1..=MAX_LENGTH_NM).contains(&chord_nm) {
-            return Err(GeometryError::new(ErrorCode::InvalidParams, "mesh chord tolerance must be positive and within the geometry range"));
-        }
-        kernel::substrate_mesh(&self.solid, chord_nm)
-    }
-
-    /// Tessellate the body like [`Body::tessellate`], refusing meshes above `max_triangles`
+    /// Tessellate the body like [`substrate::tessellate`], refusing meshes above `max_triangles`
     /// before welding and polling `cancelled` between stages and vertex conversion batches
     /// (the single kernel `plan` and `welded` calls for this body complete before cancellation
     /// is observed). Returns `Ok(None)` when `cancelled` reports `true`.

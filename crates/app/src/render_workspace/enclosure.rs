@@ -61,7 +61,7 @@ impl Job {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let path = {
                     let _guard = PickerGuard(thread_picker);
-                    rfd::FileDialog::new().set_title("Preview a STEP enclosure").add_filter("STEP model", &["step", "stp"]).pick_file()
+                    rfd::FileDialog::new().set_title("Preview a STEP enclosure").add_filter("STEP model", &["step", "stp", "STEP", "STP"]).pick_file()
                 };
                 let Some(path) = path else {
                     return Ok(None);
