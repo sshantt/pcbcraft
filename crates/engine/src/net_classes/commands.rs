@@ -107,6 +107,7 @@ impl Session {
         let mut catalog = (*original.net_classes).clone();
         let mut registry = (*original.net_registry).clone();
         let mut board_rules = None;
+        let mut rebound = BTreeMap::<_, BTreeSet<_>>::new();
         let id = if command == CREATE {
             if catalog.definitions.len() >= MAX_CLASSES {
                 return Err(CommandError::Unavailable("Net-class catalog is full.".into()));
@@ -147,9 +148,18 @@ impl Session {
                 if replacement == id || catalog.get(replacement).is_none() {
                     return Err(CommandError::InvalidParams("Choose a different existing replacement class.".into()));
                 }
+                for item in &original.board.applied_directives.classes {
+                    if item.class == replacement {
+                        rebound.entry((item.net, replacement)).or_default();
+                    }
+                }
                 for record in Arc::make_mut(&mut registry.records) {
                     for binding in &mut record.class_bindings {
                         if binding.class == id {
+                            // A manual contribution survives even if dedup folds it into a managed copy.
+                            if let Some(copies) = rebound.get_mut(&(binding.origin, replacement)) {
+                                copies.insert(record.id);
+                            }
                             binding.class = replacement;
                         }
                     }
@@ -207,8 +217,15 @@ impl Session {
         if board_rules.is_some() {
             Arc::make_mut(&mut candidate.board).rules = board_rules;
         }
-        if command == REMOVE && candidate.board.applied_directives.classes.iter().any(|c| c.class == id) {
-            Arc::make_mut(&mut Arc::make_mut(&mut candidate.board).applied_directives).classes.retain(|c| c.class != id);
+        if command == REMOVE && (!rebound.is_empty() || candidate.board.applied_directives.classes.iter().any(|c| c.class == id)) {
+            let classes = &mut Arc::make_mut(&mut Arc::make_mut(&mut candidate.board).applied_directives).classes;
+            classes.retain(|c| c.class != id);
+            for item in classes {
+                if let Some(copies) = rebound.get(&(item.net, item.class)) {
+                    item.origin_detached |= copies.contains(&item.net);
+                    item.detached_descendants.extend(copies.iter().copied().filter(|&net| net != item.net));
+                }
+            }
         }
         if registry != *original.net_registry {
             candidate.net_registry = Arc::new(registry);

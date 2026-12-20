@@ -444,6 +444,34 @@ fn directive_class_reconciles_across_split_and_merge_on_delete_and_retarget() {
     let r0 = plan(&mut s);
     edit(&mut s, APPLY_UPDATE, json!({"plan_token":r0["plan_token"]}));
 
+    // A catalog rebind is manual even when it collapses into an identical managed binding.
+    let before_split = s.snapshot().unwrap();
+    let scope = s.project().unwrap().net_scope();
+    let target = |net: Uuid| json!({"kind":"persistent","project":project_id,"scope":scope,"net":net});
+    edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target(net_a),"classes":[fast,manual]}));
+    edit(&mut s, crate::DELETE_WIRE, json!({"wire":split_wire}));
+    let branch = net_of(&s, 2);
+    let both_classes = s.snapshot().unwrap();
+    for (protected, managed, deduplicate) in [(branch, net_a, false), (branch, net_a, true), (net_a, branch, true)] {
+        s.open_snapshot(both_classes.clone());
+        edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target(managed),"classes":[fast]}));
+        if !deduplicate {
+            edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target(protected),"classes":[manual]}));
+        }
+        edit(&mut s, crate::net_classes::REMOVE, json!({"class":manual,"rebind":fast}));
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        s.open_snapshot(decode_documents(&saved).unwrap());
+        edit(&mut s, crate::directives::SET, json!({"project":project_id,"directives":[]}));
+        let deletion = plan(&mut s);
+        assert_eq!(deletion["can_apply"], true, "{deletion}");
+        edit(&mut s, APPLY_UPDATE, json!({"plan_token":deletion["plan_token"]}));
+        let p = s.snapshot().unwrap();
+        assert!(p.net_registry.record(managed).unwrap().class_bindings.is_empty());
+        assert_eq!(p.net_registry.record(protected).unwrap().class_bindings, vec![crate::nets::ClassBinding { class: fast, origin: net_a }]);
+        assert!(p.board.applied_directives.is_empty());
+    }
+    s.open_snapshot(before_split);
+
     // Split net A -> surviving A (symbols 0-1) and new branch B (symbols 2-3).
     edit(&mut s, crate::DELETE_WIRE, json!({"wire":split_wire}));
     let net_b = net_of(&s, 2);
