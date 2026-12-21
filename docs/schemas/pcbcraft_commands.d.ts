@@ -1683,6 +1683,13 @@ export interface CommandSignatures {
       "width_nm": number;
     };
   }): unknown;
+  "pcb.add_layer_pair"(options: {
+    "board"?: string;
+    "bottom": string;
+    "expected_revision": number;
+    "role": ("assembly" | "body_3d" | "courtyard" | "fabrication" | "silkscreen" | "mask" | "paste" | "adhesive" | "mechanical");
+    "top": string;
+  }): unknown;
   "pcb.add_relation"(options: {
     "board"?: string;
     "driving"?: boolean;
@@ -2371,6 +2378,11 @@ export interface CommandSignatures {
     "expected_revision": number;
     "name"?: string;
     "setup"?: {
+      "layer_pairs"?: Array<{
+        "bottom": string;
+        "role": ("assembly" | "body_3d" | "courtyard" | "fabrication" | "silkscreen" | "mask" | "paste" | "adhesive" | "mechanical");
+        "top": string;
+      }>;
       "layers": Array<{
         "id": string;
         "name": string;
@@ -3003,6 +3015,11 @@ export interface CommandSignatures {
     "expected_revision": number;
     "resolve_existing_footprints"?: boolean;
     "setup"?: {
+      "layer_pairs"?: Array<{
+        "bottom": string;
+        "role": ("assembly" | "body_3d" | "courtyard" | "fabrication" | "silkscreen" | "mask" | "paste" | "adhesive" | "mechanical");
+        "top": string;
+      }>;
       "layers": Array<{
         "id": string;
         "name": string;
@@ -3203,6 +3220,9 @@ export interface CommandSignatures {
     "expected_revision": number;
   }): unknown;
   "pcb.inspect_layer_groups"(options: {
+    "board"?: string;
+  }): unknown;
+  "pcb.inspect_layer_pairs"(options: {
     "board"?: string;
   }): unknown;
   "pcb.inspect_model_states"(options: {
@@ -3521,6 +3541,11 @@ export interface CommandSignatures {
       "signal_layer": string;
     })>;
     "setup": {
+      "layer_pairs"?: Array<{
+        "bottom": string;
+        "role": ("assembly" | "body_3d" | "courtyard" | "fabrication" | "silkscreen" | "mask" | "paste" | "adhesive" | "mechanical");
+        "top": string;
+      }>;
       "layers": Array<{
         "id": string;
         "name": string;
@@ -4281,6 +4306,11 @@ export interface CommandSignatures {
   "pcb.relations"(options: {
     "board"?: string;
   }): unknown;
+  "pcb.remove_layer_pair"(options: {
+    "board"?: string;
+    "expected_revision": number;
+    "layer": string;
+  }): unknown;
   "pcb.remove_stitch_group"(options: {
     "board": string;
     "expected_revision": number;
@@ -4696,6 +4726,11 @@ export interface CommandSignatures {
       "signal_layer": string;
     })>;
     "setup": {
+      "layer_pairs"?: Array<{
+        "bottom": string;
+        "role": ("assembly" | "body_3d" | "courtyard" | "fabrication" | "silkscreen" | "mask" | "paste" | "adhesive" | "mechanical");
+        "top": string;
+      }>;
       "layers": Array<{
         "id": string;
         "name": string;

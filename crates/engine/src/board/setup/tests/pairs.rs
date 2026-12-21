@@ -196,16 +196,16 @@ fn setup_edits_keep_pairs_unless_their_layers_go() {
     assert_eq!(s.project().unwrap().board_setup().unwrap().layer_pairs(), pairs);
 }
 
-/// Pairs alone need board format 96, which every earlier board format refuses.
+/// Pairs alone need board format 101, which every earlier board format refuses.
 #[test]
-fn pairs_are_saved_in_board_format_96() {
+fn pairs_are_saved_in_board_format_101() {
     let mut s = session(2);
-    // `saved_board` checks the header: the current format without pairs, format 96 with them.
+    // `saved_board` checks the header: the current format without pairs, format 101 with them.
     let plain = saved_board(&s);
     let (front, back) = (id(&s, "Front paste"), id(&s, "Back paste"));
     apply(&mut s, ADD_LAYER_PAIR, json!({"role":"paste","top":front,"bottom":back}));
     let documents = saved_board(&s);
-    refused_because(&with_board_format(&documents, persistence::CURRENT_BOARD_FORMAT), "layer_pairs requires board format pcbcraft-board/96");
+    refused_because(&with_board_format(&documents, persistence::CURRENT_BOARD_FORMAT), "layer_pairs requires board format pcbcraft-board/101");
     refused_because(&with_board_format(&plain, persistence::LAYER_ROLE_BOARD_FORMAT), "that format requires one");
 }
 
@@ -276,28 +276,28 @@ fn pair_role_tokens_are_strict() {
     assert_eq!(BoardSetup::schema()["properties"]["layer_pairs"]["items"]["properties"]["role"], PairRole::schema());
 }
 
-/// Empty `layer_pairs` arrays are refused on load, hatched zones coexist with pairs in format 96
+/// Empty `layer_pairs` arrays are refused on load, hatched zones coexist with pairs in format 101
 /// and step back to format 95 when the last pair is removed, `pad_override_format` stays preserved
-/// through format 96, and metered encoding matches direct document encoding byte for byte.
+/// through format 101, and metered encoding matches direct document encoding byte for byte.
 #[test]
 fn empty_layer_pairs_hatched_zone_pad_override_and_metered_save() {
     let mut s = session(2);
     let plain = saved_board(&s);
     let path = persistence::test_board_path(&plain);
 
-    // An empty layer_pairs array in board.json is refused under both format 96 and earlier headers.
+    // An empty layer_pairs array in board.json is refused under both format 101 and earlier headers.
     let mut empty_in_59 = plain.clone();
     let mut board_json: Value = serde_json::from_slice(&plain[&path]).unwrap();
     board_json["setup"]["layer_pairs"] = json!([]);
     empty_in_59.insert(path.clone(), serde_json::to_vec(&board_json).unwrap());
-    refused_because(&empty_in_59, "layer_pairs requires board format pcbcraft-board/96");
+    refused_because(&empty_in_59, "layer_pairs requires board format pcbcraft-board/101");
 
-    let mut empty_in_96 = plain.clone();
+    let mut empty_in_101 = plain.clone();
     board_json["format"] = json!(persistence::LAYER_ROLE_BOARD_FORMAT);
-    empty_in_96.insert(path.clone(), serde_json::to_vec(&board_json).unwrap());
-    refused_because(&empty_in_96, "layer_pairs must be omitted when empty");
+    empty_in_101.insert(path.clone(), serde_json::to_vec(&board_json).unwrap());
+    refused_because(&empty_in_101, "layer_pairs must be omitted when empty");
 
-    // Add a hatched copper zone (format 95) and a layer pair (format 96), then remove the pair.
+    // Add a hatched copper zone (format 95) and a layer pair (format 101), then remove the pair.
     apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
     apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":25_400_000,"y_nm":0}));
     let symbols: Vec<String> = s.project().unwrap().symbols().iter().map(|symbol| symbol.id().to_owned()).collect();
@@ -322,7 +322,7 @@ fn empty_layer_pairs_hatched_zone_pad_override_and_metered_save() {
     let reopened = persistence::decode_documents(&both).unwrap();
     assert_eq!(persistence::encode_documents(reopened).unwrap(), both);
 
-    // Metered DocumentsEncoder steps one record at a time and emits identical bytes for format 96 pairs.
+    // Metered DocumentsEncoder steps one record at a time and emits identical bytes for format 101 pairs.
     let mut encoder = persistence::DocumentsEncoder::new(s.snapshot().unwrap());
     let metered = loop {
         if let Some(done) = encoder.step(1).unwrap() {
@@ -331,7 +331,7 @@ fn empty_layer_pairs_hatched_zone_pad_override_and_metered_save() {
     };
     assert_eq!(metered, both);
 
-    // pad_override_format stays true when a pair lifts the board to format 96.
+    // pad_override_format stays true when a pair lifts the board to format 101.
     let mut marked = (*s.snapshot().unwrap()).clone();
     std::sync::Arc::make_mut(&mut marked.board).pad_override_format = true;
     let marked_docs = persistence::encode_documents(std::sync::Arc::new(marked)).unwrap();

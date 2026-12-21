@@ -2854,6 +2854,14 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
                 return Err("board.json: layer_groups must be omitted when empty.".into());
             }
         }
+        if let Some(pairs) = value.get("layer_pairs") {
+            if !layer_role_format {
+                return Err(format!("board.json: layer_pairs requires board format {LAYER_ROLE_BOARD_FORMAT}."));
+            }
+            if pairs.as_array().is_some_and(Vec::is_empty) {
+                return Err("board.json: layer_pairs must be omitted when empty.".into());
+            }
+        }
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
@@ -5906,13 +5914,14 @@ const HEADER_LAYERS: u8 = 2;
 const HEADER_STRATA: u8 = 3;
 const HEADER_GROUPS: u8 = 4;
 const HEADER_CLOSE: u8 = 5;
-const HEADER_DONE: u8 = 6;
+const HEADER_PAIRS: u8 = 6;
+const HEADER_DONE: u8 = 7;
 
 /// Resumable board metadata header. Zone, arc, teardrop, pad-stack and write-format checks ran in
 /// the preceding metered passes; optional records are omitted when absent. One step writes the
-/// format line and setup opener, one setup material, layer, stratum or layer group record (with
-/// the list delimiters that follow it), or the stackup thickness fields and setup closer. A board
-/// without a setup writes its whole header in the opening step.
+/// format line and setup opener, one setup material, layer, stratum, layer group or layer pair
+/// record (with the list delimiters that follow it), or the stackup thickness fields and closer.
+/// A board without a setup writes its whole header in the opening step.
 #[derive(Default)]
 struct BoardHeaderSteps {
     phase: u8,
@@ -5929,6 +5938,7 @@ impl BoardHeaderSteps {
                 .saturating_add(setup.layers().len())
                 .saturating_add(stackup.strata.len())
                 .saturating_add(stackup.layer_groups.len())
+                .saturating_add(setup.layer_pairs().len())
         })
     }
 
@@ -6031,10 +6041,24 @@ impl BoardHeaderSteps {
                             write!(bytes, ",\n      \"{field}\": {}", serde_json::to_string(mask).map_err(|e| e.to_string())?).map_err(io)?;
                         }
                     }
-                    bytes.write_all(b"\n    }\n  },\n").map_err(io)?;
-                    self.enter(HEADER_DONE);
-                    return Ok(true);
+                    if setup.layer_pairs().is_empty() {
+                        bytes.write_all(b"\n    }\n  },\n").map_err(io)?;
+                        self.enter(HEADER_DONE);
+                        return Ok(true);
+                    }
+                    bytes.write_all(b"\n    },\n    \"layer_pairs\": [\n").map_err(io)?;
+                    self.enter(HEADER_PAIRS);
+                    return Ok(false);
                 }
+                HEADER_PAIRS => match self.row(bytes, setup.layer_pairs(), &mut wrote)? {
+                    Some(true) => {}
+                    Some(false) => return Ok(false),
+                    None => {
+                        bytes.write_all(b"    ]\n  },\n").map_err(io)?;
+                        self.enter(HEADER_DONE);
+                        return Ok(true);
+                    }
+                },
                 _ => return Err("invalid board header phase".into()),
             }
         }
