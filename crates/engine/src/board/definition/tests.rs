@@ -1968,7 +1968,7 @@ fn drawing_roles_preserve_castellated_pads_in_the_editor() {
     native["user_layers"] = json!([{"id":"notes","name":"Notes","visibility":"board","role":"fabrication_notes"}]);
     let footprint = read_saved(&serde_json::to_vec(&native).unwrap()).unwrap();
     let item = crate::authoring::Item::edit_footprint(&footprint).unwrap();
-    assert_eq!(item.format(), "pcbcraft-library-item/20");
+    assert_eq!(item.format(), "pcbcraft-library-item/21");
     let exported = item.export_native().unwrap();
     assert_eq!(exported["format"], ROLE_FORMAT);
     assert_eq!(exported["pads"], native["pads"]);
