@@ -97,6 +97,12 @@ impl PairRole {
             Self::Mechanical => drawing,
         }
     }
+
+    /// Whether a layer saved in an existing pair can stay paired when its purpose is unknown to
+    /// this build. Known purposes and known conflicting roles still go through [`Self::accepts`].
+    fn accepts_saved(self, layer: &Layer) -> bool {
+        self.accepts(layer) || (layer.unknown_purpose.is_some() && layer.role.as_ref().is_none_or(|role| !role.is_known()))
+    }
 }
 
 impl std::fmt::Display for PairRole {
@@ -177,7 +183,7 @@ pub(super) fn validate(pairs: &mut [LayerPair], layers: &[Layer]) -> Result<(), 
             return Err(format!("{} pair: a layer cannot be paired with itself", pair.role));
         }
         for layer in [top, bottom] {
-            if !pair.role.accepts(layer) {
+            if !pair.role.accepts_saved(layer) {
                 return Err(format!("{} pair: layer {} cannot stand in a {} pair", pair.role, layer.name, pair.role));
             }
             if !used.insert(layer.id) {
@@ -214,9 +220,34 @@ impl BoardSetup {
 
     /// A validated candidate with the given pair list in place of the current one.
     pub fn with_layer_pairs(&self, layer_pairs: Vec<LayerPair>) -> Result<Self, CommandError> {
-        Self::try_from(SetupRecords { materials: self.materials.clone(), layers: self.layers.clone(), stackup: self.stackup.clone(), layer_pairs })
-            .map_err(CommandError::InvalidParams)
+        let next = Self::try_from(SetupRecords {
+            materials: self.materials.clone(),
+            layers: self.layers.clone(),
+            stackup: self.stackup.clone(),
+            layer_pairs,
+        })
+        .map_err(CommandError::InvalidParams)?;
+        refuse_new_opaque_pairs(&next.layer_pairs, &next.layers, Some(self))?;
+        Ok(next)
     }
+}
+
+/// Command input may keep an existing pair whose endpoint has an opaque unknown purpose, but
+/// cannot create a new pair that relies on an unknown purpose instead of [`PairRole::accepts`].
+pub(super) fn refuse_new_opaque_pairs(pairs: &[LayerPair], layers: &[Layer], current: Option<&BoardSetup>) -> Result<(), CommandError> {
+    for pair in pairs {
+        if current.is_some_and(|before| before.layer_pairs.contains(pair)) {
+            continue;
+        }
+        for id in [pair.top, pair.bottom] {
+            if let Some(layer) = layers.iter().find(|layer| layer.id == id)
+                && !pair.role.accepts(layer)
+            {
+                return Err(CommandError::InvalidParams(format!("{} pair: layer {} cannot stand in a {} pair", pair.role, layer.name, pair.role)));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Read a non-nil layer UUID parameter.

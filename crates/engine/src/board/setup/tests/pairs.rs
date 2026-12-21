@@ -341,3 +341,104 @@ fn empty_layer_pairs_hatched_zone_pad_override_and_metered_save() {
     apply(&mut s, REMOVE_LAYER_PAIR, json!({"layer":front}));
     assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), hatched_only);
 }
+
+/// A saved pair whose endpoint has an unknown purpose and no explicit role still opens with the
+/// named warning, preserves the pair across unrelated edits and re-encodes byte-identically,
+/// without weakening known-purpose, side or uniqueness checks or allowing incompatible new pairs.
+#[test]
+fn saved_pair_with_unknown_endpoint_purpose_round_trips_without_authorizing_new_pairs() {
+    let mut s = paired_board();
+    let (front, back) = (id(&s, "Front assembly"), id(&s, "Back assembly"));
+    let (front_silk, back_silk) = (id(&s, "Front silkscreen"), id(&s, "Back silkscreen"));
+    apply(&mut s, ADD_LAYER_PAIR, json!({"role":"assembly","top":front,"bottom":back}));
+    let documents = saved_board(&s);
+    let path = persistence::test_board_path(&documents);
+
+    // Replace only the front assembly layer's purpose token, leaving the pair role, IDs and sides intact.
+    let text = String::from_utf8(documents[&path].clone()).unwrap();
+    let start = text.find("\"Front assembly\"").expect("Front assembly layer");
+    let offset = text[start..].find("\"assembly\"").expect("Front assembly purpose") + start;
+    let mut modified_text = text;
+    modified_text.replace_range(offset..offset + "\"assembly\"".len(), "\"Vendor-Assembly.v2\"");
+    let parsed: Value = serde_json::from_str(&modified_text).unwrap();
+    let find_layer = |name: &str| parsed["setup"]["layers"].as_array().unwrap().iter().find(|l| l["name"] == name).unwrap();
+    assert_eq!(find_layer("Front assembly")["purpose"], "Vendor-Assembly.v2");
+    assert_eq!(find_layer("Front assembly").get("role"), None);
+    assert_eq!(find_layer("Back assembly")["purpose"], "assembly");
+    assert_eq!(parsed["setup"]["layer_pairs"][0]["role"], "assembly");
+
+    let mut modified = documents.clone();
+    modified.insert(path.clone(), modified_text.into_bytes());
+
+    let reopened = persistence::decode_documents(&modified).unwrap();
+    let read = reopened.board_setup().unwrap();
+    assert!(read.layer_warnings().iter().any(|w| w.contains("Front assembly") && w.contains("Vendor-Assembly.v2")));
+    assert_eq!(read.layer_pairs(), &[LayerPair { role: PairRole::Assembly, top: front, bottom: back }]);
+    assert_eq!(persistence::encode_documents(reopened.clone()).unwrap(), modified);
+
+    // Side, uniqueness and known-purpose compatibility checks stay enforced on load.
+    let mut wrong_side = parsed.clone();
+    layer(&mut wrong_side["setup"], "Front assembly")["side"] = json!("back");
+    let mut wrong_side_docs = modified.clone();
+    wrong_side_docs.insert(path.clone(), serde_json::to_vec_pretty(&wrong_side).unwrap());
+    refused_because(&wrong_side_docs, "the top layer must be a front layer");
+
+    let mut duplicate = parsed.clone();
+    duplicate["setup"]["layer_pairs"].as_array_mut().unwrap().push(json!({"role":"mechanical","top":front,"bottom":id(&s, "Back mechanical")}));
+    let mut duplicate_docs = modified.clone();
+    duplicate_docs.insert(path.clone(), serde_json::to_vec_pretty(&duplicate).unwrap());
+    refused_because(&duplicate_docs, "layer Front assembly is already in a layer pair; a layer can be in at most one pair");
+
+    let mut known_user = parsed;
+    layer(&mut known_user["setup"], "Front assembly")["purpose"] = json!("user");
+    let mut known_user_docs = modified.clone();
+    known_user_docs.insert(path.clone(), serde_json::to_vec_pretty(&known_user).unwrap());
+    refused_because(&known_user_docs, "layer Front assembly cannot stand in a assembly pair");
+
+    // Subsequent unrelated edits preserve the existing opaque pair and its unknown purpose.
+    let mut opened = Session::default();
+    opened.open_snapshot(reopened);
+    assert_eq!(listed(&mut opened), [("assembly".to_owned(), front, back)]);
+
+    let mut renamed = setup(&opened);
+    renamed.as_object_mut().unwrap().remove("layer_pairs");
+    layer(&mut renamed, "Front silkscreen")["name"] = json!("Front silk");
+    apply(&mut opened, SET_BOARD_SETUP, json!({"setup":renamed}));
+    assert_eq!(listed(&mut opened), [("assembly".to_owned(), front, back)]);
+
+    let mut inspected = setup(&opened);
+    layer(&mut inspected, "Front silk")["name"] = json!("Front silkscreen");
+    apply(&mut opened, SET_BOARD_SETUP, json!({"setup":inspected}));
+    assert_eq!(listed(&mut opened), [("assembly".to_owned(), front, back)]);
+    assert_eq!(persistence::encode_documents(opened.snapshot().unwrap()).unwrap(), modified);
+
+    apply(&mut opened, ADD_LAYER_PAIR, json!({"role":"silkscreen","top":front_silk,"bottom":back_silk}));
+    assert_eq!(listed(&mut opened), [("assembly".to_owned(), front, back), ("silkscreen".to_owned(), front_silk, back_silk)]);
+    apply(&mut opened, REMOVE_LAYER_PAIR, json!({"layer":front_silk}));
+    assert_eq!(listed(&mut opened), [("assembly".to_owned(), front, back)]);
+
+    // Removing the opaque pair succeeds; re-creating an incompatible new pair with it is refused.
+    apply(&mut opened, REMOVE_LAYER_PAIR, json!({"layer":front}));
+    assert!(listed(&mut opened).is_empty());
+    let revision = opened.revision();
+    reject_because(
+        &mut opened,
+        ADD_LAYER_PAIR,
+        json!({"role":"assembly","top":front,"bottom":back,"expected_revision":revision}),
+        "layer Front assembly cannot stand in a assembly pair",
+    );
+    reject_because(
+        &mut opened,
+        ADD_LAYER_PAIR,
+        json!({"role":"silkscreen","top":front,"bottom":back_silk,"expected_revision":revision}),
+        "layer Front assembly cannot stand in a silkscreen pair",
+    );
+    let mut new_via_setup = setup(&opened);
+    new_via_setup["layer_pairs"] = json!([{"role":"assembly","top":front,"bottom":back}]);
+    reject_because(
+        &mut opened,
+        SET_BOARD_SETUP,
+        json!({"setup":new_via_setup,"expected_revision":revision}),
+        "layer Front assembly cannot stand in a assembly pair",
+    );
+}

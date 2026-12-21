@@ -798,6 +798,7 @@ impl BoardSetup {
                 )));
             }
         }
+        pairs::refuse_new_opaque_pairs(&self.layer_pairs, &self.layers, current)?;
         Ok(())
     }
 
