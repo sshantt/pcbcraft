@@ -842,17 +842,17 @@ readability off keep their earlier header and bytes.
 
 ### Hatched zones
 
-Boards with a [hatched zone](../pcb/copper-zone-outlines.md#hatched-fill) use `pcbcraft-board/95` unless format 97, 98, 99 or 100 applies.
+Boards with a [hatched zone](../pcb/copper-zone-outlines.md#hatched-fill) use `pcbcraft-board/95` unless format 97, 98, 99, 100 or 101 applies.
 The zone's `options` carry a `hatch` record with `line_width_nm`, `gap_nm` and `angle_mdeg`. The
 openings are derived and never saved. Format 95 accepts every format 94 record (readable text included), each optional, and
-requires a hatched zone. Only [format 97](#waivers), [format 98](#drill-and-slot-limits), [format 99](#via-spans) and [format 100](#jumper-waivers) also accept one. The writer checks for a hatched zone right after
+requires a hatched zone. Only [format 97](#waivers), [format 98](#drill-and-slot-limits), [format 99](#via-spans), [format 100](#jumper-waivers) and [format 101](#drawing-layer-roles) also accept one. The writer checks for a hatched zone right after
 waivers.
 Builds whose newest board format is 94 or lower report such a board as saved by a newer release, and
 making the last hatched zone solid returns the board to the format its other records need.
 
 ### Waivers
 
-Boards with [waived findings](../pcb/waivers.md) use `pcbcraft-board/97` (unless format 98, 99 or 100 applies) and a `waivers` array in
+Boards with [waived findings](../pcb/waivers.md) use `pcbcraft-board/97` (unless format 98, 99, 100 or 101 applies) and a `waivers` array in
 UUID order. Each record has its `id`, the finding's `kind`, the sorted `items` it names, the
 accepted `measure` (`value` and `limit` in nanometres, or numbers of spokes for `thermal_spokes`;
 `parallel_run` adds the `gap_limit` in nanometres, `thermal_spokes` the zone `layer` UUID and
@@ -860,15 +860,15 @@ accepted `measure` (`value` and `limit` in nanometres, or numbers of spokes for 
 the position `at` and the `reason`. `measure` is omitted for kinds that measure nothing. A record
 may name objects that are no longer on the board; the design check reports it as stale. Format 97
 accepts every format 95 record and reference-only dimensions, each optional, hatched zones, readable text, pair members, parallel run limits and QR codes included, and
-requires a nonempty array. [Formats 98](#drill-and-slot-limits), [99](#via-spans) and [100](#jumper-waivers) also accept a nonempty array. All other headers refuse the array, even an empty one. The writer checks for jumper waivers before spans and drill limits, then for ordinary waivers. Builds whose newest
+requires a nonempty array. [Formats 98](#drill-and-slot-limits), [99](#via-spans), [100](#jumper-waivers) and [101](#drawing-layer-roles) also accept a nonempty array. All other headers refuse the array, even an empty one. The writer checks for drawing-layer roles first, then jumper waivers, spans, drill limits and ordinary waivers. Builds whose newest
 board format is 96 or lower report such a board as saved by a newer release, and removing the last
 waiver returns the board to the format its other records need.
 
 ### Jumper waivers
 
-`pcbcraft-board/100` requires at least one saved `jumper_nets` waiver, active or stale. Running
+`pcbcraft-board/100` (unless [format 101](#drawing-layer-roles) applies) requires at least one saved `jumper_nets` waiver, active or stale. Running
 DRC alone does not change the format. Format 100 allows the other format 99 records, including
-via spans and drill limits, but does not require them. Earlier formats reject both the new
+via spans and drill limits, but does not require them; [format 101](#drawing-layer-roles) also accepts `jumper_nets` waivers optionally. Earlier formats reject both the new
 waiver kind and its `jumper_conflict` field.
 
 A `jumper_nets` waiver adds `jumper_conflict`, a 32-byte SHA-256 digest of the ordered compact
@@ -881,14 +881,14 @@ ones) in the DRC card or with `pcb.remove_waiver`, and save before returning to 
 ### Drill and slot limits
 
 A non-default [drill or slot limit](../pcb/board-rules.md) selects `pcbcraft-rules/2` in
-`pcbcraft-board/98` ahead of other board formats except [format 99](#via-spans) and [format 100](#jumper-waivers), which also accept them. Format 98 requires such a limit or a waiver for one
+`pcbcraft-board/98` ahead of other board formats except [format 99](#via-spans), [format 100](#jumper-waivers) and [format 101](#drawing-layer-roles), which also accept them. Format 98 requires such a limit or a waiver for one
 and accepts the format 97 records optionally, including hatched zones and both reference and
 driving dimensions. Clearing the last limit restores the format selected by the remaining
 features, including format 96 for reference-only dimensions when no higher-priority feature applies.
 
 ### Via spans
 
-Boards with a blind or buried via use `pcbcraft-board/99` unless a jumper waiver requires format 100. The via's record has a `span` with the
+Boards with a blind or buried via use `pcbcraft-board/99` unless a jumper waiver requires format 100 or [drawing layer roles](#drawing-layer-roles) require format 101. The via's record has a `span` with the
 UUIDs of its first and last copper layer, `start` being the one nearer the top:
 
 ```json
@@ -936,7 +936,7 @@ and returns to format 85 with the arcs unchanged when its last stitch group is
 removed. A board where a dimension stores a slanted edge saves the arcs under
 format 87 (88 with a [solder mask rule](#solder-mask-rules), 89 with a
 [matching-group path member](#matching-group-path-members), 90 with
-[Keep layout](#dimension-follow-setting), 91 with a [code](#code-drawings), 92 with [parallel run limits](#parallel-run-limits), 93 with [a pair member or pair skew limit](#matching-group-pair-members), 94 with [readable text](#silkscreen-text-readability), 95 with [a hatched zone](#hatched-zones), 97 with [waived findings](#waivers), 98 with [drill and slot limits](#drill-and-slot-limits), 99 with [a blind or buried via](#via-spans), or 100 with [a jumper waiver](#jumper-waivers)). Empty `arcs` arrays and drawing arcs under headers other than 85 to 95 and 97–101
+[Keep layout](#dimension-follow-setting), 91 with a [code](#code-drawings), 92 with [parallel run limits](#parallel-run-limits), 93 with [a pair member or pair skew limit](#matching-group-pair-members), 94 with [readable text](#silkscreen-text-readability), 95 with [a hatched zone](#hatched-zones), 97 with [waived findings](#waivers), 98 with [drill and slot limits](#drill-and-slot-limits), 99 with [a blind or buried via](#via-spans), 100 with [a jumper waiver](#jumper-waivers), or 101 with [drawing layer roles](#drawing-layer-roles)). Empty `arcs` arrays and drawing arcs under headers other than 85 to 95 and 97–101
 are refused.
 Without a slanted edge, removing
 all drawing arcs restores format 84 (with exact reference review lineage), 83 (with
@@ -3124,13 +3124,18 @@ format. Project formats 75, 76 and 78–83 accept the same document and set `"si
 `project.json` when it exists; otherwise the field is omitted and a `simulation.json` in the
 folder does not belong to the project. Standalone `.pcsim` files remain supported for setup import and export.
 
-## Drawing layer purposes
+## Drawing layer roles
 
 Board setup layers may use the [mechanical drawing roles](../technical-layers.md).
-The sided purposes `assembly` and `body_3d` and the optional layer `role` use the
-existing layer record under [board format 97](#drawing-layer-roles). Under that
-header the reader treats an unrecognized purpose as `user`, retains its original
-spelling on save and reports the layer name and token in
+The sided purposes `assembly` and `body_3d`, the optional layer `role`, and any
+preserved unknown purpose use the existing layer record under `pcbcraft-board/101`.
+Format 101 requires at least one of those additions, accepts every format 100
+record optionally (including jumper waivers, via spans, drill and slot limits,
+waivers, and hatched zones), and takes precedence over formats 97–100 and earlier
+board formats when those features coexist. Earlier headers refuse `role`,
+`assembly`, `body_3d`, and unrecognized purposes. Under `pcbcraft-board/101` the
+reader treats an unrecognized purpose as `user`, retains its original spelling on
+save and reports the layer name and token in
 `project.board.layer_warnings` on project inspection. Such a purpose must be 1–80
 characters without surrounding whitespace or control characters, and must not
 spell a known purpose. Setup commands keep it only when it comes back unchanged

@@ -740,7 +740,7 @@ impl BoardSetup {
         &self.layers
     }
 
-    /// Whether any layer uses the vocabulary of board format 97: a role, the assembly or body_3d
+    /// Whether any layer uses the vocabulary of board format 101: a role, the assembly or body_3d
     /// purpose, or a purpose kept from a file because this build does not know it.
     pub(crate) fn requires_role_format(&self) -> bool {
         self.layers.iter().any(|layer| {

@@ -680,4 +680,4 @@ and `assembly`, `body_3d` and `courtyard` to technical layer references with
 `mounting` or `opposite` side. It requires at least one of these additions.
 Unknown user-layer role tokens survive save and appear in `unknown_layer_roles`
 on the inspected footprint catalog entry. Roles alone do not pair layers.
-The editable draft uses `pcbcraft-library-item/20`, which also permits castellated pads.
+The editable draft uses `pcbcraft-library-item/21`, which also permits castellated pads (`pcbcraft-library-item/20` is reserved for symbol swap groups).

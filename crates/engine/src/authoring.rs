@@ -996,7 +996,7 @@ impl Item {
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     /// Choose the authoring format that can retain the complete definition, including analytic lands and pad groups.
     /// A drawing-layer role, or artwork or a field on the assembly, 3D body or courtyard layer,
-    /// selects format 20, which keeps every other feature. Otherwise use the first applicable format below.
+    /// selects format 21, which keeps every other feature. Otherwise use the first applicable format below.
     /// Castellated pads select format 19.
     /// A hole tolerance or press-fit selects format 18.
     /// A rule area that allows pad nets selects format 17.
