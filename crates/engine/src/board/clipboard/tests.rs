@@ -766,7 +766,8 @@ fn board_clipboard_refuses_layer_roles_new_purposes_and_unknown_purposes() {
         .unwrap();
         view(s).drawings().iter().find(|d| !before.contains(&d.id)).unwrap().id
     };
-    let user_draw = add_seg(&mut s, layer_id(&s, "User Notes"));
+    let user_layer = layer_id(&s, "User Notes");
+    let user_draw = add_seg(&mut s, user_layer);
     let text = s
         .execute(COPY, &json!({"items": {"drawings": [user_draw]}, "expected_revision": s.revision()}))
         .unwrap()["clipboard"]
@@ -806,7 +807,8 @@ fn board_clipboard_refuses_layer_roles_new_purposes_and_unknown_purposes() {
     }
 
     for name in ["Front Assembly", "Back Body", "Role Notes"] {
-        let drawing = add_seg(&mut s, layer_id(&s, name));
+        let target_layer = layer_id(&s, name);
+        let drawing = add_seg(&mut s, target_layer);
         let before = s.snapshot().unwrap();
         for command in [COPY, CUT] {
             let error = s
