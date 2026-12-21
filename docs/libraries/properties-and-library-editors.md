@@ -348,7 +348,7 @@ optional records are removed, or [`pcbcraft-footprint/23`](footprint-schema.md#f
 for a footprint with filled silkscreen artwork, or
 [`pcbcraft-footprint/24`](footprint-schema-v14.md#allow-the-nets-of-some-pads) with a rule area that allows pad nets, or
 [`pcbcraft-footprint/25`](footprint-schema-v14.md#hole-tolerance-and-press-fit) with a hole tolerance or press-fit.
-A castellated pad selects [`pcbcraft-footprint/26`](footprint-schema.md#castellated-pads) instead. Older published and project-pinned revisions
+A castellated pad selects [`pcbcraft-footprint/26`](footprint-schema.md#castellated-pads) instead, and drawing-layer roles select [`pcbcraft-footprint/27`](footprint-schema.md#drawing-layer-roles). Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
 and stable editor primitive IDs. If the license is unknown, record it before
 saving or exporting. Native source registration/search is available through

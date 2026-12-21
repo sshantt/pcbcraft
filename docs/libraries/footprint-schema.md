@@ -645,7 +645,7 @@ when it has pads and draws no courtyard. The field is written only when true;
 explicit `false` is rejected.
 
 A definition carrying a courtyard height band or `courtyard_required: true`
-uses `pcbcraft-footprint/22` through `/26` according to its other features. All carry every format 21 feature alongside optional
+uses `pcbcraft-footprint/22` through `/27` according to its other features. All carry every format 21 feature alongside optional
 courtyard height metadata. Earlier
 formats (including format 21) refuse courtyard height bands and
 `courtyard_required`. A format 22 footprint without pads needs at least one
