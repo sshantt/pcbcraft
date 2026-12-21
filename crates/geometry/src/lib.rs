@@ -22,6 +22,7 @@
 /// Whether this build includes the solid-body and STEP kernel.
 pub const HAS_STEP_KERNEL: bool = cfg!(any(not(target_arch = "wasm32"), feature = "wasm-kernel"));
 
+pub mod distance;
 mod guard;
 #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-kernel"))]
 mod kernel;
@@ -213,6 +214,8 @@ impl Transform {
 pub struct Body {
     name: String,
     solid: kernel::KernelBody,
+    // Construction provenance, not a bound inferred from a display mesh.
+    block: Option<BoundingBox>,
 }
 
 impl fmt::Debug for Body {
@@ -243,7 +246,7 @@ impl Body {
         point_mm(far)?;
         let size = point_mm(size_nm)?;
         let solid = kernel::cuboid(origin, size)?;
-        Ok(Body { name, solid })
+        Ok(Body { name, solid, block: Some(BoundingBox { min_nm: origin_nm, max_nm: far }) })
     }
 
     /// The body's name: the STEP solid's own name, else its product's; empty when it has none.
@@ -294,7 +297,8 @@ impl Body {
     pub fn transformed(&self, transform: &Transform) -> Result<Body> {
         let matrix = transform.matrix_mm()?;
         let solid = kernel::transformed(&self.solid, &matrix)?;
-        Ok(Body { name: self.name.clone(), solid })
+        let block = self.block.as_ref().and_then(|b| distance::placed_block(b, transform));
+        Ok(Body { name: self.name.clone(), solid, block })
     }
 }
 
@@ -447,7 +451,7 @@ pub fn read_step_bounded(bytes: &[u8], limits: StepReadLimits, cancelled: &dyn F
 
 /// Convert the kernel's millimetre read output into nanometre [`StepRead`] values.
 fn step_read_from_kernel(read: kernel::Read) -> Result<StepRead> {
-    let bodies = read.bodies.into_iter().map(|(name, solid)| Body { name, solid }).collect();
+    let bodies = read.bodies.into_iter().map(|(name, solid)| Body { name, solid, block: None }).collect();
     let placements = read
         .placements
         .iter()
