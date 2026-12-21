@@ -771,9 +771,7 @@ fn board_clipboard_refuses_layer_roles_new_purposes_and_unknown_purposes() {
     };
     let user_layer = layer_id(&s, "User Notes");
     let user_draw = add_seg(&mut s, user_layer);
-    let text = s
-        .execute(COPY, &json!({"items": {"drawings": [user_draw]}, "expected_revision": s.revision()}))
-        .unwrap()["clipboard"]
+    let text = s.execute(COPY, &json!({"items": {"drawings": [user_draw]}, "expected_revision": s.revision()})).unwrap()["clipboard"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -814,10 +812,7 @@ fn board_clipboard_refuses_layer_roles_new_purposes_and_unknown_purposes() {
         let drawing = add_seg(&mut s, target_layer);
         let before = s.snapshot().unwrap();
         for command in [COPY, CUT] {
-            let error = s
-                .execute(command, &json!({"items": {"drawings": [drawing]}, "expected_revision": s.revision()}))
-                .unwrap_err()
-                .to_string();
+            let error = s.execute(command, &json!({"items": {"drawings": [drawing]}, "expected_revision": s.revision()})).unwrap_err().to_string();
             assert!(error.contains("not supported by the board clipboard format"), "{name}/{command}: {error}");
             assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
         }
@@ -861,9 +856,7 @@ fn layer_mapping_never_matches_ordinary_user_layer_to_unknown_purpose() {
         )
         .unwrap();
     let draw = view(&source).drawings()[0].id;
-    let text = source
-        .execute(COPY, &json!({"items": {"drawings": [draw]}, "expected_revision": source.revision()}))
-        .unwrap()["clipboard"]
+    let text = source.execute(COPY, &json!({"items": {"drawings": [draw]}, "expected_revision": source.revision()})).unwrap()["clipboard"]
         .as_str()
         .unwrap()
         .to_owned();
