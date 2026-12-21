@@ -2374,7 +2374,8 @@ export interface CommandSignatures {
       "layers": Array<{
         "id": string;
         "name": string;
-        "purpose": ("copper" | "mask" | "paste" | "silkscreen" | "adhesive" | "fabrication" | "courtyard" | "outline" | "mechanical" | "user");
+        "purpose": ("copper" | "mask" | "paste" | "silkscreen" | "adhesive" | "fabrication" | "courtyard" | "assembly" | "body_3d" | "outline" | "mechanical" | "user");
+        "role"?: string;
         "side"?: ("front" | "back");
       }>;
       "materials"?: Array<{
@@ -3005,7 +3006,8 @@ export interface CommandSignatures {
       "layers": Array<{
         "id": string;
         "name": string;
-        "purpose": ("copper" | "mask" | "paste" | "silkscreen" | "adhesive" | "fabrication" | "courtyard" | "outline" | "mechanical" | "user");
+        "purpose": ("copper" | "mask" | "paste" | "silkscreen" | "adhesive" | "fabrication" | "courtyard" | "assembly" | "body_3d" | "outline" | "mechanical" | "user");
+        "role"?: string;
         "side"?: ("front" | "back");
       }>;
       "materials"?: Array<{
@@ -3522,7 +3524,8 @@ export interface CommandSignatures {
       "layers": Array<{
         "id": string;
         "name": string;
-        "purpose": ("copper" | "mask" | "paste" | "silkscreen" | "adhesive" | "fabrication" | "courtyard" | "outline" | "mechanical" | "user");
+        "purpose": ("copper" | "mask" | "paste" | "silkscreen" | "adhesive" | "fabrication" | "courtyard" | "assembly" | "body_3d" | "outline" | "mechanical" | "user");
+        "role"?: string;
         "side"?: ("front" | "back");
       }>;
       "materials"?: Array<{
@@ -4696,7 +4699,8 @@ export interface CommandSignatures {
       "layers": Array<{
         "id": string;
         "name": string;
-        "purpose": ("copper" | "mask" | "paste" | "silkscreen" | "adhesive" | "fabrication" | "courtyard" | "outline" | "mechanical" | "user");
+        "purpose": ("copper" | "mask" | "paste" | "silkscreen" | "adhesive" | "fabrication" | "courtyard" | "assembly" | "body_3d" | "outline" | "mechanical" | "user");
+        "role"?: string;
         "side"?: ("front" | "back");
       }>;
       "materials"?: Array<{
