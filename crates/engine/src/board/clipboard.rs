@@ -700,6 +700,9 @@ impl BoardFragment {
         let mut layers = BTreeMap::new();
         let mut uuids = BTreeSet::new();
         for layer in &envelope.layers {
+            if layer.requires_role_format() {
+                return Err(invalid("layer roles, assembly/3D body purposes and unknown purposes are not supported by the board clipboard format"));
+            }
             if layer.id.is_nil()
                 || layers.insert(layer.id, layer).is_some()
                 || layer.name.trim() != layer.name
@@ -775,6 +778,9 @@ impl BoardFragment {
     pub fn to_text(&self) -> Result<String, CommandError> {
         if self.footprints.iter().any(|footprint| footprint.locked) {
             return Err(invalid("footprint locks are not supported by the board clipboard format"));
+        }
+        if self.layers.iter().any(Layer::requires_role_format) {
+            return Err(invalid("layer roles, assembly/3D body purposes and unknown purposes are not supported by the board clipboard format"));
         }
         let pinned_format = circuit_format(&self.circuits);
         let has_arcs = !self.arcs.is_empty();
@@ -869,9 +875,10 @@ impl BoardFragment {
         }
         let mut result = BTreeMap::new();
         for source in &self.layers {
-            let compatible = |layer: &&Layer| layer.purpose == source.purpose && layer.side == source.side;
+            let compatible =
+                |layer: &&Layer| layer.purpose == source.purpose && layer.unknown_purpose == source.unknown_purpose && layer.side == source.side;
             let target = if let Some(id) = explicit.get(&source.id) {
-                destination.iter().find(|l| l.id == *id && l.purpose == source.purpose)
+                destination.iter().find(|l| l.id == *id && l.purpose == source.purpose && l.unknown_purpose == source.unknown_purpose)
             } else if let Some(same) = destination.iter().find(|l| l.id == source.id).filter(compatible) {
                 Some(same)
             } else {

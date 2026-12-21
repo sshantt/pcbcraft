@@ -121,6 +121,14 @@ impl From<SavedLayer> for Layer {
     }
 }
 
+impl Layer {
+    /// Whether this layer uses board format 101 vocabulary: a role, the assembly or body_3d
+    /// purpose, or a purpose kept from a file because this build does not know it.
+    pub(crate) fn requires_role_format(&self) -> bool {
+        self.role.is_some() || self.unknown_purpose.is_some() || matches!(self.purpose, LayerPurpose::Assembly | LayerPurpose::Body3d)
+    }
+}
+
 impl From<Layer> for SavedLayer {
     fn from(layer: Layer) -> Self {
         let purpose = match (layer.purpose, layer.unknown_purpose) {
@@ -743,9 +751,7 @@ impl BoardSetup {
     /// Whether any layer uses the vocabulary of board format 101: a role, the assembly or body_3d
     /// purpose, or a purpose kept from a file because this build does not know it.
     pub(crate) fn requires_role_format(&self) -> bool {
-        self.layers.iter().any(|layer| {
-            layer.role.is_some() || layer.unknown_purpose.is_some() || matches!(layer.purpose, LayerPurpose::Assembly | LayerPurpose::Body3d)
-        })
+        self.layers.iter().any(Layer::requires_role_format)
     }
 
     /// Command input names only the purposes this build knows. A purpose kept from a file is
