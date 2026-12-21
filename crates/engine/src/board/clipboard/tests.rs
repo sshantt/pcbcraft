@@ -762,7 +762,10 @@ fn board_clipboard_refuses_layer_roles_new_purposes_and_unknown_purposes() {
     let add_seg = |s: &mut Session, layer: Uuid| -> Uuid {
         let before: BTreeSet<_> = view(s).drawings().iter().map(|d| d.id).collect();
         let pts = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }];
-        s.apply(crate::ADD_DRAWING, &json!({"layer": layer, "points": pts, "closed": false, "expected_revision": s.revision()}))
+        s.apply(
+            crate::ADD_DRAWING,
+            &json!({"layer": layer, "points": pts, "closed": false, "stroke_nm": 150_000, "expected_revision": s.revision()}),
+        )
         .unwrap();
         view(s).drawings().iter().find(|d| !before.contains(&d.id)).unwrap().id
     };
@@ -852,7 +855,10 @@ fn layer_mapping_never_matches_ordinary_user_layer_to_unknown_purpose() {
     let source_layer = view(&source).layers().into_iter().find(|l| l.name == "Front User").unwrap().id;
     let pts = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }];
     source
-        .apply(crate::ADD_DRAWING, &json!({"layer": source_layer, "points": pts, "closed": false, "expected_revision": source.revision()}))
+        .apply(
+            crate::ADD_DRAWING,
+            &json!({"layer": source_layer, "points": pts, "closed": false, "stroke_nm": 150_000, "expected_revision": source.revision()}),
+        )
         .unwrap();
     let draw = view(&source).drawings()[0].id;
     let text = source
