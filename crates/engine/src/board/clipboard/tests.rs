@@ -757,7 +757,7 @@ fn board_clipboard_refuses_layer_roles_new_purposes_and_unknown_purposes() {
             layer["role"] = json!("fabrication_notes");
         }
     }
-    s.apply(crate::SET_BOARD_SETUP, &json!({"setup": edit, "expected_revision": s.revision()})).unwrap();
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup": edit, "resolve_existing_footprints": true, "expected_revision": s.revision()})).unwrap();
     let layer_id = |s: &Session, name: &str| view(s).layers().into_iter().find(|l| l.name == name).unwrap().id;
     let add_seg = |s: &mut Session, layer: Uuid| -> Uuid {
         let before: BTreeSet<_> = view(s).drawings().iter().map(|d| d.id).collect();
@@ -846,7 +846,9 @@ fn layer_mapping_never_matches_ordinary_user_layer_to_unknown_purpose() {
         .unwrap()
         .with_added_technical_layer("Front User".into(), LayerPurpose::User, Some(Side::Front))
         .unwrap();
-    source.apply(crate::SET_BOARD_SETUP, &json!({"setup": setup, "expected_revision": source.revision()})).unwrap();
+    source
+        .apply(crate::SET_BOARD_SETUP, &json!({"setup": setup, "resolve_existing_footprints": true, "expected_revision": source.revision()}))
+        .unwrap();
     let source_layer = view(&source).layers().into_iter().find(|l| l.name == "Front User").unwrap().id;
     let pts = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }];
     source
@@ -870,7 +872,7 @@ fn layer_mapping_never_matches_ordinary_user_layer_to_unknown_purpose() {
         .unwrap()
         .with_added_technical_layer("Front Vendor".into(), LayerPurpose::Assembly, Some(Side::Front))
         .unwrap();
-    dest.apply(crate::SET_BOARD_SETUP, &json!({"setup": setup, "expected_revision": dest.revision()})).unwrap();
+    dest.apply(crate::SET_BOARD_SETUP, &json!({"setup": setup, "resolve_existing_footprints": true, "expected_revision": dest.revision()})).unwrap();
     let mut docs = encode_documents(dest.snapshot().unwrap()).unwrap();
     let path = crate::persistence::test_board_path(&docs);
     let raw = String::from_utf8(docs[&path].clone()).unwrap().replace("\"assembly\"", "\"Vendor-Assembly.v2\"");
@@ -894,7 +896,9 @@ fn layer_mapping_never_matches_ordinary_user_layer_to_unknown_purpose() {
         .unwrap()
         .with_added_technical_layer("Front Ordinary User".into(), LayerPurpose::User, Some(Side::Front))
         .unwrap();
-    opened.apply(crate::SET_BOARD_SETUP, &json!({"setup": with_user, "expected_revision": opened.revision()})).unwrap();
+    opened
+        .apply(crate::SET_BOARD_SETUP, &json!({"setup": with_user, "resolve_existing_footprints": true, "expected_revision": opened.revision()}))
+        .unwrap();
     let ordinary_layer = view(&opened).layers().into_iter().find(|l| l.name == "Front Ordinary User").unwrap().id;
     let mapped = fragment.layer_mapping(opened.project().unwrap(), &BTreeMap::new()).unwrap();
     assert_eq!(mapped.get(&source_layer), Some(&ordinary_layer));
