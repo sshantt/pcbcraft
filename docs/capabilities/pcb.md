@@ -421,7 +421,7 @@
 - Front/back [layer pairs](../technical-layers.md#frontback-pairs) by role (assembly, 3D body,
   courtyard, fabrication, silkscreen, mask, paste, adhesive, mechanical), shown and edited in
   Board setup and through `pcb.inspect_layer_pairs`, `pcb.add_layer_pair` and
-  `pcb.remove_layer_pair` (board format 96).
+  `pcb.remove_layer_pair` (board format 101).
 - Sourced thermal conductivity, thermal expansion, dielectric strength and CTI material reports with
   read-only technical details and at least board format 25/setup profile 3 persistence.
 - Validated layer catalog and uniform rigid stackup, custom materials, sourced Tg/Dk/Df reports,
