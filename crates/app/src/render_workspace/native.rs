@@ -198,7 +198,7 @@ pub(crate) struct State {
     #[cfg(not(target_arch = "wasm32"))]
     trace: LiveTrace,
     #[cfg(not(target_arch = "wasm32"))]
-    root_revision: Option<u64>,
+    opening: Option<(u64, Option<Uuid>)>,
     #[cfg(not(target_arch = "wasm32"))]
     scene: u64,
     #[cfg(not(target_arch = "wasm32"))]
@@ -317,7 +317,7 @@ impl State {
             camera: self.camera,
             fit: self.fit,
             #[cfg(not(target_arch = "wasm32"))]
-            root_revision: self.root_revision,
+            opening: self.opening,
             #[cfg(not(target_arch = "wasm32"))]
             scene: next_scene(),
             ..Self::default()
@@ -360,7 +360,7 @@ impl State {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn enclosure_request(&self, view: ViewId) -> Option<EnclosureRequest> {
-        Some(EnclosureRequest { view, target: self.target?, root_revision: self.root_revision?, scene: self.scene })
+        Some(EnclosureRequest { view, target: self.target?, root_revision: self.opening?.0, scene: self.scene })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -383,9 +383,13 @@ impl State {
 
     /// Clear a transient reference when the editor opens or creates a different project.
     #[cfg(not(target_arch = "wasm32"))]
-    fn sync_opening(&mut self, root_revision: u64) -> bool {
-        if self.root_revision != Some(root_revision) {
-            if self.root_revision.replace(root_revision).is_some() || self.enclosure.is_some() || self.enclosure_error.is_some() {
+    fn sync_opening(&mut self, session: &Session) -> bool {
+        // Undoable replacements can change the project without changing the history root.
+        let opening = (session.history_root_revision(), session.project().map(Project::id));
+        let has_reference = self.enclosure.is_some() || self.enclosure_error.is_some();
+        let board_missing = has_reference && self.target.and_then(|target| session.project()?.board_view(target)).is_none();
+        if self.opening != Some(opening) || board_missing {
+            if self.opening.replace(opening).is_some() || has_reference {
                 self.replace_enclosure(None);
             } else {
                 self.scene = next_scene();
@@ -1083,7 +1087,7 @@ impl PcbApp {
         view.manufacturing = None;
         let state = view.render.get_or_insert_with(State::default);
         #[cfg(not(target_arch = "wasm32"))]
-        if state.sync_opening(self.session.history_root_revision()) {
+        if state.sync_opening(&self.session) {
             self.render_worker.cancel_enclosure_for_view(id);
         }
         if let Some(target) = target {
@@ -1179,6 +1183,7 @@ impl PcbApp {
     fn enclosure_job_current(&self, request: &EnclosureRequest) -> bool {
         let root_revision = self.session.history_root_revision();
         request.root_revision == root_revision
+            && self.session.project().is_some_and(|project| project.board_view(request.target).is_some())
             && self
                 .views
                 .view(request.view)
@@ -1191,6 +1196,12 @@ impl PcbApp {
     /// cancellation leave any existing reference intact.
     #[cfg(not(target_arch = "wasm32"))]
     fn poll_enclosure(&mut self, ctx: &Context) {
+        // A hidden pane may survive a project replacement without drawing a frame.
+        for state in self.views.all_mut().filter_map(|view| view.render.as_mut()) {
+            if state.enclosure.is_some() || state.enclosure_error.is_some() {
+                state.sync_opening(&self.session);
+            }
+        }
         let Some(job) = &self.render_worker.enclosure else { return };
         if !self.enclosure_job_current(&job.request) {
             self.render_worker.cancel_enclosure();
@@ -1459,9 +1470,7 @@ impl PcbApp {
         let host = self.views.host;
         let focused = self.views.active.id() == id;
         #[cfg(not(target_arch = "wasm32"))]
-        let root_revision = self.session.history_root_revision();
-        #[cfg(not(target_arch = "wasm32"))]
-        let opening_changed = self.views.view_mut(id).and_then(|view| view.render.as_mut()).is_some_and(|state| state.sync_opening(root_revision));
+        let opening_changed = self.views.view_mut(id).and_then(|view| view.render.as_mut()).is_some_and(|state| state.sync_opening(&self.session));
         #[cfg(not(target_arch = "wasm32"))]
         if opening_changed {
             self.render_worker.cancel_enclosure_for_view(id);
@@ -2316,6 +2325,60 @@ mod tests {
         assert!((restored.min.x - bare.0).abs() < 0.001 && (restored.max.x - bare.1).abs() < 0.001);
         assert_eq!(h.state().session.revision(), revision);
         assert_eq!(h.state().session.inspect(), before);
+    }
+
+    #[test]
+    fn step_enclosure_rejects_a_missing_board_even_when_the_pane_still_targets_it() {
+        let mut h = harness();
+        h.state_mut().run("project.new", &json!({"create_board": true}));
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.place_render(&ctx, Placement::Here).unwrap();
+        let id = app.views.active.id();
+        let state = app.views.active.render.as_mut().unwrap();
+        // Model the pane and job left behind after the target disappears from the project.
+        let target = state.target.as_mut().unwrap();
+        target.board = Uuid::from_u128(target.board.as_u128() ^ 1);
+        state.enclosure_error = Some("Previous import failed".into());
+        let request = state.enclosure_request(id).unwrap();
+        assert!(!app.enclosure_job_current(&request));
+        app.poll_enclosure(&ctx);
+        assert!(app.views.active.render.as_ref().unwrap().enclosure_error.is_none());
+    }
+
+    #[test]
+    fn step_enclosure_drops_loaded_and_pending_references_on_undoable_project_replacement() {
+        let mut h = harness();
+        h.state_mut().run("project.new", &json!({"create_board": true}));
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.place_render(&ctx, Placement::Here).unwrap();
+        let id = app.views.active.id();
+        let root = app.session.history_root_revision();
+        let body = pcbcraft_geometry::Body::cuboid("Reference", [0; 3], [8_000_000; 3]).unwrap();
+        let bytes = pcbcraft_geometry::write_step("Reference", &[body]).unwrap();
+        let preview = Arc::new(pcbcraft_board_solid::enclosure::preview(&bytes, StepPlacement::default()).unwrap());
+        let state = app.views.active.render.as_mut().unwrap();
+        state.replace_enclosure(Some(preview));
+        state.enclosure_error = Some("Previous import failed".into());
+        let request = state.enclosure_request(id).unwrap();
+        assert!(app.enclosure_job_current(&request));
+        let (_sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Progress::new(&ctx, app.views.host, "test");
+        app.render_worker.enclosure = Some(enclosure::Job { request: request.clone(), receiver, progress, cancel: Arc::clone(&cancel) });
+        assert!(app.render_worker.enclosure_busy());
+
+        app.session.apply("project.new", &json!({"create_board": true})).unwrap();
+        assert_eq!(app.session.history_root_revision(), root);
+        assert_ne!(app.session.project().unwrap().id(), request.target.project);
+        assert!(!app.enclosure_job_current(&request));
+        app.poll_enclosure(&ctx);
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(!app.render_worker.enclosure_busy());
+        let state = app.views.active.render.as_ref().unwrap();
+        assert!(state.enclosure.is_none());
+        assert!(state.enclosure_error.is_none());
     }
 
     /// Leaving and re-entering 3D on the same pane must discard a pending STEP import,
