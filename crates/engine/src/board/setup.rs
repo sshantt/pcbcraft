@@ -27,7 +27,7 @@ pub use presets::StackupPreset;
 pub use solder_mask::SolderMask;
 
 /// Resource limits for the first format, not identities or fixed layer-number assignments.
-const MAX_LAYERS: usize = 128;
+pub(crate) const MAX_LAYERS: usize = 128;
 pub(crate) const MAX_COPPER: usize = 64;
 pub(super) const MAX_NAME: usize = 80;
 /// Maximum supported laminate thickness, in nanometers (100 mm).
@@ -120,6 +120,14 @@ impl From<SavedLayer> for Layer {
             SavedPurpose::Unknown(token) => (LayerPurpose::User, Some(token)),
         };
         Self { id: layer.id, name: layer.name, purpose, side: layer.side, role: layer.role, unknown_purpose }
+    }
+}
+
+impl Layer {
+    /// Whether this layer uses board format 101 vocabulary: a role, the assembly or body_3d
+    /// purpose, or a purpose kept from a file because this build does not know it.
+    pub(crate) fn requires_role_format(&self) -> bool {
+        self.role.is_some() || self.unknown_purpose.is_some() || matches!(self.purpose, LayerPurpose::Assembly | LayerPurpose::Body3d)
     }
 }
 
@@ -766,14 +774,11 @@ impl BoardSetup {
         &self.layers
     }
 
-    /// Whether the setup uses the vocabulary of board format 96: a layer role, the assembly or
+    /// Whether the setup uses the vocabulary of board format 101: a layer role, the assembly or
     /// body_3d purpose, a purpose kept from a file because this build does not know it, or a
     /// front/back layer pair.
     pub(crate) fn requires_role_format(&self) -> bool {
-        !self.layer_pairs.is_empty()
-            || self.layers.iter().any(|layer| {
-                layer.role.is_some() || layer.unknown_purpose.is_some() || matches!(layer.purpose, LayerPurpose::Assembly | LayerPurpose::Body3d)
-            })
+        !self.layer_pairs.is_empty() || self.layers.iter().any(Layer::requires_role_format)
     }
 
     /// Command input names only the purposes this build knows. A purpose kept from a file is
@@ -1141,8 +1146,12 @@ impl Session {
             if let Some(mut data) = project.board.drawings.clone() {
                 data.validate(&project).map_err(CommandError::InvalidParams)?;
             }
-            crate::board::track::validate(&project, &mut project.board.tracks.clone(), &mut project.board.vias.clone())
-                .map_err(CommandError::InvalidParams)?;
+            let mut vias = project.board.vias.clone();
+            crate::board::track::validate(&project, &mut project.board.tracks.clone(), &mut vias).map_err(CommandError::InvalidParams)?;
+            // Blind and buried vias follow the layers between their ends.
+            if vias.iter().chain(&project.board.vias).any(|via| via.span.is_some()) {
+                Arc::make_mut(&mut project.board).vias = vias;
+            }
             crate::board::arc::validate(&project, &project.board.arcs).map_err(CommandError::InvalidParams)?;
             return Ok(Some((project, reference_only)));
         }

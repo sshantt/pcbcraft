@@ -550,6 +550,21 @@ fn component_reuse_refuses_removed_source_identities() {
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }
 
+/// The clipboard formats have no via span, so a clip that carries one is refused instead of pasted.
+#[test]
+fn a_clip_with_a_blind_via_is_refused() {
+    let mut s = fixture();
+    s.apply(crate::ADD_VIA, &json!({"at":{"x_nm":-30_000_000,"y_nm":-30_000_000},"expected_revision":s.revision()})).unwrap();
+    let via = view(&s).vias()[0].id;
+    let items = BoardSelection { vias: [via].into_iter().collect(), ..Default::default() };
+    let result = s.execute(COPY, &json!({"items":items,"expected_revision":s.revision()})).unwrap();
+    let mut envelope: Value = serde_json::from_str(result["clipboard"].as_str().unwrap()).unwrap();
+    assert!(BoardFragment::from_text(&envelope.to_string()).is_ok());
+    envelope["vias"][0]["span"] = json!({"start":Uuid::from_u128(1),"end":Uuid::from_u128(2)});
+    let error = BoardFragment::from_text(&envelope.to_string()).unwrap_err().to_string();
+    assert!(error.contains("blind and buried vias"), "{error}");
+}
+
 /// A physical clip rejects logical annotations outside its copied component scope.
 #[test]
 fn unrelated_power_annotations_cannot_travel_in_circuit_context() {
@@ -723,4 +738,167 @@ fn board_clipboard_keeps_the_source_sheet_expression_context() {
     assert_eq!(fragment.circuits()[0].source_page, Some((1, 2)));
     assert_eq!(captured.resolved_net_name_on_page("${SHEETNAME}-${TITLE}-${#}-${##}", Some((1, 2))), expected);
     s.apply(PASTE, &paste_params(&s, text)).unwrap();
+}
+
+/// Released board clipboard formats have no layer roles, assembly/3D body purposes, or unknown
+/// purposes, so both encoding (copy/cut) and untrusted decoding refuse them cleanly.
+#[test]
+fn board_clipboard_refuses_layer_roles_new_purposes_and_unknown_purposes() {
+    use crate::board::setup::Side;
+    let mut s = fixture();
+    let mut setup = s.project().unwrap().board_setup().unwrap().clone();
+    setup = setup.with_added_technical_layer("User Notes".into(), LayerPurpose::User, None).unwrap();
+    setup = setup.with_added_technical_layer("Front Assembly".into(), LayerPurpose::Assembly, Some(Side::Front)).unwrap();
+    setup = setup.with_added_technical_layer("Back Body".into(), LayerPurpose::Body3d, Some(Side::Back)).unwrap();
+    setup = setup.with_added_technical_layer("Role Notes".into(), LayerPurpose::User, None).unwrap();
+    let mut edit = json!(setup);
+    for layer in edit["layers"].as_array_mut().unwrap() {
+        if layer["name"] == "Role Notes" {
+            layer["role"] = json!("fabrication_notes");
+        }
+    }
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup": edit, "resolve_existing_footprints": true, "expected_revision": s.revision()})).unwrap();
+    let layer_id = |s: &Session, name: &str| view(s).layers().into_iter().find(|l| l.name == name).unwrap().id;
+    let add_seg = |s: &mut Session, layer: Uuid| -> Uuid {
+        let before: BTreeSet<_> = view(s).drawings().iter().map(|d| d.id).collect();
+        let pts = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }];
+        s.apply(
+            crate::ADD_DRAWING,
+            &json!({"layer": layer, "points": pts, "closed": false, "stroke_nm": 150_000, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+        view(s).drawings().iter().find(|d| !before.contains(&d.id)).unwrap().id
+    };
+    let user_layer = layer_id(&s, "User Notes");
+    let user_draw = add_seg(&mut s, user_layer);
+    let text = s.execute(COPY, &json!({"items": {"drawings": [user_draw]}, "expected_revision": s.revision()})).unwrap()["clipboard"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let base: Value = serde_json::from_str(&text).unwrap();
+    assert!(BoardFragment::from_text(&text).is_ok());
+
+    let long_purpose = "a".repeat(81);
+    for (purpose, side, role) in [
+        ("", None, None),
+        (" padded ", None, None),
+        ("bell\u{0007}", None, None),
+        (long_purpose.as_str(), None, None),
+        ("Vendor-Assembly.v2", None, None),
+        ("assembly", Some("front"), None),
+        ("assembly", None, None),
+        ("body_3d", Some("back"), None),
+        ("body_3d", None, None),
+        ("user", None, Some("fabrication_notes")),
+        ("copper", Some("front"), Some("assembly")),
+    ] {
+        let mut bad = base.clone();
+        bad["layers"][0]["purpose"] = json!(purpose);
+        match side {
+            Some(side) => bad["layers"][0]["side"] = json!(side),
+            None => {
+                bad["layers"][0].as_object_mut().unwrap().remove("side");
+            }
+        }
+        if let Some(role) = role {
+            bad["layers"][0]["role"] = json!(role);
+        }
+        let error = BoardFragment::from_text(&bad.to_string()).unwrap_err().to_string();
+        assert!(error.contains("not supported by the board clipboard format"), "purpose={purpose:?} side={side:?} role={role:?}: {error}");
+    }
+
+    for name in ["Front Assembly", "Back Body", "Role Notes"] {
+        let target_layer = layer_id(&s, name);
+        let drawing = add_seg(&mut s, target_layer);
+        let before = s.snapshot().unwrap();
+        for command in [COPY, CUT] {
+            let error = s.execute(command, &json!({"items": {"drawings": [drawing]}, "expected_revision": s.revision()})).unwrap_err().to_string();
+            assert!(error.contains("not supported by the board clipboard format"), "{name}/{command}: {error}");
+            assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        }
+    }
+
+    // Reopen the assembly layer as an unknown purpose and confirm copy refuses it too.
+    let asm_draw = view(&s).drawings().iter().find(|d| d.layer == layer_id(&s, "Front Assembly")).unwrap().id;
+    let mut docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = crate::persistence::test_board_path(&docs);
+    let raw = String::from_utf8(docs[&path].clone()).unwrap().replace("\"assembly\"", "\"Vendor-Assembly.v2\"");
+    docs.insert(path, raw.into_bytes());
+    let reopened = decode_documents(&docs).unwrap();
+    let error = BoardFragment::capture(&reopened, &BoardSelection { drawings: [asm_draw].into_iter().collect(), ..Default::default() }, false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not supported by the board clipboard format"), "{error}");
+}
+
+/// An ordinary user layer in a clipboard fragment never maps onto a destination layer whose
+/// `LayerPurpose::User` came from an unrecognized purpose, either automatically or explicitly.
+#[test]
+fn layer_mapping_never_matches_ordinary_user_layer_to_unknown_purpose() {
+    use crate::board::setup::Side;
+    let mut source = fixture();
+    let setup = source
+        .project()
+        .unwrap()
+        .board_setup()
+        .unwrap()
+        .with_added_technical_layer("Front User".into(), LayerPurpose::User, Some(Side::Front))
+        .unwrap();
+    source
+        .apply(crate::SET_BOARD_SETUP, &json!({"setup": setup, "resolve_existing_footprints": true, "expected_revision": source.revision()}))
+        .unwrap();
+    let source_layer = view(&source).layers().into_iter().find(|l| l.name == "Front User").unwrap().id;
+    let pts = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }];
+    source
+        .apply(
+            crate::ADD_DRAWING,
+            &json!({"layer": source_layer, "points": pts, "closed": false, "stroke_nm": 150_000, "expected_revision": source.revision()}),
+        )
+        .unwrap();
+    let draw = view(&source).drawings()[0].id;
+    let text = source.execute(COPY, &json!({"items": {"drawings": [draw]}, "expected_revision": source.revision()})).unwrap()["clipboard"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fragment = BoardFragment::from_text(&text).unwrap();
+
+    // Destination has only a front-sided unknown-purpose layer (stored as User + unknown_purpose).
+    let mut dest = fixture();
+    let setup = dest
+        .project()
+        .unwrap()
+        .board_setup()
+        .unwrap()
+        .with_added_technical_layer("Front Vendor".into(), LayerPurpose::Assembly, Some(Side::Front))
+        .unwrap();
+    dest.apply(crate::SET_BOARD_SETUP, &json!({"setup": setup, "resolve_existing_footprints": true, "expected_revision": dest.revision()})).unwrap();
+    let mut docs = encode_documents(dest.snapshot().unwrap()).unwrap();
+    let path = crate::persistence::test_board_path(&docs);
+    let raw = String::from_utf8(docs[&path].clone()).unwrap().replace("\"assembly\"", "\"Vendor-Assembly.v2\"");
+    docs.insert(path, raw.into_bytes());
+    let reopened = decode_documents(&docs).unwrap();
+    let unknown_layer = reopened.board_setup().unwrap().layers().iter().find(|l| l.name == "Front Vendor").unwrap();
+    assert_eq!(
+        (unknown_layer.purpose, unknown_layer.side, unknown_layer.unknown_purpose.as_deref()),
+        (LayerPurpose::User, Some(Side::Front), Some("Vendor-Assembly.v2"))
+    );
+    assert!(fragment.layer_mapping(&reopened, &BTreeMap::new()).is_err());
+    assert!(fragment.layer_mapping(&reopened, &BTreeMap::from([(source_layer, unknown_layer.id)])).is_err());
+
+    // Adding an ordinary front User layer resolves automatically to it, ignoring the unknown-purpose layer.
+    let mut opened = Session::default();
+    opened.open_snapshot(reopened);
+    let with_user = opened
+        .project()
+        .unwrap()
+        .board_setup()
+        .unwrap()
+        .with_added_technical_layer("Front Ordinary User".into(), LayerPurpose::User, Some(Side::Front))
+        .unwrap();
+    opened
+        .apply(crate::SET_BOARD_SETUP, &json!({"setup": with_user, "resolve_existing_footprints": true, "expected_revision": opened.revision()}))
+        .unwrap();
+    let ordinary_layer = view(&opened).layers().into_iter().find(|l| l.name == "Front Ordinary User").unwrap().id;
+    let mapped = fragment.layer_mapping(opened.project().unwrap(), &BTreeMap::new()).unwrap();
+    assert_eq!(mapped.get(&source_layer), Some(&ordinary_layer));
 }
