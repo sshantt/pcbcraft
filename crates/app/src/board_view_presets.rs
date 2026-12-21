@@ -75,14 +75,14 @@ impl BuiltIn {
 
     /// Whether this preset shows `layer`. The outline gives every preset its board edge.
     fn shows(self, layer: &Layer) -> bool {
-        use LayerPurpose::{Copper, Courtyard, Fabrication, Outline, Silkscreen};
+        use LayerPurpose::{Assembly, Body3d, Copper, Courtyard, Fabrication, Outline, Silkscreen};
         let side = |side| layer.side == Some(side);
-        let assembly = matches!(layer.purpose, Silkscreen | Fabrication | Courtyard);
+        let assembly = matches!(layer.purpose, Silkscreen | Fabrication | Courtyard | Assembly | Body3d);
         layer.purpose == Outline
             || match self {
                 Self::All => true,
-                Self::Top => side(Side::Front) && !matches!(layer.purpose, Fabrication | Courtyard),
-                Self::Bottom => side(Side::Back) && !matches!(layer.purpose, Fabrication | Courtyard),
+                Self::Top => side(Side::Front) && !matches!(layer.purpose, Fabrication | Courtyard | Assembly | Body3d),
+                Self::Bottom => side(Side::Back) && !matches!(layer.purpose, Fabrication | Courtyard | Assembly | Body3d),
                 Self::Inner => layer.purpose == Copper && layer.side.is_none(),
                 Self::TopAssembly => side(Side::Front) && assembly,
                 Self::BottomAssembly => side(Side::Back) && assembly,
@@ -787,6 +787,20 @@ mod tests {
         assert_eq!(shown("Top assembly"), (vec!["Top Silk".into(), "Top Courtyard".into(), "Edge".into()], None));
         assert_eq!(shown("All layers").0.len(), four.len());
         assert!(presets.plan("Inner copper", &layers(200, 0, "Notes"), &overlay).is_err());
+
+        let mut with_roles = four.clone();
+        with_roles.push(layer(501, "Top Assembly", LayerPurpose::Assembly, Some(Side::Front)));
+        with_roles.push(layer(502, "Bottom Assembly", LayerPurpose::Assembly, Some(Side::Back)));
+        with_roles.push(layer(503, "Top 3D Body", LayerPurpose::Body3d, Some(Side::Front)));
+        with_roles.push(layer(504, "Bottom 3D Body", LayerPurpose::Body3d, Some(Side::Back)));
+        let shown_roles = |name: &str| {
+            let plan = presets.plan(name, &with_roles, &overlay).unwrap();
+            with_roles.iter().filter(|l| !plan.hidden.contains(&l.id.to_string())).map(|l| l.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(shown_roles("Top side"), vec!["Top", "Top Silk", "Edge"]);
+        assert_eq!(shown_roles("Bottom side"), vec!["Bottom", "Edge"]);
+        assert_eq!(shown_roles("Top assembly"), vec!["Top Silk", "Top Courtyard", "Edge", "Top Assembly", "Top 3D Body"]);
+        assert_eq!(shown_roles("Bottom assembly"), vec!["Edge", "Bottom Assembly", "Bottom 3D Body"]);
     }
 
     /// Stored presets survive a round trip; damaged, clashing or oversized records are refused

@@ -46,8 +46,8 @@ courtyard and body layers accept only their matching known role. Unknown tokens
 are kept and reported, not interpreted. A token is 1–40 lowercase ASCII letters,
 digits or underscores, starting with a letter. Footprint layer roles and new
 technical purposes use [format 27](libraries/footprint-schema.md) and, in the
-library editor, library item format 20. On a board, a role, the `assembly` or
-`body_3d` purpose, or a purpose kept from a file needs board format 97.
+library editor, library item format 21. On a board, a role, the `assembly` or
+`body_3d` purpose, or a purpose kept from a file needs board format 100.
 
 ## Roles
 
