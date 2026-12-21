@@ -16,13 +16,13 @@ fn sided_layer_roles_round_trip_and_unknown_purposes_are_reported() {
     let mut edit = json!(candidate);
     layer(&mut edit, "Front fabrication")["role"] = json!("fabrication_notes");
     apply(&mut s, SET_BOARD_SETUP, json!({"setup":edit}));
-    // `saved_board` checks the board is written in format 100 and reads back to the same bytes.
+    // `saved_board` checks the board is written in format 101 and reads back to the same bytes.
     let documents = saved_board(&s);
     let reopened = persistence::decode_documents(&documents).unwrap();
     assert_eq!(reopened.board_setup(), s.project().unwrap().board_setup());
     let path = persistence::test_board_path(&documents);
-    // The header the board had before refuses the new vocabulary, and format 100 requires it.
-    refused_because(&with_format(&documents, &path, persistence::CURRENT_BOARD_FORMAT), "require board format pcbcraft-board/100");
+    // The header the board had before refuses the new vocabulary, and format 101 requires it.
+    refused_because(&with_format(&documents, &path, persistence::CURRENT_BOARD_FORMAT), "require board format pcbcraft-board/101");
     refused_because(&with_format(&original, &path, persistence::LAYER_ROLE_BOARD_FORMAT), "that format requires one");
     let mut unknown = documents.clone();
     let text = String::from_utf8(documents[&path].clone()).unwrap();
@@ -39,8 +39,8 @@ fn sided_layer_roles_round_trip_and_unknown_purposes_are_reported() {
         path.clone(),
         text.replace("\"assembly\"", "\"Vendor-Assembly.v2\"").replace("\"fabrication_notes\"", "\"vendor_notes\"").into_bytes(),
     );
-    // Unknown purposes, like the rest of this vocabulary, belong to format 100 alone.
-    refused_because(&with_format(&unknown, &path, persistence::CURRENT_BOARD_FORMAT), "require board format pcbcraft-board/100");
+    // Unknown purposes, like the rest of this vocabulary, belong to format 101 alone.
+    refused_because(&with_format(&unknown, &path, persistence::CURRENT_BOARD_FORMAT), "require board format pcbcraft-board/101");
     let reopened = persistence::decode_documents(&unknown).unwrap();
     let read = reopened.board_setup().unwrap();
     for side in [Side::Front, Side::Back] {

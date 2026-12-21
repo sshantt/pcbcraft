@@ -47,7 +47,7 @@ are kept and reported, not interpreted. A token is 1–40 lowercase ASCII letter
 digits or underscores, starting with a letter. Footprint layer roles and new
 technical purposes use [format 27](libraries/footprint-schema.md) and, in the
 library editor, library item format 21. On a board, a role, the `assembly` or
-`body_3d` purpose, or a purpose kept from a file needs board format 100.
+`body_3d` purpose, or a purpose kept from a file needs board format 101.
 
 ## Roles
 
