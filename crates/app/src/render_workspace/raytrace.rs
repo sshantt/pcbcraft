@@ -242,7 +242,8 @@ fn fit_image(pixels: egui::Vec2, max_edge: f64, max_pixels: u32) -> [u32; 2] {
     [width, height].map(|edge| (edge * scale).floor().max(1.0) as u32)
 }
 
-#[cfg(test)]
+/// Build a scene without a STEP reference, for tests and the performance workload.
+#[cfg(any(test, feature = "performance-harness"))]
 pub(super) fn build_scene(
     project: &Project,
     request: Request,

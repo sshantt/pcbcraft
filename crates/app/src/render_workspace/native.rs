@@ -33,6 +33,9 @@ use uuid::Uuid;
 #[cfg(not(target_arch = "wasm32"))]
 use {egui::emath::GuiRounding, pcbcraft_engine::board::view::BoardView, std::time::Instant};
 
+#[cfg(all(feature = "performance-harness", not(target_arch = "wasm32")))]
+pub(crate) mod bench;
+
 #[cfg(not(target_arch = "wasm32"))]
 fn next_scene() -> u64 {
     static NEXT_SCENE: AtomicU64 = AtomicU64::new(1);
