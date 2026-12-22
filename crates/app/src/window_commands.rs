@@ -977,6 +977,27 @@ mod live {
             params: &[VIEW, Param { name: "board", summary: "Physical board UUID from project inspection", required: true, kind: Kind::Name }],
         },
         WindowCommand {
+            id: "app.preview_step",
+            title: "Preview STEP Enclosure",
+            summary: "Start showing a STEP file as a temporary, read-only reference in the addressed 3D render pane, in board coordinates and the file's units. The file is read off the editor loop; inspect_editor reports the result or refusal as `render.step_reference` once `pending` is false. A refused file keeps the reference already shown. No project edits.",
+            params: &[
+                VIEW,
+                Param { name: "path", summary: "Absolute path of a STEP file of at most 8 MiB", required: true, kind: Kind::Path },
+                Param {
+                    name: "y_up",
+                    summary: "Turn the file's +Y to board +Z (default false: the file is already Z-up)",
+                    required: false,
+                    kind: Kind::Bool,
+                },
+            ],
+        },
+        WindowCommand {
+            id: "app.clear_step",
+            title: "Clear STEP Enclosure",
+            summary: "Remove the temporary STEP reference from the addressed 3D render pane and cancel its pending import. No project edits.",
+            params: &[VIEW],
+        },
+        WindowCommand {
             id: "app.library_source",
             title: "Manage Library Source",
             summary: "Run Library workspace source management. New/add/relocate open native pickers unless path names the folder; export uses a native picker; Delete requires the same folder/count confirmation as the GUI. No project edits.",
@@ -2874,6 +2895,15 @@ mod live {
                 let view = ViewId(params["view"].as_u64().ok_or("Choose a 3D render pane.")?);
                 self.view_window(view)?;
                 return self.board_image_action(ctx, view, params["action"].as_str().ok_or("Choose a board render action.")?);
+            }
+            if id == "app.preview_step" || id == "app.clear_step" {
+                let view = ViewId(params["view"].as_u64().ok_or("Choose a 3D render pane.")?);
+                self.view_window(view)?;
+                if id == "app.clear_step" {
+                    return self.clear_step(ctx, view);
+                }
+                let path = std::path::PathBuf::from(params["path"].as_str().ok_or("Choose a STEP path.")?);
+                return self.preview_step(ctx, view, Some(path), params["y_up"].as_bool() == Some(true));
             }
             if id == "app.set_render_board" {
                 let view = ViewId(params["view"].as_u64().ok_or("Choose a 3D render pane.")?);

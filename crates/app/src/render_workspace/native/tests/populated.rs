@@ -192,6 +192,85 @@ fn teardrop_probe_keeps_the_preview() {
     assert!(!mesh.scene.trans.is_empty());
 }
 
+/// A reference in front of the board must not hide the highlighted net: with a probe it moves
+/// from the opaque pass to the translucent one, as the rest of the assembly does.
+#[test]
+fn step_reference_fades_while_a_net_is_inspected() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let mut symbols = Vec::new();
+    for x in [0, 10_000_000] {
+        edit(&mut s, pcbcraft_engine::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x,"y_nm":0}));
+        let symbol = s.project().unwrap().symbols().last().unwrap().id();
+        edit(
+            &mut s,
+            pcbcraft_engine::PLACE_FOOTPRINT,
+            json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":x,"y_nm":0}),
+        );
+        symbols.push(symbol);
+    }
+    edit(&mut s, pcbcraft_engine::CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}));
+    edit(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    edit(&mut s, pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, json!({}));
+    outline(&mut s, [[-5_000_000, -5_000_000], [25_000_000, -5_000_000], [25_000_000, 25_000_000], [-5_000_000, 25_000_000]]);
+    let target = s.project().unwrap().board_target().unwrap();
+    let board = s.project().unwrap().board_view(target).unwrap();
+    let net = board.footprints().flat_map(|footprint| footprint.pads).find_map(|pad| pad.net_membership).unwrap();
+
+    let body = pcbcraft_geometry::Body::cuboid("Lid", [-10_000_000, -10_000_000, 5_000_000], [40_000_000, 40_000_000, 2_000_000]).unwrap();
+    let bytes = pcbcraft_geometry::write_step("Lid", &[body]).unwrap();
+    let lid = Arc::new(pcbcraft_board_solid::enclosure::preview(&bytes, StepPlacement::default()).unwrap());
+    let faces = lid.meshes[0].triangles.len();
+    let frame = |net: Option<usize>| {
+        let mut colors = crate::render_workspace::scene::Colors::default();
+        colors.1.net = net;
+        let request = Request {
+            view: ViewId(0),
+            target,
+            revision: s.revision(),
+            net_inspected: net.is_some(),
+            fill_generation: None,
+            library_generation: s.libraries().generation(),
+            scene: 1,
+            color_generation: 0,
+            visible_layers: u128::MAX,
+            visibility: Visibility::ALL,
+        };
+        let input = SceneInput {
+            enclosure: Some(Arc::clone(&lid)),
+            project: s.snapshot().unwrap(),
+            catalog: s.model_catalog(),
+            bodies: None,
+            fill: None,
+            colors: Arc::new(colors),
+        };
+        build(&input, request, &mut None).unwrap()
+    };
+    // Each face is three vertices that carry the same palette slot after position and normal.
+    let slots = |pass: &[u8]| -> Vec<u32> {
+        pass.chunks_exact(3 * solidcraft_viewport_gpu::view::TRI_SIZE)
+            .map(|face| u32::from_le_bytes([face[24], face[25], face[26], face[27]]))
+            .collect()
+    };
+    let lid_faces = |pass: &[u8]| {
+        let slot = crate::render_workspace::scene::Material::Enclosure as u32;
+        slots(pass).into_iter().filter(|&index| index == slot).count()
+    };
+
+    let normal = frame(None);
+    assert_eq!((lid_faces(&normal.scene.tris), lid_faces(&normal.scene.trans)), (faces, 0));
+    let probed = frame(Some(net));
+    assert_eq!(probed.source.inspection.net, Some(net));
+    assert_eq!((lid_faces(&probed.scene.tris), lid_faces(&probed.scene.trans)), (0, faces));
+    let opaque = slots(&probed.scene.tris);
+    assert!(!opaque.is_empty(), "the highlighted net stays opaque");
+    assert!(opaque.into_iter().all(|slot| {
+        let index = solidcraft_viewport_gpu::view::PaletteIndex(slot);
+        probed.scene.palette.get(index).is_some_and(|rgba| rgba[..] == [255, 225, 117, 255])
+    }));
+    assert!((probed.bounds.max.z - normal.bounds.max.z).abs() < 1e-9, "fading keeps the reference in the fitted bounds");
+}
+
 /// A zero-opacity request immediately retires readiness and drops body hit targets on completion.
 #[test]
 fn invisible_components_leave_no_pickable_bodies() {

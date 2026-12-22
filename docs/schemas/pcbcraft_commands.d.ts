@@ -30,6 +30,10 @@ export interface CommandSignatures {
     "view": number;
   }): unknown;
   /** Window command. */
+  "app.clear_step"(options: {
+    "view": number;
+  }): unknown;
+  /** Window command. */
   "app.compare_board"(options: {
     "path": string;
     "view": number;
@@ -321,6 +325,12 @@ export interface CommandSignatures {
       "library": string;
       "revision": number;
     };
+  }): unknown;
+  /** Window command. */
+  "app.preview_step"(options: {
+    "path": string;
+    "view": number;
+    "y_up"?: boolean;
   }): unknown;
   /** Window command. */
   "app.set_fabrication_layer"(options: {

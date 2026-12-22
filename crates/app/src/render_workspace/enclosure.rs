@@ -6,7 +6,7 @@ use pcbcraft_board_solid::enclosure::{MAX_STEP_BYTES, Placement, Preview, previe
 use std::{
     fs::File,
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -40,36 +40,42 @@ impl Job {
         self.cancel.store(true, Ordering::Release);
     }
 
-    /// Open one picker and return a result to its captured view without touching the project.
-    /// `picker_open` stays true only while the OS modal file dialog is open; once file reading
-    /// and tessellation begin, cancelling this job immediately frees the pane slot for new work.
+    /// Read `path`, or the file chosen in one OS picker when it is `None`, and return a result to
+    /// the captured view without touching the project. `picker_open` is true only while the OS
+    /// modal file dialog is open; once file reading and tessellation begin, cancelling this job
+    /// immediately frees the pane slot for new work.
     pub(super) fn start(
         ctx: &egui::Context,
         host: HostId,
         request: EnclosureRequest,
         placement: Placement,
+        path: Option<PathBuf>,
         picker_open: Arc<AtomicBool>,
     ) -> Result<Self, String> {
+        const READING: &str = "Reading and tessellating STEP…";
         let (sender, receiver) = mpsc::channel();
-        let progress = Progress::new(ctx, host, "Choose a STEP enclosure…");
+        let picking = path.is_none();
+        let progress = Progress::new(ctx, host, if picking { "Choose a STEP enclosure…" } else { READING });
         let background = progress.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
-        picker_open.store(true, Ordering::Release);
+        if picking {
+            picker_open.store(true, Ordering::Release);
+        }
         let thread_picker = Arc::clone(&picker_open);
         let spawned = std::thread::Builder::new().name("pcbcraft-step-preview".into()).spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let path = {
+                let path = path.or_else(|| {
                     let _guard = PickerGuard(thread_picker);
                     rfd::FileDialog::new().set_title("Preview a STEP enclosure").add_filter("STEP model", &["step", "stp", "STEP", "STP"]).pick_file()
-                };
+                });
                 let Some(path) = path else {
                     return Ok(None);
                 };
                 if worker_cancel.load(Ordering::Acquire) {
                     return Ok(None);
                 }
-                background.report("Reading and tessellating STEP…");
+                background.report(READING);
                 let Some(bytes) = read_file(&path, &worker_cancel)? else {
                     return Ok(None);
                 };
@@ -80,7 +86,9 @@ impl Job {
             background.repaint();
         });
         if let Err(error) = spawned {
-            picker_open.store(false, Ordering::Release);
+            if picking {
+                picker_open.store(false, Ordering::Release);
+            }
             return Err(format!("Could not start a STEP preview. {error}"));
         }
         Ok(Self { request, receiver, progress, cancel })

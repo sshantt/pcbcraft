@@ -309,7 +309,10 @@ and in 1,024-triangle validation batches (an active STEP parse,
 per-body B-rep decode, or per-body tessellation call finishes before the thread
 exits). The reference is not saved, linked, or included in electrical data,
 fabrication or export. This is a visual reference, not a clearance check or
-face mating tool.
+face mating tool. It fades with the rest of the assembly while a net is
+highlighted. Live MCP clients use `app.preview_step` with an absolute path and
+`app.clear_step`, and read the result from `render.step_reference` in
+`inspect_editor`.
 
 The preview uses AP203, AP214 or AP242 geometry. It refuses partial imports and
 reports examples of the refused items; on narrow panes the notice truncates to
