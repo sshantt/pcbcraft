@@ -248,7 +248,9 @@ fn step_reference_fades_while_a_net_is_inspected() {
     };
     // Each face is three vertices that carry the same palette slot after position and normal.
     let slots = |pass: &[u8]| -> Vec<u32> {
-        pass.chunks_exact(3 * solidcraft_viewport_gpu::view::TRI_SIZE)
+        pass.as_chunks::<{ 3 * solidcraft_viewport_gpu::view::TRI_SIZE }>()
+            .0
+            .iter()
             .map(|face| u32::from_le_bytes([face[24], face[25], face[26], face[27]]))
             .collect()
     };
