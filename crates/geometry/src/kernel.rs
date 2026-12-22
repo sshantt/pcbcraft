@@ -429,11 +429,11 @@ pub(crate) fn read(text: &str, preview: bool) -> Result<Read> {
     })
 }
 
-/// Bounded and cancellable display read, with the same fitted edge trims as [`read`] for a preview.
-/// Geometry the reader has no decoder for is refused by name ([`unsupported`]). It checks body and placement limits before decoding B-reps
-/// or expanding placements, and polls `cancelled` between stages, entity/item batches, and
-/// individual bodies (`solidcore_step::p21::parse` and each body's `read_solid_with`/`from_record`
-/// run to completion before cancellation is observed).
+/// Bounded and cancellable display read, with the same fitted edge trims as a preview [`read`].
+/// Checks body and placement limits before decoding B-reps or expanding placements, and polls
+/// `cancelled` between stages, entity/item batches, and individual bodies
+/// (`solidcore_step::p21::parse` and each body's `read_solid_with`/`from_record` run to completion
+/// before cancellation is observed). Geometry the reader cannot decode is refused by name.
 pub(crate) fn read_bounded(text: &str, limits: StepReadLimits, cancelled: &dyn Fn() -> bool) -> Result<Option<Read>> {
     const ENTITY_BATCH: usize = 1024;
     const ITEM_BATCH: usize = 256;

@@ -22,7 +22,7 @@ const TRIANGLE: &str = "#901=COORDINATES_LIST('',3,((0.,0.,0.),(1.,0.,0.),(0.,1.
 #902=TRIANGULATED_SURFACE_SET('',#901,3,((0.,0.,1.)),(),((1,2,3)));\n";
 
 #[test]
-fn unsupported_geometry_is_refused_by_name() {
+fn unsupported_step_geometry_is_refused_by_name() {
     let cases = [
         // Solids, listed by the representation or by nothing.
         ("#900=TESSELLATED_SOLID('',(),$);\n", ",#900", "TESSELLATED_SOLID"),
@@ -52,7 +52,7 @@ fn unsupported_geometry_is_refused_by_name() {
 }
 
 #[test]
-fn geometry_that_hides_no_missing_body_is_accepted() {
+fn step_geometry_that_hides_no_missing_body_is_accepted() {
     let cases = [
         // Tessellations of the exact solid and of its shell.
         ("#900=TESSELLATED_SOLID('',(),#159);\n", ",#900"),

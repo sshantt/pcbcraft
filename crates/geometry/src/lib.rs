@@ -426,9 +426,10 @@ fn read_step_impl(bytes: &[u8], preview: bool) -> Result<StepRead> {
     step_read_from_kernel(read)
 }
 
-/// Reads display geometry like [`read_step_preview`], enforcing `limits` before decoding B-reps or expanding
-/// placements and polling `cancelled` between stages, entity batches, and bodies (the single
-/// Part 21 parse and each body's B-rep decode complete before cancellation is observed).
+/// Reads display geometry like [`read_step_preview`], enforcing `limits` before decoding B-reps
+/// or expanding placements and polling `cancelled` between stages, entity batches, and bodies
+/// (the single Part 21 parse and each body's B-rep decode complete before cancellation is
+/// observed).
 /// Returns `Ok(None)` when `cancelled` reports `true`.
 ///
 /// Unlike the other readers, [`StepRead::refused`] also lists body and surface geometry of types
