@@ -426,10 +426,15 @@ fn read_step_impl(bytes: &[u8], preview: bool) -> Result<StepRead> {
     step_read_from_kernel(read)
 }
 
-/// Reads a STEP file like [`read_step`], enforcing `limits` before decoding B-reps or expanding
+/// Reads display geometry like [`read_step_preview`], enforcing `limits` before decoding B-reps or expanding
 /// placements and polling `cancelled` between stages, entity batches, and bodies (the single
 /// Part 21 parse and each body's B-rep decode complete before cancellation is observed).
 /// Returns `Ok(None)` when `cancelled` reports `true`.
+///
+/// Unlike the other readers, [`StepRead::refused`] also lists body and surface geometry of types
+/// the reader cannot decode, such as a tessellated or extruded solid, so a caller can tell a
+/// partial read from a complete one. Types it does not recognise, and products that hold no
+/// geometry, are not listed.
 ///
 /// # Errors
 ///

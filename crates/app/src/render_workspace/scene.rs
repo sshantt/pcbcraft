@@ -270,6 +270,19 @@ fn visit_enclosure_centered(enclosure: &Preview, center: Vec3, cancelled: &impl 
     !cancelled()
 }
 
+/// How far a ray in the scene frame travels to the nearest displayed triangle of the reference,
+/// from either side. `center` is the substrate's centre, as for the drawn triangles.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn enclosure_distance(enclosure: &Preview, center: Vec3, origin: Vec3, direction: Vec3) -> Option<f64> {
+    let mut nearest: Option<f64> = None;
+    visit_enclosure_centered(enclosure, center, &|| false, |points, _| {
+        if let Some(distance) = super::pick::ray_triangle(origin, direction, points) {
+            nearest = Some(nearest.map_or(distance, |nearest| nearest.min(distance)));
+        }
+    });
+    nearest
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn mm([x, y, z]: [i64; 3]) -> Vec3 {
     Vec3::new(x as f64, y as f64, z as f64) * 1e-6

@@ -42,7 +42,7 @@ pub struct Preview {
 }
 
 /// Read and place all supported bodies, then tessellate them. Refuse the whole file if the
-/// reader reports a missing item or any mesh would be incomplete. Body, placement, and triangle
+/// reader reports an item it could not read, has no decoder for, or any mesh would be incomplete. Body, placement, and triangle
 /// caps are enforced before full decoding, placement expansion, and mesh welding.
 pub fn preview(bytes: &[u8], placement: Placement) -> Result<Preview, String> {
     preview_cancellable(bytes, placement, &|| false)?.ok_or_else(|| "The STEP preview was cancelled.".into())
@@ -192,6 +192,35 @@ mod tests {
         let error = preview(edited.as_bytes(), Placement::default()).unwrap_err();
         assert!(error.contains("refused 1 item(s)") && error.contains("UNKNOWN_SURFACE"), "{error}");
         assert!(preview(&vec![0; MAX_STEP_BYTES + 1], Placement::default()).unwrap_err().contains("8 MiB"));
+    }
+
+    /// A pin cut at an angle has an edge with no closed-form curve on its side. The other 3D views
+    /// fit that edge within the file's tolerance, so the reference must load too.
+    #[test]
+    fn step_enclosure_loads_solids_that_need_fitted_edge_trims() {
+        let pin: &[u8] = include_bytes!("../../geometry/tests/fixtures/step-fitted/slanted_pin.step");
+        assert_eq!(read_step(pin).unwrap().refused.len(), 1, "the exact reader still refuses it");
+        let shown = preview(pin, Placement::default()).unwrap();
+        assert_eq!(shown.meshes.len(), 1);
+        // Radius 1 mm about Z, cut at 30 degrees through Z = 3 mm.
+        let top = 3_000_000 + (1_000_000.0 * 30_f64.to_radians().tan()).round() as i64;
+        let expected = BoundingBox { min_nm: [-1_000_000, -1_000_000, 0], max_nm: [1_000_000, 1_000_000, top] };
+        assert!(shown.bounds.max_deviation_nm(&expected) <= 1_000, "{:?}", shown.bounds);
+    }
+
+    /// Geometry the reader has no decoder for refuses the file instead of disappearing from it.
+    #[test]
+    fn step_enclosure_refuses_unsupported_geometry_beside_a_supported_solid() {
+        let text = include_str!("../../geometry/tests/fixtures/step/box.step");
+        assert_eq!(preview(text.as_bytes(), Placement::default()).unwrap().meshes.len(), 1);
+        for item in ["TESSELLATED_SOLID('mesh',(),$)", "EXTRUDED_AREA_SOLID('extrusion',$,$,$,1.)"] {
+            let mixed = text
+                .replace("('box',(#159,#167),#9)", "('box',(#159,#900,#167),#9)")
+                .replace("#169=SHAPE_DEFINITION", &format!("#900={item};\n#169=SHAPE_DEFINITION"));
+            let error = preview(mixed.as_bytes(), Placement::default()).unwrap_err();
+            let name = item.split('(').next().unwrap();
+            assert!(error.contains("refused 1 item(s)") && error.contains("#900") && error.contains(name), "{error}");
+        }
     }
 
     /// Cancellation stops decoding/tessellation cleanly and returns `Ok(None)`; body, placement,

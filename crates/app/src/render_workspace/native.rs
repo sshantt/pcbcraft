@@ -134,6 +134,8 @@ struct FrameSource {
     project: Arc<Project>,
     request: Request,
     openings: Arc<pick::Openings>,
+    /// The STEP reference drawn opaque in this frame, which hides the parts behind it.
+    reference: Option<Arc<Preview>>,
 }
 
 struct Mesh {
@@ -537,7 +539,8 @@ impl State {
     /// The footprint whose displayed part is under `pointer` on `canvas`, seen through this
     /// pane's camera. Uses the displayed frame's snapshot, layer visibility and visibility
     /// filters so picking matches what is on screen, including during partial frames and
-    /// replacement rebuilds. The substrate hides what is behind it unless it is hidden itself.
+    /// replacement rebuilds. The substrate hides what is behind it unless it is hidden itself, and
+    /// so does an opaque STEP reference; one faded by net inspection is picked through.
     #[cfg(not(target_arch = "wasm32"))]
     fn pick_at(&self, canvas: Rect, pointer: egui::Pos2) -> Option<u64> {
         let substrate = self.substrate()?;
@@ -553,6 +556,8 @@ impl State {
         let unbodied: BTreeSet<String> =
             board.footprint_ids().filter(|id| pick::footprint_number(id).is_some_and(|footprint| !bodied.contains(&footprint))).collect();
         let pads = pick::pad_faces(board, &self.stock, self.copper_pass, frame.visible_layers, frame.visibility, &source.inspection, &unbodied);
+        let reference =
+            source.reference.as_ref().and_then(|reference| super::scene::enclosure_distance(reference, self.stock.center(), origin, direction));
         pick::pick(
             origin,
             direction,
@@ -560,6 +565,7 @@ impl State {
             &pads,
             (frame.visibility.substrate && source.inspection.color(super::inspection::Tag::Substrate, None, [255; 4], None)[3] != 0)
                 .then_some(&substrate),
+            reference,
             &source.openings,
         )
     }
@@ -868,8 +874,13 @@ fn build_progressive(
         }
         let mut publish = publish;
         let stock = cache.stock_bounds();
-        let source =
-            FrameSource { inspection: cache.inspection.clone(), project: Arc::clone(project), request, openings: Arc::clone(&cache.openings) };
+        let source = FrameSource {
+            inspection: cache.inspection.clone(),
+            project: Arc::clone(project),
+            request,
+            openings: Arc::clone(&cache.openings),
+            reference: input.enclosure.clone().filter(|_| alpha == 255),
+        };
         let mut last: Option<Instant> = None;
         let bodies = request.visibility.components.then(|| {
             cache.components(project, &input.catalog, input.bodies.as_deref(), |partial| {
@@ -3671,7 +3682,13 @@ mod tests {
         let frame = || {
             (
                 Mesh {
-                    source: FrameSource { inspection: Default::default(), project: Arc::clone(&project), request, openings: Arc::default() },
+                    source: FrameSource {
+                        inspection: Default::default(),
+                        project: Arc::clone(&project),
+                        request,
+                        openings: Arc::default(),
+                        reference: None,
+                    },
                     bodies: None,
                     bounds: Bounds::EMPTY,
                     stock: Bounds::EMPTY,

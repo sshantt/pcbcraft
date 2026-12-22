@@ -370,6 +370,7 @@ const BASE_EXPANSION_WORK: u64 = 10 * MAX_PLACEMENTS;
 const WORK_PER_ENTITY: u64 = 1_000;
 
 mod trims;
+mod unsupported;
 
 /// The named bodies of a STEP text, where its product structure places them, and the solid items
 /// refused. An unwinding panic while one solid is handed to the kernel refuses that solid only.
@@ -428,9 +429,10 @@ pub(crate) fn read(text: &str, preview: bool) -> Result<Read> {
     })
 }
 
-/// Bounded and cancellable STEP read: checks body and placement limits before decoding B-reps
+/// Bounded and cancellable display read, with the same fitted edge trims as [`read`] for a preview.
+/// Geometry the reader has no decoder for is refused by name ([`unsupported`]). It checks body and placement limits before decoding B-reps
 /// or expanding placements, and polls `cancelled` between stages, entity/item batches, and
-/// individual bodies (`solidcore_step::p21::parse` and each body's `read_solid`/`from_record`
+/// individual bodies (`solidcore_step::p21::parse` and each body's `read_solid_with`/`from_record`
 /// run to completion before cancellation is observed).
 pub(crate) fn read_bounded(text: &str, limits: StepReadLimits, cancelled: &dyn Fn() -> bool) -> Result<Option<Read>> {
     const ENTITY_BATCH: usize = 1024;
@@ -493,10 +495,14 @@ pub(crate) fn read_bounded(text: &str, limits: StepReadLimits, cancelled: &dyn F
         let Some(index) = step_index(&exchange, ENTITY_BATCH, cancelled) else {
             return Ok(None);
         };
+        let Some(mut refused) = unsupported::find(&exchange, &structure, ENTITY_BATCH, cancelled) else {
+            return Ok(None);
+        };
         let mut contexts: BTreeMap<u64, solidcore_step::units::Context> = BTreeMap::new();
         let mut bodies = Vec::with_capacity(item_parent.len());
         let mut body_of_item = BTreeMap::new();
-        let mut refused = Vec::new();
+        // One instance for the file, so its projection limit covers all the solids together.
+        let trims = trims::Preview::default();
         let mut total_faces: usize = 0;
         for (n, (item, parent)) in item_parent.into_iter().enumerate() {
             if cancelled() {
@@ -515,7 +521,7 @@ pub(crate) fn read_bounded(text: &str, limits: StepReadLimits, cancelled: &dyn F
                 Some(id) => *contexts.entry(id).or_insert_with(|| solidcore_step::units::context(&exchange, id)),
                 None => solidcore_step::units::Context::default(),
             };
-            match solidcore_step::topology::read_solid(&exchange, item, context) {
+            match solidcore_step::topology::read_solid_with(&exchange, item, context, &trims) {
                 Ok(mut solid) => {
                     total_faces = total_faces.saturating_add(solid.brep.faces.len());
                     if total_faces > solidcore_step::topology::MAX_FILE_FACES {
