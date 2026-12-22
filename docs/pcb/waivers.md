@@ -47,7 +47,7 @@ PCB update it checks live schematic membership instead; board-only pads use loca
 Changing a remote connection can require fresh approval even if the net name stays the same.
 Changing the source from live to accepted or renumbering a net can also require a new review. Waiving a jumper does not allow conflicting copper to be exported.
 
-Saving a jumper waiver requires `pcbcraft-board/100`. Running DRC alone does not change the
+Saving a jumper waiver requires `pcbcraft-board/100`, or `pcbcraft-board/101` when [drawing-layer roles or pairs](../formats/native-project-storage.md#drawing-layer-roles) require it. Running DRC alone does not change the
 board format. To return to an older build, remove **both active and stale** jumper waivers
 and save again. The board then uses the format required by its remaining features.
 

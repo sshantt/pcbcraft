@@ -79,7 +79,7 @@ impl Edit {
         form::card(ui, |ui| {
             let pairs = candidate.kept_pairs();
             if pairs.is_empty() {
-                ui.label("No layers are paired. A pair tells which back layer mirrors a front layer when a part moves to the other side.");
+                ui.label("No layers are paired. A pair records which back layer matches a front layer for one role.");
             }
             egui::Grid::new("board_setup_pairs").num_columns(4).show(ui, |ui| {
                 for pair in &pairs {
