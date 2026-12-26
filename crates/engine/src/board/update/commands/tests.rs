@@ -555,12 +555,11 @@ fn directive_class_reconciles_across_split_and_merge_on_delete_and_retarget() {
     assert_eq!(p_mret.net_registry.record(net_d).unwrap().class_bindings, vec![crate::nets::ClassBinding { class: fast, origin: net_d }]);
 }
 
-/// F2: Manually removing and re-adding a directive-assigned class via either `nets.set_classes`
-/// or `nets.set_properties` revokes directive ownership atomically (including across undo, reopen,
-/// and split descendants) so subsequent directive deletion preserves the manual assignment.
+/// Removing and re-adding a class through single, bulk or property edits revokes directive
+/// ownership atomically so subsequent directive deletion preserves the manual assignment.
 #[test]
 fn manual_class_remove_and_readd_detaches_directive_ownership_across_reopen() {
-    for use_bulk in [false, true] {
+    for command in [crate::nets::SET_CLASSES, crate::nets::SET_CLASSES_BULK, crate::nets::SET_PROPERTIES] {
         let (mut s, mut request) = directive_fixture();
         let project_id = s.project().unwrap().id();
         let class1 = s.project().unwrap().net_classes().definitions[0].id;
@@ -574,11 +573,12 @@ fn manual_class_remove_and_readd_detaches_directive_ownership_across_reopen() {
 
         let before_manual_remove = encode_documents(s.snapshot().unwrap()).unwrap();
         let target = json!({"kind":"persistent","project":project_id,"scope":s.project().unwrap().net_scope(),"net":net0});
-        if use_bulk {
-            edit(&mut s, crate::nets::SET_PROPERTIES, json!({"targets":[target],"changes":{"remove_classes":[class1]}}));
-        } else {
-            edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[]}));
-        }
+        let remove = match command {
+            crate::nets::SET_PROPERTIES => json!({"targets":[target],"changes":{"remove_classes":[class1]}}),
+            crate::nets::SET_CLASSES_BULK => json!({"targets":[{"target":target,"classes":[]}]}),
+            _ => json!({"target":target,"classes":[]}),
+        };
+        edit(&mut s, command, remove);
         assert!(s.project().unwrap().board.applied_directives.classes.is_empty());
         // Undo restores both the class binding and directive ownership atomically.
         s.apply("edit.undo", &Value::Null).unwrap();
@@ -587,11 +587,12 @@ fn manual_class_remove_and_readd_detaches_directive_ownership_across_reopen() {
         assert!(s.project().unwrap().board.applied_directives.classes.is_empty());
 
         // Manually re-add the same class on the same net, then reopen from disk before deleting D1.
-        if use_bulk {
-            edit(&mut s, crate::nets::SET_PROPERTIES, json!({"targets":[target],"changes":{"add_classes":[class1]}}));
-        } else {
-            edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class1]}));
-        }
+        let add = match command {
+            crate::nets::SET_PROPERTIES => json!({"targets":[target],"changes":{"add_classes":[class1]}}),
+            crate::nets::SET_CLASSES_BULK => json!({"targets":[{"target":target,"classes":[class1]}]}),
+            _ => json!({"target":target,"classes":[class1]}),
+        };
+        edit(&mut s, command, add);
         let saved = encode_documents(s.snapshot().unwrap()).unwrap();
         let reopened = decode_documents(&saved).unwrap();
         assert_eq!(
