@@ -6,9 +6,9 @@ it as a company standard. Export and import are available on the command line an
 [through MCP](../mcp.md); there is no window for them yet.
 
 The portable file is distinct from [named dimensions in a project](../pcb/design-rules.md).
-Its three versions cannot store layer selectors, named sets or class-pair cells. Export refuses projects containing
+Its three versions cannot store part-group, layer, object-kind or region selectors, named sets or class-pair cells. Export refuses projects containing
 these rather than losing data. An import can add ordinary rules alongside them, but cannot replace
-or remove a cell, a layer-scoped rule or a rule that refers to a named set. Named definitions stay in the project.
+or remove a cell, a rule using those selectors or a rule that refers to a named set. Named definitions stay in the project.
 
 Export uses `pcbcraft-rule-set/3` if any rule has `scope.nets`, whether or not the file also
 has drill or slot limits. Without net scopes, export uses `pcbcraft-rule-set/2` when

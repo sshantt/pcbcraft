@@ -70,7 +70,10 @@ references naming each referencing `part_instance` once.
 MCP keeps the readable message and returns the same references under
 `structuredContent.error.details.references` with the existing `code: "invalid_params"` and `isError: true`.
 An explicit `rebind` keeps every other group membership and collapses duplicate
-memberships in the destination. Undo restores the exact catalog and membership sets.
+memberships in the destination. If any [design rule](../pcb/design-rules.md)
+scope names the group, `part_groups.remove` refuses removal even with `rebind`
+and lists the referencing rule IDs; change or remove those rules first (rebind
+never rewrites a rule's scope). Undo restores the exact catalog and membership sets.
 `dry_run: true` returns `references` and the unchanged `revision`, including with
 `inspect: false`. It requires the current `expected_revision` and validates the
 group and any replacement without changing the snapshot, saved bytes or either

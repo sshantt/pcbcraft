@@ -1083,7 +1083,7 @@ fn decoupling_ties_merge_one_by_one() {
 /// project decodes under the oldest vocabulary that expresses it, or omits the empty record.
 #[test]
 fn the_merged_design_rules_take_the_format_their_content_needs() {
-    use crate::design_rules::{CREATE, FORMAT, NET_FORMAT, REMOVE, SET_FORMAT};
+    use crate::design_rules::{CREATE, FORMAT, NET_FORMAT, PART_GROUP_FORMAT, REMOVE, SET_FORMAT};
     let class = |session: &mut Session, name: &str| {
         apply(session, crate::net_classes::CREATE, json!({"name":name,"rules":{}}));
         session.project().unwrap().net_classes().definitions.iter().find(|class| class.name == name).unwrap().id
@@ -1167,4 +1167,23 @@ fn the_merged_design_rules_take_the_format_their_content_needs() {
     assert!(design_rules(&merged.documents).is_none());
     let project = decode_documents(&merged.documents).unwrap();
     assert!(project.design_rules().is_empty() && project.rule_sets().is_empty());
+
+    // 4. Disjoint deletion of the last two part-group rules downgrades /6 to /1 and drops `sets`.
+    let mut session = open(&base());
+    apply(&mut session, crate::part_groups::CREATE, json!({"name":"Connectors"}));
+    let group = session.project().unwrap().part_groups().groups[0].id;
+    let inline = add_rule(&mut session, "Base", json!({}), 250_000);
+    let pg_a = add_rule(&mut session, "PG A", json!({"part_groups":[group]}), 300_000);
+    let pg_b = add_rule(&mut session, "PG B", json!({"part_groups":[group]}), 350_000);
+    let with_pg = save(&session);
+    assert_eq!(design_rules(&with_pg).unwrap()["format"], json!(PART_GROUP_FORMAT));
+    let ours = edited(&with_pg, |session| apply(session, REMOVE, json!({"rule":pg_a})));
+    let theirs = edited(&with_pg, |session| apply(session, REMOVE, json!({"rule":pg_b})));
+    let merged = merge(&with_pg, &ours, &theirs, None).unwrap();
+    let record = design_rules(&merged.documents).unwrap();
+    assert_eq!(record["format"], json!(FORMAT));
+    assert!(record.get("sets").is_none(), "{record}");
+    let project = decode_documents(&merged.documents).unwrap();
+    assert_eq!(project.design_rules().len(), 1);
+    assert_eq!(project.design_rules()[0].id, inline);
 }

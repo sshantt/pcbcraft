@@ -5691,6 +5691,7 @@ export interface CommandSignatures {
         "net_classes"?: Array<string>;
         "nets"?: Array<string>;
         "object_kinds"?: Array<("track" | "arc" | "via" | "pad" | "zone")>;
+        "part_groups"?: Array<string>;
         "regions"?: Array<{
           "max": {
             "x_nm": number;
@@ -5763,6 +5764,7 @@ export interface CommandSignatures {
       "mode": ("live" | "full");
       "net"?: string;
       "object_kind"?: ("track" | "arc" | "via" | "pad" | "zone");
+      "part_instance"?: string;
     };
     "scope_query"?: {
       "board": string;
@@ -5802,6 +5804,7 @@ export interface CommandSignatures {
         "net_classes"?: Array<string>;
         "nets"?: Array<string>;
         "object_kinds"?: Array<("track" | "arc" | "via" | "pad" | "zone")>;
+        "part_groups"?: Array<string>;
         "regions"?: Array<{
           "max": {
             "x_nm": number;

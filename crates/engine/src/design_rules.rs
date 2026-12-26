@@ -34,6 +34,11 @@ pub const LAYER_FORMAT: &str = "pcbcraft-design-rules/4";
 /// cell. It is written only when a rule uses an `object_kinds` or `regions` term, so other
 /// projects stay readable by builds that read `/1` through `/4`.
 pub const TERM_FORMAT: &str = "pcbcraft-design-rules/5";
+/// The record vocabulary that adds the `part_groups` scope term, and stores a `sets` array. It
+/// may also hold any earlier scope term, named set, set reference or class-pair cell. It is
+/// written only when a rule uses a `part_groups` term, so other projects stay readable by builds
+/// that read `/1` through `/5`.
+pub const PART_GROUP_FORMAT: &str = "pcbcraft-design-rules/6";
 /// Bound the saved list and the work of every later resolver independently of design size.
 pub const MAX_RULES: usize = 1024;
 /// Create a rule with a fresh stable identity.
@@ -119,6 +124,9 @@ pub struct Scope {
     /// Objects whose net belongs to any of these net classes, as ascending class UUIDs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub net_classes: Option<Vec<Uuid>>,
+    /// Objects whose part instance belongs to any of these part groups, as ascending group UUIDs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part_groups: Option<Vec<Uuid>>,
     /// Objects on any of these persistent project nets, as ascending UUIDs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nets: Option<Vec<Uuid>>,
@@ -149,6 +157,8 @@ impl<'de> Deserialize<'de> for Scope {
             #[serde(default, deserialize_with = "crate::persistence::present")]
             net_classes: Option<Vec<Uuid>>,
             #[serde(default, deserialize_with = "crate::persistence::present")]
+            part_groups: Option<Vec<Uuid>>,
+            #[serde(default, deserialize_with = "crate::persistence::present")]
             nets: Option<Vec<Uuid>>,
             #[serde(default, deserialize_with = "crate::persistence::present")]
             class_pair: Option<[Uuid; 2]>,
@@ -161,8 +171,8 @@ impl<'de> Deserialize<'de> for Scope {
             #[serde(default, deserialize_with = "crate::persistence::present")]
             regions: Option<Vec<Region>>,
         }
-        let Raw { boards, net_classes, nets, class_pair, layer, layer_group, object_kinds, regions } = object(deserializer)?;
-        Ok(Self { boards, net_classes, nets, class_pair, layer, layer_group, object_kinds, regions })
+        let Raw { boards, net_classes, part_groups, nets, class_pair, layer, layer_group, object_kinds, regions } = object(deserializer)?;
+        Ok(Self { boards, net_classes, part_groups, nets, class_pair, layer, layer_group, object_kinds, regions })
     }
 }
 
@@ -174,7 +184,7 @@ pub enum Level {
     Project,
     /// Objects on the selected boards.
     Board,
-    /// Objects selected through a class set.
+    /// Objects selected through a net-class or part-group set.
     Class,
     /// Objects selected by persistent net identity.
     Net,
@@ -185,7 +195,7 @@ impl Scope {
     pub fn level(&self) -> Level {
         if self.nets.is_some() {
             Level::Net
-        } else if self.net_classes.is_some() {
+        } else if self.net_classes.is_some() || self.part_groups.is_some() {
             Level::Class
         } else if self.boards.is_some() {
             Level::Board
@@ -199,12 +209,17 @@ impl Scope {
         self.net_classes.as_ref().is_some_and(|classes| classes.contains(&class)) || self.class_pair.is_some_and(|pair| pair.contains(&class))
     }
 
+    /// Whether this scope names the part group, so the group cannot be removed silently.
+    pub fn names_part_group(&self, group: Uuid) -> bool {
+        self.part_groups.as_ref().is_some_and(|groups| groups.contains(&group))
+    }
+
     /// Put set terms in canonical order; repeated entries are left for validation to refuse.
     pub(crate) fn normalize(&mut self) {
         if let Some(pair) = &mut self.class_pair {
             pair.sort();
         }
-        for ids in [&mut self.boards, &mut self.net_classes, &mut self.nets].into_iter().flatten() {
+        for ids in [&mut self.boards, &mut self.net_classes, &mut self.part_groups, &mut self.nets].into_iter().flatten() {
             ids.sort();
         }
         if let Some(kinds) = &mut self.object_kinds {
@@ -229,6 +244,7 @@ impl Scope {
                 || self.object_kinds.is_some()
                 || self.regions.is_some()
                 || self.net_classes.is_some()
+                || self.part_groups.is_some()
                 || self.nets.is_some()
                 || pair[0].is_nil()
                 || pair[0] >= pair[1])
@@ -240,6 +256,9 @@ impl Scope {
         }
         if let Some(classes) = &self.net_classes {
             check_ids("net-class", classes)?;
+        }
+        if let Some(groups) = &self.part_groups {
+            check_ids("part-group", groups)?;
         }
         if let Some(nets) = &self.nets {
             check_ids("net", nets)?;
@@ -271,6 +290,11 @@ impl Scope {
             self.net_classes.iter().flatten().chain(self.class_pair.iter().flatten()).find(|class| project.net_classes().get(**class).is_none())
         {
             return Err(format!("Rule scope names an unknown net class {missing}."));
+        }
+        if let Some(groups) = &self.part_groups
+            && let Some(missing) = groups.iter().find(|group| project.part_groups().get(**group).is_none())
+        {
+            return Err(format!("Rule scope names an unknown part group {missing}."));
         }
         Ok(())
     }
@@ -459,11 +483,12 @@ impl Rule {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Record {
     /// The oldest supported vocabulary that expresses the catalog: [`FORMAT`], [`NET_FORMAT`],
-    /// [`SET_FORMAT`], [`LAYER_FORMAT`] or [`TERM_FORMAT`].
+    /// [`SET_FORMAT`], [`LAYER_FORMAT`], [`TERM_FORMAT`] or [`PART_GROUP_FORMAT`].
     pub format: String,
     /// Rules in ascending identity order.
     pub rules: Vec<Arc<Rule>>,
-    /// Named sets in ascending identity order; present in [`SET_FORMAT`], [`LAYER_FORMAT`] and [`TERM_FORMAT`].
+    /// Named sets in ascending identity order; present in [`SET_FORMAT`], [`LAYER_FORMAT`],
+    /// [`TERM_FORMAT`] and [`PART_GROUP_FORMAT`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sets: Option<Vec<Arc<RuleSet>>>,
 }
@@ -514,7 +539,9 @@ fn catalog_format(rules: &[Arc<Rule>], has_sets: bool) -> &'static str {
 /// The oldest record vocabulary that expresses the rules alone. A catalog containing
 /// unreferenced named sets also needs at least [`SET_FORMAT`].
 pub fn content_format(rules: &[Arc<Rule>]) -> &'static str {
-    if rules.iter().any(|rule| rule.scope.object_kinds.is_some() || rule.scope.regions.is_some()) {
+    if rules.iter().any(|rule| rule.scope.part_groups.is_some()) {
+        PART_GROUP_FORMAT
+    } else if rules.iter().any(|rule| rule.scope.object_kinds.is_some() || rule.scope.regions.is_some()) {
         TERM_FORMAT
     } else if rules.iter().any(|rule| rule.scope.layer.is_some() || rule.scope.layer_group.is_some()) {
         LAYER_FORMAT
@@ -529,18 +556,20 @@ pub fn content_format(rules: &[Arc<Rule>]) -> &'static str {
 
 /// Decode a saved record; the caller validates it once the project's catalogs are loaded.
 /// The stored vocabulary must match its content, as for the net-class catalog, and only
-/// [`SET_FORMAT`], [`LAYER_FORMAT`] and [`TERM_FORMAT`] store the `sets` array.
+/// [`SET_FORMAT`], [`LAYER_FORMAT`], [`TERM_FORMAT`] and [`PART_GROUP_FORMAT`] store the `sets` array.
 pub(crate) fn decode(record: Record) -> Result<Catalog, String> {
     let has_sets = record.sets.is_some();
     let catalog = Catalog { rules: record.rules, sets: record.sets.unwrap_or_default() };
-    let supported = matches!(record.format.as_str(), FORMAT | NET_FORMAT | SET_FORMAT | LAYER_FORMAT | TERM_FORMAT);
-    let expects_sets = matches!(record.format.as_str(), SET_FORMAT | LAYER_FORMAT | TERM_FORMAT);
+    let supported = matches!(record.format.as_str(), FORMAT | NET_FORMAT | SET_FORMAT | LAYER_FORMAT | TERM_FORMAT | PART_GROUP_FORMAT);
+    let expects_sets = matches!(record.format.as_str(), SET_FORMAT | LAYER_FORMAT | TERM_FORMAT | PART_GROUP_FORMAT);
     if !supported || catalog.is_empty() || has_sets != expects_sets {
         return Err("Unsupported design-rule format, or an empty rule list.".into());
     }
     let required = catalog.format();
     if record.format != required {
         return Err(match (required, record.format.as_str()) {
+            (PART_GROUP_FORMAT, _) => format!("Part-group scopes require {PART_GROUP_FORMAT}."),
+            (_, PART_GROUP_FORMAT) => format!("Unsupported design-rule format: {PART_GROUP_FORMAT} requires a part-group scope."),
             (TERM_FORMAT, _) => format!("Object-kind and region scopes require {TERM_FORMAT}."),
             (_, TERM_FORMAT) => format!("Unsupported design-rule format: {TERM_FORMAT} requires an object-kind or region scope."),
             (LAYER_FORMAT, _) => format!("Layer and layer-group scopes require {LAYER_FORMAT}."),
@@ -565,7 +594,7 @@ pub(crate) fn encode(catalog: &Catalog) -> Result<String, String> {
         text.push_str(if index + 1 == rules.len() { "\n" } else { ",\n" });
     }
     text.push_str("  ]");
-    if matches!(format, SET_FORMAT | LAYER_FORMAT | TERM_FORMAT) {
+    if matches!(format, SET_FORMAT | LAYER_FORMAT | TERM_FORMAT | PART_GROUP_FORMAT) {
         text.push_str(",\"sets\":");
         text.push_str(&serde_json::to_string(&catalog.sets).map_err(|error| error.to_string())?);
     }
@@ -576,6 +605,11 @@ pub(crate) fn encode(catalog: &Catalog) -> Result<String, String> {
 /// The ids of the project's rules whose scope names the class, in ascending order.
 pub fn referencing(project: &Project, class: Uuid) -> Vec<Uuid> {
     project.design_rules().iter().filter(|rule| rule.scope.names_class(class)).map(|rule| rule.id).collect()
+}
+
+/// The ids of the project's rules whose scope names the part group, in ascending order.
+pub fn referencing_part_group(project: &Project, group: Uuid) -> Vec<Uuid> {
+    project.design_rules().iter().filter(|rule| rule.scope.names_part_group(group)).map(|rule| rule.id).collect()
 }
 
 /// A scope term lists 1 to [`MAX_SCOPE_IDS`] unique UUIDs.
@@ -611,14 +645,14 @@ pub(crate) fn draft_schema() -> Value {
             "name":{"type":"string","minLength":1,"maxLength":200},
             "kind":{"type":"string","enum":kinds},
             "scope":{"type":"object","properties":{
-                "boards":scope_set_schema(),"net_classes":scope_set_schema(),"nets":scope_set_schema(),
+                "boards":scope_set_schema(),"net_classes":scope_set_schema(),"part_groups":scope_set_schema(),"nets":scope_set_schema(),
                 "layer":crate::non_nil_uuid_schema(),
                 "layer_group":{"oneOf":[{"enum":["outer","inner","plane","signal"]},crate::canonical_non_nil_uuid_schema()]},
                 "class_pair":{"type":"array","items":crate::non_nil_uuid_schema(),"uniqueItems":true,"minItems":2,"maxItems":2},
                 "object_kinds":{"type":"array","minItems":1,"maxItems":ObjectKind::ALL.len(),"uniqueItems":true,"items":terms::object_kind_schema()},
                 "regions":{"type":"array","minItems":1,"maxItems":MAX_SCOPE_REGIONS,"uniqueItems":true,"items":terms::region_schema()}
             },"additionalProperties":false,"not":{"required":["layer","layer_group"]},"allOf":[
-                {"if":{"required":["class_pair"]},"then":{"not":{"anyOf":[{"required":["nets"]},{"required":["net_classes"]},{"required":["layer"]},{"required":["layer_group"]},{"required":["object_kinds"]},{"required":["regions"]}]}}},
+                {"if":{"required":["class_pair"]},"then":{"not":{"anyOf":[{"required":["nets"]},{"required":["net_classes"]},{"required":["part_groups"]},{"required":["layer"]},{"required":["layer_group"]},{"required":["object_kinds"]},{"required":["regions"]}]}}},
                 {"if":{"required":["regions"]},"then":{"required":["boards"],"properties":{"boards":{"maxItems":1}}}}
             ]},
             "value_nm":{"type":"integer","minimum":min_value,"maximum":max_value},
@@ -730,8 +764,9 @@ impl Session {
     /// Read the project's rules without changing history.
     ///
     /// Without a parameter, return `{revision, rules, sets}` with each list in ascending id order.
-    /// With `resolve` (`board`, optional `net`, `layer`, `object_kind` and `at`, `kind` and `mode`), return
-    /// `{revision, winner, level, contributors, conflicts}` from [`Project::resolve_design_rule_for`].
+    /// With `resolve` (`board`, optional `net`, `part_instance`, `layer`, `object_kind` and `at`,
+    /// `kind` and `mode`), return `{revision, winner, level, contributors, conflicts}` from
+    /// [`Project::resolve_design_rule_for`].
     /// No match gives null winner and level; an unresolved match retains its level and conflicts.
     /// A winner borrowing a dimension includes the effective `value_nm` and returns its source
     /// as the top-level `rule_set`.
@@ -740,7 +775,7 @@ impl Session {
     ///
     /// Errors: `Unavailable` when no project is open or the net is not active; `InvalidParams`
     /// for a malformed object, both parameters together or refused query text; `NotFound` for an
-    /// unknown board, net or layer.
+    /// unknown board, net, part instance or layer.
     pub(crate) fn design_rule_query(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         if let Some(value) = params.get("scope_query") {
@@ -756,8 +791,16 @@ impl Session {
         }
         if let Some(value) = params.get("resolve") {
             let query = parse_query(value).map_err(CommandError::InvalidParams)?;
-            let resolution =
-                project.resolve_design_rule_for(query.board, query.net, query.layer, query.object_kind, query.at, query.kind, query.mode)?;
+            let resolution = project.resolve_design_rule_for(
+                query.board,
+                query.net,
+                query.part_instance,
+                query.layer,
+                query.object_kind,
+                query.at,
+                query.kind,
+                query.mode,
+            )?;
             let mut result = json!(resolution);
             result["revision"] = json!(self.revision());
             if let Some(set) = resolution.rule_set {

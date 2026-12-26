@@ -63,11 +63,12 @@ A scope is the AND of its present terms. Each set term is an OR of its ids.
 | (none: `{}`) | Every object in the project | project |
 | `boards` | Objects on any listed board | board |
 | `net_classes` | Objects whose net belongs to any listed class | class |
+| `part_groups` | Objects whose part instance belongs to any listed [part group](../formats/part-groups.md) | class |
 | `nets` | Objects on any listed persistent net | net |
 | `object_kinds` | Objects whose copper kind is any listed kind (`track`, `arc`, `via`, `pad`, `zone`) | filter (no level change) |
 | `regions` | Objects at a point inside any listed axis-aligned board rectangle (`{min, max}`, edges included) | filter (no level change) |
 
-Each id list (`boards`, `net_classes`, `nets`) holds 1–256 distinct UUIDs from
+Each id list (`boards`, `net_classes`, `part_groups`, `nets`) holds 1–256 distinct UUIDs from
 the corresponding project catalog. `object_kinds` holds 1–5 distinct kinds in
 canonical order (`track`, `arc`, `via`, `pad`, `zone`). `regions` holds 1–64
 distinct axis-aligned rectangles `{min:{x_nm,y_nm}, max:{x_nm,y_nm}}` in board
@@ -85,21 +86,24 @@ user-group UUID). For example, `{"layer_group":"inner"}` selects inner copper.
 Use `pcb.inspect_layer_groups` to see [current memberships](board-materials.md#layer-groups).
 Mixed-role copper matches both plane and signal. Membership follows stack edits;
 remove or retarget a referencing rule before deleting its layer or user group.
-Class-pair cells do not accept layer, `object_kinds` or `regions` selectors.
+Class-pair cells do not accept `part_groups`, layer, `object_kinds` or `regions` selectors.
 
 ## Resolving a dimension
 
 ```json
 {"command":"rules.inspect","params":{"resolve":{"board":"<board UUID>",
- "net":"<persistent net UUID>","layer":"<layer UUID>","object_kind":"track",
- "at":{"x_nm":500000,"y_nm":500000},"kind":"clearance_nm","mode":"live"}}}
+ "net":"<persistent net UUID>","part_instance":"component-1","layer":"<layer UUID>",
+ "object_kind":"track","at":{"x_nm":500000,"y_nm":500000},"kind":"clearance_nm","mode":"live"}}}
 ```
 
 Use `live` or `full` to choose the enable flag. The board must exist. If you
 supply a net it must be active; the lookup reads its current class bindings.
-Omit `net` for an object without a persistent net: only project and board
-rules can match. Of the enabled matches of the requested kind, the highest
-level wins: net beats class, class beats board, and board beats project.
+Supply `part_instance` (for example `"component-1"`) to read that part
+instance's current part-group memberships; omit `part_instance` to skip rules
+with a `part_groups` term. Omit both `net` and `part_instance` when neither
+applies: only project and board rules can match. Of the enabled matches of the
+requested kind, the highest level wins: net beats class (both `net_classes` and
+`part_groups`), class beats board, and board beats project.
 The most specific term determines the level, regardless of list length or
 additional terms. Supply `layer` to resolve on a layer of this board; omit it
 to consider only rules without layer selectors. Supply `object_kind` or `at`
@@ -155,6 +159,7 @@ term before you create the rule.
 | `kind = "track"` (`arc`, `via`, `pad`, `zone`) | `object_kinds` | yes |
 | `layer = "…"` | `layer` | no |
 | `net_class = "…"` | `net_classes` | yes, up to 256 |
+| `part_group = "…"` | `part_groups` | yes, up to 256 |
 | `net = "…"` | `nets` | yes, up to 256 |
 
 Join different terms with `and`, using each selector once. Names are
@@ -165,9 +170,9 @@ A layer must belong to the board setup.
 
 A query that a scope cannot express exactly is refused as a whole, with the
 byte position and the reason. This covers `not` and `!=`, `false`, `true` inside a
-larger query, `or` between different selectors, `and` inside `or`, part and
-footprint selectors, numeric properties, several layers, and unknown or
-ambiguous names. The structure is checked before any name. For several layers,
+larger query, `or` between different selectors, `and` inside `or`, individual
+part (`part_reference`) and footprint selectors, numeric properties, several
+layers, and unknown or ambiguous names. The structure is checked before any name. For several layers,
 write one rule per layer or use a `layer_group`. Queries cannot name layer
 groups, regions or class pairs; write those terms directly.
 
@@ -246,15 +251,16 @@ To turn off live checking only, update the rule with `"enabled":{"live":false,"f
 ### Reusing rules on another project
 
 `rules.export_set` packages inline unary rules with board rules and net classes for
-`rules.import_set`. The portable formats cannot represent layer, object-kind or
-region selectors, named sets or class-pair cells, so export refuses projects
-containing any of them. See [Rule sets](../formats/rule-sets.md).
+`rules.import_set`. The portable formats cannot represent part-group, layer,
+object-kind or region selectors, named sets or class-pair cells, so export
+refuses projects containing any of them. See [Rule sets](../formats/rule-sets.md).
 
-### Removing a class that a rule names
+### Removing a class or part group that a rule names
 
-`net_classes.remove` refuses a class that any rule scope names, even with
-`rebind`, and lists the ids of those rules. Change or remove the rules first.
-A rebind never rewrites a rule's scope.
+`net_classes.remove` refuses a net class and `part_groups.remove` refuses a
+part group that any rule scope names, even with `rebind`, and lists the ids of
+those rules. Change or remove the rules first. A rebind never rewrites a rule's
+scope.
 
 ## Storage
 
@@ -264,13 +270,16 @@ features, such as `/69` for assembly variants. They add no format number.
 Earlier project headers refuse the record, and builds that do
 not know it refuse it as an unknown field. The record uses the oldest format
 that expresses its content: `pcbcraft-design-rules/1` for inline rules
-without a `nets`, `layer`, `layer_group`, `object_kinds` or `regions` term,
+without a `nets`, `part_groups`, `layer`, `layer_group`, `object_kinds` or
+`regions` term,
 `pcbcraft-design-rules/2` when a rule has a `nets` term,
 `pcbcraft-design-rules/3` when the record holds a named set or a class-pair
 cell (with or without `nets` terms), `pcbcraft-design-rules/4` when a rule has
 a `layer` or `layer_group` selector (with or without `nets` terms, sets or
-cells), and `pcbcraft-design-rules/5` when a rule has an `object_kinds` or
-`regions` term (with or without any earlier scope term, sets or cells). Each
+cells), `pcbcraft-design-rules/5` when a rule has an `object_kinds` or
+`regions` term (with or without any earlier scope term, sets or cells), and
+`pcbcraft-design-rules/6` when a rule has a `part_groups` term (with or without
+any earlier scope term, sets or cells). Each
 label must match the content. Builds that read only an earlier format refuse
 newer record labels, but still open projects whose record needs no newer format:
 
@@ -282,8 +291,9 @@ newer record labels, but still open projects whose record needs no newer format:
 
 Each rule is on its own line, in ascending UUID order. Named sets and class-pair
 cells select `pcbcraft-design-rules/3`, layer or layer-group selectors select
-`pcbcraft-design-rules/4`, and `object_kinds` or `regions` terms select
-`pcbcraft-design-rules/5`; `/3`, `/4` and `/5` also store a `sets` array.
+`pcbcraft-design-rules/4`, `object_kinds` or `regions` terms select
+`pcbcraft-design-rules/5`, and `part_groups` terms select
+`pcbcraft-design-rules/6`; `/3` through `/6` also store a `sets` array.
 A project without rules or sets omits the record, so its bytes are unchanged. Board documents do not change. See
 [project storage](../formats/native-project-storage.md#design-rule-records).
 
@@ -391,3 +401,12 @@ removing each rule with `object_kinds` or `regions` or clearing those terms on
 a separate compatibility copy before saving for an earlier build. Clearing a
 kind or region filter makes the rule apply more broadly, so check each
 replacement before saving and keep the original project untouched.
+
+A build that reads `/1` through `/5` but not `/6` likewise refuses a project
+once it holds a `part_groups` term, and refuses a recovery entry if either its
+recovery snapshot or its final replayed state holds one. Follow the same
+saved-project or recovery-entry steps above in a build that reads `/6`, removing
+each rule with `part_groups` or clearing that term on a separate compatibility
+copy before saving for an earlier build. Clearing a `part_groups` term makes
+the rule apply to components outside those groups, so check each replacement
+before saving and keep the original project untouched.

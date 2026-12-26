@@ -42,21 +42,34 @@ fn fixture() -> (Session, Uuid, Uuid, Uuid) {
     (session, net, power, high)
 }
 
+/// Create a part group through its shared command and return its identity.
+fn part_group(session: &mut Session, name: &str) -> Uuid {
+    edit(session, crate::part_groups::CREATE, json!({"name":name})).unwrap();
+    session.project().unwrap().part_groups().groups.iter().rev().find(|group| group.name == name).unwrap().id
+}
+
 /// Each accepted query gives the listed structured scope, which `rules.create` stores unchanged
 /// and the ordinary resolver then matches like any other rule.
 #[test]
 fn accepted_queries_give_scopes_that_rules_store_and_resolve_unchanged() {
     let (mut session, net, power, high) = fixture();
+    let analog = part_group(&mut session, "Analog");
+    let connectors = part_group(&mut session, "Connectors");
+    let part = session.project().unwrap().part_instance_addresses().next().unwrap();
+    edit(&mut session, crate::part_groups::SET_GROUPS, json!({"part_instance":part,"groups":[analog]})).unwrap();
     let board = board_id(&session);
     let front = copper_layers(&session)[0];
     let name = json!(view(&session).layers().into_iter().find(|layer| layer.id == front).unwrap().name);
     let classes = [power.min(high), power.max(high)];
+    let groups = [analog.min(connectors), analog.max(connectors)];
     let cases = [
         ("true".to_owned(), json!({"boards":[board]})),
         (r#"kind = "track""#.into(), json!({"boards":[board],"object_kinds":["track"]})),
         (r#"kind = "zone" or (kind = "pad" || kind = "zone")"#.into(), json!({"boards":[board],"object_kinds":["pad","zone"]})),
         (format!("layer = {name} or layer = {name}"), json!({"boards":[board],"layer":front})),
         (r#"net_class = "High voltage" or net_class = "Power""#.into(), json!({"boards":[board],"net_classes":classes})),
+        (r#"part_group = "Connectors" or part_group = "Analog""#.into(), json!({"boards":[board],"part_groups":groups})),
+        (r#"kind = "pad" and part_group = "Analog""#.into(), json!({"boards":[board],"part_groups":[analog],"object_kinds":["pad"]})),
         (r#"net = "ACCEPTED" or net = "ACCEPTED""#.into(), json!({"boards":[board],"nets":[net]})),
         (
             format!(r#"(net = "ACCEPTED" and (layer = {name})) && (kind = "via" or kind = "track")"#),
@@ -75,7 +88,7 @@ fn accepted_queries_give_scopes_that_rules_store_and_resolve_unchanged() {
         assert_eq!(json!(stored.scope), expected, "{text}");
         if expected.get("net_classes").is_none() {
             let kind = expected["object_kinds"][0].as_str().unwrap_or("track").to_owned();
-            let query = json!({"resolve":{"board":board,"net":net,"layer":front,"object_kind":kind,"kind":"clearance_nm","mode":"live"}});
+            let query = json!({"resolve":{"board":board,"net":net,"part_instance":part,"layer":front,"object_kind":kind,"kind":"clearance_nm","mode":"live"}});
             assert_eq!(session.execute(INSPECT, &query).unwrap()["winner"]["id"], json!(id), "{text}");
         }
         edit(&mut session, REMOVE, json!({"rule":id})).unwrap();
@@ -100,7 +113,6 @@ fn inexpressible_queries_are_refused_with_their_position() {
         (r#"kind = "track" or (kind = "via" and net = "missing")"#, 18),
         (r#"kind = "track" and kind = "via""#, 19),
         (r#"part_reference = "R1""#, 0),
-        (r#"kind = "pad" and part_group = "Analog""#, 17),
         (r#"footprint = "R0402""#, 0),
         (r#"property("width_nm") > 1"#, 0),
         (two_layers.as_str(), 0),
@@ -150,10 +162,14 @@ fn unknown_and_ambiguous_names_refuse_the_whole_query() {
         (r#"layer = "missing""#, 0),
         (r#"net_class = "power""#, 0),
         (r#"net_class = "Power" or net_class = "missing""#, 23),
+        (r#"part_group = "missing""#, 0),
         (r#"kind = "track" and net = "missing""#, 19),
     ] {
         assert_eq!(refused(&mut session, text), (UnknownValue, offset), "{text}");
     }
+    part_group(&mut session, "Shared");
+    part_group(&mut session, "Shared");
+    assert_eq!(refused(&mut session, r#"part_group = "Shared""#), (AmbiguousValue, 0));
 
     // A board-local net has a name but no saved identity, and may collide with an accepted name.
     let mut project = session.snapshot().unwrap().as_ref().clone();

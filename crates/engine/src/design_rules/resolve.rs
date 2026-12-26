@@ -14,11 +14,12 @@ pub enum Mode {
 }
 
 impl Scope {
-    fn matches(&self, board: Uuid, net: Option<Uuid>, classes: &BTreeSet<Uuid>) -> bool {
+    fn matches(&self, board: Uuid, net: Option<Uuid>, classes: &BTreeSet<Uuid>, part_groups: &BTreeSet<Uuid>) -> bool {
         self.class_pair.is_none()
             && self.boards.as_ref().is_none_or(|ids| ids.contains(&board))
             && self.nets.as_ref().is_none_or(|ids| net.is_some_and(|id| ids.contains(&id)))
             && self.net_classes.as_ref().is_none_or(|ids| ids.iter().any(|id| classes.contains(id)))
+            && self.part_groups.as_ref().is_none_or(|ids| ids.iter().any(|id| part_groups.contains(id)))
     }
 }
 
@@ -95,17 +96,19 @@ impl Project {
         kind: Property,
         mode: Mode,
     ) -> Result<Resolution<'_>, CommandError> {
-        self.resolve_design_rule_for(board, net, layer, None, None, kind, mode)
+        self.resolve_design_rule_for(board, net, None, layer, None, None, kind, mode)
     }
 
-    /// Match optional layer, object-kind and board-point filters against the addressed board.
-    /// Omitted query terms skip rules that constrain those terms; object-kind and region terms
+    /// Match optional net, part-instance, layer, object-kind and board-point filters against the
+    /// addressed board. Omitted query terms skip rules that constrain those terms; `part_instance`
+    /// reads current part-group memberships at `Level::Class`, while object-kind and region terms
     /// filter matches without changing specificity level or layer rank.
     #[allow(clippy::too_many_arguments)]
     pub fn resolve_design_rule_for(
         &self,
         board: Uuid,
         net: Option<Uuid>,
+        part_instance: Option<crate::part_groups::PartInstanceKey>,
         layer: Option<Uuid>,
         object_kind: Option<ObjectKind>,
         at: Option<Point>,
@@ -124,6 +127,13 @@ impl Project {
             }
             classes.extend(record.class_bindings.iter().map(|binding| binding.class));
         }
+        let mut part_groups = BTreeSet::new();
+        if let Some(key) = part_instance {
+            if !self.has_part_instance(key) {
+                return Err(CommandError::NotFound(format!("Unknown part instance {}.", crate::part_groups::part_instance_address(key))));
+            }
+            part_groups.extend(self.groups_of_part_instance(key));
+        }
         let mut groups: BTreeMap<Property, Vec<Input<'_>>> = BTreeMap::new();
         let rank = |rule: &Rule| (rule.scope.level(), rule.scope.layer_rank(), rule.priority);
         for rule in self.design_rules() {
@@ -131,7 +141,7 @@ impl Project {
                 Mode::Live => rule.enabled.live,
                 Mode::Full => rule.enabled.full,
             };
-            if !enabled || !rule.scope.matches(board, net, &classes) || !context.matches(&rule.scope) || !terms.matches(&rule.scope) {
+            if !enabled || !rule.scope.matches(board, net, &classes, &part_groups) || !context.matches(&rule.scope) || !terms.matches(&rule.scope) {
                 continue;
             }
             let group = groups.entry(rule.kind).or_default();
@@ -190,6 +200,7 @@ fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<Input<'a>>>, kind: Propert
 pub(crate) struct Query {
     pub(super) board: Uuid,
     pub(super) net: Option<Uuid>,
+    pub(super) part_instance: Option<crate::part_groups::PartInstanceKey>,
     pub(super) layer: Option<Uuid>,
     pub(super) object_kind: Option<ObjectKind>,
     pub(super) at: Option<Point>,
@@ -205,6 +216,8 @@ pub(crate) fn parse_query(value: &Value) -> Result<Query, String> {
         #[serde(default, deserialize_with = "crate::persistence::present")]
         net: Option<Uuid>,
         #[serde(default, deserialize_with = "crate::persistence::present")]
+        part_instance: Option<String>,
+        #[serde(default, deserialize_with = "crate::persistence::present")]
         layer: Option<Uuid>,
         #[serde(default, deserialize_with = "crate::persistence::present")]
         object_kind: Option<ObjectKind>,
@@ -214,7 +227,13 @@ pub(crate) fn parse_query(value: &Value) -> Result<Query, String> {
         kind: Property,
         mode: String,
     }
-    let Raw { board, net, layer, object_kind, at, kind, mode } = super::object(value).map_err(|error| error.to_string())?;
+    let Raw { board, net, part_instance, layer, object_kind, at, kind, mode } = super::object(value).map_err(|error| error.to_string())?;
+    let part_instance = part_instance
+        .map(|address| {
+            crate::part_groups::part_instance_key(&address)
+                .ok_or_else(|| format!("Expected a part-instance ID such as {}.", crate::part_groups::part_instance_address(1)))
+        })
+        .transpose()?;
     if layer == Some(Uuid::nil()) {
         return Err("Expected a non-nil layer UUID.".into());
     }
@@ -228,7 +247,7 @@ pub(crate) fn parse_query(value: &Value) -> Result<Query, String> {
         "full" => Mode::Full,
         _ => return Err("Expected live or full.".into()),
     };
-    Ok(Query { board, net, layer, object_kind, at, kind, mode })
+    Ok(Query { board, net, part_instance, layer, object_kind, at, kind, mode })
 }
 
 pub(crate) fn query_schema() -> Value {
@@ -236,6 +255,7 @@ pub(crate) fn query_schema() -> Value {
     let kind = super::draft_schema()["properties"]["kind"].take();
     json!({"type":"object","additionalProperties":false,"required":["board","kind","mode"],"properties":{
         "board":{"type":"string","format":"uuid"},"net":{"type":"string","format":"uuid"},
+        "part_instance":{"type":"string","pattern":"^component-[1-9][0-9]*$"},
         "layer":crate::non_nil_uuid_schema(),
         "object_kind":super::terms::object_kind_schema(),
         "at":crate::point_schema(),

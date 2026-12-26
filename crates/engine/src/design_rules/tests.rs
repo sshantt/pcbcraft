@@ -3,6 +3,7 @@ use super::*;
 mod from_query;
 mod layers;
 mod named_sets;
+mod part_groups;
 mod terms;
 use crate::{
     board::track::tests::routed_fixture,
@@ -410,9 +411,9 @@ fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
         assert_eq!(row.get("authoring_command"), Some(&expected));
         if owner == "design_rule" {
             let targets = if kind == "clearance_nm" {
-                json!(["project", "board", "net_class", "net", "layer", "layer_group", "object_kind", "region", "class_pair"])
+                json!(["project", "board", "net_class", "part_group", "net", "layer", "layer_group", "object_kind", "region", "class_pair"])
             } else {
-                json!(["project", "board", "net_class", "net", "layer", "layer_group", "object_kind", "region"])
+                json!(["project", "board", "net_class", "part_group", "net", "layer", "layer_group", "object_kind", "region"])
             };
             assert_eq!(row["targets"], targets);
         }
@@ -634,6 +635,7 @@ fn explicit_null_selectors_and_positional_arrays_are_refused() {
     let mut bad_definitions = vec![
         definition("Null boards", "clearance_nm", json!({"boards":null}), 100_000),
         definition("Null classes", "clearance_nm", json!({"net_classes":null}), 100_000),
+        definition("Null part groups", "clearance_nm", json!({"part_groups":null}), 100_000),
         definition("Null both", "clearance_nm", json!({"boards":null,"net_classes":null}), 100_000),
         definition("Board with null classes", "clearance_nm", json!({"boards":[board],"net_classes":null}), 100_000),
         definition("Null boards with class", "clearance_nm", json!({"boards":null,"net_classes":[power]}), 100_000),
@@ -676,6 +678,7 @@ fn explicit_null_selectors_and_positional_arrays_are_refused() {
         json!({"nets":[Uuid::from_u128(9)]}),
         json!({"boards":null}),
         json!({"net_classes":null}),
+        json!({"part_groups":null}),
         json!({"boards":[board],"net_classes":null}),
         json!({"boards":null,"net_classes":[power]}),
         json!([null, null]),
@@ -726,7 +729,7 @@ fn discovery_schema_and_param_checks_match_every_kind_and_scope_bound() {
         let committed = &snapshot["commands"][cmd_id]["params"]["properties"]["definition"];
         assert_eq!(published, &draft_schema());
         assert_eq!(published, committed);
-        for term in ["boards", "net_classes", "nets"] {
+        for term in ["boards", "net_classes", "part_groups", "nets"] {
             for schema in [&published["properties"]["scope"]["properties"][term], &committed["properties"]["scope"]["properties"][term]] {
                 assert_eq!(schema["minItems"], json!(1));
                 assert_eq!(schema["maxItems"], json!(MAX_SCOPE_IDS));
@@ -790,7 +793,7 @@ fn discovery_schema_and_param_checks_match_every_kind_and_scope_bound() {
     let at_limit: Vec<Uuid> = (1..=MAX_SCOPE_IDS as u128).map(Uuid::from_u128).collect();
     let over_limit: Vec<Uuid> = (1..=(MAX_SCOPE_IDS as u128 + 1)).map(Uuid::from_u128).collect();
     let duplicate = vec![Uuid::from_u128(1), Uuid::from_u128(1)];
-    for term in ["boards", "net_classes", "nets"] {
+    for term in ["boards", "net_classes", "part_groups", "nets"] {
         for accepted in [&one, &at_limit] {
             let params = json!({"expected_revision":session.revision(),"definition":definition("Scope", "clearance_nm", json!({term:accepted}), 0)});
             assert!(crate::check_params(create_cmd, &params).is_ok(), "{term} len={}", accepted.len());

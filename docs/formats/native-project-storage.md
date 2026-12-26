@@ -1648,15 +1648,18 @@ the net-class catalog. Its format is the oldest that expresses the content:
 when a rule scope has a `nets` term, `pcbcraft-design-rules/3` when the
 record holds named sets or `class_pair` scopes (with or without `nets` terms),
 `pcbcraft-design-rules/4` when a rule scope has a `layer` or `layer_group`
-selector (with or without `nets` terms, sets or `class_pair` scopes), and
+selector (with or without `nets` terms, sets or `class_pair` scopes),
 `pcbcraft-design-rules/5` when a rule scope has an `object_kinds` or `regions`
-term (with or without any earlier scope term, sets or `class_pair` scopes);
-decoding refuses a label that does not match the content. `/3`, `/4` and `/5`
+term (with or without any earlier scope term, sets or `class_pair` scopes), and
+`pcbcraft-design-rules/6` when a rule scope has a `part_groups` term (with or
+without any earlier scope term, sets or `class_pair` scopes);
+decoding refuses a label that does not match the content. `/3` through `/6`
 add a `sets` array of `id`, `revision`, `name` and dimensional `values` records
-in ascending UUID order. A unary scope can store a `layer` UUID or a
-`layer_group` (derived group key or user group UUID), not both, plus optional
-`object_kinds` (1–5 distinct values from `track`, `arc`, `via`, `pad`, `zone`
-in canonical order) and `regions` (1–64 distinct inclusive axis-aligned
+in ascending UUID order. A unary scope can store `part_groups` (1–256 distinct
+ascending part-group UUIDs from the project's `part_groups` catalog), a `layer`
+UUID or a `layer_group` (derived group key or user group UUID), not both, plus
+optional `object_kinds` (1–5 distinct values from `track`, `arc`, `via`, `pad`,
+`zone` in canonical order) and `regions` (1–64 distinct inclusive axis-aligned
 rectangles `{min, max}` in ascending order, requiring a single-board `boards`
 term). Layer and user-group IDs must exist in board setup; derived memberships
 are never stored in the rule.
@@ -1666,8 +1669,8 @@ kind, scope, integer-nanometre value or `rule_set` UUID, priority and live/full
 enabling, one rule per line in ascending UUID order. References must resolve
 to a set defining the rule's kind. A class pair stores two distinct class IDs
 in ascending order. Decoding refuses unknown fields, repeated or unsorted
-identities, out-of-range values, and scopes that name boards, classes or persistent nets missing
-from the project. Earlier project headers refuse the record, and builds that do
+identities, out-of-range values, and scopes that name boards, net classes, part
+groups or persistent nets missing from the project. Earlier project headers refuse the record, and builds that do
 not know it refuse it as an unknown field. A project without rules or sets writes no
 record, so its bytes do not change. The legacy single-document encoder refuses
 to discard rules. See [design rules](../pcb/design-rules.md), including how to

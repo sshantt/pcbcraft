@@ -96,8 +96,8 @@ fn alternatives<'a>(expression: &'a Expression, group: usize, term: &mut Option<
         }
         ExpressionKind::Predicate(Predicate::Number { .. }) => Err(unsupported(offset, "A rule scope cannot compare numeric properties.")),
         ExpressionKind::Predicate(Predicate::Text { field, comparison, value }) => {
-            if matches!(field, TextField::PartReference | TextField::PartGroup | TextField::Footprint) {
-                return Err(unsupported(offset, "A rule scope cannot select parts or footprints."));
+            if matches!(field, TextField::PartReference | TextField::Footprint) {
+                return Err(unsupported(offset, "A rule scope cannot select individual parts or footprints."));
             }
             if *comparison != Comparison::Equal {
                 return Err(unsupported(offset, "A rule scope cannot exclude objects."));
@@ -130,11 +130,11 @@ impl Project {
     /// Translate object-query text to the rule scope that selects the same objects on `board`.
     /// The scope always names that board, so `true` selects the whole board and no more.
     ///
-    /// Accepts `true`, or an `and` of `kind`, `layer`, `net_class` and `net` terms, each used
-    /// once with `=`; values of one selector other than `layer` may be joined with `or`. Layer
-    /// and net names resolve as in [`crate::Session::query_board_objects`]. Structure is checked
-    /// before any name, and one refusal refuses the whole query. A returned scope is valid for
-    /// rule creation in this snapshot.
+    /// Accepts `true`, or an `and` of `kind`, `layer`, `net_class`, `part_group` and `net` terms,
+    /// each used once with `=`; values of one selector other than `layer` may be joined with `or`.
+    /// Layer and net names resolve as in [`crate::Session::query_board_objects`]. Structure is
+    /// checked before any name, and one refusal refuses the whole query. A returned scope is valid
+    /// for rule creation in this snapshot.
     pub fn scope_from_query(&self, board: Uuid, text: &str) -> Result<Scope, ScopeRefusal> {
         let syntax = query::parse(text).map_err(|error| refusal(ScopeRefusalKind::Syntax(error.kind), error.offset, error.message))?;
         let view = self
@@ -189,8 +189,15 @@ impl Project {
                             .ok_or_else(|| unsupported(offset, format!("Net {value:?} has no single saved net identity, so a rule cannot name it.")))
                     })?);
                 }
-                TextField::PartReference | TextField::PartGroup | TextField::Footprint => {
-                    return Err(unsupported(term.offset, "A rule scope cannot select parts or footprints."));
+                TextField::PartGroup => {
+                    let mut catalog = board_query::Catalog::default();
+                    for group in &self.part_groups().groups {
+                        catalog.insert(group.name.clone(), group.id);
+                    }
+                    scope.part_groups = Some(term.resolve(|value, offset| lookup(&catalog, term.field, "part group", value, offset))?);
+                }
+                TextField::PartReference | TextField::Footprint => {
+                    return Err(unsupported(term.offset, "A rule scope cannot select individual parts or footprints."));
                 }
             }
         }

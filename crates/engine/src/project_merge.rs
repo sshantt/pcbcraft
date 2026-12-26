@@ -429,7 +429,13 @@ fn design_rules_format(entry: &mut Value) {
     };
     let Some(fields) = entry.get_mut("design_rules").and_then(Value::as_object_mut) else { return };
     fields.insert("format".into(), json!(format));
-    if matches!(format, crate::design_rules::SET_FORMAT | crate::design_rules::LAYER_FORMAT | crate::design_rules::TERM_FORMAT) {
+    if matches!(
+        format,
+        crate::design_rules::SET_FORMAT
+            | crate::design_rules::LAYER_FORMAT
+            | crate::design_rules::TERM_FORMAT
+            | crate::design_rules::PART_GROUP_FORMAT
+    ) {
         fields.entry("sets").or_insert_with(|| json!([]));
     } else {
         fields.remove("sets");

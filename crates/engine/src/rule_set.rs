@@ -172,6 +172,8 @@ impl ScopedRule {
             "layer selector (scope.layer)"
         } else if self.scope.layer_group.is_some() {
             "layer selector (scope.layer_group)"
+        } else if self.scope.part_groups.is_some() {
+            "part-group selector (scope.part_groups)"
         } else if self.scope.object_kinds.is_some() {
             "object-kind selector (scope.object_kinds)"
         } else if self.scope.regions.is_some() {

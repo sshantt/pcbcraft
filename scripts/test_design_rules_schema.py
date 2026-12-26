@@ -66,7 +66,7 @@ class DesignRulesSchemaTests(unittest.TestCase):
         for command, schema in self.schemas.items():
             validator = self.validators[command]
             self.assertTrue(validator.is_valid(make_definition(scope={})))
-            for term in ("boards", "net_classes", "nets"):
+            for term in ("boards", "net_classes", "part_groups", "nets"):
                 term_schema = schema["properties"]["scope"]["properties"][term]
                 self.assertEqual((term_schema["minItems"], term_schema["maxItems"], term_schema["uniqueItems"]), (1, MAX_SCOPE_IDS, True))
                 self.assertTrue(validator.is_valid(make_definition(scope={term: [SAMPLE_ID]})))
@@ -76,6 +76,8 @@ class DesignRulesSchemaTests(unittest.TestCase):
                         self.assertFalse(validator.is_valid(make_definition(scope={term: bad_value})))
             self.assertFalse(validator.is_valid(make_definition(scope={"boards": [SAMPLE_ID], "net_classes": None})))
             self.assertFalse(validator.is_valid(make_definition(scope={"boards": None, "net_classes": [SAMPLE_ID]})))
+            self.assertFalse(validator.is_valid(make_definition(scope={"boards": [SAMPLE_ID], "part_groups": None})))
+            self.assertFalse(validator.is_valid(make_definition(scope={"boards": None, "part_groups": [SAMPLE_ID]})))
 
     def test_class_pairs_require_clearance_in_both_modes(self):
         """Cell constraints apply to either value source, but not to unary scopes."""
@@ -188,6 +190,7 @@ class DesignRulesSchemaTests(unittest.TestCase):
                 {"boards": [SAMPLE_ID], "regions": [{"min": {"x_nm": 987_300_001, "y_nm": 0}, "max": {"x_nm": 0, "y_nm": 0}}]},
                 {"regions": [rect]},
                 {"boards": pair, "regions": [rect]},
+                {"class_pair": pair, "part_groups": [SAMPLE_ID]},
                 {"class_pair": pair, "object_kinds": ["track"]},
                 {"class_pair": pair, "boards": [SAMPLE_ID], "regions": [rect]},
             ):
@@ -197,10 +200,15 @@ class DesignRulesSchemaTests(unittest.TestCase):
         base = {"board": SAMPLE_ID, "kind": "clearance_nm", "mode": "full"}
         self.assertTrue(
             self.inspect_validator.is_valid(
-                {"resolve": {**base, "object_kind": "track", "at": {"x_nm": 0, "y_nm": 0}}}
+                {"resolve": {**base, "part_instance": "component-1", "object_kind": "track", "at": {"x_nm": 0, "y_nm": 0}}}
             )
         )
         for bad_extra in (
+            {"part_instance": "component-0"},
+            {"part_instance": "component-01"},
+            {"part_instance": "R1"},
+            {"part_instance": ""},
+            {"part_instance": None},
             {"object_kind": "tracks"},
             {"object_kind": None},
             {"at": None},

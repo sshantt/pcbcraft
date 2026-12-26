@@ -74,10 +74,10 @@ impl Catalog {
         self.rules.is_empty() && self.sets.is_empty()
     }
 
-    /// The oldest record vocabulary that expresses the whole catalog: an object-kind or region
-    /// term needs [`TERM_FORMAT`]; otherwise a layer or layer-group selector needs
-    /// [`LAYER_FORMAT`]; otherwise a set, a set reference or a class-pair cell needs
-    /// [`SET_FORMAT`]; otherwise the rules decide.
+    /// The oldest record vocabulary that expresses the whole catalog: a part-group term needs
+    /// [`PART_GROUP_FORMAT`]; otherwise an object-kind or region term needs [`TERM_FORMAT`];
+    /// otherwise a layer or layer-group selector needs [`LAYER_FORMAT`]; otherwise a set, a set
+    /// reference or a class-pair cell needs [`SET_FORMAT`]; otherwise the rules decide.
     pub(super) fn format(&self) -> &'static str {
         catalog_format(&self.rules, !self.sets.is_empty())
     }

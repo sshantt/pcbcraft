@@ -34036,6 +34036,11 @@
                           },
                           {
                             "required": [
+                              "part_groups"
+                            ]
+                          },
+                          {
+                            "required": [
                               "layer"
                             ]
                           },
@@ -34165,6 +34170,16 @@
                       "type": "string"
                     },
                     "maxItems": 5,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "part_groups": {
+                    "items": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "maxItems": 256,
                     "minItems": 1,
                     "type": "array",
                     "uniqueItems": true
@@ -34454,6 +34469,10 @@
                   "pad",
                   "zone"
                 ],
+                "type": "string"
+              },
+              "part_instance": {
+                "pattern": "^component-[1-9][0-9]*$",
                 "type": "string"
               }
             },
@@ -34913,6 +34932,11 @@
                           },
                           {
                             "required": [
+                              "part_groups"
+                            ]
+                          },
+                          {
+                            "required": [
                               "layer"
                             ]
                           },
@@ -35042,6 +35066,16 @@
                       "type": "string"
                     },
                     "maxItems": 5,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "part_groups": {
+                    "items": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "maxItems": 256,
                     "minItems": 1,
                     "type": "array",
                     "uniqueItems": true

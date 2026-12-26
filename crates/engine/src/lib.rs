@@ -2026,7 +2026,7 @@ impl ParamKind {
             Self::DesignRuleDraft => design_rules::parse_draft(value).map(|_| ()).map_err(|_| "must contain a complete design rule definition"),
             Self::DesignRuleQuery => design_rules::parse_query(value)
                 .map(|_| ())
-                .map_err(|_| "must identify a board, optional net, layer, object kind and point, kind and mode"),
+                .map_err(|_| "must identify a board, optional net, part instance, layer, object kind and point, kind and mode"),
             Self::DesignRuleScopeQuery => {
                 design_rules::parse_scope_query(value).map(|_| ()).map_err(|_| "must give a board UUID and query text of at most 16,384 bytes")
             }
@@ -6636,7 +6636,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "resolve",
                 kind: ParamKind::DesignRuleQuery,
                 required: false,
-                summary: "Board UUID, optional persistent net, layer, object kind and point, kind and live/full mode",
+                summary: "Board UUID, optional persistent net, part instance, layer, object kind and point, kind and live/full mode",
             },
             Param {
                 name: "scope_query",
@@ -8430,7 +8430,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: part_groups::REMOVE,
         title: "Remove Part Group",
-        summary: "Remove a part group. Preview memberships or rebind them to another group in one undo step.",
+        summary: "Remove a part group. Preview memberships or rebind them to another group in one undo step; first remove references from design rule scopes.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "group", kind: ParamKind::ClassId, required: true, summary: "Stable part-group UUID from inspection" },

@@ -115,6 +115,12 @@ fn portable_rules_preserve_native_sets_and_refuse_lossy_changes() {
     cell.as_object_mut().unwrap().remove("id");
     edit(&mut cells, design_rules::CREATE, json!({"definition":cell})).unwrap();
     assert!(cells.execute(EXPORT, &json!({"name":"Shared rules"})).is_err());
+    let mut grouped = empty();
+    edit(&mut grouped, crate::part_groups::CREATE, json!({"name":"Connectors"})).unwrap();
+    let group = grouped.project().unwrap().part_groups().groups[0].id;
+    rule(&mut grouped, "Connectors", json!({"part_groups":[group]}));
+    let error = grouped.execute(EXPORT, &json!({"name":"Shared rules"})).unwrap_err();
+    assert!(error.to_string().contains("part-group selector (scope.part_groups)"), "{error}");
 }
 
 /// Preview names unsupported scope fields before import tries to map IDs, in all three formats.
@@ -133,6 +139,7 @@ fn portable_rule_previews_name_unsupported_scope_fields() {
         assert_eq!(template["format"], format);
         RuleSet::from_value(template).unwrap();
         for (field, value, reason) in [
+            ("part_groups", json!([Uuid::from_u128(1)]), "part-group selector"),
             ("layer", json!(Uuid::from_u128(1)), "layer selector"),
             ("layer_group", json!("outer"), "layer selector"),
             ("object_kinds", json!(["track"]), "object-kind selector"),
