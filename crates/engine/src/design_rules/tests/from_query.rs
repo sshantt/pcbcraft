@@ -31,7 +31,7 @@ fn refused(session: &mut Session, text: &str) -> (ScopeRefusalKind, usize) {
 }
 
 /// An accepted board with the net ACCEPTED promoted and two classes.
-fn fixture() -> (Session, Uuid, Uuid, Uuid) {
+pub(super) fn fixture() -> (Session, Uuid, Uuid, Uuid) {
     let mut session = routed_fixture();
     let registry = session.project().unwrap().inspect_net_registry().unwrap();
     let anchor = registry["nets"].as_array().unwrap().iter().find(|row| row["name"] == "ACCEPTED").unwrap()["anchor"].clone();

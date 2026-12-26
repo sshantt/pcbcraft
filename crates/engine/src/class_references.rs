@@ -13,6 +13,7 @@ use uuid::Uuid;
 pub enum ClassReference {
     NetAssignment { address: NetAddress },
     PartMembership { part_instance: String },
+    DesignRule { rule: Uuid },
 }
 
 impl ClassReference {
@@ -21,6 +22,7 @@ impl ClassReference {
         match self {
             Self::NetAssignment { address } => address.net.to_string(),
             Self::PartMembership { part_instance } => part_instance.clone(),
+            Self::DesignRule { rule } => rule.to_string(),
         }
     }
 }
@@ -65,9 +67,18 @@ impl Session {
         let preview = params["dry_run"].as_bool() == Some(true);
         let references = if preview || replacement.is_none() {
             if net { project.net_class_references(source) } else { project.part_group_references(source) }
-        } else {
+        } else if net {
             Vec::new()
+        } else {
+            // A rebind moves memberships, not rule scopes. Check these before starting a job.
+            project.part_group_rule_references(source).collect()
         };
+        if !preview && references.iter().any(|item| matches!(item, ClassReference::DesignRule { .. })) {
+            return Err(CommandError::ClassReferenced {
+                message: "The part group is named by design rule scopes; change or remove those rules before removal or rebind.".into(),
+                references,
+            });
+        }
         if !preview && replacement.is_none() && !references.is_empty() {
             return Err(CommandError::ClassReferenced {
                 message: if net {
@@ -94,12 +105,17 @@ impl Project {
             .collect()
     }
 
-    /// Collect the part-instance records whose explicit memberships reference this group.
-    /// Future scoped-rule references belong here rather than in individual command adapters.
+    /// Collect memberships in part-instance order, followed by rule scopes in rule ID order.
     pub fn part_group_references(&self, group: Uuid) -> Vec<ClassReference> {
         self.part_group_memberships
             .referencing_parts(group)
             .map(|part_instance| ClassReference::PartMembership { part_instance: part_instance_address(part_instance) })
+            .chain(self.part_group_rule_references(group))
             .collect()
+    }
+
+    /// A membership rebind cannot retarget the author's rule scopes.
+    fn part_group_rule_references(&self, group: Uuid) -> impl Iterator<Item = ClassReference> + '_ {
+        self.design_rules().iter().filter(move |rule| rule.scope.names_part_group(group)).map(|rule| ClassReference::DesignRule { rule: rule.id })
     }
 }

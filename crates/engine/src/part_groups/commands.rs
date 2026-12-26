@@ -22,19 +22,6 @@ fn membership(project: &Project, part_instance: PartInstanceKey) -> Value {
     json!({"part_instance":part_instance_address(part_instance),"groups":project.groups_of_part_instance(part_instance).collect::<Vec<_>>()})
 }
 
-/// Refuse removing a part group that any design rule scope names, even with a rebind.
-pub(super) fn check_not_referenced_by_rules(project: &Project, group: Uuid) -> Result<(), CommandError> {
-    let rules = crate::design_rules::referencing_part_group(project, group);
-    if !rules.is_empty() {
-        let ids: Vec<_> = rules.iter().map(Uuid::to_string).collect();
-        return Err(CommandError::InvalidParams(format!(
-            "The part group is named by design rule scopes; change or remove these rules first: {}.",
-            ids.join(", ")
-        )));
-    }
-    Ok(())
-}
-
 impl Project {
     /// Prepare a candidate for group persistence, adopting the current folder and occurrence
     /// metadata when a legacy snapshot is edited. Undo restores the earlier representation.
@@ -51,8 +38,6 @@ impl Project {
         if cancelled() {
             return Ok(None);
         }
-        // Rebinding never rewrites a rule's scope: the author changes or removes the rule.
-        check_not_referenced_by_rules(self, source)?;
         let mut candidate = self.group_candidate()?;
         let catalog = Arc::make_mut(&mut candidate.part_groups);
         catalog.groups.retain(|group| group.id != source);
@@ -68,8 +53,8 @@ impl Project {
 
 impl Session {
     /// Author one atomic part-group catalog transaction. Stale, invalid and no-op requests
-    /// publish no catalog or history change. Used groups require an explicit rebind; refusal
-    /// lists referencing part instances, and rebind preserves unrelated memberships. Preview
+    /// publish no catalog or history change. Memberships require an explicit rebind; rule scopes
+    /// must be edited separately. Refusals list the records blocking removal. Preview
     /// and protection refusal return before copying the catalog or membership index.
     pub(crate) fn edit_part_group(&mut self, command: &str, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;

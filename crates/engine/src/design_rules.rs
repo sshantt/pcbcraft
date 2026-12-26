@@ -607,11 +607,6 @@ pub fn referencing(project: &Project, class: Uuid) -> Vec<Uuid> {
     project.design_rules().iter().filter(|rule| rule.scope.names_class(class)).map(|rule| rule.id).collect()
 }
 
-/// The ids of the project's rules whose scope names the part group, in ascending order.
-pub fn referencing_part_group(project: &Project, group: Uuid) -> Vec<Uuid> {
-    project.design_rules().iter().filter(|rule| rule.scope.names_part_group(group)).map(|rule| rule.id).collect()
-}
-
 /// A scope term lists 1 to [`MAX_SCOPE_IDS`] unique UUIDs.
 fn scope_set_schema() -> Value {
     json!({"type":"array","minItems":1,"maxItems":MAX_SCOPE_IDS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})

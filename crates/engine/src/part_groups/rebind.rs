@@ -72,7 +72,6 @@ impl Session {
         let removal = self.prepare_class_removal(REMOVE, params)?;
         let replacement = removal.replacement.ok_or_else(|| CommandError::InvalidParams("Expected replacement group.".into()))?;
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
-        super::commands::check_not_referenced_by_rules(&snapshot, removal.source)?;
         Ok(GroupRebindJob { source: ProjectEditSource::capture(self, snapshot), old: removal.source, replacement, params: params.clone() })
     }
 

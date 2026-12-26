@@ -40,7 +40,7 @@ project format with a reader for the old one.
 | --- | --- |
 | `part_groups.create` | `expected_revision`, `name`; allocates one stable ID at revision 1 |
 | `part_groups.update` | `expected_revision`, `group`, `name`; retains ID and membership, increments the revision on an actual change |
-| `part_groups.remove` | `expected_revision`, `group`, optional `rebind` and `dry_run`; `dry_run: true` returns `references` and unchanged `revision` without requiring a rebind; real removal refuses a used group with its referencing part instances, or moves every membership to a different existing group in one undo step |
+| `part_groups.remove` | `expected_revision`, `group`, optional `rebind` and `dry_run`; `dry_run: true` returns `references` and unchanged `revision` without requiring a rebind; real removal refuses rule references and requires a rebind to move existing memberships to a different group in one undo step |
 | `part_groups.inspect` | No parameters; returns `part_groups` and the unchanged session `revision` |
 | `part_instances.set_groups` | `expected_revision`, `part_instance`, complete `groups` UUID set; replaces that part instance's memberships in one undo step, and an empty set removes them |
 | `part_instances.inspect_groups` | Optional `part_instance` (omit it rather than passing null); returns `part_instance_memberships` for that part instance, or for every grouped part instance, and the unchanged `revision` |
@@ -75,7 +75,9 @@ scope names the group, `part_groups.remove` refuses removal even with `rebind`
 and lists the referencing rule IDs; change or remove those rules first (rebind
 never rewrites a rule's scope). Undo restores the exact catalog and membership sets.
 `dry_run: true` returns `references` and the unchanged `revision`, including with
-`inspect: false`. It requires the current `expected_revision` and validates the
+`inspect: false`. Memberships come first, followed by one
+`{"kind":"design_rule","rule":"<rule UUID>"}` per referencing rule in ID order.
+A rebind refusal lists only the blocking rules, since it can move memberships. It requires the current `expected_revision` and validates the
 group and any replacement without changing the snapshot, saved bytes or either
 history stack, on success or refusal. This is a reference
 query, not a simulation of the real edit's final validation. There is no cascade

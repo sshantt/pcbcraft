@@ -134,17 +134,20 @@ fn removing_a_referenced_part_group_is_refused_even_with_rebind() {
 
     let board_rule = create(&mut s, definition("Board", "clearance_nm", json!({"boards":[board]}), 200_000));
     let pg_rule = create(&mut s, definition("Analog clearance", "clearance_nm", json!({"part_groups":[analog]}), 400_000));
-    assert_eq!(referencing_part_group(s.project().unwrap(), analog), vec![pg_rule]);
-    assert!(referencing_part_group(s.project().unwrap(), power).is_empty());
+    assert!(s.project().unwrap().part_group_references(power).is_empty());
 
-    // Dry-run still reports part memberships without mutating.
+    // Preview includes both the membership and the rule that even a rebind cannot move.
     let guarded = s.snapshot().unwrap();
-    let preview = s.execute(REMOVE_GROUP, &json!({"expected_revision":s.revision(),"group":analog,"dry_run":true})).unwrap();
-    assert_eq!(preview["references"], json!([{"kind":"part_membership","part_instance":parts[0]}]));
+    let params = json!({"expected_revision":s.revision(),"group":analog,"dry_run":true,"rebind":power});
+    let preview = s.execute(REMOVE_GROUP, &params).unwrap();
+    assert_eq!(preview["references"], json!([{"kind":"part_membership","part_instance":parts[0]},{"kind":"design_rule","rule":pg_rule}]));
     assert!(Arc::ptr_eq(&guarded, &s.snapshot().unwrap()));
 
     // Plain remove (when empty of members) and rebind (when members exist) are both refused, naming the rule.
-    let rebind_err = edit(&mut s, REMOVE_GROUP, json!({"group":analog,"rebind":power})).unwrap_err().to_string();
+    let error = edit(&mut s, REMOVE_GROUP, json!({"group":analog,"rebind":power})).unwrap_err();
+    let CommandError::ClassReferenced { references, .. } = &error else { panic!("{error}") };
+    assert_eq!(json!(references), json!([{"kind":"design_rule","rule":pg_rule}]));
+    let rebind_err = error.to_string();
     assert!(rebind_err.contains(&pg_rule.to_string()), "{rebind_err}");
     assert!(!rebind_err.contains(&board_rule.to_string()), "{rebind_err}");
     assert!(Arc::ptr_eq(&guarded, &s.snapshot().unwrap()));
@@ -230,19 +233,11 @@ fn part_group_resolution_matches_members_skips_unrelated_and_respects_precedence
 
 #[test]
 fn part_group_level_ties_and_net_precedence_follow_shared_resolver() {
-    let mut s = routed_fixture();
+    let (mut s, net, net_class, _) = from_query::fixture();
     let board = board_id(&s);
-    let registry = s.project().unwrap().inspect_net_registry().unwrap();
-    let anchor = registry["nets"].as_array().unwrap().iter().find(|row| row["name"] == "ACCEPTED").unwrap()["anchor"].clone();
-    edit(&mut s, crate::nets::PROMOTE, json!({"anchor":anchor})).unwrap();
-    let net: Uuid = serde_json::from_value(
-        s.project().unwrap().inspect_net_registry().unwrap()["nets"].as_array().unwrap().iter().find(|row| row["name"] == "ACCEPTED").unwrap()["id"]
-            .clone(),
-    )
-    .unwrap();
-
-    let net_class = class(&mut s, "PowerNet");
-    edit(&mut s, crate::nets::SET_CLASSES, json!({"target":{"kind":"persistent","id":net},"classes":[net_class]})).unwrap();
+    let project = s.project().unwrap();
+    let target = crate::nets::ClassTarget::Persistent { project: project.id(), scope: project.net_scope(), net };
+    edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[net_class]})).unwrap();
 
     let g1 = group(&mut s, "Hot");
     let g2 = group(&mut s, "HV");
@@ -255,7 +250,9 @@ fn part_group_level_ties_and_net_precedence_follow_shared_resolver() {
     let res = s.execute(INSPECT, &json!({"resolve":{"board":board,"net":net,"part_instance":part,"kind":"clearance_nm","mode":"full"}})).unwrap();
     assert_eq!(res["level"], json!("class"));
     assert_eq!(res["winner"]["id"], json!(pg_rule));
-    assert_eq!(res["contributors"].as_array().unwrap().len(), 2);
+    let contributors = res["contributors"].as_array().unwrap();
+    assert_eq!(contributors.len(), 2);
+    assert!(contributors.iter().any(|row| row["id"] == json!(nc_rule)));
 
     // Equal-level preference disagreement between two part groups yields a conflict and null winner.
     let _p1 = create(&mut s, definition("Pref 1", "preferred_track_width_nm", json!({"part_groups":[g1]}), 200_000));
@@ -280,7 +277,13 @@ fn part_group_level_ties_and_net_precedence_follow_shared_resolver() {
     let res = s.execute(INSPECT, &json!({"resolve":{"board":board,"net":net,"part_instance":part,"kind":"clearance_nm","mode":"full"}})).unwrap();
     assert_eq!(res["level"], json!("net"));
     assert_eq!(res["winner"]["id"], json!(net_rule));
-    let _ = nc_rule;
+
+    // Combining group and net terms raises specificity only when both are supplied.
+    let both = create(&mut s, definition("Net on Hot", "clearance_nm", json!({"nets":[net],"part_groups":[g1]}), 420_000));
+    let query = json!({"board":board,"net":net,"part_instance":part,"kind":"clearance_nm","mode":"full"});
+    assert_eq!(s.execute(INSPECT, &json!({"resolve":query})).unwrap()["winner"]["id"], json!(both));
+    edit(&mut s, SET_GROUPS, json!({"part_instance":part,"groups":[g2]})).unwrap();
+    assert_eq!(s.execute(INSPECT, &json!({"resolve":query})).unwrap()["winner"]["id"], json!(net_rule));
 }
 
 #[test]
@@ -295,6 +298,7 @@ fn invalid_part_group_scopes_and_queries_are_refused() {
         json!({"part_groups":[]}),
         json!({"part_groups":[g, g]}),
         json!({"part_groups":[Uuid::from_u128(99)]}),
+        json!({"part_groups":[Uuid::nil()]}),
         json!({"part_groups":null}),
         json!({"class_pair":[c1, c2],"part_groups":[g]}),
     ] {
