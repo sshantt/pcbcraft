@@ -342,6 +342,60 @@ fn empty_layer_pairs_hatched_zone_pad_override_and_metered_save() {
     assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), hatched_only);
 }
 
+/// Change just one purpose token without reformatting the board or touching the pair role.
+fn replace_purpose(documents: &mut persistence::Documents, name: &str, purpose: &str, replacement: &str) {
+    let path = persistence::test_board_path(documents);
+    let mut text = String::from_utf8(documents[&path].clone()).unwrap();
+    let start = text.find(&format!("\"{name}\"")).unwrap();
+    let token = format!("\"{purpose}\"");
+    let offset = text[start..].find(&token).unwrap() + start;
+    text.replace_range(offset..offset + token.len(), &format!("\"{replacement}\""));
+    documents.insert(path, text.into_bytes());
+}
+
+/// An independent drawing role need not qualify a plain user layer for the saved technical pair.
+#[test]
+fn saved_pair_keeps_independent_drawing_role_when_purpose_is_unknown() {
+    for role in [PairRole::Fabrication, PairRole::Silkscreen, PairRole::Mask, PairRole::Paste, PairRole::Adhesive] {
+        let mut s = paired_board();
+        let (top, bottom) = sides(&s, role);
+        let name = format!("Front {role}");
+        let mut candidate = setup(&s);
+        layer(&mut candidate, &name)["role"] = json!("dimensions");
+        apply(&mut s, SET_BOARD_SETUP, json!({"setup":candidate}));
+        apply(&mut s, ADD_LAYER_PAIR, json!({"role":role,"top":top,"bottom":bottom}));
+        let mut documents = saved_board(&s);
+        replace_purpose(&mut documents, &name, role.as_str(), "Vendor-Fab.v2");
+
+        let reopened = persistence::decode_documents(&documents).unwrap();
+        let read = reopened.board_setup().unwrap();
+        assert!(read.layer_warnings().iter().any(|w| w.contains(&name) && w.contains("Vendor-Fab.v2")));
+        assert_eq!(read.layer_pairs(), &[LayerPair { role, top, bottom }]);
+        assert_eq!(persistence::encode_documents(reopened.clone()).unwrap(), documents);
+
+        let mut opened = Session::default();
+        opened.open_snapshot(reopened);
+        let mut renamed = setup(&opened);
+        layer(&mut renamed, "Back mechanical")["name"] = json!("Back notes");
+        apply(&mut opened, SET_BOARD_SETUP, json!({"setup":renamed}));
+        assert_eq!(listed(&mut opened), [(role.to_string(), top, bottom)]);
+        let mut inspected = setup(&opened);
+        let kept = layer(&mut inspected, &name);
+        assert_eq!(kept["purpose"], "Vendor-Fab.v2");
+        assert_eq!(kept["role"], "dimensions");
+        saved_board(&opened);
+
+        apply(&mut opened, REMOVE_LAYER_PAIR, json!({"layer":top}));
+        let revision = opened.revision();
+        reject_because(
+            &mut opened,
+            ADD_LAYER_PAIR,
+            json!({"role":role,"top":top,"bottom":bottom,"expected_revision":revision}),
+            &format!("layer {name} cannot stand in a {role} pair"),
+        );
+    }
+}
+
 /// A saved pair whose endpoint has an unknown purpose and no explicit role still opens with the
 /// named warning, preserves the pair across unrelated edits and re-encodes byte-identically,
 /// without weakening known-purpose, side or uniqueness checks or allowing incompatible new pairs.
@@ -351,30 +405,28 @@ fn saved_pair_with_unknown_endpoint_purpose_round_trips_without_authorizing_new_
     let (front, back) = (id(&s, "Front assembly"), id(&s, "Back assembly"));
     let (front_silk, back_silk) = (id(&s, "Front silkscreen"), id(&s, "Back silkscreen"));
     apply(&mut s, ADD_LAYER_PAIR, json!({"role":"assembly","top":front,"bottom":back}));
-    let documents = saved_board(&s);
-    let path = persistence::test_board_path(&documents);
-
-    // Replace only the front assembly layer's purpose token, leaving the pair role, IDs and sides intact.
-    let text = String::from_utf8(documents[&path].clone()).unwrap();
-    let start = text.find("\"Front assembly\"").expect("Front assembly layer");
-    let offset = text[start..].find("\"assembly\"").expect("Front assembly purpose") + start;
-    let mut modified_text = text;
-    modified_text.replace_range(offset..offset + "\"assembly\"".len(), "\"Vendor-Assembly.v2\"");
-    let parsed: Value = serde_json::from_str(&modified_text).unwrap();
+    let mut modified = saved_board(&s);
+    replace_purpose(&mut modified, "Front assembly", "assembly", "Vendor-Assembly.v2");
+    let path = persistence::test_board_path(&modified);
+    let parsed: Value = serde_json::from_slice(&modified[&path]).unwrap();
     let find_layer = |name: &str| parsed["setup"]["layers"].as_array().unwrap().iter().find(|l| l["name"] == name).unwrap();
     assert_eq!(find_layer("Front assembly")["purpose"], "Vendor-Assembly.v2");
     assert_eq!(find_layer("Front assembly").get("role"), None);
     assert_eq!(find_layer("Back assembly")["purpose"], "assembly");
     assert_eq!(parsed["setup"]["layer_pairs"][0]["role"], "assembly");
 
-    let mut modified = documents.clone();
-    modified.insert(path.clone(), modified_text.into_bytes());
-
     let reopened = persistence::decode_documents(&modified).unwrap();
     let read = reopened.board_setup().unwrap();
     assert!(read.layer_warnings().iter().any(|w| w.contains("Front assembly") && w.contains("Vendor-Assembly.v2")));
     assert_eq!(read.layer_pairs(), &[LayerPair { role: PairRole::Assembly, top: front, bottom: back }]);
     assert_eq!(persistence::encode_documents(reopened.clone()).unwrap(), modified);
+
+    // An assembly layer, unlike a fabrication layer, cannot have an independent known role.
+    let mut conflicting = parsed.clone();
+    layer(&mut conflicting["setup"], "Front assembly")["role"] = json!("dimensions");
+    let mut conflicting_docs = modified.clone();
+    conflicting_docs.insert(path.clone(), serde_json::to_vec_pretty(&conflicting).unwrap());
+    refused_because(&conflicting_docs, "layer Front assembly cannot stand in a assembly pair");
 
     // Side, uniqueness and known-purpose compatibility checks stay enforced on load.
     let mut wrong_side = parsed.clone();

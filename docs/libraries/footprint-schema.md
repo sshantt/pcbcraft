@@ -25,7 +25,9 @@ A footprint with [filled silkscreen artwork](#filled-silkscreen-artwork) uses
 [allows the nets of some pads](footprint-schema-v14.md#allow-the-nets-of-some-pads)
 uses `pcbcraft-footprint/24`. One with a
 [hole tolerance or press-fit](footprint-schema-v14.md#hole-tolerance-and-press-fit) uses `pcbcraft-footprint/25`.
-A [castellated pad](#castellated-pads) takes precedence over these features and selects `pcbcraft-footprint/26` unless a drawing layer role selects format 27.
+A [castellated pad](#castellated-pads) takes precedence over these features and selects `pcbcraft-footprint/26`.
+A [user-layer role](#drawing-layer-roles) or sided assembly, 3D body or courtyard
+artwork or fields take precedence over all of them and select `pcbcraft-footprint/27`.
 Published and project-pinned revisions retain their original formats and addresses.
 
 | Document | Format | Machine-readable schema |
@@ -41,12 +43,12 @@ Published and project-pinned revisions retain their original formats and address
 | Historical footprint definition with user-layer artwork and other extended records | `pcbcraft-footprint/14` | [Format 14 schema](../schemas/footprint-v14.schema.json) |
 | Historical format 14 definition with windowed paste openings | `pcbcraft-footprint/15` | [Format 15 schema](../schemas/footprint-v15.schema.json) |
 | Historical footprint definition, including the format 14 records and windowed paste openings, with optional assembly label settings | `pcbcraft-footprint/21` | [Format 21 schema](../schemas/footprint-v21.schema.json) |
-| Current write format for any footprint without filled artwork: format 21 plus optional courtyard height bands and courtyard requirement | `pcbcraft-footprint/22` | [Format 22 schema](../schemas/footprint-v22.schema.json) |
+| Default write format when no later feature is present: format 21 plus optional courtyard height bands and courtyard requirement | `pcbcraft-footprint/22` | [Format 22 schema](../schemas/footprint-v22.schema.json) |
 | Current write format for a footprint with filled silkscreen artwork: format 22 plus solid fill on closed silkscreen shapes | `pcbcraft-footprint/23` | [Format 23 schema](../schemas/footprint-v23.schema.json) |
 | Current write format for a footprint with a rule area that allows pad nets: format 22 plus `allow_pad_nets`, with optional filled silkscreen | `pcbcraft-footprint/24` | [Format 24 schema](../schemas/footprint-v24.schema.json) |
 | Current write format for a footprint with a hole tolerance or press-fit: format 24 plus `finished_hole`, with rule areas that allow pad nets optional | `pcbcraft-footprint/25` | [Format 25 schema](../schemas/footprint-v25.schema.json) |
 | Footprint with a castellated circular plated hole; finished-hole metadata, filled silkscreen and pad-net rule areas are optional | `pcbcraft-footprint/26` | [Format 26 schema](../schemas/footprint-v26.schema.json) |
-| Drawing layer roles, with optional castellated pads | `pcbcraft-footprint/27` | [Format 27 schema](../schemas/footprint-v27.schema.json) |
+| User-layer roles or sided assembly, 3D body or courtyard artwork or fields, with optional castellated pads | `pcbcraft-footprint/27` | [Format 27 schema](../schemas/footprint-v27.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
 The schemas use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core).
@@ -177,8 +179,9 @@ are refused. The role describes the hole, not the land shape.
 
 Format 26 requires at least one marked pad and permits finished-hole metadata,
 pad-net areas, filled silkscreen, windowed paste and courtyard metadata.
-The editable draft uses `pcbcraft-library-item/19`. Earlier formats reject the
-flag. Removing the last mark restores the format selected by the remaining data.
+The editable draft uses `pcbcraft-library-item/19` or `/21` with
+[drawing layer roles or sided technical references](#drawing-layer-roles).
+Earlier footprint draft formats reject the flag. Removing the last mark restores the format selected by the remaining data.
 
 The role records intent only. It does not bind a pad to an edge, waive any
 board checks, change connectivity or identify a castellation in fabrication
@@ -194,8 +197,10 @@ outline is stroked as well. The filled outline must stay within the definition
 bounds and must not cross itself.
 
 Format 23 requires at least one filled shape. Formats 24 through 27 permit filled
-shapes without requiring them. Without pad-net areas, finished-hole metadata or castellated pads,
-removing the last fill returns the next export to format 22.
+shapes without requiring them. After the last fill is removed, the next export
+uses the format required by the remaining features, falling back to format 22
+only if none requires a later format. For example, a user-layer role still
+selects format 27.
 
 Fill is refused on every other purpose, on open shapes, arcs, lines and text,
 and for `background` fill. The refusal names the reason, for example
@@ -208,9 +213,11 @@ package. Silkscreen DRC checks the whole interior against solder-mask openings. 
 rectangle, circle or polygon on a part footprint as filled artwork. Board-only
 footprints still move filled silkscreen to the board, as before.
 
-The editable authoring document uses `pcbcraft-library-item/16` while any
-artwork is filled. That format is `pcbcraft-library-item/13` plus filled
-artwork, which it requires; courtyard heights stay optional in it.
+Filled artwork requires at least `pcbcraft-library-item/16` in a footprint
+draft. Format 16 adds required fill to format 13 and permits courtyard heights.
+Pad-net areas, finished-hole metadata and castellated pads select `/17`, `/18`
+and `/19` respectively. A user-layer role or sided assembly, 3D body or
+courtyard artwork or fields take precedence and select `/21` even with fill.
 
 The authoring `circular_array` action repeats the selected pads around a circle:
 `{"operation": "circular_array", "objects": [1], "circle": {"center": {"x_nm": 0, "y_nm": 0},
@@ -509,7 +516,7 @@ openings. An omitted opening closes the derived aperture, and an unspecified
 opening uses the usual pad-derived geometry. PCB Layout uses board-local Pad
 Properties overrides keyed by the placed footprint and pad number. Footprint
 Editor changes define reusable defaults. Several paste openings on one face,
-for a windowed thermal-pad stencil, need format 15, 21, 22, 23, 24, 25 or 26; see
+for a windowed thermal-pad stencil, need format 15 or 21 through 27; see
 [windowed paste openings](footprint-schema-v14.md#windowed-paste-openings).
 
 ## Semantic validation
@@ -563,6 +570,8 @@ filled silkscreen artwork moves it to `pcbcraft-library-item/16`. A rule area th
 allows pad nets moves it to `pcbcraft-library-item/17`, and a hole tolerance or press-fit
 to `pcbcraft-library-item/18`, which carries all of these.
 A castellated pad selects `pcbcraft-library-item/19` instead.
+A user-layer role or sided assembly, 3D body or courtyard artwork or fields
+select `pcbcraft-library-item/21` ahead of these other features.
 Each format keeps stable primitive IDs, draft state and revision allocation. Drafts may have
 no pads; a footprint with at least one non-plated hole can also be exported with
 zero pads. Export validates the published definition against the footprint contract.
@@ -603,8 +612,9 @@ carrying this extension. Definitions with no new data keep their existing bytes
 on no-op save. The format-15 board extension provides an explicit version for
 placed overrides.
 
-Slot-bearing editor drafts use `pcbcraft-library-item/4`, or `/13` when they also
-record a courtyard height band or `courtyard_required: true`. Schematic and board
+A plated slot requires at least `pcbcraft-library-item/4` in a footprint draft,
+or at least `/13` with a courtyard height band or `courtyard_required: true`.
+Other features can still select a later draft format as described above. Schematic and board
 clipboard envelopes carrying slots use `pcbcraft-clipboard/7` and `/8`
 respectively, and `/10` and `/11` with device supply ranges in the same
 fragment, provided the board fragment has no filled silkscreen polygons,
@@ -655,12 +665,12 @@ Removing every band and the flag omits those fields while new exports continue
 to use the format selected by the remaining features; existing files retain their published format and bytes.
 Clipboard envelopes keep their existing format numbers, because the footprint
 definitions they embed carry their own formats.
-Editable library-item drafts embed primitives rather than definitions, so a
-draft that records a band or the requirement is saved as
-`pcbcraft-library-item/13` (or `/16`, `/17`, `/18` or `/19` for the features above), and earlier readers refuse it rather than dropping
-the fields. Drafts without either keep `pcbcraft-library-item/1`, `/3`, `/4`,
-`/9`, `/10` or `/11` and their bytes, and removing the last band and the flag
-returns a draft to that format.
+Editable library-item drafts embed primitives rather than definitions. A band
+or the requirement selects `pcbcraft-library-item/13` unless other features
+select `/16`, `/17`, `/18`, `/19` or `/21`. A user-layer role or sided assembly,
+3D body or courtyard artwork or fields always select `/21`. Earlier readers
+refuse unsupported formats rather than dropping the fields. Removing the last
+band and the flag leaves the draft in the format its remaining features require.
 
 The board-local appearance fields above extend the first format-15 implementation
 before its release. Later changes to the released board contract require their

@@ -98,10 +98,18 @@ impl PairRole {
         }
     }
 
-    /// Whether a layer saved in an existing pair can stay paired when its purpose is unknown to
-    /// this build. Known purposes and known conflicting roles still go through [`Self::accepts`].
+    /// Preserve a saved pair when an unknown purpose hides the technical layer it described.
+    /// Only assembly, 3D body and courtyard constrain the drawing role in `BoardSetup::try_from`;
+    /// for example, a fabrication layer can independently carry the dimensions role.
     fn accepts_saved(self, layer: &Layer) -> bool {
-        self.accepts(layer) || (layer.unknown_purpose.is_some() && layer.role.as_ref().is_none_or(|role| !role.is_known()))
+        if layer.unknown_purpose.is_none() {
+            return self.accepts(layer);
+        }
+        let known_role = layer.role.as_ref().is_some_and(LayerRole::is_known);
+        match self {
+            Self::Assembly | Self::Body3d | Self::Courtyard => !known_role || self.accepts(layer),
+            Self::Fabrication | Self::Silkscreen | Self::Mask | Self::Paste | Self::Adhesive | Self::Mechanical => true,
+        }
     }
 }
 

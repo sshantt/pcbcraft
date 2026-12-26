@@ -65,8 +65,9 @@ document the board as a whole and do not follow a part.
 | `dimensions` | board | Dimension lines and measurements | no | Fabrication drawing (#59) |
 | `assembly_notes` | board | Board or panel notes that are not part outlines | no | Assembly drawings (#59) |
 
-Roles are stored, saved, reopened and reported today, but no check, output or
-view uses a role yet. Footprint artwork on the new `assembly`, `body_3d` and
+Roles are stored, saved, reopened and reported today. They can qualify a layer
+for a pair, but do not yet control design checks or manufacturing output.
+Footprint artwork on the new `assembly`, `body_3d` and
 `courtyard` technical layers is drawn in the board view on the matching front or
 back drawing layer of the board setup, when the setup has one, but it does not
 reach the Gerber X3 layers or the 3D view. The uses above are planned. The
@@ -97,6 +98,11 @@ layer and the bottom layer must not be a front layer; a mechanical or user layer
 without a side may stand on either side. A layer belongs to at most one pair, and
 a board keeps at most 64 pairs. A role may have several pairs. Anything else is
 refused before any change, naming the layer.
+
+An unknown purpose alone does not invalidate a saved pair. A known drawing
+role must still fit: for example, `dimensions` is valid on a fabrication layer
+but not on an assembly layer. To create a new pair, including after removal,
+a layer with an unknown purpose must qualify as a user layer in the table above.
 
 `pcb.inspect_layer_pairs` lists the pairs, ordered by role and then by front
 layer ID, with both layer records. `pcb.add_layer_pair` takes `role`, `top` and
