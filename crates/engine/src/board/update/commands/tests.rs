@@ -29,24 +29,29 @@ fn plan(session: &mut Session) -> Value {
     result["board_update_preview"].clone()
 }
 
-/// Three separate, unnamed connections use the same terminal numbers but different components.
-fn directive_fixture() -> (Session, Value) {
+/// Separate, unnamed connections use the same terminal numbers but different components.
+fn directive_nets(count: u64) -> (Session, Vec<Uuid>) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
-    let ids = stage_parts(&mut session, 6, true);
+    let ids = stage_parts(&mut session, count * 2, true);
     let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|s| s.id()).collect();
     for pair in symbols.as_chunks::<2>().0 {
         edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":pair[0],"terminal":"1"},"to":{"symbol":pair[1],"terminal":"1"}}));
     }
+    let terminals = session.project().unwrap().persistent_terminal_nets().unwrap();
+    let nets = ids.iter().step_by(2).map(|&id| terminals[&(id, "1".into())]).collect();
+    (session, nets)
+}
+
+fn directive_fixture() -> (Session, Value) {
+    let (mut session, nets) = directive_nets(3);
     edit(&mut session, crate::net_classes::CREATE, json!({"name":"Fast","rules":{}}));
     let p = session.project().unwrap();
-    let terminals = p.persistent_terminal_nets().unwrap();
-    let net = |i: usize| terminals[&(ids[i], "1".into())];
-    let request = json!({"project":p.id(),"directives":[{"id":Uuid::from_u128(55),"net":net(0),"entries":[
+    let request = json!({"project":p.id(),"directives":[{"id":Uuid::from_u128(55),"net":nets[0],"entries":[
         {"kind":"class","class":p.net_classes().definitions[0].id},
         {"kind":"rule","property":"clearance_nm","value_nm":250000,"priority":7},
-        {"kind":"pair","negative":net(2),"name":"Link","gap_nm":150000},
-        {"kind":"reference","net":net(4)},
+        {"kind":"pair","negative":nets[1],"name":"Link","gap_nm":150000},
+        {"kind":"reference","net":nets[2]},
         {"kind":"impedance","target_milliohms":100000}
     ]}]});
     (session, request)
@@ -677,6 +682,104 @@ fn manual_class_remove_and_readd_detaches_directive_ownership_across_reopen() {
     let branch = net_of(&s, 2);
     assert_ne!(branch, net_a);
     check_delete(&mut s, &[net_a, branch]);
+}
+
+fn pair_directive(id: u128, positive: Uuid, negative: Uuid, name: &str) -> Value {
+    json!({"id":Uuid::from_u128(id),"net":positive,"entries":[{"kind":"pair","negative":negative,"name":name,"gap_nm":150000}]})
+}
+
+fn apply_directives(s: &mut Session, directives: Value) {
+    let project = s.project().unwrap().id();
+    edit(s, crate::directives::SET, json!({"project":project,"directives":directives}));
+    let review = plan(s);
+    assert_eq!(review["can_apply"], true, "{review}");
+    edit(s, APPLY_UPDATE, json!({"plan_token":review["plan_token"]}));
+}
+
+#[test]
+fn directive_pair_recreation_preserves_historical_matching_group_members() {
+    use crate::board::matching_groups;
+
+    let (mut s, nets) = directive_nets(3);
+    let original = json!([pair_directive(55, nets[0], nets[1], "Link")]);
+    apply_directives(&mut s, original.clone());
+    // Reserve both the original ID and its first fallback in successive removal cycles.
+    for name in ["First", "Second"] {
+        let id = s.project().unwrap().differential_pairs()[0].id;
+        apply_directives(&mut s, json!([pair_directive(55, nets[0], nets[2], "Link")]));
+        let pair = &s.project().unwrap().differential_pairs()[0];
+        assert_eq!((pair.id, pair.negative), (id, nets[2]));
+        let member = json!({"kind":"pair","pair":id});
+        edit(
+            &mut s,
+            matching_groups::CREATE,
+            json!({"name":name,"members":[{"kind":"net","net":nets[1]},member],"tolerance":{"kind":"absolute","length_nm":500000}}),
+        );
+        apply_directives(&mut s, json!([]));
+        assert!(s.project().unwrap().differential_pairs().is_empty());
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        s.open_snapshot(decode_documents(&saved).unwrap());
+        apply_directives(&mut s, original.clone());
+        let replacement = s.project().unwrap().differential_pairs()[0].id;
+        assert_ne!(replacement, id);
+        s.open_snapshot(decode_documents(&saved).unwrap());
+        apply_directives(&mut s, original.clone());
+        assert_eq!(s.project().unwrap().differential_pairs()[0].id, replacement);
+        let groups = s.project().unwrap().inspect_matching_groups();
+        assert!(groups.iter().any(|group| group["name"] == name && group["historical_members"] == json!([member])));
+        let report = s.execute(matching_groups::report::REPORT, &json!({})).unwrap();
+        for (index, group) in groups.iter().enumerate() {
+            let historical = &group["members"][1];
+            assert_eq!(group["historical_members"], json!([historical]));
+            let row = &report["matching_group_report"]["groups"][index]["members"][1];
+            assert_eq!(&row["member"], historical);
+            assert_eq!(row["status"], "unavailable", "{row}");
+            assert_eq!(row["length_nm"], Value::Null);
+        }
+    }
+}
+
+#[test]
+fn directive_pairs_swap_endpoints_in_one_update_but_reject_overlap_and_unreviewed_changes() {
+    let (mut s, nets) = directive_nets(4);
+    let project = s.project().unwrap().id();
+    let request = |first, second| json!([pair_directive(55, nets[0], first, "First"), pair_directive(56, nets[2], second, "Second")]);
+    apply_directives(&mut s, request(nets[1], nets[3]));
+    let initial = s.snapshot().unwrap();
+    let owned = &initial.board.applied_directives.pairs;
+    let swap = request(nets[3], nets[1]);
+    edit(&mut s, crate::directives::SET, json!({"project":project,"directives":swap}));
+    assert_eq!(s.inspect()["project"]["directives_needing_review"], json!([]));
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let review = plan(&mut s);
+    assert_eq!(review["can_apply"], true, "{review}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":review["plan_token"]}));
+    let updated = s.snapshot().unwrap();
+    assert_eq!(updated.differential_pairs().len(), 2);
+    for (index, negative) in [nets[3], nets[1]].into_iter().enumerate() {
+        let old = &owned[index];
+        let pair = updated.differential_pairs().iter().find(|p| p.id == old.pair).unwrap();
+        assert_eq!((pair.positive, pair.negative), (old.positive, negative));
+        let applied = &updated.board.applied_directives.pairs[index];
+        assert_eq!((applied.directive, applied.pair, applied.negative), (old.directive, old.pair, negative));
+    }
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+    let mut unresolved = swap.clone();
+    unresolved[1]["topology_changed"] = json!(true);
+    for (directives, manual) in [(request(nets[3], nets[3]), false), (unresolved, false), (swap, true)] {
+        s.open_snapshot(initial.clone());
+        if manual {
+            edit(&mut s, crate::nets::UPDATE_PAIR, json!({"pair":owned[1].pair,"positive":nets[2],"negative":nets[3],"name":"Manual"}));
+        }
+        edit(&mut s, crate::directives::SET, json!({"project":project,"directives":directives}));
+        let snapshot = s.snapshot().unwrap();
+        let blocked = plan(&mut s);
+        assert_eq!(blocked["can_apply"], false, "{blocked}");
+        assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":s.revision()})).is_err());
+        assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+    }
 }
 
 /// F3: Explicitly removing (or manually updating) a directive-created pair detaches its directive

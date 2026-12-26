@@ -439,20 +439,28 @@ impl AppliedDirectives {
         }
     }
 
-    /// True if `pair` was created by a directive with unchanged fields and will be cleanly
-    /// updated or removed by Update PCB: either it belongs to a directive that no longer requests
-    /// a pair, or it belongs to `directive` itself and is active (or `directive` explicitly
-    /// redirected its member nets to active targets).
+    /// A complete update releases managed pairs before staging their replacements. Check the
+    /// owner's final endpoints, not the transient occupancy before coordinated edits.
     pub(crate) fn pair_reconcilable_for(&self, project: &Project, directive: Uuid, positive: Uuid, negative: Uuid, pair: &crate::nets::Pair) -> bool {
         self.pairs.iter().any(|applied| {
             if !applied.matches_pair_fields(pair) {
                 return false;
             }
             if applied.directive == directive {
-                matches!(pair.state, crate::nets::PairState::Active {}) || applied.positive != positive || applied.negative != negative
-            } else {
-                !project.schematic_directives().iter().any(|d| d.id == applied.directive && d.entries.iter().any(|e| matches!(e, Entry::Pair { .. })))
+                return matches!(pair.state, crate::nets::PairState::Active {}) || applied.positive != positive || applied.negative != negative;
             }
+            let directives = project.schematic_directives();
+            let Ok(index) = directives.binary_search_by_key(&applied.directive, |d| d.id) else {
+                return true; // Deleted owner.
+            };
+            let owner = &directives[index];
+            let requested = [positive, negative];
+            !owner.entries.iter().any(|entry| match entry {
+                Entry::Pair { negative, .. } => {
+                    owner.topology_changed || owner.has_inactive_target(project) || requested.contains(&owner.net) || requested.contains(negative)
+                }
+                _ => false,
+            })
         })
     }
 
