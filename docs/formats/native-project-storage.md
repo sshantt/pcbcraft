@@ -1704,8 +1704,13 @@ those directive-created artifacts in the board's optional `applied_directives`
 object (omitted when empty, with optional nonempty `rules`, `classes` and
 `pairs` lists). Subsequent complete updates propagate schematic directive edits
 and deletions to unmodified directive-created rules, class bindings and pairs
-while keeping their rule and pair UUIDs stable across in-place edits. A partial
-update defers directive changes and deletions. Managed class memberships are
+while keeping their rule and pair UUIDs stable across in-place edits. Two
+managed pairs can exchange endpoints in one complete update if the resulting
+pairs are disjoint. Deleting a pair leaves its matching-group members historical:
+recreating the directive pair uses a different UUID while a group still lists
+the old one. A partial update defers directive changes and deletions.
+
+Managed class memberships are
 reconciled across active split and merge descendants by `(origin, class)` while
 preserving unrelated origins, and manually removing or replacing a managed
 class assignment or editing/removing a managed differential pair detaches its

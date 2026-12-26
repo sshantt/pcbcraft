@@ -3,6 +3,7 @@
 use super::Baseline;
 use crate::{
     CommandError, Project,
+    board::matching_groups::Member,
     design_rules::{self, Enabled, Mode, RULE_KINDS, Rule, Scope},
     directives::{AppliedClass, AppliedDirectives, AppliedPair, AppliedRule, Directive, Entry},
     net_classes::Property,
@@ -32,6 +33,19 @@ fn derived_uuid(domain: &[u8], update: impl FnOnce(&mut Sha256)) -> Uuid {
     bytes[6] = (bytes[6] & 0x0f) | 0x80;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Uuid::from_bytes(bytes)
+}
+
+/// Reserve the same historical pair members as `matching_groups::references_pair` once per
+/// proposal. Include original pairs even while they are detached for an in-place edit.
+fn reserved_pair_ids(project: &Project) -> BTreeSet<Uuid> {
+    let mut ids: BTreeSet<_> = project.net_registry.records.iter().map(|record| record.id).collect();
+    ids.extend(project.differential_pairs().iter().map(|pair| pair.id));
+    for member in project.matching_groups().iter().flat_map(|group| &group.members) {
+        if let Member::Pair { pair } = member {
+            ids.insert(*pair);
+        }
+    }
+    ids
 }
 
 /// Native and command views share the same messages and exact candidate identities.
@@ -103,6 +117,10 @@ impl DirectiveReview {
         let (kept_rules, mut reusable_rules) = self.release_rules(next, proposed.board, prior, &desired_rules, &mut affected_nets);
         let prior_owned_classes = self.release_classes(next, prior, &desired_classes, &mut class_nets);
         let (kept_pairs, mut reusable_pairs) = self.release_pairs(next, prior, &desired_pairs);
+        let mut reserved_ids = BTreeSet::new();
+        if desired_pairs.keys().any(|id| !kept_pairs.contains_key(id) && !reusable_pairs.contains_key(id)) {
+            reserved_ids = reserved_pair_ids(project);
+        }
 
         let mut next_applied = AppliedDirectives::default();
         let mut newly_created_classes: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
@@ -150,8 +168,9 @@ impl DirectiveReview {
                             *gap_nm,
                             kept_pairs.get(&directive.id),
                             reusable_pairs.remove(&directive.id),
+                            &mut reserved_ids,
                             &mut next_applied.pairs,
-                        )?;
+                        );
                         self.electrical(&mut requested, &mut electrical, "pair", entry);
                     }
                     Entry::Reference { net } => {
@@ -636,14 +655,15 @@ impl DirectiveReview {
         gap: i64,
         kept: Option<&AppliedPair>,
         reusable: Option<AppliedPair>,
+        reserved_ids: &mut BTreeSet<Uuid>,
         next_applied: &mut Vec<AppliedPair>,
-    ) -> Result<(), CommandError> {
+    ) {
         let positive = directive.net;
         let directive = directive.id;
         if let Some(old) = kept {
             self.messages.push(format!("Keep pair {name} {} (+{positive}, −{negative}); target gap {gap} nm.", old.pair));
             next_applied.push(old.clone());
-            return Ok(());
+            return;
         }
         let members = [positive, negative];
         if let Some(pair) = next.differential_pairs().iter().find(|p| members.contains(&p.positive) || members.contains(&p.negative)) {
@@ -668,16 +688,24 @@ impl DirectiveReview {
         } else if next.differential_pairs().len() >= crate::nets::MAX_PAIRS {
             self.conflicts.push(format!("{name}: differential pair registry is full."));
         } else {
-            let candidate = derived_uuid(b"pcbcraft:directive-pair:1\0", |hash| {
-                hash.update(next.id().as_bytes());
-                hash.update(board.as_bytes());
-                hash.update(directive.as_bytes());
-                hash.update(positive.as_bytes());
-                hash.update(negative.as_bytes());
-            });
-            let collision =
-                next.net_registry.record(candidate).is_some() || next.differential_pairs().binary_search_by_key(&candidate, |p| p.id).is_ok();
-            let id = if collision { crate::nets::new_pair_id()? } else { candidate };
+            // Keep the original derivation for the first choice. Retry deterministically so
+            // reopening or previewing again cannot change the proposed replacement identity.
+            let candidate = |attempt: u8| {
+                derived_uuid(b"pcbcraft:directive-pair:1\0", |hash| {
+                    hash.update(next.id().as_bytes());
+                    hash.update(board.as_bytes());
+                    hash.update(directive.as_bytes());
+                    hash.update(positive.as_bytes());
+                    hash.update(negative.as_bytes());
+                    if attempt != 0 {
+                        hash.update([attempt]);
+                    }
+                })
+            };
+            let Some(id) = (0..=u8::MAX).map(candidate).find(|id| reserved_ids.insert(*id)) else {
+                self.conflicts.push(format!("{name}: no unused directive pair UUID; review reserved pair identities."));
+                return;
+            };
             let pairs = Arc::make_mut(&mut Arc::make_mut(&mut next.net_registry).pairs);
             let pair = Pair { id, positive, negative, name: name.into(), state: Default::default() };
             pairs.insert(pairs.partition_point(|p| p.id < id), Arc::new(pair));
@@ -685,6 +713,5 @@ impl DirectiveReview {
             self.messages.push(format!("Create pair {name} {id} (+{positive}, −{negative}); target gap {gap} nm."));
             self.changed = true;
         }
-        Ok(())
     }
 }
