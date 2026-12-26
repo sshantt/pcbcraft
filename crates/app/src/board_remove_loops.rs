@@ -8,7 +8,7 @@
 use crate::{
     Dialog, PcbApp,
     board_drc::jobs::{Queue, Request},
-    editor_view::ViewId,
+    editor_view::{DocumentTarget, ViewId},
     live_editor::LiveEditor,
 };
 use egui::{Pos2, Rect, Shape, Stroke, Vec2};
@@ -831,6 +831,16 @@ impl PcbApp {
         let job = self.session.prepare_copper_edit_owned(REMOVE_LOOPS, params).map_err(|error| error.to_string())?;
         let snapshot = job.source().clone();
         let board = snapshot.target().board;
+        // Command Search can start on a schematic or name a different board. Frame and
+        // navigate the actual review target, not the document that happened to be open.
+        let target = DocumentTarget::Board(snapshot.target());
+        if self.views.active.target() != Some(target) {
+            self.views
+                .open_document(self.views.active.id(), target, &self.session)
+                .ok_or_else(|| "Open the board in PCB Layout to review loops.".to_owned())?;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.views.active.board.compare.leave_earlier();
         let mut queue = Queue::default();
         queue.submit(Request { id: 0, job });
         self.message = None;

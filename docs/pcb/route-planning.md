@@ -870,15 +870,17 @@ paths may both carry current, so compare `tracks`, `arcs`, `vias` and `length_nm
   even when one net matches the search. Resolve the assignments before reviewing it again.
 
 Preview again with `keep_tracks` naming every segment of the intended retained path.
-In the editor, running **Remove Loops** from Command Search opens a review dialog bound to
-the preview revision: retained copper and surviving tails of split tracks are drawn solid
-while proposed removed spans are drawn dashed (with solid rings for retained vias and dashed
-crosses for removed vias), alongside each loop's net, lengths, split-track and removed-teardrop
-counts, exclusions, retained-path choice buttons, selection IDs, selected count, **Apply**,
-and **Cancel**. Selecting any loop or exclusion row isolates and frames it in the uncovered
-canvas area with **Keep** and **Remove** labels.
+In the editor, run **Remove Loops** from Command Search. The board opens with a movable
+review card showing the preview revision, each loop's net and path lengths, exclusions,
+split-track and removed-teardrop counts, and how many eligible loops you have selected.
+Choose a path to keep to get selection IDs. Focus a loop to frame it on the board:
+**Keep** marks solid copper, including surviving tails of split tracks, and **Remove** marks
+dashed spans, including short corner stubs. Solid rings mark retained vias and dashed crosses
+mark proposed via removals. Select an exclusion to see the protected copper and the reason.
+You can zoom and pan on the uncovered board without closing the review.
+
 A wider alternative stays protected. Ambiguous rows have no selectable ID. To cancel,
-discard the preview (or choose **Cancel** in the dialog). To apply, check the reviewed loops
+discard the preview (or choose **Cancel** on the card). To apply, check the reviewed loops
 and choose **Apply**, or repeat the same board, nets, `keep_tracks` and
 `expected_revision`, omit `dry_run`, and pass `selected` with just the `selection` UUIDs
 you reviewed in `loop_removal.loops`. A stale or conflicting selection changes nothing;

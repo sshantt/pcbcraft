@@ -4968,14 +4968,18 @@ impl PcbApp {
             self.shortcuts(&ctx, assistant_keys, self.views.active.id());
         }
         let integrated = std::mem::replace(&mut self.integrated_titlebar, integrated_titlebar);
+        // The floating review leaves its own canvas navigable, even in a detached window.
+        // Board input still requires Dialog::None for edits; other hosts stay disabled.
         let remove_loops_open = matches!(self.dialog, Dialog::RemoveLoops(_));
-        let remove_loops_other_host = matches!(&self.dialog, Dialog::RemoveLoops(edit) if self.views.owner(edit.view) != Some(self.views.host));
+        let workspace_enabled = match &self.dialog {
+            Dialog::RemoveLoops(edit) => !self.home && self.views.owner(edit.view) == Some(self.views.host),
+            _ => main || (!self.home && !had_dialog),
+        };
         let enabled = !self.project_action_pending()
-            && (main || (!self.home && !had_dialog))
+            && workspace_enabled
             && self.window_dialog_host().is_none()
             && self.arrangement_dialog_host().is_none()
-            && self.rule_dialog_host().is_none()
-            && !remove_loops_other_host;
+            && self.rule_dialog_host().is_none();
         self.app_bar(ui, enabled && !remove_loops_open);
         let overlay_rect = ui
             .add_enabled_ui(enabled, |ui| {
@@ -4985,7 +4989,7 @@ impl PcbApp {
                     self.home_page(ui);
                     (area, None)
                 } else {
-                    let ribbon = ui.add_enabled_ui(!remove_loops_open, |ui| self.ribbon(ui)).inner;
+                    let ribbon = if remove_loops_open { ui.add_enabled_ui(false, |ui| self.ribbon(ui)).inner } else { self.ribbon(ui) };
                     self.views.sync(&self.session);
                     if !matches!(self.dialog, Dialog::None) {
                         self.cancel_dialog_gestures();

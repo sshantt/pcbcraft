@@ -2833,6 +2833,44 @@ fn command_search_opened_in_a_detached_window_runs_on_its_sheet() {
     assert!(!in_main, "the detached window's command search was drawn in the main window");
 }
 
+/// Command Search can start in a detached schematic. Review must show the actual board
+/// there and leave the uncovered canvas navigable without enabling the other window.
+#[test]
+fn detached_remove_loops_reviews_the_board_and_allows_wheel_zoom() {
+    let (mut h, peer) = multi_window();
+    detach(&mut h);
+    let revision = h.state().session.revision();
+    child_key(&mut h, &peer, Key::K, Modifiers::COMMAND);
+    peer.borrow_mut().events.push(Event::Text("pcb.remove_loops".into()));
+    h.run();
+    child_key(&mut h, &peer, Key::Enter, Modifiers::NONE);
+    h.run();
+    let Dialog::RemoveLoops(edit) = &h.state().dialog else { panic!("expected loop review in the detached window") };
+    let child = edit.view;
+    assert_eq!(h.state().views.owner(child), Some(HostId(1)));
+    assert_eq!(h.state().views.view(child).unwrap().workspace, Workspace::Board);
+    assert!(h.get_by_label("Choose workspace").accesskit_node().is_disabled());
+    let canvas = child_rect(&peer, "PCB canvas");
+    let at = pos2((canvas.left() + edit.rect.left().min(canvas.right())) * 0.5, canvas.center().y);
+    assert!(canvas.contains(at) && !edit.rect.contains(at));
+    peer.borrow_mut().events.push(Event::PointerMoved(at));
+    h.run();
+    let before = h.state().views.view(child).unwrap().camera.zoom();
+    peer.borrow_mut().events.push(Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, 2.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    });
+    h.run();
+    assert!(h.state().views.view(child).unwrap().camera.zoom() > before);
+    assert!(matches!(h.state().dialog, Dialog::RemoveLoops(_)));
+    child_key(&mut h, &peer, Key::Escape, Modifiers::NONE);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().session.revision(), revision);
+}
+
 /// The navigation bar in a detached window steps the zoom of the view it sits on, through the
 /// child's own input, and leaves the primary window's view where it was.
 #[test]
