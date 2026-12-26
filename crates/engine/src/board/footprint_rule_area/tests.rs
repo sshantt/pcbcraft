@@ -49,6 +49,14 @@ fn set_areas(s: &mut Session, areas: &[RuleArea]) {
     s.open_snapshot(Arc::new(project));
 }
 
+/// Apply the restriction after routing; editing through an existing area is refused.
+pub(in crate::board) fn report_board() -> Session {
+    let mut s = routed_fixture();
+    through(&mut s, 8, "1").unwrap();
+    set_areas(&mut s, &[area("shield", &[Restriction::Tracks], &[])]);
+    s
+}
+
 /// The centre of a pad of the footprint placed at `x_mm`.
 fn pad(s: &Session, x_mm: i64, number: &str) -> Point {
     let placed = view(s).footprints().find(|footprint| footprint.position.x_nm == x_mm * MM).unwrap();
@@ -395,7 +403,7 @@ fn an_exception_needs_pads_and_a_copper_restriction() {
     assert_eq!(super::pad_nets_text(&["1", "2", "3", "4", "5", "6"].map(String::from)).unwrap(), "the nets of pads 1, 2, 3, 4 and 2 more");
 }
 
-/// Only format 24 holds an exception, and it needs one. A footprint without one keeps format 22.
+/// Without castellated pads an exception selects format 24. A footprint without one keeps format 22.
 #[test]
 fn an_exception_needs_and_keeps_format_24() {
     use crate::board::definition::{CURRENT_FORMAT, read_saved, write_format, write_saved};

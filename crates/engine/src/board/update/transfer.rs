@@ -3,12 +3,13 @@
 use super::Baseline;
 use crate::{
     CommandError, Project,
-    design_rules::{self, Enabled, Rule, Scope},
+    design_rules::{self, Enabled, Mode, RULE_KINDS, Rule, Scope},
     directives::{AppliedClass, AppliedDirectives, AppliedPair, AppliedRule, Directive, Entry},
     net_classes::Property,
     nets::{ClassBinding, Pair},
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -18,6 +19,20 @@ use uuid::Uuid;
 type AppliedRuleMap = BTreeMap<(Uuid, Property), AppliedRule>;
 type DesiredRuleMap = BTreeMap<(Uuid, Property), (Uuid, i64, u32)>;
 type AppliedPairMap = BTreeMap<Uuid, AppliedPair>;
+
+/// Derive a repeatable UUID v8 from a fixed domain and stable inputs so two copies accepting
+/// the same directive produce the same rule or pair identity.
+fn derived_uuid(domain: &[u8], update: impl FnOnce(&mut Sha256)) -> Uuid {
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    update(&mut hash);
+    let digest = hash.finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
 
 /// Native and command views share the same messages and exact candidate identities.
 #[derive(Debug, Default, Serialize)]
@@ -83,13 +98,14 @@ impl DirectiveReview {
         }
 
         let prior = project.board.applied_directives.as_ref();
-        let (kept_rules, mut reusable_rules) = self.release_rules(next, proposed.board, prior, &desired_rules);
-        let prior_owned_classes = self.release_classes(next, prior, &desired_classes);
+        let mut affected_nets = BTreeSet::new();
+        let mut class_nets = BTreeSet::new();
+        let (kept_rules, mut reusable_rules) = self.release_rules(next, proposed.board, prior, &desired_rules, &mut affected_nets);
+        let prior_owned_classes = self.release_classes(next, prior, &desired_classes, &mut class_nets);
         let (kept_pairs, mut reusable_pairs) = self.release_pairs(next, prior, &desired_pairs);
 
         let mut next_applied = AppliedDirectives::default();
         let mut newly_created_classes: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
-        let mut affected_class_nets: BTreeSet<Uuid> = BTreeSet::new();
         let mut targets = Vec::new();
         let mut requested = BTreeMap::new();
 
@@ -99,6 +115,7 @@ impl DirectiveReview {
             for entry in &directive.entries {
                 match entry {
                     Entry::Rule { property, value_nm, priority } => {
+                        affected_nets.insert(directive.net);
                         self.rule(
                             next,
                             proposed.board,
@@ -121,13 +138,13 @@ impl DirectiveReview {
                             &mut newly_created_classes,
                             &mut next_applied.classes,
                         );
-                        affected_class_nets.insert(directive.net);
+                        class_nets.insert(directive.net);
                     }
                     Entry::Pair { negative, name, gap_nm } => {
                         self.pair(
                             next,
-                            directive.id,
-                            directive.net,
+                            proposed.board,
+                            directive,
                             *negative,
                             name,
                             *gap_nm,
@@ -152,17 +169,6 @@ impl DirectiveReview {
             }
             if !electrical.entries.is_empty() {
                 targets.push(electrical);
-            }
-        }
-
-        for net in affected_class_nets {
-            if let Some(record) = next.net_registry.canonical_record(net) {
-                let mut classes: Vec<_> = record.class_bindings.iter().map(|b| b.class).collect();
-                classes.dedup();
-                match next.resolve_net_classes(&classes, next.board_target()) {
-                    Ok(result) => self.conflicts.extend(result.conflicts.iter().map(|c| format!("{net}: {}", c.message))),
-                    Err(error) => self.conflicts.push(error.to_string()),
-                }
             }
         }
 
@@ -209,6 +215,10 @@ impl DirectiveReview {
         if let Err(reason) = next.board.applied_directives.validate(next) {
             self.conflicts.push(reason);
         }
+        affected_nets.extend(&class_nets);
+        self.check_staged_classes(next, &class_nets);
+        self.check_staged_rules(next, proposed.board, &affected_nets);
+        self.check_pair_references(next);
         Ok(())
     }
 
@@ -221,6 +231,7 @@ impl DirectiveReview {
         board: Uuid,
         prior: &AppliedDirectives,
         desired: &DesiredRuleMap,
+        affected_nets: &mut BTreeSet<Uuid>,
     ) -> (AppliedRuleMap, AppliedRuleMap) {
         let mut kept = BTreeMap::new();
         let mut reusable = BTreeMap::new();
@@ -242,6 +253,9 @@ impl DirectiveReview {
                     ));
                 }
                 continue;
+            }
+            if next.net_registry.canonical_record(old.net).is_some_and(|r| matches!(r.state, crate::nets::State::Active {})) {
+                affected_nets.insert(old.net);
             }
             match desired.get(&key) {
                 Some(&(net, value_nm, priority)) if net == old.net && value_nm == old.value_nm && priority == old.priority => {
@@ -275,7 +289,13 @@ impl DirectiveReview {
     /// split/merge descendants when no live directive still requests `(origin, class)`, and prune
     /// inherited non-origin copies even when the origin retains its directive.
     /// Manual class assignments (different origin or revoked ownership) are preserved untouched.
-    fn release_classes(&mut self, next: &mut Project, prior: &AppliedDirectives, desired: &BTreeSet<(Uuid, Uuid)>) -> BTreeSet<(Uuid, Uuid)> {
+    fn release_classes(
+        &mut self,
+        next: &mut Project,
+        prior: &AppliedDirectives,
+        desired: &BTreeSet<(Uuid, Uuid)>,
+        class_nets: &mut BTreeSet<Uuid>,
+    ) -> BTreeSet<(Uuid, Uuid)> {
         let mut owned_all: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
         let mut owned_on_origin: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
         let mut detached = BTreeSet::new();
@@ -319,6 +339,7 @@ impl DirectiveReview {
                 if removed.is_empty() {
                     continue;
                 }
+                class_nets.insert(net);
                 let remaining_classes: BTreeSet<Uuid> = record.class_bindings.iter().map(|binding| binding.class).collect();
                 let mut announced = BTreeSet::new();
                 for (class, origin) in removed {
@@ -380,6 +401,87 @@ impl DirectiveReview {
             Arc::make_mut(&mut Arc::make_mut(&mut next.net_registry).pairs).retain(|p| !detach.contains(&p.id));
         }
         (kept, reusable)
+    }
+
+    /// Resolve each class-touched net's final staged class set once so complementary
+    /// multi-class directives do not produce order-dependent conflicts.
+    fn check_staged_classes(&mut self, next: &Project, class_nets: &BTreeSet<Uuid>) {
+        for &net in class_nets {
+            let Some(record) = next.net_registry.record(net) else {
+                continue;
+            };
+            let mut classes: Vec<_> = record.class_bindings.iter().map(|b| b.class).collect();
+            classes.sort();
+            classes.dedup();
+            match next.resolve_net_classes(&classes, next.board_target()) {
+                Ok(result) => {
+                    for conflict in result.conflicts {
+                        let message = format!("{net}: {}", conflict.message);
+                        if !self.conflicts.contains(&message) {
+                            self.conflicts.push(message);
+                        }
+                    }
+                    for setting in result.thermal.conflicts {
+                        let message = format!("{net}: conflicting class thermal setting ({}).", setting.as_str());
+                        if !self.conflicts.contains(&message) {
+                            self.conflicts.push(message);
+                        }
+                    }
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    if !self.conflicts.contains(&message) {
+                        self.conflicts.push(message);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Resolve final staged rules for every affected net across live and full modes so
+    /// incompatible dimensions (such as min > max) block full Apply before mutation.
+    fn check_staged_rules(&mut self, next: &Project, board: Uuid, affected_nets: &BTreeSet<Uuid>) {
+        let mut seen = BTreeSet::new();
+        for &net in affected_nets {
+            for mode in [Mode::Live, Mode::Full] {
+                for kind in RULE_KINDS {
+                    match next.resolve_design_rule(board, Some(net), kind, mode) {
+                        Ok(resolution) => {
+                            for conflict in resolution.conflicts {
+                                if seen.insert((net, conflict.properties.clone(), conflict.message)) {
+                                    let dims: Vec<_> = conflict.properties.iter().map(|p| p.as_str()).collect();
+                                    self.conflicts.push(format!("{net}: {} ({})", conflict.message, dims.join(", ")));
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            let message = format!("{net}: {error}");
+                            if !self.conflicts.contains(&message) {
+                                self.conflicts.push(message);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reject any staged reference that names a member of the same final staged differential pair,
+    /// regardless of directive or entry order.
+    fn check_pair_references(&mut self, next: &Project) {
+        for target in next.board.electrical_targets.iter() {
+            for entry in &target.entries {
+                if let Entry::Reference { net } = entry
+                    && let Some(pair) = next.differential_pairs().iter().find(|pair| {
+                        let members = [pair.positive, pair.negative];
+                        members.contains(&target.net) && members.contains(net)
+                    })
+                {
+                    self.conflicts
+                        .push(format!("Directive {}: net {} cannot use pair {} member {net} as its reference.", target.id, target.net, pair.id));
+                }
+            }
+        }
     }
 
     /// Keep one electrical target per net and kind; a differing repeat is a conflict.
@@ -466,7 +568,17 @@ impl DirectiveReview {
         } else if next.design_rules().len() >= design_rules::MAX_RULES {
             self.conflicts.push(format!("{net}: no space for another design rule."));
         } else {
-            let id = crate::fresh_id()?;
+            let candidate = derived_uuid(b"pcbcraft:directive-rule:1\0", |hash| {
+                hash.update(next.id().as_bytes());
+                hash.update(board.as_bytes());
+                hash.update(directive.id.as_bytes());
+                hash.update(net.as_bytes());
+                hash.update(kind.as_str().as_bytes());
+                hash.update(b"\0");
+                hash.update(value_nm.to_le_bytes());
+                hash.update(priority.to_le_bytes());
+            });
+            let id = if next.design_rules().binary_search_by_key(&candidate, |r| r.id).is_ok() { crate::fresh_id()? } else { candidate };
             let name = format!("Schematic {} {}", directive.id, kind.as_str());
             let rule = Rule { id, revision: 1, name, kind, scope, value_nm, priority, enabled: Enabled { live: true, full: true } };
             let rules = Arc::make_mut(&mut next.design_rules);
@@ -517,8 +629,8 @@ impl DirectiveReview {
     fn pair(
         &mut self,
         next: &mut Project,
-        directive: Uuid,
-        positive: Uuid,
+        board: Uuid,
+        directive: &Directive,
         negative: Uuid,
         name: &str,
         gap: i64,
@@ -526,6 +638,8 @@ impl DirectiveReview {
         reusable: Option<AppliedPair>,
         next_applied: &mut Vec<AppliedPair>,
     ) -> Result<(), CommandError> {
+        let positive = directive.net;
+        let directive = directive.id;
         if let Some(old) = kept {
             self.messages.push(format!("Keep pair {name} {} (+{positive}, −{negative}); target gap {gap} nm.", old.pair));
             next_applied.push(old.clone());
@@ -554,7 +668,16 @@ impl DirectiveReview {
         } else if next.differential_pairs().len() >= crate::nets::MAX_PAIRS {
             self.conflicts.push(format!("{name}: differential pair registry is full."));
         } else {
-            let id = crate::nets::new_pair_id()?;
+            let candidate = derived_uuid(b"pcbcraft:directive-pair:1\0", |hash| {
+                hash.update(next.id().as_bytes());
+                hash.update(board.as_bytes());
+                hash.update(directive.as_bytes());
+                hash.update(positive.as_bytes());
+                hash.update(negative.as_bytes());
+            });
+            let collision =
+                next.net_registry.record(candidate).is_some() || next.differential_pairs().binary_search_by_key(&candidate, |p| p.id).is_ok();
+            let id = if collision { crate::nets::new_pair_id()? } else { candidate };
             let pairs = Arc::make_mut(&mut Arc::make_mut(&mut next.net_registry).pairs);
             let pair = Pair { id, positive, negative, name: name.into(), state: Default::default() };
             pairs.insert(pairs.partition_point(|p| p.id < id), Arc::new(pair));
