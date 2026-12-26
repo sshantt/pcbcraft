@@ -5053,13 +5053,9 @@ fn named_routing_review_previews_filters_by_net_and_applies_by_handle() {
     let view = h.state().views.active.id().0;
     let prefix = format!("routing_review:{view}:");
 
-    // Open Routing review through named ribbon handles.
-    if command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Route:Routing review"})).is_ok() {
-        click_handle(&mut h, "toolbar:Route:Routing review");
-    } else {
-        click_handle(&mut h, "toolbar:Route:menu");
-        click_handle(&mut h, "toolbar:Route:menu:Routing review");
-    }
+    // A folded command keeps its original name; ui.click reveals the menu for us.
+    click_handle(&mut h, "tab:Layout");
+    click_handle(&mut h, "toolbar:Route:Routing review");
     assert!(h.state().views.active.board.routing_review.is_some());
 
     // Discover all sketch controls through ui.handles.
