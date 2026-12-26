@@ -4,8 +4,8 @@
 //! phases over the captured snapshot, so a host can run it on the shared snapshot queue or hand
 //! out a [`RoutingReceipt`] when the request's wait is shorter than the job. Receipts are
 //! runtime state only: they are never saved, never enter undo history and carry no format
-//! number. Requesting, asking and reading are read-only; only [`RoutingJobReport::apply`]
-//! edits the board.
+//! number. Requesting, asking and reading are read-only. A host can apply a finished report
+//! directly or queue its recheck and then call [`Session::commit_routing_apply`].
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
@@ -56,31 +56,6 @@ enum Phase {
 }
 
 impl Phase {
-    /// Run one whole phase (for receipt-based [`RoutingJob::step`]). `Assemble` and `Done`
-    /// need the caller's owned inputs and stay unchanged.
-    fn advance_phase(self, proposal: &RoutingProposal, source: &Source, canceled: &Arc<AtomicBool>) -> Result<Self, CommandError> {
-        Ok(match self {
-            Self::Build => {
-                let baseline = Arc::new(proposal.baseline()?);
-                let candidate = Arc::new(proposal.build_candidate(&baseline)?);
-                let check = Box::new(detached_check(source, baseline, canceled));
-                Self::Baseline { check, candidate, zone_requested: false }
-            }
-            Self::Baseline { mut check, candidate, .. } => {
-                while !check.step(usize::MAX) {}
-                let baseline = check.take_report_with_connectivity().ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
-                let next_check = Box::new(detached_check(source, Arc::clone(&candidate), canceled));
-                Self::Candidate { baseline: Box::new(baseline), candidate, check: next_check, zone_requested: false }
-            }
-            Self::Candidate { baseline, candidate, mut check, .. } => {
-                while !check.step(usize::MAX) {}
-                let checked = check.take_report_with_connectivity().ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
-                Self::Assemble { drc: Some(Box::new(ProposalDrcReport::compare(*baseline, checked))), candidate: Some(candidate) }
-            }
-            terminal @ (Self::Assemble { .. } | Self::Done) => terminal,
-        })
-    }
-
     /// Advance at most one incremental work batch (`budget` checker units, or one build step).
     /// Yields right after entering `Baseline` and `Candidate` so browser hosts can dispatch
     /// isolated zone-fill work before any checker phase runs.
@@ -211,8 +186,9 @@ impl PreparedRoutingApply {
     }
 }
 
-/// Resumable apply-preparation job that runs full candidate build, zone fills and two-snapshot
-/// DRC off the UI thread before [`Session::commit_routing_apply`] rechecks authority and commits.
+/// Resumable candidate build and two-snapshot DRC before [`Session::commit_routing_apply`].
+/// Native hosts queue this on a worker; browser hosts dispatch zone fills to isolated workers
+/// between incremental checker batches.
 pub struct RoutingApplyJob {
     source: Source,
     checks: bool,
@@ -292,10 +268,14 @@ impl RoutingJob {
     /// makes no progress. A refusal ends the job; [`Self::take_result`] returns it.
     pub fn step(&mut self, budget: usize) -> bool {
         for _ in 0..budget {
-            if matches!(self.phase, Phase::Done) {
-                break;
+            // Receipt hosts budget whole phases. Drain just this phase using the same checker
+            // as the interactive queues, including its cancellation checks between batches.
+            let phase = std::mem::discriminant(&self.phase);
+            while std::mem::discriminant(&self.phase) == phase {
+                if self.step_incremental(4096) {
+                    return true;
+                }
             }
-            self.advance();
         }
         matches!(self.phase, Phase::Done)
     }
@@ -314,9 +294,13 @@ impl RoutingJob {
             self.phase = Phase::Done;
             return true;
         }
-        if matches!(self.phase, Phase::Assemble { .. }) {
-            self.advance();
-            return matches!(self.phase, Phase::Done);
+        if let Phase::Assemble { drc, .. } = &mut self.phase {
+            self.result = Some(match self.inputs.take() {
+                Some((proposal, run)) => Ok(RoutingJobReport::assemble(proposal, run, drc.take().map(|drc| *drc))),
+                None => Err(CommandError::Unavailable("Routing job inputs were already consumed.".into())),
+            });
+            self.phase = Phase::Done;
+            return true;
         }
         let step_result = match &self.inputs {
             Some((proposal, _)) => self.phase.step_incremental(budget, proposal, &self.source, &self.canceled),
@@ -338,27 +322,6 @@ impl RoutingJob {
     /// Retain validated isolated browser worker zone results for the current snapshot check.
     pub fn accept_browser_zones(&mut self, response: &str) -> Result<(), String> {
         self.phase.accept_browser_zones(response)
-    }
-
-    fn advance(&mut self) {
-        let next = match std::mem::replace(&mut self.phase, Phase::Done) {
-            Phase::Done => return,
-            Phase::Assemble { drc, .. } => match self.inputs.take() {
-                Some((proposal, run)) => {
-                    self.result = Some(Ok(RoutingJobReport::assemble(proposal, run, drc.map(|drc| *drc))));
-                    return;
-                }
-                None => Err(CommandError::Unavailable("Routing job inputs were already consumed.".into())),
-            },
-            phase => match &self.inputs {
-                Some((proposal, _)) => phase.advance_phase(proposal, &self.source, &self.canceled),
-                None => Err(CommandError::Unavailable("Routing job inputs were already consumed.".into())),
-            },
-        };
-        match next {
-            Ok(phase) => self.phase = phase,
-            Err(error) => self.result = Some(Err(error)),
-        }
     }
 
     /// Consume only a terminal result, once. No partial review is ever exposed.

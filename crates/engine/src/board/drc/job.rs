@@ -105,57 +105,26 @@ impl Session {
             Some(view) => Findings::with_waivers(page, view),
             None => Findings::new(page),
         };
-        CheckJob {
-            source: CheckSource {
-                fill_authority: fill.authority,
-                fill_slot_stamp: fill.stamp,
-                snapshot,
-                session: self.clearance_identity.clone(),
-                opening: self.history_root_revision(),
-                revision: self.revision(),
-                target,
-                effective,
-            },
-            phase: 0,
-            lands: Vec::new(),
-            builder: None,
-            arcs: Vec::new(),
-            copper: Copper::default(),
-            members: Vec::new(),
-            geometry: None,
-            outline: None,
-            keepouts: None,
-            class_rules: None,
-            clearance_walk: None,
-            cursor: (0, 1),
-            work: 0,
-            projection: Default::default(),
-            found,
-            courtyards: Vec::new(),
-            silk: None,
-            silk_check: None,
-            mask_openings: None,
-            mask_bridge_check: None,
-            completed_violations: None,
-            holes: Vec::new(),
-            hole_check: None,
-            parallel_check: None,
-            mask_check: None,
-            report: None,
-            connectivity: None,
-            zone_worker: fill.worker,
-            zone_problems: None,
-            zone_fill: fill.ready,
-        }
+        let source = CheckSource {
+            fill_authority: fill.authority,
+            fill_slot_stamp: fill.stamp,
+            snapshot,
+            session: self.clearance_identity.clone(),
+            opening: self.history_root_revision(),
+            revision: self.revision(),
+            target,
+            effective,
+        };
+        CheckJob { zone_worker: fill.worker, zone_fill: fill.ready, ..CheckJob::new(source, found) }
     }
 }
 
 impl CheckJob {
-    /// Build an empty job for a detached snapshot before filling in its zone worker or early error.
-    fn detached_shell(source: CheckSource, found: Findings, phase: u8) -> Self {
+    /// Initialize the same checker state for live and detached snapshots, before attaching fill work.
+    fn new(source: CheckSource, found: Findings) -> Self {
         Self {
             source,
-            phase,
+            phase: 0,
             lands: Vec::new(),
             builder: None,
             arcs: Vec::new(),
@@ -193,17 +162,13 @@ impl CheckJob {
     /// for zone work.
     pub(in crate::board) fn for_detached_snapshot(source: CheckSource, page: Page, canceled: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
         let Some(view) = source.snapshot.board_view(source.target) else {
-            return Self::detached_shell(source, Findings::new(page), 15);
+            return Self { phase: 15, ..Self::new(source, Findings::new(page)) };
         };
         if let Err(message) =
             view.require_post_machining_support().and_then(|()| view.require_pad_group_geometry_support()).and_then(|()| view.require_no_teardrops())
         {
             let report = view.unsupported_geometry(&source.effective, page.clone(), message);
-            let total = report.total;
-            let mut job = Self::detached_shell(source, Findings::new(page), 15);
-            job.completed_violations = Some(total);
-            job.report = Some(report);
-            return job;
+            return Self { phase: 15, completed_violations: Some(report.total), report: Some(report), ..Self::new(source, Findings::new(page)) };
         }
         let found = Findings::with_waivers(page, view);
         let zone_worker = if view.zone_fill_enabled() && !view.zones().is_empty() {
@@ -211,9 +176,7 @@ impl CheckJob {
         } else {
             None
         };
-        let mut job = Self::detached_shell(source, found, 0);
-        job.zone_worker = zone_worker;
-        job
+        Self { zone_worker, ..Self::new(source, found) }
     }
 
     /// Capture analytic zone checking for an isolated browser worker. Remaining checker

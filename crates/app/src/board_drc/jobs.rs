@@ -228,7 +228,12 @@ impl Work for pcbcraft_engine::board::routing_proposal::RoutingJob {
     fn progress(&self) -> CheckProgress {
         self.progress()
     }
-    /// Advance in incremental checker units so native workers and browser frames stay responsive.
+    /// A fresh review starts at Build; a resumed one may already need a zone worker.
+    #[cfg(target_arch = "wasm32")]
+    fn browser_request(&mut self) -> Option<Result<String, String>> {
+        self.next_browser_zone_request()
+    }
+    /// Advance the native or browser checker one batch at a time.
     fn step(&mut self, budget: usize) -> bool {
         self.step_incremental(budget)
     }
@@ -263,7 +268,12 @@ impl Work for pcbcraft_engine::board::routing_proposal::RoutingApplyJob {
     fn progress(&self) -> CheckProgress {
         self.progress()
     }
-    /// Advance apply-preparation checks in incremental units off the UI thread.
+    /// Like review, dispatch zone work before the first checker batch on a resumed job.
+    #[cfg(target_arch = "wasm32")]
+    fn browser_request(&mut self) -> Option<Result<String, String>> {
+        self.next_browser_zone_request()
+    }
+    /// Advance apply preparation in the same increments as preview.
     fn step(&mut self, budget: usize) -> bool {
         self.step(budget)
     }

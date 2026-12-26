@@ -159,6 +159,7 @@ impl Review {
             controls::named_checkbox(ui, &mut self.bridge, "Bottom bridge with two through vias per airwire", format!("{scope}:bridge"));
             if controls::named_button(ui, !self.busy(), "Preview copper", format!("{scope}:preview")).clicked() {
                 self.error = self.start(session, target).err();
+                ui.ctx().request_repaint();
             }
             return ControlAction::None;
         };

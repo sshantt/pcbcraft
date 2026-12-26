@@ -154,6 +154,7 @@ fn diagnostic_outcomes_skip_checks_and_finish_in_one_phase() {
         };
         assert!(report.drc().is_none());
         assert!(json!(report)["within_reference"].is_null());
+        assert!(matches!(report.prepare_apply(&fixture.session), Err(CommandError::Unavailable(_))));
         assert!(matches!(report.apply(&mut fixture.session), Err(CommandError::Unavailable(_))));
         assert_eq!(fixture.session.revision(), revision);
         assert!(Arc::ptr_eq(&before, &fixture.session.snapshot().unwrap()));
@@ -434,10 +435,18 @@ fn incremental_review_and_apply_job_support_browser_zones_and_commit() {
     assert!(review_steps > 4, "incremental stepping must split checks into smaller batches");
     let report = review_job.take_result().unwrap().unwrap();
     assert_eq!(json!(report), expected);
+    assert_eq!(json!(report.drc().unwrap()), json!(proposal.check_drc().unwrap()));
 
     // Cooperative cancellation stops apply preparation with no output and no board edit.
     let mut canceled = report.prepare_apply(&fixture.session).unwrap();
+    assert!(!canceled.step(0));
+    assert!(canceled.next_browser_zone_request().is_none());
+    assert!(!canceled.step(16));
+    let pending = canceled.next_browser_zone_request().unwrap().unwrap();
+    assert!(canceled.next_browser_zone_request().is_none());
+    assert!(canceled.accept_browser_zones("invalid response").is_err());
     canceled.cancellation().store(true, std::sync::atomic::Ordering::Release);
+    assert!(canceled.accept_browser_zones(&crate::board::fill::worker::execute(&pending)).is_err());
     assert!(canceled.step(16));
     assert!(canceled.take_result().unwrap().is_none());
     assert_eq!(fixture.session.revision(), revision);

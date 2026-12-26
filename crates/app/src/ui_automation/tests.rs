@@ -5071,7 +5071,7 @@ fn named_routing_review_previews_filters_by_net_and_applies_by_handle() {
     }
 
     // Configure count = 2, enable bridge and start preview via named handles.
-    h.state_mut().views.active.board.routing_review.as_mut().unwrap().count = 2;
+    replace_named_text(&mut h, &format!("{prefix}count"), "2");
     click_handle(&mut h, &format!("{prefix}bridge"));
     click_handle(&mut h, &format!("{prefix}preview"));
     let apply_handle = format!("{prefix}apply");
@@ -5101,6 +5101,10 @@ fn named_routing_review_previews_filters_by_net_and_applies_by_handle() {
     };
     assert_eq!(segments(&h), 6);
     click_handle(&mut h, &format!("{prefix}net:0"));
+    assert_eq!(segments(&h), 3);
+    click_handle(&mut h, &format!("{prefix}net:all"));
+    assert_eq!(segments(&h), 6);
+    click_handle(&mut h, &format!("{prefix}net:1"));
     assert_eq!(segments(&h), 3);
     assert_eq!(h.state().session.revision(), revision);
 
