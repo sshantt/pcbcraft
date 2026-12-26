@@ -92,7 +92,7 @@ fn portable_rules_preserve_native_sets_and_refuse_lossy_changes() {
     assert!(session.execute(EXPORT, &json!({"name":"Shared rules"})).is_err());
     let mut other = empty();
     rule(&mut other, "Inline", json!({}));
-    let mut document = export(&mut other);
+    let document = export(&mut other);
     import(&mut session, &document, json!({}));
     assert_eq!(session.project().unwrap().rule_sets()[0].id, id);
     let definition = json!({"name":"Gap","kind":"clearance_nm","scope":{},"rule_set":id,"priority":2,"enabled":{"live":true,"full":true}});
@@ -104,29 +104,48 @@ fn portable_rules_preserve_native_sets_and_refuse_lossy_changes() {
     replacement["scoped_rules"][0]["id"] = json!(borrowed.id);
     let review = preview(&mut session, &replacement, &json!({"apply_looser_limits":true}));
     assert!(review["errors"].to_string().contains("named set reference"));
-    for scope in [json!({"layer":Uuid::from_u128(1)}), json!({"layer_group":"outer"})] {
-        document["scoped_rules"][0]["scope"] = scope;
-        assert!(RuleSet::from_value(&document).unwrap_err().contains("layer selector"));
-    }
-    document["scoped_rules"][0]["scope"] = json!({"object_kinds":["track"]});
-    assert!(RuleSet::from_value(&document).unwrap_err().contains("object-kind selector"));
-    document["scoped_rules"][0]["scope"] = json!({
-        "boards":[other.project().unwrap().board_target().unwrap().board],
-        "regions":[{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":10,"y_nm":10}}]
-    });
-    assert!(RuleSet::from_value(&document).unwrap_err().contains("region selector"));
     rule(&mut other, "Outer", json!({"layer_group":"outer"}));
     assert!(other.execute(EXPORT, &json!({"name":"Shared rules"})).is_err());
     let mut cells = empty();
     let a = class(&mut cells, "A", json!({"clearance_nm":200_000}));
     let b = class(&mut cells, "B", json!({"clearance_nm":200_000}));
-    document["scoped_rules"][0]["scope"] = json!({"class_pair":[a,b]});
-    document["scoped_rules"][0]["enabled"]["live"] = json!(true);
-    assert!(RuleSet::from_value(&document).unwrap_err().contains("class pair"));
     let mut cell = document["scoped_rules"][0].clone();
+    cell["scope"] = json!({"class_pair":[a,b]});
+    cell["enabled"]["live"] = json!(true);
     cell.as_object_mut().unwrap().remove("id");
     edit(&mut cells, design_rules::CREATE, json!({"definition":cell})).unwrap();
     assert!(cells.execute(EXPORT, &json!({"name":"Shared rules"})).is_err());
+}
+
+/// Preview names unsupported scope fields before import tries to map IDs, in all three formats.
+#[test]
+fn portable_rule_previews_name_unsupported_scope_fields() {
+    let mut session = empty();
+    let source_board = board(&session);
+    rule(&mut session, "Gap", json!({"boards":[source_board]}));
+    let base = export(&mut session);
+    set_board(&mut session, Values { min_non_plated_drill_nm: 500_000, ..Values::default() }, json!({}));
+    let holes = export(&mut session);
+    let mut nets = base.clone();
+    nets["format"] = json!(NET_FORMAT);
+    nets["scoped_rules"][0]["scope"]["nets"] = json!([Uuid::from_u128(999)]);
+    for (template, format) in [(&base, FORMAT), (&holes, HOLE_FORMAT), (&nets, NET_FORMAT)] {
+        assert_eq!(template["format"], format);
+        RuleSet::from_value(template).unwrap();
+        for (field, value, reason) in [
+            ("layer", json!(Uuid::from_u128(1)), "layer selector"),
+            ("layer_group", json!("outer"), "layer selector"),
+            ("object_kinds", json!(["track"]), "object-kind selector"),
+            ("regions", json!([{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":10,"y_nm":10}}]), "region selector"),
+            ("class_pair", json!([Uuid::from_u128(1), Uuid::from_u128(2)]), "class pair"),
+        ] {
+            let mut document = template.clone();
+            document["scoped_rules"][0]["scope"][field] = value;
+            let error = session.execute(PREVIEW, &json!({"document":document})).unwrap_err();
+            let expected = format!("{reason} (scope.{field})");
+            assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains(&expected)), "{error}");
+        }
+    }
 }
 
 /// The exported document as a client gets it.
