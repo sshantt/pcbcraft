@@ -160,8 +160,8 @@ impl Project {
                     }
                     let layers = term.resolve(|value, offset| {
                         let id = lookup(&catalog, term.field, "layer", value, offset)?;
-                        // Drawing-only layers and an implied outline have no board setup identity.
-                        if !view.setup().is_some_and(|setup| setup.layers().iter().any(|layer| layer.id == id)) {
+                        // A virtual outline can share an authored layer's UUID, but not its name.
+                        if !view.setup().is_some_and(|setup| setup.layers().iter().any(|layer| layer.id == id && layer.name == value)) {
                             return Err(unsupported(offset, format!("Layer {value:?} is not in the board setup, so a rule cannot name it.")));
                         }
                         Ok(id)

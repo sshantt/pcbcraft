@@ -118,6 +118,28 @@ fn inexpressible_queries_are_refused_with_their_position() {
     assert_eq!((error.kind, error.offset), (Unsupported, 0));
 }
 
+/// Only the setup layer can be named when the virtual outline shares its identity.
+#[test]
+fn a_virtual_outline_cannot_select_a_setup_layer_with_the_same_id() {
+    let mut session = board_fixture();
+    let board = board_id(&session);
+    let edge = view(&session).layers().into_iter().find(|layer| layer.name == "Board Outline").unwrap().id;
+    let mut setup = json!(view(&session).setup_draft(2).unwrap());
+    let layers = setup["layers"].as_array_mut().unwrap();
+    layers.retain(|layer| layer["purpose"] != "outline");
+    layers.iter_mut().find(|layer| layer["name"] == "Top").unwrap()["id"] = json!(edge);
+    setup["stackup"]["strata"][0]["layer"] = json!(edge);
+    edit(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"setup":setup})).unwrap();
+
+    assert_eq!(refused(&mut session, r#"kind = "track" and layer = "Board Outline""#), (Unsupported, 19));
+    assert_eq!(translate(&mut session, r#"layer = "Top""#).unwrap(), json!({"boards":[board],"layer":edge}));
+
+    // Default initialization adopts the outline itself under that same UUID.
+    session.apply("edit.undo", &json!({})).unwrap();
+    edit(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2})).unwrap();
+    assert_eq!(translate(&mut session, r#"layer = "Board Outline""#).unwrap(), json!({"boards":[board],"layer":edge}));
+}
+
 /// One unknown or shared name refuses the whole query, even beside a branch that resolves.
 #[test]
 fn unknown_and_ambiguous_names_refuse_the_whole_query() {
