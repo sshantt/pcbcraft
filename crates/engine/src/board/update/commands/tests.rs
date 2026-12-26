@@ -775,6 +775,275 @@ fn directive_transfer_keeps_clipboard_and_board_deletion_available() {
     assert_eq!(after.differential_pairs(), transferred.differential_pairs());
 }
 
+#[test]
+fn directive_transfer_blocks_contradictory_via_limits_on_empty_board() {
+    let (mut s, request) = directive_fixture();
+    let project = &request["project"];
+    let net = &request["directives"][0]["net"];
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project,"directives":[{"id":Uuid::from_u128(61),"net":net,"entries":[
+            {"kind":"rule","property":"min_via_diameter_nm","value_nm":800_000,"priority":1},
+            {"kind":"rule","property":"max_via_diameter_nm","value_nm":600_000,"priority":1}
+        ]}]}),
+    );
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_arc = s.snapshot().unwrap();
+    let rev = s.revision();
+    let blocked = plan(&mut s);
+    assert_eq!(blocked["can_apply"], false, "{blocked}");
+    let conflicts = blocked["directives"]["conflicts"].to_string();
+    assert!(conflicts.contains("Minimum exceeds maximum."), "{conflicts}");
+    assert!(conflicts.contains("min_via_diameter_nm") && conflicts.contains("max_via_diameter_nm"), "{conflicts}");
+    assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":rev})).is_err());
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before_arc, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert!(s.project().unwrap().design_rules().is_empty());
+
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project,"directives":[{"id":Uuid::from_u128(61),"net":net,"entries":[
+            {"kind":"rule","property":"min_via_diameter_nm","value_nm":600_000,"priority":1},
+            {"kind":"rule","property":"max_via_diameter_nm","value_nm":800_000,"priority":1}
+        ]}]}),
+    );
+    let valid = plan(&mut s);
+    assert_eq!(valid["can_apply"], true, "{valid}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":valid["plan_token"]}));
+    assert_eq!(s.project().unwrap().design_rules().len(), 2);
+}
+
+#[test]
+fn directive_transfer_blocks_pair_member_as_reference_across_directives() {
+    let (mut s, request) = directive_fixture();
+    let project = &request["project"];
+    let p_net = &request["directives"][0]["net"];
+    let n_net = &request["directives"][0]["entries"][2]["negative"];
+    let third_net = &request["directives"][0]["entries"][3]["net"];
+    let pair_entry = json!({"kind":"pair","negative":n_net,"name":"Link","gap_nm":150_000});
+
+    for directives in [
+        json!([
+            {"id":Uuid::from_u128(71),"net":p_net,"entries":[&pair_entry]},
+            {"id":Uuid::from_u128(72),"net":p_net,"entries":[{"kind":"reference","net":n_net}]}
+        ]),
+        json!([
+            {"id":Uuid::from_u128(71),"net":p_net,"entries":[{"kind":"reference","net":n_net}]},
+            {"id":Uuid::from_u128(72),"net":p_net,"entries":[&pair_entry]}
+        ]),
+        json!([
+            {"id":Uuid::from_u128(71),"net":p_net,"entries":[&pair_entry]},
+            {"id":Uuid::from_u128(72),"net":n_net,"entries":[{"kind":"reference","net":p_net}]}
+        ]),
+    ] {
+        edit(&mut s, crate::directives::SET, json!({"project":project,"directives":directives}));
+        let before = s.snapshot().unwrap();
+        let rev = s.revision();
+        let blocked = plan(&mut s);
+        assert_eq!(blocked["can_apply"], false, "{blocked}");
+        assert!(blocked["directives"]["conflicts"].to_string().contains("reference"), "{blocked}");
+        assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":rev})).is_err());
+        assert_eq!(s.revision(), rev);
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert!(s.project().unwrap().differential_pairs().is_empty());
+    }
+
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project,"directives":[
+            {"id":Uuid::from_u128(71),"net":p_net,"entries":[{"kind":"reference","net":third_net}]},
+            {"id":Uuid::from_u128(72),"net":p_net,"entries":[&pair_entry]}
+        ]}),
+    );
+    let valid = plan(&mut s);
+    assert_eq!(valid["can_apply"], true, "{valid}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":valid["plan_token"]}));
+    assert_eq!(s.project().unwrap().differential_pairs().len(), 1);
+    assert_eq!(s.project().unwrap().board.electrical_targets.len(), 2);
+}
+
+#[test]
+fn directive_transfer_blocks_conflicting_class_thermal_settings() {
+    let (mut s, request) = directive_fixture();
+    let project = &request["project"];
+    let net_value = &request["directives"][0]["net"];
+    let net: Uuid = serde_json::from_value(net_value.clone()).unwrap();
+
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"SolidOnly","rules":{},"thermal":{"connection":"solid"}}));
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"ThermalOnly","rules":{},"thermal":{"connection":"thermal"}}));
+    edit(
+        &mut s,
+        crate::net_classes::CREATE,
+        json!({"name":"ThermalA","rules":{},"thermal":{"connection":"solid","thermal_gap_nm":300_000,"spoke_width_nm":250_000}}),
+    );
+    edit(
+        &mut s,
+        crate::net_classes::CREATE,
+        json!({"name":"ThermalB","rules":{},"thermal":{"connection":"thermal","thermal_gap_nm":450_000,"spoke_width_nm":350_000}}),
+    );
+    edit(
+        &mut s,
+        crate::net_classes::CREATE,
+        json!({"name":"ThermalAgree","rules":{},"thermal":{"connection":"solid","thermal_gap_nm":300_000,"spoke_width_nm":250_000}}),
+    );
+    let class_id = |s: &Session, name: &str| s.project().unwrap().net_classes().definitions.iter().find(|d| d.name == name).unwrap().id;
+    let solid_only = class_id(&s, "SolidOnly");
+    let thermal_only = class_id(&s, "ThermalOnly");
+    let thermal_a = class_id(&s, "ThermalA");
+    let thermal_b = class_id(&s, "ThermalB");
+    let thermal_agree = class_id(&s, "ThermalAgree");
+
+    // Opposing connection only (solid vs thermal) with empty dimensional rules must block Apply.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project,"directives":[{"id":Uuid::from_u128(81),"net":net_value,"entries":[
+            {"kind":"class","class":solid_only},
+            {"kind":"class","class":thermal_only}
+        ]}]}),
+    );
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_arc = s.snapshot().unwrap();
+    let rev = s.revision();
+    let blocked = plan(&mut s);
+    assert_eq!(blocked["can_apply"], false, "{blocked}");
+    let conflicts = blocked["directives"]["conflicts"].to_string();
+    assert!(conflicts.contains(&net.to_string()), "{conflicts}");
+    assert!(conflicts.contains("connection"), "{conflicts}");
+    assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":rev})).is_err());
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before_arc, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+
+    // Opposing connection, thermal_gap_nm and spoke_width_nm surface every conflicting setting.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project,"directives":[{"id":Uuid::from_u128(81),"net":net_value,"entries":[
+            {"kind":"class","class":thermal_a},
+            {"kind":"class","class":thermal_b}
+        ]}]}),
+    );
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_arc = s.snapshot().unwrap();
+    let rev = s.revision();
+    let blocked = plan(&mut s);
+    assert_eq!(blocked["can_apply"], false, "{blocked}");
+    let conflicts = blocked["directives"]["conflicts"].to_string();
+    assert!(conflicts.contains(&net.to_string()), "{conflicts}");
+    assert!(conflicts.contains("connection") && conflicts.contains("thermal_gap_nm") && conflicts.contains("spoke_width_nm"), "{conflicts}");
+    assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":rev})).is_err());
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before_arc, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+
+    // Agreeing thermal settings across two classes pass preview and apply both memberships.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project,"directives":[{"id":Uuid::from_u128(81),"net":net_value,"entries":[
+            {"kind":"class","class":thermal_a},
+            {"kind":"class","class":thermal_agree}
+        ]}]}),
+    );
+    let valid = plan(&mut s);
+    assert_eq!(valid["can_apply"], true, "{valid}");
+    assert!(valid["directives"]["conflicts"].as_array().unwrap().is_empty(), "{valid}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":valid["plan_token"]}));
+    let assigned: BTreeSet<_> = s.project().unwrap().net_registry.record(net).unwrap().class_bindings.iter().map(|b| b.class).collect();
+    assert_eq!(assigned, BTreeSet::from([thermal_a, thermal_agree]));
+}
+
+#[test]
+fn directive_transfer_resolves_complementary_classes_regardless_of_order() {
+    let (mut s, request) = directive_fixture();
+    let project = &request["project"];
+    let net_value = &request["directives"][0]["net"];
+    let net: Uuid = serde_json::from_value(net_value.clone()).unwrap();
+
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"MinWidth500","rules":{"min_track_width_nm":500_000}}));
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"PrefWidth500","rules":{"preferred_track_width_nm":500_000}}));
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"PrefWidth300","rules":{"preferred_track_width_nm":300_000}}));
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"ViaDrill450","rules":{"preferred_via_drill_nm":450_000}}));
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"ViaDia750","rules":{"preferred_via_diameter_nm":750_000}}));
+    let class_id = |s: &Session, name: &str| s.project().unwrap().net_classes().definitions.iter().find(|d| d.name == name).unwrap().id;
+    let min_w = class_id(&s, "MinWidth500");
+    let pref_w = class_id(&s, "PrefWidth500");
+    let bad_pref_w = class_id(&s, "PrefWidth300");
+    let via_drill = class_id(&s, "ViaDrill450");
+    let via_dia = class_id(&s, "ViaDia750");
+
+    // Complementary track-width classes pass in either entry order and when split across directives.
+    for directives in [
+        json!([{"id":Uuid::from_u128(91),"net":net_value,"entries":[{"kind":"class","class":min_w},{"kind":"class","class":pref_w}]}]),
+        json!([{"id":Uuid::from_u128(91),"net":net_value,"entries":[{"kind":"class","class":pref_w},{"kind":"class","class":min_w}]}]),
+        json!([
+            {"id":Uuid::from_u128(91),"net":net_value,"entries":[{"kind":"class","class":min_w}]},
+            {"id":Uuid::from_u128(92),"net":net_value,"entries":[{"kind":"class","class":pref_w}]}
+        ]),
+        json!([
+            {"id":Uuid::from_u128(91),"net":net_value,"entries":[{"kind":"class","class":pref_w}]},
+            {"id":Uuid::from_u128(92),"net":net_value,"entries":[{"kind":"class","class":min_w}]}
+        ]),
+    ] {
+        edit(&mut s, crate::directives::SET, json!({"project":project,"directives":directives}));
+        let valid = plan(&mut s);
+        assert_eq!(valid["can_apply"], true, "{valid}");
+        assert!(valid["directives"]["conflicts"].as_array().unwrap().is_empty(), "{valid}");
+        edit(&mut s, APPLY_UPDATE, json!({"plan_token":valid["plan_token"]}));
+        let assigned: BTreeSet<_> = s.project().unwrap().net_registry.record(net).unwrap().class_bindings.iter().map(|b| b.class).collect();
+        assert_eq!(assigned, BTreeSet::from([min_w, pref_w]));
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+    }
+
+    // Complementary via classes pass in either entry order and when split across directives.
+    for directives in [
+        json!([{"id":Uuid::from_u128(93),"net":net_value,"entries":[{"kind":"class","class":via_drill},{"kind":"class","class":via_dia}]}]),
+        json!([{"id":Uuid::from_u128(93),"net":net_value,"entries":[{"kind":"class","class":via_dia},{"kind":"class","class":via_drill}]}]),
+        json!([
+            {"id":Uuid::from_u128(93),"net":net_value,"entries":[{"kind":"class","class":via_drill}]},
+            {"id":Uuid::from_u128(94),"net":net_value,"entries":[{"kind":"class","class":via_dia}]}
+        ]),
+    ] {
+        edit(&mut s, crate::directives::SET, json!({"project":project,"directives":directives}));
+        let valid = plan(&mut s);
+        assert_eq!(valid["can_apply"], true, "{valid}");
+        assert!(valid["directives"]["conflicts"].as_array().unwrap().is_empty(), "{valid}");
+        edit(&mut s, APPLY_UPDATE, json!({"plan_token":valid["plan_token"]}));
+        let assigned: BTreeSet<_> = s.project().unwrap().net_registry.record(net).unwrap().class_bindings.iter().map(|b| b.class).collect();
+        assert_eq!(assigned, BTreeSet::from([via_drill, via_dia]));
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+    }
+
+    // Genuinely conflicting final class sets still block Apply without mutating board state.
+    for directives in [
+        json!([{"id":Uuid::from_u128(95),"net":net_value,"entries":[{"kind":"class","class":min_w}]}]),
+        json!([{"id":Uuid::from_u128(95),"net":net_value,"entries":[{"kind":"class","class":min_w},{"kind":"class","class":bad_pref_w}]}]),
+    ] {
+        edit(&mut s, crate::directives::SET, json!({"project":project,"directives":directives}));
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let before_arc = s.snapshot().unwrap();
+        let rev = s.revision();
+        let blocked = plan(&mut s);
+        assert_eq!(blocked["can_apply"], false, "{blocked}");
+        let conflicts = blocked["directives"]["conflicts"].to_string();
+        assert!(conflicts.contains("Preference is below a hard minimum."), "{conflicts}");
+        assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":rev})).is_err());
+        assert_eq!(s.revision(), rev);
+        assert!(Arc::ptr_eq(&before_arc, &s.snapshot().unwrap()));
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+        assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+    }
+}
+
 /// Update PCB keeps a local override across a revision whose pad is unchanged.
 /// The preview identifies overrides that Apply cannot carry and leaves the board untouched.
 #[test]
@@ -956,7 +1225,7 @@ fn stage_parts(session: &mut Session, count: u64, assign: bool) -> Vec<u64> {
     let package = crate::board::definition::basic_components("resistor-0402").unwrap();
     (0..count)
         .map(|index| {
-            edit(session, PLACE_RESISTOR, json!({"x_nm":20_000_000 + index * 10_000_000,"y_nm":0}));
+            edit(session, PLACE_RESISTOR, json!({"x_nm":20_000_000 + index * 10_000_000,"y_nm":0,"connect_pins":false}));
             let id = *session.project().unwrap().components.last_key_value().unwrap().0;
             if assign {
                 edit(

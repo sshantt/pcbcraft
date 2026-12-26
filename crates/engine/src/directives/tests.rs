@@ -88,6 +88,10 @@ fn invalid_or_stale_edits_are_atomic_and_read_only_cannot_write() {
     assert!(matches!(set(&mut read, vec![d.clone()]), Err(CommandError::OutOfScope { .. })));
     assert!(s.set_schematic_directives(before.id(), rev - 1, vec![d.clone()]).is_err());
     assert!(s.set_schematic_directives(Uuid::nil(), rev, vec![d.clone()]).is_err());
+    // Typed callers must not publish a net-class-only property the native decoder rejects.
+    let mut unsupported = d.clone();
+    unsupported.entries = vec![Entry::Rule { property: Property::MinPlatedDrillNm, value_nm: 150_000, priority: 0 }];
+    assert!(set(&mut s, vec![unsupported]).is_err());
     assert!(set(&mut s, vec![d.clone(), d.clone()]).is_err());
     for entries in
         [vec![], vec![Entry::Reference { net: d.net }], vec![Entry::Class { class: Uuid::nil() }], vec![d.entries[0].clone(); MAX_ENTRIES + 1]]
@@ -153,4 +157,92 @@ fn malformed_or_dangling_native_records_are_refused() {
         docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&bad).unwrap());
         assert!(decode_documents(&docs).is_err(), "{path}: {bad}");
     }
+}
+
+/// Disposable geometry checks leave schematic directives out of their encoding, so a net the
+/// temporary registry lacks refuses nothing, but they still count the directives' saved bytes
+/// alongside design rules: a candidate whose entries would overflow `project.json` is refused
+/// before publication, as the full encoding refuses it.
+#[test]
+fn geometry_checks_count_saved_directive_bytes_against_the_document_limits() {
+    use crate::{
+        persistence::{MAX_DOCUMENT_BYTES, design_rules_entry, schematic_directives_entry},
+        schematic::{GRID_NM, fields::Field},
+    };
+    let (mut authored, directive, _) = fixture();
+    let without = encode_documents(authored.snapshot().unwrap()).unwrap()[ENTRY_POINT].len();
+    set(&mut authored, vec![directive.clone()]).unwrap();
+    let with = encode_documents(authored.snapshot().unwrap()).unwrap()[ENTRY_POINT].len();
+    let directive_bytes = schematic_directives_entry(std::slice::from_ref(&directive)).unwrap().len();
+    assert_eq!(with - without, directive_bytes);
+    assert_eq!(schematic_directives_entry(&[]).unwrap(), "");
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":false})).unwrap();
+    let spacing = 12 * GRID_NM;
+    for index in 0..MAX_DOCUMENT_BYTES.div_ceil(64 * 2048) {
+        edit(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":(index % 64) as i64 * spacing,"y_nm":(index / 64) as i64 * spacing}));
+    }
+    let mut base = Project::clone(session.project().unwrap());
+    base.prepare_no_connect_metadata().unwrap();
+    for part in Arc::make_mut(&mut base.components).values_mut() {
+        for index in 1..=64 {
+            part.metadata.fields.insert(Uuid::from_u128(index).to_string(), Field { name: format!("Padding {index}"), value: String::new() });
+        }
+    }
+    let base_len = encode_documents(Arc::new(base.clone())).unwrap()[ENTRY_POINT].len();
+    let pad = |project: &mut Project, target: usize| {
+        let mut remaining = target.checked_sub(base_len).expect("project already exceeds target");
+        for part in Arc::make_mut(&mut project.components).values_mut() {
+            for field in part.metadata.fields.values_mut() {
+                let count = remaining.min(2048);
+                field.value = "x".repeat(count);
+                remaining -= count;
+            }
+        }
+        assert_eq!(remaining, 0);
+    };
+    let add_one_byte = |project: &mut Project| {
+        Arc::make_mut(&mut project.components)
+            .values_mut()
+            .flat_map(|part| part.metadata.fields.values_mut())
+            .find(|field| field.value.len() < 2048)
+            .unwrap()
+            .value
+            .push('x');
+    };
+    let rule = Arc::new(design_rules::Rule::from_draft(
+        Uuid::from_u128(1),
+        1,
+        design_rules::Draft {
+            name: "Project clearance".into(),
+            kind: Property::ClearanceNm,
+            scope: design_rules::Scope::default(),
+            value_nm: 100_000,
+            priority: 0,
+            enabled: design_rules::Enabled { live: true, full: true },
+        },
+    ));
+    let rule_bytes = design_rules_entry(std::slice::from_ref(&rule)).unwrap().len();
+    assert!(directive_bytes > 1 && rule_bytes > 1);
+
+    // Directives alone count against MAX_DOCUMENT_BYTES: exact fit passes, +1 byte is refused.
+    let mut solo = base.clone();
+    pad(&mut solo, MAX_DOCUMENT_BYTES - directive_bytes);
+    assert_eq!(encode_documents(Arc::new(solo.clone())).unwrap()[ENTRY_POINT].len(), MAX_DOCUMENT_BYTES - directive_bytes);
+    solo.schematic_directives = Arc::new(vec![directive.clone()]);
+    assert!(crate::clipboard::validate_candidate(solo.clone()).is_ok());
+    add_one_byte(&mut solo);
+    let error = crate::clipboard::validate_candidate(solo).unwrap_err();
+    assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("size limit")), "{error:?}");
+
+    // Directives and design rules sum together against MAX_DOCUMENT_BYTES.
+    let mut combined = base;
+    pad(&mut combined, MAX_DOCUMENT_BYTES - rule_bytes - directive_bytes);
+    combined.design_rules = Arc::new(vec![rule]);
+    combined.schematic_directives = Arc::new(vec![directive]);
+    assert!(crate::clipboard::validate_candidate(combined.clone()).is_ok());
+    add_one_byte(&mut combined);
+    let error = crate::clipboard::validate_candidate(combined).unwrap_err();
+    assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("size limit")), "{error:?}");
 }
