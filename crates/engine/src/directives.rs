@@ -356,13 +356,13 @@ impl AppliedDirectives {
     pub(crate) fn inherit_detachments(
         board: &mut Arc<crate::board::Board>,
         before: &Project,
+        after: &std::collections::BTreeMap<Uuid, crate::nets::Record>,
         continuations: &std::collections::BTreeMap<Uuid, Vec<Uuid>>,
     ) {
         let classes = &board.applied_directives.classes;
         if !classes.iter().any(|c| c.origin_detached || !c.detached_descendants.is_empty()) {
             return;
         }
-        let destinations: BTreeSet<_> = continuations.values().flatten().copied().collect();
         let mut next = classes.clone();
         for item in &mut next {
             let mut detached = BTreeSet::new();
@@ -378,7 +378,14 @@ impl AppliedDirectives {
             }
             if detached.remove(&item.net) {
                 item.origin_detached = true;
-            } else if destinations.contains(&item.net) {
+            } else if item.origin_detached
+                && after.get(&item.net).is_some_and(|record| {
+                    matches!(record.state, State::Active {})
+                        && record.class_bindings.binary_search(&crate::nets::ClassBinding { origin: item.net, class: item.class }).is_ok()
+                })
+            {
+                // Continuing the net alone does not restore a removed assignment. With no
+                // manual contributor above, a matching inherited copy is directive-owned.
                 item.origin_detached = false;
             }
             item.detached_descendants = detached;

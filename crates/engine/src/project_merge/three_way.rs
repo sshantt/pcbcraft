@@ -1,7 +1,10 @@
 //! Three-way merge of JSON documents whose lists hold identified records.
 use super::{Cause, Conflict, Parsed, Side};
-use serde_json::{Map, Value};
+use crate::{design_rules, net_classes::Property};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
 
 /// Lists whose records merge field by field. A record of any other list is one unit, because its
 /// fields describe one shape: half of each side's track would be a track nobody drew.
@@ -30,8 +33,18 @@ const OMITTED_WHEN_EMPTY: &[&str] = &[
     "part_group_memberships",
     "schematic_directives",
     "electrical_targets",
+    APPLIED_RULES,
+    APPLIED_CLASSES,
+    APPLIED_PAIRS,
+    "net_registry.pairs",
+    "design_rules.rules",
     TIES,
 ];
+/// Qualify ownership lists so their identities do not apply to the underlying board objects.
+const APPLIED: &str = "applied_directives";
+const APPLIED_RULES: &str = "applied_directives.rules";
+const APPLIED_CLASSES: &str = "applied_directives.classes";
+const APPLIED_PAIRS: &str = "applied_directives.pairs";
 /// The project's decoupling record, which is omitted while it holds no tie and no default distance.
 const DECOUPLING: &str = "decoupling";
 /// The decoupling ties in that record, one per capacitor.
@@ -107,8 +120,7 @@ impl Merger {
     }
 
     /// Merge the value of `key` in the document at `path`. `None` omits the field: it is absent
-    /// after the merge, or a list in [`OMITTED_WHEN_EMPTY`] or a decoupling record that the merge
-    /// emptied.
+    /// after the merge, or a list in [`OMITTED_WHEN_EMPTY`] or an optional record the merge emptied.
     fn fields(&mut self, path: &str, key: &str, base: Option<&Value>, ours: Option<&Value>, theirs: Option<&Value>) -> Option<Value> {
         if let Some(value) = one_side(base, ours, theirs) {
             return value.cloned();
@@ -127,15 +139,28 @@ impl Merger {
                 let base = base.and_then(Value::as_object);
                 let keys: BTreeSet<&String> = left.keys().chain(right.keys()).collect();
                 let merged = keys.into_iter().filter_map(|name| {
-                    let value = self.fields(path, name, base.and_then(|base| base.get(name)), left.get(name), right.get(name))?;
+                    let before = base.and_then(|base| base.get(name));
+                    let (ours, theirs) = (left.get(name), right.get(name));
+                    let value = if key.is_empty() && path == super::ENTRY_POINT && name == "design_rules" {
+                        self.design_rules(before, ours, theirs)
+                    } else {
+                        let field = match (key, name.as_str()) {
+                            (APPLIED, "rules") => APPLIED_RULES,
+                            (APPLIED, "classes") => APPLIED_CLASSES,
+                            (APPLIED, "pairs") => APPLIED_PAIRS,
+                            ("net_registry", "pairs") => "net_registry.pairs",
+                            _ => name.as_str(),
+                        };
+                        self.fields(path, field, before, ours, theirs)
+                    }?;
                     Some((name.clone(), value))
                 });
                 let merged: Map<String, Value> = merged.collect();
-                (key != DECOUPLING || !merged.is_empty()).then_some(Value::Object(merged))
+                (!matches!(key, DECOUPLING | APPLIED) || !merged.is_empty()).then_some(Value::Object(merged))
             }
-            // A copy that removed its last tie and default distance omits the record, which is the
-            // same as an empty one: the other copy's new ties still merge one by one.
-            (None, Some(Value::Object(_))) | (Some(Value::Object(_)), None) if key == DECOUPLING => {
+            // A copy that removed the last entry omits the record. The other copy's
+            // additions still merge one by one against that empty record.
+            (None, Some(Value::Object(_))) | (Some(Value::Object(_)), None) if matches!(key, DECOUPLING | APPLIED) => {
                 let empty = Value::Object(Map::new());
                 self.fields(path, key, base, Some(ours.unwrap_or(&empty)), Some(theirs.unwrap_or(&empty)))
             }
@@ -160,6 +185,18 @@ impl Merger {
             }
             _ => self.unit(&object, base, ours, theirs),
         }
+    }
+
+    /// The last net-scoped rule can disappear on either side. Merge the rule IDs, not
+    /// the derived format tag, and omit the whole record if no rules survive.
+    fn design_rules(&mut self, base: Option<&Value>, ours: Option<&Value>, theirs: Option<&Value>) -> Option<Value> {
+        let [base, ours, theirs] = [base, ours, theirs].map(|record| record?.get("rules"));
+        let rules = self.fields(super::ENTRY_POINT, "design_rules.rules", base, ours, theirs)?;
+        let net_scoped = rules.as_array()?.iter().any(|rule| rule["scope"].get("nets").is_some());
+        let format = if net_scoped { design_rules::NET_FORMAT } else { design_rules::FORMAT };
+        let mut record = json!({"format":format});
+        record["rules"] = rules;
+        Some(record)
     }
 
     /// Merge two lists of records by identity. The order is by identity when every input has it,
@@ -288,8 +325,8 @@ impl Merger {
             ("symbols", Key::Number(id)) => with(format!("symbol-{id}")),
             (TIES, Key::Number(id)) => format!("The decoupling tie of {}", self.part(*id)),
             (_, Key::Number(id)) => format!("object {id} in `{list}`"),
-            (_, Key::Text(id)) => format!("{id} in `{list}`"),
             (_, Key::Pair(part, group)) => format!("part instance {part} in group {group} in `{list}`"),
+            _ => format!("{key} in `{list}`"),
         }
     }
 }
@@ -301,6 +338,11 @@ enum Key {
     Text(String),
     /// A membership row, by part instance and then group, the order in which they are saved.
     Pair(Box<Key>, Box<Key>),
+    // Match the ordering checked by AppliedDirectives::validate, including Property's
+    // declaration order rather than the alphabetical order of its serialized spelling.
+    AppliedRule(Uuid, Property),
+    AppliedClass(Uuid, Uuid, Uuid),
+    AppliedPair(Uuid),
 }
 
 impl std::fmt::Display for Key {
@@ -309,6 +351,9 @@ impl std::fmt::Display for Key {
             Self::Number(id) => write!(f, "{id}"),
             Self::Text(id) => write!(f, "{id}"),
             Self::Pair(first, second) => write!(f, "{first}/{second}"),
+            Self::AppliedRule(directive, property) => write!(f, "{directive}/{}", property.as_str()),
+            Self::AppliedClass(directive, net, class) => write!(f, "{directive}/{net}/{class}"),
+            Self::AppliedPair(directive) => write!(f, "{directive}"),
         }
     }
 }
@@ -325,6 +370,15 @@ fn records<'v>(list: &str, items: &'v [Value]) -> Option<Vec<(Key, &'v Value)>> 
     };
     let identity = |item: &Value| match item {
         Value::Object(fields) if list == TIES => scalar(fields.get("capacitor")?),
+        Value::Object(fields) if list == APPLIED_RULES => {
+            Some(Key::AppliedRule(Uuid::deserialize(fields.get("directive")?).ok()?, Property::deserialize(fields.get("property")?).ok()?))
+        }
+        Value::Object(fields) if list == APPLIED_CLASSES => Some(Key::AppliedClass(
+            Uuid::deserialize(fields.get("directive")?).ok()?,
+            Uuid::deserialize(fields.get("net")?).ok()?,
+            Uuid::deserialize(fields.get("class")?).ok()?,
+        )),
+        Value::Object(fields) if list == APPLIED_PAIRS => Some(Key::AppliedPair(Uuid::deserialize(fields.get("directive")?).ok()?)),
         Value::Object(fields) => match (fields.get("id").or_else(|| fields.get("component")), fields.get("part_instance"), fields.get("group")) {
             (Some(id), _, _) => scalar(id),
             (None, Some(part), Some(group)) => Some(Key::Pair(Box::new(scalar(part)?), Box::new(scalar(group)?))),
