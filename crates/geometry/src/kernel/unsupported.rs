@@ -53,7 +53,7 @@ const SURFACES: [&str; 17] = [
     "UNIFORM_SURFACE",
 ];
 
-/// Every solid subtype the reader lacks, such as `EXTRUDED_AREA_SOLID` or `TESSELLATED_SOLID`.
+/// Recognized solid subtypes such as `EXTRUDED_AREA_SOLID` or `TESSELLATED_SOLID`.
 fn unsupported_body(name: &str) -> bool {
     BODIES.contains(&name) || name.ends_with("_SOLID") || name.ends_with("_VOLUME") || name.starts_with("SOLID_WITH_")
 }
@@ -132,9 +132,21 @@ pub(super) fn find(exchange: &Exchange, structure: &ProductStructure, batch: usi
             found.push(refuse(id, name));
         }
     }
+    // Multiple representations can share a large set. Expand its list once, and inspect a
+    // surface only once even if several sets share it. Otherwise refusals can grow as the
+    // product of the number of references and the number of members before deduplication.
+    let mut expanded = BTreeSet::new();
+    let mut checked = BTreeSet::new();
     let mut visited = 0_usize;
     for representation in structure.representations.iter().filter(|r| r.kind != "CONSTRUCTIVE_GEOMETRY_REPRESENTATION") {
         for item in representation.items.iter().filter(|item| matches!(item.kind, ItemKind::Other(_))) {
+            if visited.is_multiple_of(batch) && cancelled() {
+                return None;
+            }
+            visited += 1;
+            if !expanded.insert(item.entity) {
+                continue;
+            }
             let Some(entity) = exchange.get(item.entity) else { continue };
             let members = entity
                 .records
@@ -146,6 +158,9 @@ pub(super) fn find(exchange: &Exchange, structure: &ProductStructure, batch: usi
                     return None;
                 }
                 visited += 1;
+                if !checked.insert(id) {
+                    continue;
+                }
                 let Some(entity) = exchange.get(id) else { continue };
                 if let Some(name) = named(entity, |name| SURFACES.contains(&name)).filter(|_| !repeats_exact(entity)) {
                     found.push(refuse(id, name));
@@ -154,4 +169,39 @@ pub(super) fn find(exchange: &Exchange, structure: &ProductStructure, batch: usi
         }
     }
     Some(found)
+}
+
+#[cfg(test)]
+#[test]
+fn shared_step_sets_are_scanned_once() {
+    use std::cell::Cell;
+    use std::fmt::Write;
+
+    let mut entities = String::new();
+    let mut members = Vec::new();
+    for id in 1000..1064 {
+        writeln!(entities, "#{id}=CURVE_BOUNDED_SURFACE('',#56,(),.T.);").unwrap();
+        members.push(format!("#{id}"));
+    }
+    for set in [900, 901] {
+        writeln!(entities, "#{set}=GEOMETRIC_SET('',({}));", members.join(",")).unwrap();
+    }
+    for id in 2000..2064 {
+        writeln!(entities, "#{id}=SHAPE_REPRESENTATION('',(#900,#901),#9);").unwrap();
+    }
+    let text = include_str!("../../tests/fixtures/step/box.step")
+        .replace("('box',(#159,#167),#9)", "('box',(#159,#900,#901,#167),#9)")
+        .replace("#169=SHAPE_DEFINITION", &format!("{entities}#169=SHAPE_DEFINITION"));
+    let exchange = solidcore_step::p21::parse(&text).unwrap();
+    let structure = solidcore_record::step::product::read(&exchange).unwrap();
+    let visits = Cell::new(0);
+    let refused = find(&exchange, &structure, 1, &|| {
+        visits.set(visits.get() + 1);
+        false
+    })
+    .unwrap();
+    // Two passes over the file, then the item references and two lists of 64 members,
+    // not a fresh pair of lists per representation. Count before the reader deduplicates.
+    assert!(visits.get() <= 2 * exchange.entities.len() + 300, "{} visits", visits.get());
+    assert_eq!(refused.len(), members.len());
 }

@@ -433,9 +433,10 @@ fn read_step_impl(bytes: &[u8], preview: bool) -> Result<StepRead> {
 /// Returns `Ok(None)` when `cancelled` reports `true`.
 ///
 /// Unlike the other readers, [`StepRead::refused`] also lists body and surface geometry of types
-/// the reader cannot decode, such as a tessellated or extruded solid, so a caller can tell a
-/// partial read from a complete one. Types it does not recognise, and products that hold no
-/// geometry, are not listed.
+/// the reader recognises but cannot decode, such as a tessellated or extruded solid. Bare
+/// surfaces and triangle sets are checked only as direct items or geometric set members in
+/// non-construction representations in the product structure. Unknown types and products with
+/// no local geometry are not listed. An empty refusal list does not certify completeness.
 ///
 /// # Errors
 ///

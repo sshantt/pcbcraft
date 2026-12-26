@@ -1,5 +1,5 @@
-//! The bounded reader names geometry it has no decoder for, so a partial read is never taken for
-//! a complete one, and leaves out what only accompanies the bodies it read.
+//! The bounded reader names recognized geometry it has no decoder for, and leaves out
+//! construction geometry and tessellations that only repeat the bodies it read.
 #![cfg(any(not(target_arch = "wasm32"), feature = "wasm-kernel"))]
 // The reading helper is not a #[test] function; a refused read fails the test.
 #![allow(clippy::unwrap_used)]

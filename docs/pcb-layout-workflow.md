@@ -317,13 +317,15 @@ highlighted. Live MCP clients use `app.preview_step` with an absolute path and
 The preview reads boundary solids and surface models from AP203, AP214 or AP242
 files. An edge with no exact curve on its face is fitted within the accuracy the
 file states, as in the component views. The whole file is refused, with examples
-of the refused items, if a solid can't be read or if the file also holds other
-body or surface geometry: a tessellated, extruded or other solid type, a shell or
-face outside any body, or a bare trimmed surface. A tessellation linked to an
-exact body in the same file is skipped because that body is shown. Curves,
-points, unbounded surfaces, annotations and construction geometry are ignored.
-The preview can't report a geometry type it doesn't recognize, or a product with
-no geometry in this file, such as a part kept in another file. On narrow panes
+of the refused items, if a solid can't be read or the reader finds unsupported
+geometry such as a tessellated or extruded solid, or a shell or face outside any
+body. It checks bare trimmed surfaces and triangle sets only when listed in a
+non-construction representation in the product structure, directly or through a
+geometric set. This avoids counting loose annotation geometry. A tessellation
+linked to exact geometry in the same file is skipped. Curves, points and
+unbounded surfaces are ignored. The preview can't report a geometry type it
+doesn't recognize, or a product with no geometry in this file, such as a part
+kept in another file. On narrow panes
 the notice truncates to fit and hovering it shows the full detail. Files are limited
 to 8 MiB, 128 bodies or assembly occurrences, and 150,000 display triangles,
 enforced before full B-rep decoding, placement expansion, and mesh welding. The
