@@ -631,7 +631,7 @@ fn manual_class_remove_and_readd_detaches_directive_ownership_across_reopen() {
     connect(&mut s, 2, 3);
     let split_wire = connect(&mut s, 3, 4);
     connect(&mut s, 4, 5);
-    connect(&mut s, 6, 7);
+    let unrelated = connect(&mut s, 6, 7);
     edit(&mut s, crate::net_classes::CREATE, json!({"name":"Fast","rules":{}}));
     let fast = s.project().unwrap().net_classes().definitions[0].id;
     let project_id = s.project().unwrap().id();
@@ -650,6 +650,18 @@ fn manual_class_remove_and_readd_detaches_directive_ownership_across_reopen() {
     let target_a = json!({"kind":"persistent","project":project_id,"scope":s.project().unwrap().net_scope(),"net":net_a});
     edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target_a,"classes":[]}));
     assert!(s.project().unwrap().board.applied_directives.classes[0].origin_detached);
+
+    // Reconcile an unrelated wire while only B carries the directive binding. The
+    // surviving identity of A must not give it ownership of an absent assignment.
+    let detached = s.snapshot().unwrap();
+    edit(&mut s, crate::DELETE_WIRE, json!({"wire":unrelated}));
+    assert_eq!(net_of(&s, 0), net_a);
+    assert_eq!(net_of(&s, 4), net_b);
+    assert!(s.project().unwrap().board.applied_directives.classes[0].origin_detached);
+    let target_b = json!({"kind":"persistent","project":project_id,"scope":s.project().unwrap().net_scope(),"net":net_b});
+    edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target_b,"classes":[]}));
+    assert!(s.project().unwrap().board.applied_directives.classes.is_empty());
+    s.open_snapshot(detached);
     edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target_a,"classes":[fast]}));
     let reopened = decode_documents(&encode_documents(s.snapshot().unwrap()).unwrap()).unwrap();
     assert!(reopened.board.applied_directives.classes[0].origin_detached);

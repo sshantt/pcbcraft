@@ -618,7 +618,7 @@ impl Project {
             };
             result.insert(record.id, next);
         }
-        crate::directives::AppliedDirectives::inherit_detachments(&mut self.board, before, &continuations);
+        crate::directives::AppliedDirectives::inherit_detachments(&mut self.board, before, &result, &continuations);
         // Existing unresolved decisions survive later graph edits with current result references.
         // No surviving candidate means retirement; choosing among survivors remains explicit.
         for record in registry.records.as_slice() {

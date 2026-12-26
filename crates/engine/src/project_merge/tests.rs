@@ -634,6 +634,105 @@ fn deleting_the_last_directives_on_both_sides_omits_the_lists() {
     }
 }
 
+/// Four separate connections and a catalog shared by both copies.
+fn directive_merge_seed() -> (Documents, Vec<uuid::Uuid>, uuid::Uuid) {
+    let seed = edited(&base(), |session| {
+        for column in 2..=4 {
+            let previous = session.project().unwrap().symbols().last().unwrap().id();
+            let next = resistor(session, column);
+            connect(session, &previous, "2", &next, "1");
+        }
+        apply(session, crate::net_classes::CREATE, json!({"name":"Fast","rules":{}}));
+        update_board(session);
+    });
+    let project = decode_documents(&seed).unwrap();
+    let terminals = project.persistent_terminal_nets().unwrap();
+    let nets = project.symbols.iter().take(4).map(|symbol| terminals[&(symbol.component, "2".into())]).collect();
+    (seed, nets, project.net_classes().definitions[0].id)
+}
+
+fn with_applied_directives(base: &Documents, directives: Value) -> Documents {
+    edited(base, |session| {
+        let project = session.project().unwrap().id();
+        apply(session, crate::directives::SET, json!({"project":project,"directives":directives}));
+        update_board(session);
+    })
+}
+
+#[test]
+fn directive_merge_omits_empty_ownership_and_keeps_independent_additions() {
+    let (seed, nets, class) = directive_merge_seed();
+    let rule = json!({"id":uuid::Uuid::from_u128(1),"net":nets[0],"entries":[
+        {"kind":"rule","property":"clearance_nm","value_nm":250_000,"priority":7}
+    ]});
+    let membership = json!({"id":uuid::Uuid::from_u128(2),"net":nets[1],"entries":[{"kind":"class","class":class}]});
+    let both = with_applied_directives(&seed, json!([rule, membership]));
+    let rule_only = with_applied_directives(&both, json!([rule]));
+    let class_only = with_applied_directives(&both, json!([membership]));
+    let merged = merge(&both, &rule_only, &class_only, None).unwrap();
+    assert!(board(&parse(&merged.documents).unwrap()).unwrap().get("applied_directives").is_none());
+    let empty = decode_documents(&merged.documents).unwrap();
+    assert!(empty.board.applied_directives.is_empty());
+    assert!(empty.design_rules().is_empty());
+    assert!(empty.net_registry.record(nets[1]).unwrap().class_bindings.is_empty());
+
+    // One copy omits the entire record while the other adds a membership.
+    let removed = with_applied_directives(&rule_only, json!([]));
+    let added = with_applied_directives(&rule_only, json!([rule, membership]));
+    for (ours, theirs) in [(&removed, &added), (&added, &removed)] {
+        let merged = merge(&rule_only, ours, theirs, None).unwrap();
+        let project = decode_documents(&merged.documents).unwrap();
+        assert_eq!(project.board.applied_directives, decode_documents(&class_only).unwrap().board.applied_directives);
+        assert!(project.design_rules().is_empty());
+        assert_eq!(project.net_registry.record(nets[1]).unwrap().class_bindings[0].class, class);
+    }
+}
+
+#[test]
+fn directive_merge_combines_disjoint_rules_classes_and_pairs_by_identity() {
+    let (seed, nets, class) = directive_merge_seed();
+    let request = |index: usize, name: &str| {
+        json!({"id":uuid::Uuid::from_u128(index as u128 + 1),"net":nets[index],"entries":[
+            {"kind":"rule","property":"min_track_width_nm","value_nm":180_000,"priority":4},
+            {"kind":"rule","property":"edge_clearance_nm","value_nm":300_000,"priority":7},
+            {"kind":"class","class":class},
+            {"kind":"pair","negative":nets[index+1],"name":name,"gap_nm":150_000}
+        ]})
+    };
+    let first = request(0, "First");
+    let second = request(2, "Second");
+    let left = with_applied_directives(&seed, json!([second]));
+    let right = with_applied_directives(&seed, json!([first]));
+    let merged = merge(&seed, &left, &right, None).unwrap();
+    let project = decode_documents(&merged.documents).unwrap();
+    let expected = decode_documents(&with_applied_directives(&seed, json!([first, second]))).unwrap();
+    assert_eq!(project.board.applied_directives, expected.board.applied_directives);
+    assert_eq!(project.design_rules(), expected.design_rules());
+    assert_eq!(project.differential_pairs(), expected.differential_pairs());
+    assert_eq!(project.board.applied_directives.classes.len(), 2);
+    assert_eq!(project.board.applied_directives.rules.len(), 4);
+    assert_eq!(project.board.applied_directives.pairs.len(), 2);
+
+    let both = &merged.documents;
+    let left = with_applied_directives(both, json!([first]));
+    let right = with_applied_directives(both, json!([second]));
+    let deleted = merge(both, &left, &right, None).unwrap();
+    let empty = decode_documents(&deleted.documents).unwrap();
+    assert!(empty.board.applied_directives.is_empty());
+    assert!(empty.design_rules().is_empty());
+    assert!(empty.differential_pairs().is_empty());
+    assert!(empty.net_registry.records.iter().all(|record| record.class_bindings.is_empty()));
+
+    // Delete one owner and concurrently introduce the other in the same three lists.
+    let removed = with_applied_directives(&left, json!([]));
+    let replaced = merge(&left, &removed, both, None).unwrap();
+    let project = decode_documents(&replaced.documents).unwrap();
+    let expected = decode_documents(&right).unwrap();
+    assert_eq!(project.board.applied_directives, expected.board.applied_directives);
+    assert_eq!(project.design_rules(), expected.design_rules());
+    assert_eq!(project.differential_pairs(), expected.differential_pairs());
+}
+
 /// The base holds an unaccepted directive with a differential pair and a design rule. Both
 /// copies run Update PCB and each adds its own track. Because directive transfer derives
 /// repeatable identities, the merge succeeds with exactly one pair, one rule, and both tracks.
