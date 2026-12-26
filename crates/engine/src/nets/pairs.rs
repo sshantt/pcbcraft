@@ -241,9 +241,10 @@ impl PairMemberResolver {
     /// more pairs, a unique merge/resolution continuation) that needs graph verification;
     /// removed/ambiguous/missing records resolve directly from `net_registry`.
     pub(crate) fn has_active_pair_member(project: &crate::Project) -> bool {
-        let check_continuations = project.net_registry.pairs.len() >= 2;
-        project.net_registry.pairs.iter().any(|pair| {
-            [pair.positive, pair.negative].into_iter().any(|member| match project.net_registry.record(member).map(|record| &record.state) {
+        let registry = &project.net_registry;
+        let check_continuations = registry.pairs.len() >= 2;
+        registry.pairs.iter().any(|pair| {
+            [pair.positive, pair.negative].into_iter().any(|member| match registry.canonical_record(member).map(|record| &record.state) {
                 Some(super::State::Active {}) => true,
                 Some(super::State::Retired { reason: super::Retirement::Merged | super::Retirement::Resolution, successors, .. }) => {
                     check_continuations && successors.len() == 1
@@ -291,7 +292,7 @@ impl PairMemberResolver {
     /// Resolve one persistent net identity without promoting nets, mutating project state, or
     /// allocating display names.
     pub(crate) fn resolve(&mut self, project: &crate::Project, member: Uuid) -> PairMemberStatus {
-        match project.net_registry.record(member) {
+        match project.net_registry.canonical_record(member) {
             None => PairMemberStatus::Missing,
             Some(record) => match &record.state {
                 super::State::Retired { reason: super::Retirement::Removed, .. } => PairMemberStatus::RetiredRemoved,

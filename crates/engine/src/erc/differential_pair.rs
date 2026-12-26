@@ -328,7 +328,7 @@ impl CheckState {
         // Mark an unfinished identity unresolved to also stop cycles.
         self.current_net_cache.insert(walk.current, None);
         walk.path.push(walk.current);
-        match project.net_registry.record(walk.current).map(|record| &record.state) {
+        match project.net_registry.canonical_record(walk.current).map(|record| &record.state) {
             Some(State::Active {}) => walk.target = Some(Some(walk.current)),
             Some(State::Retired { reason: Retirement::Merged | Retirement::Resolution, successors, .. }) if successors.len() == 1 => {
                 walk.current = successors[0];

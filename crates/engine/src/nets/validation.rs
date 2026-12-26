@@ -758,6 +758,20 @@ mod tests {
         (*session.snapshot().unwrap()).clone()
     }
 
+    /// General lookup must work before validation establishes canonical UUID order.
+    #[test]
+    fn record_lookup_finds_both_out_of_order_records() {
+        let mut project = two_net_project();
+        let registry = Arc::make_mut(&mut project.net_registry);
+        let records = Arc::make_mut(&mut registry.records);
+        records[0].id = Uuid::from_u128(2);
+        records[1].id = Uuid::from_u128(1);
+
+        assert_eq!(registry.record(Uuid::from_u128(2)), Some(&registry.records[0]));
+        assert_eq!(registry.record(Uuid::from_u128(1)), Some(&registry.records[1]));
+        assert_eq!(registry.record(Uuid::from_u128(3)), None);
+    }
+
     /// Out-of-order records `[2, 1]` still populate the pair membership set so a valid pair
     /// `(1, 2)` passes pair membership checks and reports the UUID canonical-order error rather
     /// than a false missing-member error.
