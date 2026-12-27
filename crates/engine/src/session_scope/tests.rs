@@ -199,6 +199,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 // A read: both hosts compare the same recorded output origins and give the same report.
                 json!({"board":board,"outputs":[{"name":"placement.csv","origin":{"kind":"board_origin","at":{"x_nm":0,"y_nm":0}}}]})
             }
+            design_rules::EXPLAIN => json!({"board":board,"mode":"live"}),
             crate::net_labels::bus::INSPECT => json!({"id":project.net_labels().last().unwrap().object_id()}),
             no_connect::CHECK
             | erc::RUN

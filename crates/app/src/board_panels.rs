@@ -11,6 +11,7 @@ use pcbcraft_engine::board::{
 };
 pub(crate) mod pour_inspector;
 pub(super) mod properties;
+pub(crate) mod rule_explain;
 use properties::{copper_properties, footprint_transform};
 
 /// One transient flag per host, consumed at the end of its Properties pass.
@@ -369,6 +370,16 @@ impl PcbApp {
                             && target.pad_properties(footprint, number).is_some()
                         {
                             copper_edit = crate::pad_properties::placed(ui, target, (footprint, number), unit, view_id, settings_enabled);
+                            ui.separator();
+                            state.rule_explain.show(
+                                ui,
+                                &mut self.session,
+                                target.target.board,
+                                &format!("{footprint}:{number}"),
+                                unit,
+                                view_id,
+                                revision,
+                            );
                             return;
                         }
                     }
@@ -449,25 +460,34 @@ impl PcbApp {
                         return;
                     }
                     if state.zones.selected.is_some() {
+                        let selected_zone = state.zones.selected.clone();
                         copper_edit = egui::ScrollArea::vertical()
                             .id_salt(("zone_properties", view_id))
                             .max_height(pcbcraft_chrome::properties::form_body_height(area))
                             .show(ui, |ui| {
-                                ui.add_enabled_ui(settings_enabled && !state.editing_footprint(), |ui| {
-                                    if let Some(zone) =
-                                        target.zones().iter().find(|zone| state.zones.selected.as_deref() == Some(&zone.id.to_string()))
-                                        && ui
-                                            .add_enabled_ui(target.zone_net_state(zone.net) == "active", |ui| {
-                                                pcbcraft_chrome::controls::button(ui, "Net color…")
-                                            })
-                                            .inner
-                                            .clicked()
-                                    {
-                                        net_color_pick = Some((zone.net, zone.layers.first().copied()));
-                                    }
-                                    crate::board_zones::properties(ui, target, &mut state.zones, view_id, unit, revision)
-                                })
-                                .inner
+                                let edit = ui
+                                    .add_enabled_ui(settings_enabled && !state.editing_footprint(), |ui| {
+                                        if let Some(zone) =
+                                            target.zones().iter().find(|zone| state.zones.selected.as_deref() == Some(&zone.id.to_string()))
+                                            && ui
+                                                .add_enabled_ui(target.zone_net_state(zone.net) == "active", |ui| {
+                                                    pcbcraft_chrome::controls::button(ui, "Net color…")
+                                                })
+                                                .inner
+                                                .clicked()
+                                        {
+                                            net_color_pick = Some((zone.net, zone.layers.first().copied()));
+                                        }
+                                        crate::board_zones::properties(ui, target, &mut state.zones, view_id, unit, revision)
+                                    })
+                                    .inner;
+                                if let Some(zone_id) = selected_zone.as_deref()
+                                    && target.zones().iter().any(|zone| zone.id.to_string() == zone_id)
+                                {
+                                    ui.separator();
+                                    state.rule_explain.show(ui, &mut self.session, target.target.board, zone_id, unit, view_id, revision);
+                                }
+                                edit
                             })
                             .inner;
                         return;
@@ -610,6 +630,11 @@ impl PcbApp {
                             .add_enabled_ui(settings_enabled && !state.tracks.committing(), |ui| pcbcraft_chrome::controls::button(ui, "Net rules…"))
                             .inner
                             .clicked();
+                    }
+                    if state.selection.is_empty() && state.tracks.selected.len() == 1 {
+                        let object_id = state.tracks.selected.iter().next().unwrap().to_string();
+                        ui.separator();
+                        state.rule_explain.show(ui, &mut self.session, target.target.board, &object_id, unit, view_id, revision);
                     }
                 },
             )

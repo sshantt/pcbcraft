@@ -1,0 +1,792 @@
+//! Explain which scoped design rules apply, combine, conflict or are rejected for one target.
+//!
+//! Shares the exact ranking, tie-policy and cross-property conflict core with
+//! [`Project::resolve_design_rule_for`] so `rules.explain` and `rules.inspect` never disagree.
+//! Never fabricates a single winner where constraints combine; rule UUID order stabilizes
+//! presentation only and never decides engineering outcomes.
+use super::{
+    CommandError, Conflict, LayerGroup, Level, Mode, ObjectKind, Project, Property, RULE_KINDS, Rule, Scope, Session, TiePolicy, TieWarning, Uuid,
+    Value, json,
+    resolve::{Context, Input, combine, resolve_groups, rule_rank},
+};
+use crate::{
+    board::{setup::LayerPurpose, view::CopperLayers},
+    net_classes::ContributionStatus,
+    schematic::Point,
+};
+use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
+
+/// Stable command ID for explaining scoped rules in both MCP and the Properties inspector.
+pub const EXPLAIN: &str = "rules.explain";
+
+/// Whether an addressed object's net is persistent, derived (not yet persisted) or unassigned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetState {
+    Persistent,
+    Derived,
+    Unassigned,
+}
+
+/// How the addressed target was resolved before evaluating scoped rules.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ExplainTarget {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_kind: Option<ObjectKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net: Option<Uuid>,
+    pub net_state: NetState,
+    pub net_classes: Vec<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part_instance: Option<String>,
+    pub part_groups: Vec<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layer: Option<Uuid>,
+    pub layer_groups: Vec<LayerGroup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<Point>,
+}
+
+/// Where a rule's dimensional value comes from: inline or a shared named rule set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RuleSource {
+    Inline,
+    RuleSet { id: Uuid, revision: u32, name: String },
+}
+
+/// One rule whose value actively defines the effective bound or agreed preference.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ActiveRule {
+    pub id: Uuid,
+    pub revision: u32,
+    pub name: String,
+    pub value_nm: i64,
+    pub source: RuleSource,
+}
+
+/// Layer specificity tier of a rule scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerScopeKind {
+    All,
+    LayerGroup,
+    Layer,
+}
+
+impl LayerScopeKind {
+    fn of(scope: &Scope) -> Self {
+        if scope.layer.is_some() {
+            Self::Layer
+        } else if scope.layer_group.is_some() {
+            Self::LayerGroup
+        } else {
+            Self::All
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::All => "all layers",
+            Self::LayerGroup => "layer group",
+            Self::Layer => "layer",
+        }
+    }
+}
+
+/// High-level disposition of one candidate rule for a kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Applied,
+    Rejected,
+}
+
+/// Detailed participation status of one rule in an explanation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryStatus {
+    /// Defines the effective bound or supplies an agreed highest-ranked preference.
+    Active,
+    /// Equally ranked hard-limit rule whose value is weaker than the effective bound.
+    LessRestrictive,
+    /// Top-ranked rule participating in an unresolved conflict.
+    Conflicting,
+    /// Matches scope and mode, but loses to a strictly higher-ranked rule.
+    Outranked,
+    /// Matches scope, but disabled in the requested check mode.
+    Disabled,
+    /// Scope does not match the addressed target (only included when `include_non_matching` is true).
+    NotMatching,
+}
+
+impl EntryStatus {
+    const fn sort_bucket(self) -> u8 {
+        match self {
+            Self::Active => 0,
+            Self::Conflicting => 1,
+            Self::LessRestrictive => 2,
+            Self::Outranked => 3,
+            Self::Disabled => 4,
+            Self::NotMatching => 5,
+        }
+    }
+}
+
+/// Strict precedence axis that outranked a matching enabled rule. Rule UUID is never an axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutrankedBy {
+    Level,
+    Layer,
+    Priority,
+}
+
+/// One scope term that failed to match the addressed target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MismatchTerm {
+    ClassPair,
+    Board,
+    Net,
+    NetClass,
+    PartGroup,
+    Layer,
+    LayerGroup,
+    ObjectKind,
+    Region,
+}
+
+impl MismatchTerm {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClassPair => "class_pair",
+            Self::Board => "board",
+            Self::Net => "net",
+            Self::NetClass => "net_class",
+            Self::PartGroup => "part_group",
+            Self::Layer => "layer",
+            Self::LayerGroup => "layer_group",
+            Self::ObjectKind => "object_kind",
+            Self::Region => "region",
+        }
+    }
+}
+
+/// One candidate rule shown in a kind's explanation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ExplainEntry {
+    pub id: Uuid,
+    pub revision: u32,
+    pub name: String,
+    pub source: RuleSource,
+    pub level: Level,
+    pub layer_scope: LayerScopeKind,
+    pub priority: u32,
+    pub value_nm: i64,
+    pub outcome: Outcome,
+    pub status: EntryStatus,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outranked_by: Option<OutrankedBy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mismatches: Option<Vec<MismatchTerm>>,
+}
+
+/// Resolution state of one rule kind for the addressed target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KindStatus {
+    Resolved,
+    Conflict,
+    NoRule,
+}
+
+/// Complete explanation for one design-rule kind.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct KindExplanation {
+    pub kind: Property,
+    pub policy: TiePolicy,
+    pub level: Option<Level>,
+    pub effective_value_nm: Option<i64>,
+    pub status: KindStatus,
+    /// True when multiple top-ranked rules participate in the outcome; never fabricates a single winner.
+    pub combining: bool,
+    /// Every rule whose value defines `effective_value_nm` (ascending UUID order for presentation only).
+    pub active_rules: Vec<ActiveRule>,
+    /// All relevant rules for this kind in presentation order (status, rank descending, UUID ascending).
+    pub entries: Vec<ExplainEntry>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<TieWarning>,
+    pub conflicts: Vec<Conflict>,
+}
+
+/// Complete read-only rule explanation returned by `rules.explain`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Explanation {
+    pub board: Uuid,
+    pub mode: Mode,
+    pub target: ExplainTarget,
+    /// Count of pairwise `class_pair` rules not evaluated by single-object `rules.explain`.
+    pub class_pair_rules_excluded: usize,
+    pub kinds: Vec<KindExplanation>,
+}
+
+/// Validated inputs for [`Project::explain_design_rules`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExplainRequest {
+    pub board: Uuid,
+    pub mode: Mode,
+    pub object: Option<String>,
+    pub net: Option<Uuid>,
+    pub part_instance: Option<crate::part_groups::PartInstanceKey>,
+    pub object_kind: Option<ObjectKind>,
+    pub layer: Option<Uuid>,
+    pub at: Option<Point>,
+    pub kind: Option<Property>,
+    pub include_non_matching: bool,
+}
+
+/// Validate a copper object address for `rules.explain`: non-nil UUID or `footprint-N:pad`.
+pub(crate) fn valid_explain_object(value: &str) -> bool {
+    if let Ok(id) = Uuid::parse_str(value) {
+        return !id.is_nil();
+    }
+    let Some((footprint, pad)) = value.split_once(':') else {
+        return false;
+    };
+    crate::schematic::wiring::parse_id(footprint, "footprint-").is_some() && crate::schematic::PinNumber::new(pad).is_some()
+}
+
+/// Schema of a copper object address accepted by `rules.explain`.
+pub(crate) fn explain_object_schema() -> Value {
+    json!({"anyOf":[
+        crate::non_nil_uuid_schema(),
+        {"type":"string","pattern":"^footprint-[1-9][0-9]*:[A-Za-z0-9_+\\-]{1,8}$"}
+    ]})
+}
+
+/// Schema of one design-rule kind accepted by `rules.explain`.
+pub(crate) fn rule_kind_schema() -> Value {
+    let kinds: Vec<_> = RULE_KINDS.iter().map(|kind| kind.as_str()).collect();
+    json!({"type":"string","enum":kinds})
+}
+
+/// Schema of one check mode accepted by `rules.explain`.
+pub(crate) fn mode_schema() -> Value {
+    json!({"type":"string","enum":["live","full"]})
+}
+
+/// Schema of one copper object kind accepted by `rules.explain`.
+pub(crate) fn explain_object_kind_schema() -> Value {
+    super::terms::object_kind_schema()
+}
+
+/// Validate a `kind` parameter against [`RULE_KINDS`].
+pub(crate) fn valid_rule_kind(value: &Value) -> bool {
+    value.as_str().is_some_and(|name| RULE_KINDS.iter().any(|kind| kind.as_str() == name))
+}
+
+/// Validate an `object_kind` parameter against [`ObjectKind::ALL`].
+pub(crate) fn valid_object_kind(value: &Value) -> bool {
+    value.as_str().is_some_and(|name| ObjectKind::ALL.iter().any(|kind| kind.as_str() == name))
+}
+
+/// Validate a `mode` parameter (`live` or `full`).
+pub(crate) fn valid_mode(value: &Value) -> bool {
+    matches!(value.as_str(), Some("live" | "full"))
+}
+
+fn level_label(level: Level) -> &'static str {
+    match level {
+        Level::Project => "project",
+        Level::Board => "board",
+        Level::Class => "class",
+        Level::Net => "net",
+    }
+}
+
+fn rule_source(source: Option<&super::RuleSet>) -> RuleSource {
+    match source {
+        Some(set) => RuleSource::RuleSet { id: set.id, revision: set.revision, name: set.name.clone() },
+        None => RuleSource::Inline,
+    }
+}
+
+fn scope_mismatches(context: &Context, scope: &Scope) -> Vec<MismatchTerm> {
+    let mut mismatches = Vec::new();
+    if scope.class_pair.is_some() {
+        mismatches.push(MismatchTerm::ClassPair);
+    }
+    if scope.boards.as_ref().is_some_and(|ids| !ids.contains(&context.board)) {
+        mismatches.push(MismatchTerm::Board);
+    }
+    if scope.nets.as_ref().is_some_and(|ids| context.net.is_none_or(|id| !ids.contains(&id))) {
+        mismatches.push(MismatchTerm::Net);
+    }
+    if scope.net_classes.as_ref().is_some_and(|ids| !ids.iter().any(|id| context.classes.contains(id))) {
+        mismatches.push(MismatchTerm::NetClass);
+    }
+    if scope.part_groups.as_ref().is_some_and(|ids| !ids.iter().any(|id| context.part_groups.contains(id))) {
+        mismatches.push(MismatchTerm::PartGroup);
+    }
+    if !context.layer.layer_matches(scope) {
+        mismatches.push(MismatchTerm::Layer);
+    }
+    if !context.layer.layer_group_matches(scope) {
+        mismatches.push(MismatchTerm::LayerGroup);
+    }
+    if !context.terms.object_kind_matches(scope) {
+        mismatches.push(MismatchTerm::ObjectKind);
+    }
+    if !context.terms.region_matches(scope) {
+        mismatches.push(MismatchTerm::Region);
+    }
+    mismatches
+}
+
+fn resolve_copper_net(view: crate::board::view::BoardView<'_>, object: &str) -> Result<(Option<Uuid>, NetState), CommandError> {
+    match view.net_class_target_for_copper(object)? {
+        Some(crate::nets::ClassTarget::Persistent { net, .. }) => Ok((Some(net), NetState::Persistent)),
+        Some(crate::nets::ClassTarget::Derived { .. }) => Ok((None, NetState::Derived)),
+        None => Ok((None, NetState::Unassigned)),
+    }
+}
+
+fn outranked_reason(rule: &Rule, top_rule: &Rule) -> (OutrankedBy, String) {
+    let rule_level = rule.scope.level();
+    let top_level = top_rule.scope.level();
+    let rule_layer = LayerScopeKind::of(&rule.scope);
+    let top_layer = LayerScopeKind::of(&top_rule.scope);
+    if rule_level < top_level {
+        (
+            OutrankedBy::Level,
+            format!("Outranked by more specific {}-level rule(s) ({} < {}).", level_label(top_level), level_label(rule_level), level_label(top_level)),
+        )
+    } else if rule.scope.layer_rank() < top_rule.scope.layer_rank() {
+        (OutrankedBy::Layer, format!("Outranked by more specific {}-scoped rule(s) at {} level.", top_layer.label(), level_label(rule_level)))
+    } else {
+        (
+            OutrankedBy::Priority,
+            format!(
+                "Outranked by higher-priority rule(s) (priority {} > {}) at {} level ({}).",
+                top_rule.priority,
+                rule.priority,
+                level_label(rule_level),
+                rule_layer.label()
+            ),
+        )
+    }
+}
+
+fn top_rank_reason(
+    rule: &Rule,
+    value_nm: i64,
+    policy: TiePolicy,
+    status: ContributionStatus,
+    effective: Option<i64>,
+    combining: bool,
+    conflicts: &[Conflict],
+) -> String {
+    let level = level_label(rule.scope.level());
+    let layer = LayerScopeKind::of(&rule.scope).label();
+    let priority = rule.priority;
+    match status {
+        ContributionStatus::Active => {
+            if !combining {
+                format!("Sole highest-ranked rule at {level} level ({layer}, priority {priority}); sets effective value {value_nm} nm.")
+            } else {
+                match policy {
+                    TiePolicy::StricterMinimum => {
+                        format!("Combines at {level} level ({layer}, priority {priority}) under stricter_minimum; sets effective minimum {value_nm} nm.")
+                    }
+                    TiePolicy::StricterMaximum => {
+                        format!("Combines at {level} level ({layer}, priority {priority}) under stricter_maximum; sets effective maximum {value_nm} nm.")
+                    }
+                    TiePolicy::MustAgree => {
+                        format!("Agrees with equally ranked rules at {level} level ({layer}, priority {priority}) under must_agree; sets effective value {value_nm} nm.")
+                    }
+                    TiePolicy::IntersectAllowedSet => {
+                        format!("Combines at {level} level ({layer}, priority {priority}) under intersect_allowed_set.")
+                    }
+                }
+            }
+        }
+        ContributionStatus::LessRestrictive => {
+            let eff = effective.unwrap_or(value_nm);
+            match policy {
+                TiePolicy::StricterMinimum => format!(
+                    "Equally ranked at {level} level ({layer}, priority {priority}), but {value_nm} nm is less restrictive than the effective {eff} nm minimum."
+                ),
+                TiePolicy::StricterMaximum => format!(
+                    "Equally ranked at {level} level ({layer}, priority {priority}), but {value_nm} nm is less restrictive than the effective {eff} nm maximum."
+                ),
+                TiePolicy::IntersectAllowedSet | TiePolicy::MustAgree => {
+                    format!("Equally ranked at {level} level ({layer}, priority {priority}), but superseded by the effective value {eff} nm.")
+                }
+            }
+        }
+        ContributionStatus::Conflicting => {
+            if conflicts.iter().any(|conflict| conflict.policy == Some(TiePolicy::MustAgree)) {
+                format!("Equally ranked preferences disagree at {level} level ({layer}, priority {priority}); raise one rule's priority to choose.")
+            } else if let Some(conflict) = conflicts.first() {
+                format!("Invalidated by cross-property conflict at {level} level ({layer}, priority {priority}): {}", conflict.message)
+            } else {
+                format!("Conflicting rule at {level} level ({layer}, priority {priority}).")
+            }
+        }
+        ContributionStatus::Overridden => format!("Overridden at {level} level ({layer}, priority {priority})."),
+    }
+}
+
+fn non_matching_reason(mismatches: &[MismatchTerm], disabled_in_mode: bool, mode: Mode) -> String {
+    if mismatches == [MismatchTerm::ClassPair] {
+        return "Pairwise class_pair clearance rule requires two objects; not evaluated by single-object rules.explain.".into();
+    }
+    let terms = mismatches.iter().map(|term| term.as_str()).collect::<Vec<_>>().join(", ");
+    if disabled_in_mode {
+        format!("Scope does not match target ({terms}) and rule is disabled in {} mode.", mode.as_str())
+    } else {
+        format!("Scope does not match target ({terms}).")
+    }
+}
+
+impl Project {
+    /// Explain which scoped design rules apply, combine, conflict or are rejected for one
+    /// addressed copper object or explicit selector tuple without modifying the project.
+    pub fn explain_design_rules(&self, request: &ExplainRequest) -> Result<Explanation, CommandError> {
+        if let Some(kind) = request.kind {
+            super::validate_kind(kind).map_err(CommandError::InvalidParams)?;
+        }
+        if request.object.is_some() && (request.net.is_some() || request.part_instance.is_some() || request.object_kind.is_some()) {
+            return Err(CommandError::InvalidParams(
+                "Use either object or explicit net, part_instance and object_kind selectors, not both.".into(),
+            ));
+        }
+
+        let (context, net_state) = if let Some(object) = request.object.as_deref() {
+            if !valid_explain_object(object) {
+                return Err(CommandError::InvalidParams("Expected a non-nil copper object UUID or footprint:pad address.".into()));
+            }
+            let view = self
+                .boards()
+                .find(|view| view.target.board == request.board)
+                .ok_or_else(|| CommandError::NotFound(format!("Unknown board {}.", request.board)))?;
+            // Validate caller-supplied layer and point first so unknown layers always report NotFound.
+            if let Some(layer) = request.layer {
+                super::layers::LayerContext::new(view.setup(), Some(layer))?;
+            }
+            if let Some(at) = request.at
+                && !crate::wire::valid_point(&at)
+            {
+                return Err(CommandError::InvalidParams("Query point is out of range.".into()));
+            }
+            let (object_kind, layer, at, part_instance, net, net_state) = if let Ok(id) = Uuid::parse_str(object) {
+                if let Some(track) = view.tracks().iter().find(|track| track.id == id) {
+                    if let Some(explicit) = request.layer
+                        && explicit != track.layer
+                    {
+                        return Err(CommandError::InvalidParams("Layer does not match the addressed track.".into()));
+                    }
+                    let (net, net_state) = resolve_copper_net(view, object)?;
+                    (ObjectKind::Track, Some(track.layer), request.at, None, net, net_state)
+                } else if let Some(arc) = view.arc_tracks().iter().find(|arc| arc.id == id) {
+                    if let Some(explicit) = request.layer
+                        && explicit != arc.layer
+                    {
+                        return Err(CommandError::InvalidParams("Layer does not match the addressed arc.".into()));
+                    }
+                    let (net, net_state) = resolve_copper_net(view, object)?;
+                    (ObjectKind::Arc, Some(arc.layer), request.at, None, net, net_state)
+                } else if let Some(via) = view.vias().iter().find(|via| via.id == id) {
+                    if let Some(explicit) = request.layer {
+                        let is_copper =
+                            view.setup().is_some_and(|setup| setup.layers().iter().any(|l| l.id == explicit && l.purpose == LayerPurpose::Copper));
+                        if !is_copper || via.span.as_ref().is_some_and(|span| !span.covers(explicit)) {
+                            return Err(CommandError::InvalidParams("Layer is outside the addressed via's copper span.".into()));
+                        }
+                    }
+                    let (net, net_state) = resolve_copper_net(view, object)?;
+                    (ObjectKind::Via, request.layer, request.at.or(Some(via.at)), None, net, net_state)
+                } else if let Some(zone) = view.zones().iter().find(|zone| zone.id == id) {
+                    if let Some(explicit) = request.layer
+                        && !zone.layers.contains(&explicit)
+                    {
+                        return Err(CommandError::InvalidParams("Layer is not occupied by the addressed zone.".into()));
+                    }
+                    let inferred = (zone.layers.len() == 1).then(|| zone.layers[0]);
+                    (ObjectKind::Zone, request.layer.or(inferred), request.at, None, Some(zone.net), NetState::Persistent)
+                } else {
+                    return Err(CommandError::NotFound(format!("Unknown board copper object {object}.")));
+                }
+            } else {
+                let (fp_id, pad_number) = object.split_once(':').ok_or_else(|| {
+                    CommandError::InvalidParams("Expected a non-nil copper object UUID or footprint:pad address.".into())
+                })?;
+                let fp = view.footprint(fp_id).ok_or_else(|| CommandError::NotFound(format!("Unknown board copper object {object}.")))?;
+                let pad = fp
+                    .pads
+                    .iter()
+                    .find(|pad| pad.number == pad_number)
+                    .ok_or_else(|| CommandError::NotFound(format!("Unknown board copper object {object}.")))?;
+                let layer = match &pad.copper_layers {
+                    Some(CopperLayers::Resolved { layers, .. }) => {
+                        if let Some(explicit) = request.layer
+                            && !layers.contains(&explicit)
+                        {
+                            return Err(CommandError::InvalidParams("Layer is not occupied by the addressed pad.".into()));
+                        }
+                        request.layer.or_else(|| (layers.len() == 1).then(|| layers[0]))
+                    }
+                    Some(CopperLayers::Unconfigured { .. }) | None => request.layer,
+                };
+                let part_instance = crate::part_groups::part_instance_key(&fp.component).filter(|key| self.has_part_instance(*key));
+                let (net, net_state) = if pad.copper.is_some() {
+                    resolve_copper_net(view, object)?
+                } else {
+                    (None, NetState::Unassigned)
+                };
+                (ObjectKind::Pad, layer, request.at.or(Some(pad.center)), part_instance, net, net_state)
+            };
+            let context = self.build_rule_context(request.board, net, part_instance, layer, Some(object_kind), at, request.mode)?;
+            (context, net_state)
+        } else {
+            let context = self.build_rule_context(
+                request.board,
+                request.net,
+                request.part_instance,
+                request.layer,
+                request.object_kind,
+                request.at,
+                request.mode,
+            )?;
+            let net_state = if request.net.is_some() { NetState::Persistent } else { NetState::Unassigned };
+            (context, net_state)
+        };
+
+        let top_groups = self.collect_top_groups(&context)?;
+        let class_pair_rules_excluded = self.design_rules().iter().filter(|rule| rule.scope.class_pair.is_some()).count();
+        let requested_kinds: Vec<Property> = request.kind.map_or_else(|| RULE_KINDS.to_vec(), |kind| vec![kind]);
+
+        let mut kinds = Vec::with_capacity(requested_kinds.len());
+        for kind in requested_kinds {
+            let resolution = resolve_groups(&top_groups, kind);
+            let policy = kind.tie_policy();
+            let top = top_groups.get(&kind);
+            let effective_value_nm = match (resolution.winner, top) {
+                (Some(_), Some(group)) => combine(kind, group).map(|input| input.value_nm),
+                _ => None,
+            };
+            let combining = top.is_some_and(|group| group.len() > 1);
+            let status = match (top, effective_value_nm) {
+                (None, _) => KindStatus::NoRule,
+                (Some(_), None) => KindStatus::Conflict,
+                (Some(_), Some(_)) => KindStatus::Resolved,
+            };
+            let active_rules: Vec<ActiveRule> = match (top, effective_value_nm) {
+                (Some(group), Some(eff)) => group
+                    .iter()
+                    .filter(|input| input.value_nm == eff)
+                    .map(|input| ActiveRule {
+                        id: input.rule.id,
+                        revision: input.rule.revision,
+                        name: input.rule.name.clone(),
+                        value_nm: input.value_nm,
+                        source: rule_source(input.source),
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+
+            let top_rule = top.and_then(|group| group.first().map(|input| input.rule));
+            let top_rank = top_rule.map(rule_rank);
+            let mut entries_with_rank: Vec<(u8, Reverse<super::resolve::Rank>, Uuid, ExplainEntry)> = Vec::new();
+            for rule in self.design_rules().iter().filter(|rule| rule.kind == kind) {
+                let (value_nm, source) = self.design_rules.dimension(rule)?;
+                let source = rule_source(source.map(AsRef::as_ref));
+                let mismatches = scope_mismatches(&context, &rule.scope);
+                let enabled = context.mode.enables(rule.enabled);
+                let rank = rule_rank(rule);
+                let layer_scope = LayerScopeKind::of(&rule.scope);
+
+                let (outcome, entry_status, reason, outranked_by, reported_mismatches) = if !mismatches.is_empty() {
+                    if !request.include_non_matching {
+                        continue;
+                    }
+                    let reason = non_matching_reason(&mismatches, !enabled, context.mode);
+                    (Outcome::Rejected, EntryStatus::NotMatching, reason, None, Some(mismatches))
+                } else if !enabled {
+                    (
+                        Outcome::Rejected,
+                        EntryStatus::Disabled,
+                        format!("Matches target scope, but disabled in {} mode.", context.mode.as_str()),
+                        None,
+                        None,
+                    )
+                } else if let (Some(best_rank), Some(best_rule)) = (top_rank, top_rule)
+                    && rank < best_rank
+                {
+                    let (axis, reason) = outranked_reason(rule, best_rule);
+                    (Outcome::Rejected, EntryStatus::Outranked, reason, Some(axis), None)
+                } else {
+                    let contrib = policy.contribution_status(value_nm, effective_value_nm);
+                    let (outcome, entry_status) = match contrib {
+                        ContributionStatus::Active => (Outcome::Applied, EntryStatus::Active),
+                        ContributionStatus::LessRestrictive => (Outcome::Rejected, EntryStatus::LessRestrictive),
+                        ContributionStatus::Conflicting => (Outcome::Rejected, EntryStatus::Conflicting),
+                        ContributionStatus::Overridden => (Outcome::Rejected, EntryStatus::Outranked),
+                    };
+                    let reason = top_rank_reason(rule, value_nm, policy, contrib, effective_value_nm, combining, &resolution.conflicts);
+                    (outcome, entry_status, reason, None, None)
+                };
+
+                entries_with_rank.push((
+                    entry_status.sort_bucket(),
+                    Reverse(rank),
+                    rule.id,
+                    ExplainEntry {
+                        id: rule.id,
+                        revision: rule.revision,
+                        name: rule.name.clone(),
+                        source,
+                        level: rule.scope.level(),
+                        layer_scope,
+                        priority: rule.priority,
+                        value_nm,
+                        outcome,
+                        status: entry_status,
+                        reason,
+                        outranked_by,
+                        mismatches: reported_mismatches,
+                    },
+                ));
+            }
+            entries_with_rank.sort_by_key(|(bucket, rank, id, _)| (*bucket, *rank, *id));
+            let entries = entries_with_rank.into_iter().map(|(_, _, _, entry)| entry).collect();
+
+            kinds.push(KindExplanation {
+                kind,
+                policy,
+                level: resolution.level,
+                effective_value_nm,
+                status,
+                combining,
+                active_rules,
+                entries,
+                warnings: resolution.warnings,
+                conflicts: resolution.conflicts,
+            });
+        }
+
+        let target = ExplainTarget {
+            object: request.object.clone(),
+            object_kind: context.terms.object_kind(),
+            net: context.net,
+            net_state,
+            net_classes: context.classes.into_iter().collect(),
+            part_instance: context.part_instance.map(crate::part_groups::part_instance_address),
+            part_groups: context.part_groups.into_iter().collect(),
+            layer: context.layer.layer(),
+            layer_groups: context.layer.groups().iter().copied().collect(),
+            at: context.terms.at(),
+        };
+
+        Ok(Explanation { board: request.board, mode: request.mode, target, class_pair_rules_excluded, kinds })
+    }
+}
+
+pub(crate) fn parse_explain_params(params: &Value) -> Result<ExplainRequest, CommandError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Raw {
+        board: Uuid,
+        mode: String,
+        #[serde(default, deserialize_with = "crate::persistence::present")]
+        object: Option<String>,
+        #[serde(default, deserialize_with = "crate::persistence::present")]
+        net: Option<Uuid>,
+        #[serde(default, deserialize_with = "crate::persistence::present")]
+        part_instance: Option<String>,
+        #[serde(default, deserialize_with = "crate::persistence::present")]
+        object_kind: Option<ObjectKind>,
+        #[serde(default, deserialize_with = "crate::persistence::present")]
+        layer: Option<Uuid>,
+        #[serde(default, deserialize_with = "super::terms::parse_optional_point")]
+        at: Option<Point>,
+        #[serde(default, deserialize_with = "parse_optional_rule_kind")]
+        kind: Option<Property>,
+        #[serde(default, deserialize_with = "parse_optional_bool")]
+        include_non_matching: Option<bool>,
+    }
+    let Raw { board, mode, object, net, part_instance, object_kind, layer, at, kind, include_non_matching } =
+        super::object(params).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+    let mode = match mode.as_str() {
+        "live" => Mode::Live,
+        "full" => Mode::Full,
+        _ => return Err(CommandError::InvalidParams("Expected live or full.".into())),
+    };
+    if let Some(ref object) = object
+        && !valid_explain_object(object)
+    {
+        return Err(CommandError::InvalidParams("Expected a non-nil copper object UUID or footprint:pad address.".into()));
+    }
+    let part_instance = part_instance
+        .map(|address| {
+            crate::part_groups::part_instance_key(&address).ok_or_else(|| {
+                CommandError::InvalidParams(format!(
+                    "Expected a part-instance ID such as {}.",
+                    crate::part_groups::part_instance_address(1)
+                ))
+            })
+        })
+        .transpose()?;
+    if layer == Some(Uuid::nil()) {
+        return Err(CommandError::InvalidParams("Expected a non-nil layer UUID.".into()));
+    }
+    if let Some(point) = at
+        && !crate::wire::valid_point(&point)
+    {
+        return Err(CommandError::InvalidParams("Query point is out of range.".into()));
+    }
+    if object.is_some() && (net.is_some() || part_instance.is_some() || object_kind.is_some()) {
+        return Err(CommandError::InvalidParams(
+            "Use either object or explicit net, part_instance and object_kind selectors, not both.".into(),
+        ));
+    }
+    Ok(ExplainRequest {
+        board,
+        mode,
+        object,
+        net,
+        part_instance,
+        object_kind,
+        layer,
+        at,
+        kind,
+        include_non_matching: include_non_matching.unwrap_or(false),
+    })
+}
+
+fn parse_optional_rule_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Property>, D::Error> {
+    super::rule_kind(deserializer).map(Some)
+}
+
+fn parse_optional_bool<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
+}
+
+impl Session {
+    /// Explain which scoped design rules apply, combine, conflict or are rejected for one target,
+    /// without mutating the project, revision or undo history. Shared by MCP and Properties.
+    pub(crate) fn design_rule_explain(&self, params: &Value) -> Result<Value, CommandError> {
+        let project = self.open_project()?;
+        let request = parse_explain_params(params)?;
+        let explanation = project.explain_design_rules(&request)?;
+        let mut result = json!(explanation);
+        result["revision"] = json!(self.revision());
+        Ok(result)
+    }
+}

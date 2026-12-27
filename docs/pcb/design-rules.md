@@ -10,10 +10,11 @@ Copy and Cut leave design rules in the source project. Schematic fragments,
 board circuits and reusable blocks do not carry them. A project created from
 a template keeps its rules, with board selectors pointing to the copied boards.
 
-Use `rules.inspect` to resolve one dimension on one board
-object. This lookup does not combine rules for pairs of objects or change
-routing and design checks; those consumers still use their existing defaults
-and class resolution.
+Use `rules.inspect` to resolve one dimension on one board object, or
+`rules.explain` to inspect every contributing rule, source, applied or rejected
+value, reason, and conflict for one copper object or explicit selector. Neither
+command combines rules for pairs of objects or changes routing and design
+checks; those consumers still use their existing defaults and class resolution.
 
 ## Find the owner of a rule kind
 
@@ -247,6 +248,48 @@ see the change together, in one undo step. The set's revision changes, not
 the references' revisions. Remove references first before deleting the set
 or dropping a dimension they use. Set and rule identities are not interchangeable.
 
+## Explaining which rules apply (`rules.explain`)
+
+```json
+{"command":"rules.explain","params":{"board":"<board UUID>",
+ "object":"<track/arc/via/zone UUID or footprint:pad>","mode":"live"}}
+```
+
+`rules.explain` runs the same shared unary rule resolver as `rules.inspect` and
+returns the full resolution explanation for either one selected copper object
+(`object`) or an explicit selector (`net`, `part_instance`, `object_kind`,
+`layer`, `at`). `object` cannot be combined with `net`, `part_instance`, or
+`object_kind`; when `object` is a track, arc, or single-layer zone, an explicit
+`layer` must match that object's layer. Omit `kind` to explain all eleven rule
+kinds together, or pass `kind` to inspect one dimension. Pass
+`"include_non_matching":true` to include rules whose scope does not match the
+target, together with their mismatch axes.
+
+Each entry in `kinds` reports:
+
+- `status`: `resolved`, `conflict`, or `none`.
+- `effective_value_nm`, `level`, and `policy` (matching `rules.inspect`
+  resolution).
+- `combining`: `true` whenever two or more enabled rules tie at the winning
+  rank. `rules.explain` never fabricates a single winner when constraints
+  combine; instead `active_rules` lists every contributing rule that attains
+  the effective value, ordered by UUID for stable presentation only.
+- `entries`: every rule of that kind in stable presentation order, with its
+  `source` (`{"kind":"inline"}` or `{"kind":"rule_set","id":…,"revision":…,"name":…}`),
+  `outcome` (`applied` or `rejected`), `status` (`active`, `less_restrictive`,
+  `conflicting`, `outranked`, `disabled`, or `not_matching`), `outranked_by`
+  (`level`, `layer`, or `priority` — never `id`), `mismatches`, and plain-text
+  `reason`.
+- `warnings` and `conflicts`: equal-rank combining warnings, preference
+  disagreements, and cross-property hard-limit/preference contradictions.
+
+Class-pair rules (`class_pair`) are unary-incompatible and counted in
+`class_pair_rules_excluded` (and listed with mismatch `"class_pair"` when
+`include_non_matching` is `true`). In PCB Layout, selecting one track, arc,
+via, pad, or zone shows a collapsible read-only **Design rules** section in
+**Properties** populated from `rules.explain`, so the inspector and MCP present
+the same result for the same selection.
+
 ## Commands
 
 Edits name boards only in a scope. Each edit
@@ -263,6 +306,10 @@ takes `expected_revision` and is one undo step. A refused edit changes nothing.
   each list in ascending UUID order. `resolve` and `scope_query` cannot be
   combined. All forms work in read-only sessions.
   Project inspection also lists `design_rules` and `rule_sets`.
+- `rules.explain` explains unary rule resolution for a copper `object` or
+  explicit target across one `kind` or all eleven rule kinds in `live` or
+  `full` mode. Works in read-only sessions and powers the **Design rules**
+  section in PCB Layout **Properties**.
 
 ```json
 {"command":"rules.create","params":{"expected_revision":4,

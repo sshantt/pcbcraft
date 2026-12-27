@@ -34769,6 +34769,138 @@
         "type": "object"
       }
     },
+    "rules.explain": {
+      "params": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "required": [
+                "object"
+              ]
+            },
+            "then": {
+              "not": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "net"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "part_instance"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "object_kind"
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "properties": {
+          "at": {
+            "additionalProperties": false,
+            "properties": {
+              "x_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              },
+              "y_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x_nm",
+              "y_nm"
+            ],
+            "type": "object"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "include_non_matching": {
+            "type": "boolean"
+          },
+          "kind": {
+            "enum": [
+              "clearance_nm",
+              "min_track_width_nm",
+              "edge_clearance_nm",
+              "min_annular_ring_nm",
+              "min_via_diameter_nm",
+              "max_via_diameter_nm",
+              "min_via_drill_nm",
+              "max_via_drill_nm",
+              "preferred_track_width_nm",
+              "preferred_via_diameter_nm",
+              "preferred_via_drill_nm"
+            ],
+            "type": "string"
+          },
+          "layer": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "live",
+              "full"
+            ],
+            "type": "string"
+          },
+          "net": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "object": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "not": {
+                  "const": "00000000-0000-0000-0000-000000000000"
+                },
+                "type": "string"
+              },
+              {
+                "pattern": "^footprint-[1-9][0-9]*:[A-Za-z0-9_+\\-]{1,8}$",
+                "type": "string"
+              }
+            ]
+          },
+          "object_kind": {
+            "enum": [
+              "track",
+              "arc",
+              "via",
+              "pad",
+              "zone"
+            ],
+            "type": "string"
+          },
+          "part_instance": {
+            "pattern": "^component-[1-9][0-9]*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "mode"
+        ],
+        "type": "object"
+      }
+    },
     "rules.export_set": {
       "params": {
         "additionalProperties": false,

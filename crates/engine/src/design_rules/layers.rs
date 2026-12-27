@@ -86,7 +86,23 @@ impl LayerContext {
         Ok(Self { layer, groups })
     }
 
+    pub(super) fn layer(&self) -> Option<Uuid> {
+        self.layer
+    }
+
+    pub(super) fn groups(&self) -> &BTreeSet<LayerGroup> {
+        &self.groups
+    }
+
+    pub(super) fn layer_matches(&self, scope: &Scope) -> bool {
+        scope.layer.is_none_or(|id| self.layer == Some(id))
+    }
+
+    pub(super) fn layer_group_matches(&self, scope: &Scope) -> bool {
+        scope.layer_group.is_none_or(|group| self.groups.contains(&group))
+    }
+
     pub(super) fn matches(&self, scope: &Scope) -> bool {
-        scope.layer.is_none_or(|id| self.layer == Some(id)) && scope.layer_group.is_none_or(|group| self.groups.contains(&group))
+        self.layer_matches(scope) && self.layer_group_matches(scope)
     }
 }

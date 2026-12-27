@@ -698,6 +698,15 @@ pub use crate::net_classes::{
 };
 pub use resolve::{Conflict, Contributor, Mode, Resolution, TieWarning, TiedContributor};
 pub(crate) use resolve::{parse_query, query_schema};
+mod explain;
+pub use explain::{
+    ActiveRule, EXPLAIN, EntryStatus, ExplainEntry, ExplainRequest, ExplainTarget, Explanation, KindExplanation, KindStatus, LayerScopeKind,
+    MismatchTerm, NetState, Outcome, OutrankedBy, RuleSource,
+};
+pub(crate) use explain::{
+    explain_object_kind_schema, explain_object_schema, mode_schema, rule_kind_schema, valid_explain_object, valid_mode, valid_object_kind,
+    valid_rule_kind,
+};
 
 impl Project {
     /// The project's rules in ascending identity order.

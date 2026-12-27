@@ -733,7 +733,8 @@ fn schematic_cases(coverage: &mut Coverage) {
 /// Allocate once per session for creation, then share a seeded identity for edits and reads.
 fn design_rule_cases(coverage: &mut Coverage) {
     let mut s = Session::default();
-    s.execute("project.new", &json!({})).unwrap();
+    s.execute("project.new", &json!({"create_board":true})).unwrap();
+    let board = s.project().unwrap().board_target().unwrap().board;
     let mut definition = json!({
         "name":"Clearance", "kind":"clearance_nm", "scope":{}, "priority":0,
         "value_nm":200_000, "enabled":{"live":true,"full":true}
@@ -745,6 +746,7 @@ fn design_rule_cases(coverage: &mut Coverage) {
         &s,
         &[
             ("rules.inspect", Payload("rules"), json!({})),
+            ("rules.explain", Payload("kinds"), json!({"board":board,"mode":"live"})),
             ("rules.kinds", Payload("kinds"), json!({})),
             ("rules.update", Edit, json!({"rule":rule,"definition":definition,"expected_revision":null})),
             ("rules.remove", Edit, json!({"rule":rule,"expected_revision":null})),

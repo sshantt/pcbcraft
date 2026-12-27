@@ -157,6 +157,7 @@ pub fn is_read_command(id: &str) -> bool {
             | crate::COMPARE_BOM
             | net_classes::INSPECT
             | design_rules::INSPECT
+            | design_rules::EXPLAIN
             | design_rules::KINDS
             | crate::rule_set::EXPORT
             | crate::rule_set::PREVIEW

@@ -369,6 +369,12 @@ discover its handles again. A single selected via or pad also has a
 [test point](../pcb/test-points.md#mark-a-single-pad-or-via) side for each purpose under
 `test_point:VIEW_ID:VIA_ID` or `test_point:VIEW_ID:FOOTPRINT_ID:PAD`, such as
 `assembly`; open it before clicking a choice such as `assembly:top`.
+A single selected track, arc, via, pad, or zone also exposes a read-only
+**Design rules** explanation section backed by `rules.explain` under
+`properties:VIEW_ID:design_rules` (collapse/expand toggle), with
+`properties:VIEW_ID:design_rules:mode:live`,
+`properties:VIEW_ID:design_rules:mode:full`, and per-kind rows
+`properties:VIEW_ID:design_rules:kind:KIND`.
 
 In PCB Layout, **Analyze → Checks → Voltage Drop** is available through
 `toolbar:Checks:Voltage Drop`. The trial publishes named controls under

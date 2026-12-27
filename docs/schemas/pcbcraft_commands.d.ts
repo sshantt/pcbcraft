@@ -5825,6 +5825,21 @@ export interface CommandSignatures {
     }));
     "expected_revision": number;
   }): unknown;
+  "rules.explain"(options: {
+    "at"?: {
+      "x_nm": number;
+      "y_nm": number;
+    };
+    "board": string;
+    "include_non_matching"?: boolean;
+    "kind"?: ("clearance_nm" | "min_track_width_nm" | "edge_clearance_nm" | "min_annular_ring_nm" | "min_via_diameter_nm" | "max_via_diameter_nm" | "min_via_drill_nm" | "max_via_drill_nm" | "preferred_track_width_nm" | "preferred_via_diameter_nm" | "preferred_via_drill_nm");
+    "layer"?: string;
+    "mode": ("live" | "full");
+    "net"?: string;
+    "object"?: string;
+    "object_kind"?: ("track" | "arc" | "via" | "pad" | "zone");
+    "part_instance"?: string;
+  }): unknown;
   "rules.export_set"(options: {
     "board"?: string;
     "name"?: string;

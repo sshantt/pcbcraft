@@ -989,6 +989,8 @@ pub(super) struct BoardState {
     pub(super) voltage_drop: crate::board_voltage_drop::Card,
     /// Read-only Pour Inspector table with Up/Down canvas highlight stepping.
     pub(super) pour_inspector: crate::board_panels::pour_inspector::State,
+    /// Cached read-only `rules.explain` view state for Board Properties.
+    pub(super) rule_explain: crate::board_panels::rule_explain::State,
     /// The view-only ruler and whether its tool is armed.
     pub(super) measure: crate::board_measure::Measure,
     /// The Dimension tool, its Driving choice and a refused driving add offered as a reference.

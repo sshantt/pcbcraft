@@ -166,8 +166,23 @@ impl TermContext {
         Ok(Self { object_kind, at })
     }
 
-    pub(super) fn matches(&self, scope: &Scope) -> bool {
+    pub(super) fn object_kind(&self) -> Option<ObjectKind> {
+        self.object_kind
+    }
+
+    pub(super) fn at(&self) -> Option<Point> {
+        self.at
+    }
+
+    pub(super) fn object_kind_matches(&self, scope: &Scope) -> bool {
         scope.object_kinds.as_ref().is_none_or(|kinds| self.object_kind.is_some_and(|kind| kinds.contains(&kind)))
-            && scope.regions.as_ref().is_none_or(|regions| self.at.is_some_and(|point| regions.iter().any(|region| region.contains(&point))))
+    }
+
+    pub(super) fn region_matches(&self, scope: &Scope) -> bool {
+        scope.regions.as_ref().is_none_or(|regions| self.at.is_some_and(|point| regions.iter().any(|region| region.contains(&point))))
+    }
+
+    pub(super) fn matches(&self, scope: &Scope) -> bool {
+        self.object_kind_matches(scope) && self.region_matches(scope)
     }
 }

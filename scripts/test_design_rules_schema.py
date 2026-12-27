@@ -58,6 +58,10 @@ class DesignRulesSchemaTests(unittest.TestCase):
             contracts["commands"]["rules.inspect"]["params"],
             format_checker=Draft202012Validator.FORMAT_CHECKER,
         )
+        cls.explain_validator = Draft202012Validator(
+            contracts["commands"]["rules.explain"]["params"],
+            format_checker=Draft202012Validator.FORMAT_CHECKER,
+        )
 
     def test_scope_sets_enforce_non_empty_bounds_uniqueness_and_non_null(self):
         """Empty lists, over-limit lists, duplicates and explicit nulls fail; 1..256 unique UUIDs pass."""
@@ -235,6 +239,37 @@ class DesignRulesSchemaTests(unittest.TestCase):
         ):
             with self.subTest(bad=type(bad).__name__):
                 self.assertFalse(self.inspect_validator.is_valid({"scope_query": bad}))
+
+    def test_explain_params_enforce_modes_targets_and_mutual_exclusion(self):
+        """`rules.explain` accepts board+mode plus either an object or explicit selectors, never both."""
+        base = {"board": SAMPLE_ID, "mode": "live"}
+        for valid in (
+            base,
+            {"board": SAMPLE_ID, "mode": "full", "kind": "clearance_nm", "include_non_matching": True},
+            {**base, "object": SAMPLE_ID},
+            {**base, "object": "footprint-1:A1", "layer": SAMPLE_ID, "at": {"x_nm": 0, "y_nm": 0}},
+            {**base, "net": SAMPLE_ID, "part_instance": "component-2", "object_kind": "pad", "layer": SAMPLE_ID},
+        ):
+            with self.subTest(valid=valid):
+                self.assertTrue(self.explain_validator.is_valid(valid))
+        nil_uuid = str(uuid.UUID(int=0))
+        for invalid in (
+            {"board": SAMPLE_ID},
+            {"mode": "live"},
+            {**base, "mode": "both"},
+            {**base, "object": nil_uuid},
+            {**base, "object": "footprint-0:1"},
+            {**base, "object": "R1:1"},
+            {**base, "object": SAMPLE_ID, "net": SAMPLE_ID},
+            {**base, "object": SAMPLE_ID, "part_instance": "component-1"},
+            {**base, "object": SAMPLE_ID, "object_kind": "track"},
+            {**base, "layer": nil_uuid},
+            {**base, "kind": "min_plated_drill_nm"},
+            {**base, "include_non_matching": None},
+            {**base, "extra": True},
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(self.explain_validator.is_valid(invalid))
 
 
 if __name__ == "__main__":

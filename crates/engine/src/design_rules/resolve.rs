@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Which enable flag participates in the lookup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Mode {
     /// Interactive checks.
     Live,
@@ -16,13 +17,61 @@ pub enum Mode {
     Full,
 }
 
+impl Mode {
+    /// Canonical wire spelling of this check mode.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Full => "full",
+        }
+    }
+
+    /// Whether a rule's enabled flags include this check mode.
+    pub(super) const fn enables(self, enabled: super::Enabled) -> bool {
+        match self {
+            Self::Live => enabled.live,
+            Self::Full => enabled.full,
+        }
+    }
+}
+
 impl Scope {
-    fn matches(&self, board: Uuid, net: Option<Uuid>, classes: &BTreeSet<Uuid>, part_groups: &BTreeSet<Uuid>) -> bool {
+    pub(super) fn matches(&self, board: Uuid, net: Option<Uuid>, classes: &BTreeSet<Uuid>, part_groups: &BTreeSet<Uuid>) -> bool {
         self.class_pair.is_none()
             && self.boards.as_ref().is_none_or(|ids| ids.contains(&board))
             && self.nets.as_ref().is_none_or(|ids| net.is_some_and(|id| ids.contains(&id)))
             && self.net_classes.as_ref().is_none_or(|ids| ids.iter().any(|id| classes.contains(id)))
             && self.part_groups.as_ref().is_none_or(|ids| ids.iter().any(|id| part_groups.contains(id)))
+    }
+}
+
+/// Rank of a scoped rule: specificity level, then layer specificity, then authored priority.
+/// Rule UUID is never part of rank.
+pub(super) type Rank = (Level, (bool, bool), u32);
+
+/// Compute the deterministic precedence rank of one rule without using its UUID.
+pub(super) fn rule_rank(rule: &Rule) -> Rank {
+    (rule.scope.level(), rule.scope.layer_rank(), rule.priority)
+}
+
+/// Validated query context shared by [`Project::resolve_design_rule_for`] and
+/// [`Project::explain_design_rules`].
+pub(super) struct Context {
+    pub(super) board: Uuid,
+    pub(super) net: Option<Uuid>,
+    pub(super) classes: BTreeSet<Uuid>,
+    pub(super) part_instance: Option<crate::part_groups::PartInstanceKey>,
+    pub(super) part_groups: BTreeSet<Uuid>,
+    pub(super) layer: super::layers::LayerContext,
+    pub(super) terms: super::terms::TermContext,
+    pub(super) mode: Mode,
+}
+
+impl Context {
+    pub(super) fn scope_matches(&self, scope: &Scope) -> bool {
+        scope.matches(self.board, self.net, &self.classes, &self.part_groups)
+            && self.layer.matches(scope)
+            && self.terms.matches(scope)
     }
 }
 
@@ -108,16 +157,16 @@ impl Resolution<'_> {
 }
 
 #[derive(Clone, Copy)]
-struct Input<'a> {
-    rule: &'a Rule,
-    value_nm: i64,
-    source: Option<&'a super::RuleSet>,
+pub(super) struct Input<'a> {
+    pub(super) rule: &'a Rule,
+    pub(super) value_nm: i64,
+    pub(super) source: Option<&'a super::RuleSet>,
 }
 
 /// Keep the tightest bound, or require agreement for preferences, using the shared per-property
 /// [`TiePolicy`]. Rules arrive in ascending UUID order, so the first equivalent representative
 /// is stable without letting UUID order decide an engineering outcome.
-fn combine<'a>(kind: Property, rules: &[Input<'a>]) -> Option<Input<'a>> {
+pub(super) fn combine<'a>(kind: Property, rules: &[Input<'a>]) -> Option<Input<'a>> {
     let effective = kind.tie_policy().combine(rules.iter().map(|input| input.value_nm))?;
     rules.iter().copied().find(|input| input.value_nm == effective)
 }
@@ -168,6 +217,61 @@ impl Project {
         self.resolve_design_rule_for(board, net, None, layer, None, None, kind, mode)
     }
 
+    /// Validate and resolve shared lookup inputs once for both rule resolution and explanation.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_rule_context(
+        &self,
+        board: Uuid,
+        net: Option<Uuid>,
+        part_instance: Option<crate::part_groups::PartInstanceKey>,
+        layer: Option<Uuid>,
+        object_kind: Option<ObjectKind>,
+        at: Option<Point>,
+        mode: Mode,
+    ) -> Result<Context, CommandError> {
+        let terms = super::terms::TermContext::new(object_kind, at)?;
+        let view = self.boards().find(|view| view.target.board == board).ok_or_else(|| CommandError::NotFound(format!("Unknown board {board}.")))?;
+        let layer = super::layers::LayerContext::new(view.setup(), layer)?;
+        let mut classes = BTreeSet::new();
+        if let Some(id) = net {
+            let record = self.net_registry.canonical_record(id).ok_or_else(|| CommandError::NotFound(format!("Unknown net {id}.")))?;
+            if !matches!(record.state, crate::nets::State::Active {}) {
+                return Err(CommandError::Unavailable("Design rule resolution needs an active net.".into()));
+            }
+            classes.extend(record.class_bindings.iter().map(|binding| binding.class));
+        }
+        let mut part_groups = BTreeSet::new();
+        if let Some(key) = part_instance {
+            if !self.has_part_instance(key) {
+                return Err(CommandError::NotFound(format!("Unknown part instance {}.", crate::part_groups::part_instance_address(key))));
+            }
+            part_groups.extend(self.groups_of_part_instance(key));
+        }
+        Ok(Context { board, net, classes, part_instance, part_groups, layer, terms, mode })
+    }
+
+    /// Collect the highest-ranked matching enabled rules for every property in one pass over the
+    /// project's rule catalog. Shared by resolution and explanation so both paths never diverge.
+    pub(super) fn collect_top_groups(&self, context: &Context) -> Result<BTreeMap<Property, Vec<Input<'_>>>, CommandError> {
+        let mut groups: BTreeMap<Property, Vec<Input<'_>>> = BTreeMap::new();
+        for rule in self.design_rules() {
+            if !context.mode.enables(rule.enabled) || !context.scope_matches(&rule.scope) {
+                continue;
+            }
+            let group = groups.entry(rule.kind).or_default();
+            if let Some(first) = group.first() {
+                match rule_rank(rule).cmp(&rule_rank(first.rule)) {
+                    std::cmp::Ordering::Less => continue,
+                    std::cmp::Ordering::Greater => group.clear(),
+                    std::cmp::Ordering::Equal => {}
+                }
+            }
+            let (value_nm, source) = self.design_rules.dimension(rule)?;
+            group.push(Input { rule, value_nm, source: source.map(AsRef::as_ref) });
+        }
+        Ok(groups)
+    }
+
     /// Match optional net, part-instance, layer, object-kind and board-point filters against the
     /// addressed board. Omitted query terms skip rules that constrain those terms; `part_instance`
     /// reads current part-group memberships at `Level::Class`, while object-kind and region terms
@@ -185,52 +289,15 @@ impl Project {
         mode: Mode,
     ) -> Result<Resolution<'_>, CommandError> {
         super::validate_kind(kind).map_err(CommandError::InvalidParams)?;
-        let terms = super::terms::TermContext::new(object_kind, at)?;
-        let view = self.boards().find(|view| view.target.board == board).ok_or_else(|| CommandError::NotFound(format!("Unknown board {board}.")))?;
-        let context = super::layers::LayerContext::new(view.setup(), layer)?;
-        let mut classes = BTreeSet::new();
-        if let Some(id) = net {
-            let record = self.net_registry.canonical_record(id).ok_or_else(|| CommandError::NotFound(format!("Unknown net {id}.")))?;
-            if !matches!(record.state, crate::nets::State::Active {}) {
-                return Err(CommandError::Unavailable("Design rule resolution needs an active net.".into()));
-            }
-            classes.extend(record.class_bindings.iter().map(|binding| binding.class));
-        }
-        let mut part_groups = BTreeSet::new();
-        if let Some(key) = part_instance {
-            if !self.has_part_instance(key) {
-                return Err(CommandError::NotFound(format!("Unknown part instance {}.", crate::part_groups::part_instance_address(key))));
-            }
-            part_groups.extend(self.groups_of_part_instance(key));
-        }
-        let mut groups: BTreeMap<Property, Vec<Input<'_>>> = BTreeMap::new();
-        let rank = |rule: &Rule| (rule.scope.level(), rule.scope.layer_rank(), rule.priority);
-        for rule in self.design_rules() {
-            let enabled = match mode {
-                Mode::Live => rule.enabled.live,
-                Mode::Full => rule.enabled.full,
-            };
-            if !enabled || !rule.scope.matches(board, net, &classes, &part_groups) || !context.matches(&rule.scope) || !terms.matches(&rule.scope) {
-                continue;
-            }
-            let group = groups.entry(rule.kind).or_default();
-            if let Some(first) = group.first() {
-                match rank(rule).cmp(&rank(first.rule)) {
-                    std::cmp::Ordering::Less => continue,
-                    std::cmp::Ordering::Greater => group.clear(),
-                    std::cmp::Ordering::Equal => {}
-                }
-            }
-            let (value_nm, source) = self.design_rules.dimension(rule)?;
-            group.push(Input { rule, value_nm, source: source.map(AsRef::as_ref) });
-        }
+        let context = self.build_rule_context(board, net, part_instance, layer, object_kind, at, mode)?;
+        let groups = self.collect_top_groups(&context)?;
         Ok(resolve_groups(&groups, kind))
     }
 }
 
 /// Check the same dimensional relationships as net classes, but only report conflicts
 /// involving the requested property. A bad preference cannot invalidate a hard limit.
-fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<Input<'a>>>, kind: Property) -> Resolution<'a> {
+pub(super) fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<Input<'a>>>, kind: Property) -> Resolution<'a> {
     let Some(requested) = groups.get(&kind) else {
         return Resolution::default();
     };

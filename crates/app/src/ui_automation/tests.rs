@@ -5025,3 +5025,222 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
     assert_eq!(h.state().files.dirty(&h.state().session), dirty_before);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before);
 }
+
+/// The Properties inspector and live MCP `rules.explain` return identical output for the same
+/// selection across track, arc, via, pad and zone, show combining/source/conflict/disabled states,
+/// cache across frames, fit card width in both themes and never dirty or mutate the project.
+#[test]
+fn properties_design_rule_explain_matches_mcp_identically_for_same_selection() {
+    use pcbcraft_engine::{
+        board::{
+            Pad,
+            correspondence::{PadTarget, Source},
+            setup::LayerPurpose,
+        },
+        design_rules,
+        persistence::encode_documents,
+        schematic::Point,
+    };
+
+    pcbcraft_chrome::theme::install_themes();
+    let mut h = ready_with_board();
+    let app = h.state_mut();
+    app.views.active.switch(crate::Workspace::Board, &app.session);
+    app.views.active.board.properties_collapsed = false;
+    app.views.active.board.properties_panel_hidden = false;
+    h.run();
+
+    if h.state().session.project().unwrap().board_setup().is_none() {
+        let rev = h.state().session.revision();
+        h.state_mut()
+            .session
+            .apply(
+                pcbcraft_engine::INITIALIZE_BOARD_SETUP,
+                &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":rev}),
+            )
+            .unwrap();
+        h.run();
+    }
+
+    let (board, top, bottom, pad_fp, pad_num, pad_center) = {
+        let project = h.state().session.project().unwrap();
+        let target = project.board_target().unwrap();
+        let view = project.board_view(target).unwrap();
+        let copper: Vec<_> =
+            view.setup().unwrap().layers().iter().filter(|l| l.purpose == LayerPurpose::Copper).map(|l| l.id).collect();
+        let fp = view.footprints().next().unwrap();
+        let pad = fp.pads.iter().find(|p| p.copper.is_some()).unwrap();
+        (target.board, copper[0], copper[1], fp.id, pad.number.clone(), pad.center)
+    };
+    let pad_address = format!("{pad_fp}:{pad_num}");
+
+    let mut run_edit = |h: &mut Harness<'_, PcbApp>, cmd: &str, mut params: Value| {
+        params["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().session.apply(cmd, &params).unwrap();
+    };
+
+    // Place one track (top), one arc (bottom), one via, and one zone (bottom) on the board.
+    let p2 = Point { x_nm: pad_center.x_nm + 4_000_000, y_nm: pad_center.y_nm };
+    run_edit(&mut h, pcbcraft_engine::ADD_TRACKS, json!({"board":board,"layer":top,"width_nm":250_000,"points":[pad_center, p2]}));
+    let track_id = h.state().session.project().unwrap().boards().next().unwrap().tracks().last().unwrap().id;
+
+    run_edit(
+        &mut h,
+        pcbcraft_engine::SET_ARCS,
+        json!({"board":board,"arcs":[{"layer":bottom,"width_nm":250_000,"center":{"x_nm":25_000_000,"y_nm":25_000_000},"start":{"x_nm":27_000_000,"y_nm":25_000_000},"end":{"x_nm":25_000_000,"y_nm":27_000_000},"clockwise":false}]}),
+    );
+    let arc_id = h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().last().unwrap().id;
+
+    let via_at = Point { x_nm: pad_center.x_nm + 6_000_000, y_nm: pad_center.y_nm };
+    run_edit(&mut h, pcbcraft_engine::ADD_VIA, json!({"board":board,"at":via_at}));
+    let via_id = h.state().session.project().unwrap().boards().next().unwrap().vias().last().unwrap().id;
+
+    // Create a persistent net via net label so we can place a zone on it.
+    run_edit(&mut h, pcbcraft_engine::net_labels::ADD, json!({"name":"GND","style":"local","x_nm":0,"y_nm":0}));
+    let zone_net = h.state().session.project().unwrap().net_registry.records[0].id;
+    let project_id = h.state().session.project().unwrap().id();
+    let net_scope = h.state().session.project().unwrap().net_scope();
+    let zone_target = json!({"kind":"persistent","project":project_id,"scope":net_scope,"net":zone_net});
+    run_edit(
+        &mut h,
+        pcbcraft_engine::board::zones::ADD_ZONE,
+        json!({"board":board,"layer":bottom,"target":zone_target,"points":[{"x_nm":10_000_000,"y_nm":10_000_000},{"x_nm":15_000_000,"y_nm":10_000_000},{"x_nm":15_000_000,"y_nm":15_000_000},{"x_nm":10_000_000,"y_nm":15_000_000}]}),
+    );
+    let zone_id = h.state().session.project().unwrap().boards().next().unwrap().zones().last().unwrap().id;
+
+    // Author a named rule set, combining hard minimums, an outranked project rule, a full-only rule, and an explicit preference conflict.
+    run_edit(
+        &mut h,
+        design_rules::CREATE,
+        json!({"definition":{"name":"Fab Set","values":{"clearance_nm":300_000}}}),
+    );
+    let set_id = h.state().session.project().unwrap().rule_sets()[0].id;
+    run_edit(
+        &mut h,
+        design_rules::CREATE,
+        json!({"definition":{"name":"Fab Clearance","kind":"clearance_nm","scope":{"boards":[board]},"rule_set":set_id,"priority":5,"enabled":{"live":true,"full":true}}}),
+    );
+    run_edit(
+        &mut h,
+        design_rules::CREATE,
+        json!({"definition":{"name":"Tighter Inline","kind":"clearance_nm","scope":{"boards":[board]},"value_nm":300_000,"priority":5,"enabled":{"live":true,"full":true}}}),
+    );
+    run_edit(
+        &mut h,
+        design_rules::CREATE,
+        json!({"definition":{"name":"Weaker Board","kind":"clearance_nm","scope":{"boards":[board]},"value_nm":200_000,"priority":5,"enabled":{"live":true,"full":true}}}),
+    );
+    run_edit(
+        &mut h,
+        design_rules::CREATE,
+        json!({"definition":{"name":"Project Fallback","kind":"clearance_nm","scope":{},"value_nm":150_000,"priority":0,"enabled":{"live":true,"full":true}}}),
+    );
+    run_edit(
+        &mut h,
+        design_rules::CREATE,
+        json!({"definition":{"name":"Full Signoff","kind":"clearance_nm","scope":{"boards":[board]},"value_nm":400_000,"priority":10,"enabled":{"live":false,"full":true}}}),
+    );
+    run_edit(
+        &mut h,
+        design_rules::CREATE,
+        json!({"definition":{"name":"Pref Wide","kind":"preferred_track_width_nm","scope":{"boards":[board]},"value_nm":350_000,"priority":0,"enabled":{"live":true,"full":true}}}),
+    );
+    run_edit(
+        &mut h,
+        design_rules::CREATE,
+        json!({"definition":{"name":"Pref Narrow","kind":"preferred_track_width_nm","scope":{"boards":[board]},"value_nm":250_000,"priority":0,"enabled":{"live":true,"full":true}}}),
+    );
+
+    let view = h.state().views.active.id();
+    let scope = format!("properties:{}:design_rules", view.0);
+    let rev_before = h.state().session.revision();
+    let undo_before = h.state().session.available("edit.undo");
+    let dirty_before = h.state().files.dirty(&h.state().session);
+    let docs_before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+    // Helper asserting that Properties inspector's cached explanation equals live MCP `rules.explain` byte-for-byte.
+    let assert_parity = |h: &mut Harness<'_, PcbApp>, object: &str, mode: &str| {
+        let mcp = command(h, design_rules::EXPLAIN, json!({"board":board,"object":object,"mode":mode})).unwrap();
+        let inspector = h
+            .state()
+            .views
+            .active
+            .board
+            .rule_explain
+            .cached_response()
+            .expect("Properties inspector should have cached rules.explain output")
+            .clone();
+        assert_eq!(inspector, mcp, "inspector and MCP rules.explain must match identically for {object} ({mode})");
+        mcp
+    };
+
+    // 1. Track selection: identical output, cache hit across repeated frames, mode switch, expand/collapse, theme & width fit.
+    h.state_mut().views.active.board.tracks.selected = [track_id].into();
+    h.run();
+    let live_track = assert_parity(&mut h, &track_id.to_string(), "live");
+    let clearance = live_track["kinds"].as_array().unwrap().iter().find(|k| k["kind"] == "clearance_nm").unwrap();
+    assert_eq!(clearance["combining"], true);
+    assert_eq!(clearance["active_rules"].as_array().unwrap().len(), 2);
+
+    let lookups_after_first = h.state().views.active.board.rule_explain.lookups;
+    h.run();
+    h.run();
+    assert_eq!(h.state().views.active.board.rule_explain.lookups, lookups_after_first, "unchanged selection/revision must hit cache");
+
+    // Expand clearance_nm row via live handle and verify width fit in both light and dark themes.
+    click_handle(&mut h, &format!("{scope}:kind:clearance_nm"));
+    for theme in [crate::ThemeChoice::Light, crate::ThemeChoice::Dark] {
+        h.state_mut().preferences.theme = theme;
+        h.run();
+        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":scope})).unwrap();
+        let limit = pcbcraft_chrome::workspace::panels::card_width(h.ctx.content_rect(), false);
+        let rows = handles["handles"].as_array().unwrap();
+        assert!(!rows.is_empty(), "expected design_rules handles in {theme:?}");
+        for handle in rows {
+            assert!(handle["rect"][2].as_f64().unwrap() as f32 <= limit, "{theme:?}: {handle}");
+        }
+    }
+
+    // Switch to full mode through the live handle -> matches MCP full-mode output identically.
+    click_handle(&mut h, &format!("{scope}:mode:full"));
+    let full_track = assert_parity(&mut h, &track_id.to_string(), "full");
+    let full_clearance = full_track["kinds"].as_array().unwrap().iter().find(|k| k["kind"] == "clearance_nm").unwrap();
+    assert_eq!(full_clearance["effective_value_nm"], 400_000);
+
+    // Switch back to live, collapse and re-expand via live toggle handle.
+    click_handle(&mut h, &format!("{scope}:mode:live"));
+    click_handle(&mut h, &scope);
+    assert!(!h.state().views.active.board.rule_explain.open);
+    click_handle(&mut h, &scope);
+    assert!(h.state().views.active.board.rule_explain.open);
+
+    // 2. Arc selection: identical output.
+    h.state_mut().views.active.board.tracks.selected = [arc_id].into();
+    h.run();
+    assert_parity(&mut h, &arc_id.to_string(), "live");
+
+    // 3. Via selection: identical output.
+    h.state_mut().views.active.board.tracks.selected = [via_id].into();
+    h.run();
+    assert_parity(&mut h, &via_id.to_string(), "live");
+
+    // 4. Zone selection: identical output.
+    h.state_mut().views.active.board.tracks.selected.clear();
+    h.state_mut().views.active.board.zones.selected = Some(zone_id.to_string());
+    h.run();
+    assert_parity(&mut h, &zone_id.to_string(), "live");
+
+    // 5. Pad selection: identical output without disturbing pad properties form.
+    h.state_mut().views.active.board.zones.selected = None;
+    let board_target = h.state().session.project().unwrap().board_target().unwrap();
+    let pad_source = Source::Pad(PadTarget { board: board_target, pad: Pad::parse(&pad_fp, &pad_num).unwrap().on_board(board) });
+    h.state_mut().select_inspection(view, vec![pad_source], "replace").unwrap();
+    h.run();
+    assert_parity(&mut h, &pad_address, "live");
+
+    // Project revision, undo history, dirty state and saved documents remain completely untouched.
+    assert_eq!(h.state().session.revision(), rev_before);
+    assert_eq!(h.state().session.available("edit.undo"), undo_before);
+    assert_eq!(h.state().files.dirty(&h.state().session), dirty_before);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before);
+}

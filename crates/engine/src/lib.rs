@@ -694,6 +694,14 @@ enum ParamKind {
     DesignRuleScopeQuery,
     /// A design rule UUID from inspection.
     DesignRuleId,
+    /// A copper object UUID (track, arc, via, zone) or placed pad address (`footprint-N:pad`).
+    DesignRuleExplainObject,
+    /// One scoped design-rule kind.
+    DesignRuleKind,
+    /// Check mode (`live` or `full`).
+    DesignRuleMode,
+    /// One copper object kind (`track`, `arc`, `via`, `pad` or `zone`).
+    DesignRuleObjectKind,
     IntentVersion,
     IntentTarget,
     AuthoredIntent,
@@ -1204,6 +1212,10 @@ impl ParamKind {
             Self::DesignRuleQuery => design_rules::query_schema(),
             Self::DesignRuleScopeQuery => design_rules::scope_query_schema(),
             Self::DesignRuleId => json!({"type":"string","format":"uuid"}),
+            Self::DesignRuleExplainObject => design_rules::explain_object_schema(),
+            Self::DesignRuleKind => design_rules::rule_kind_schema(),
+            Self::DesignRuleMode => design_rules::mode_schema(),
+            Self::DesignRuleObjectKind => design_rules::explain_object_kind_schema(),
             Self::StitchGroupId => non_nil_uuid_schema(),
             Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
                 "pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"}),
@@ -2064,6 +2076,14 @@ impl ParamKind {
                 .filter(|id| !id.is_nil())
                 .map(|_| ())
                 .ok_or("must identify a design rule by non-nil UUID"),
+            Self::DesignRuleExplainObject if value.as_str().is_some_and(design_rules::valid_explain_object) => Ok(()),
+            Self::DesignRuleExplainObject => Err("must identify a copper object by non-nil UUID or footprint-N:pad address"),
+            Self::DesignRuleKind if design_rules::valid_rule_kind(value) => Ok(()),
+            Self::DesignRuleKind => Err("must name one supported design rule kind"),
+            Self::DesignRuleMode if design_rules::valid_mode(value) => Ok(()),
+            Self::DesignRuleMode => Err("must be live or full"),
+            Self::DesignRuleObjectKind if design_rules::valid_object_kind(value) => Ok(()),
+            Self::DesignRuleObjectKind => Err("must be track, arc, via, pad or zone"),
             Self::BoardRules if value.is_null() => Ok(()),
             Self::BoardRules => board::rules::command_values(value).map(|_| ()),
             Self::ImpedanceTopology if value.is_string() && board::impedance::Topology::deserialize(value).is_ok() => Ok(()),
@@ -2834,6 +2854,14 @@ impl Command {
         if self.id == ROUTE_PAIR {
             // End pads fan out both tracks or neither.
             schema["dependentRequired"] = json!({"end_positive": ["end_negative"], "end_negative": ["end_positive"]});
+        }
+        if self.id == design_rules::EXPLAIN {
+            schema["allOf"] = json!([
+                {
+                    "if": {"required": ["object"]},
+                    "then": {"not": {"anyOf": [{"required": ["net"]}, {"required": ["part_instance"]}, {"required": ["object_kind"]}]}}
+                }
+            ]);
         }
         if self.id == review_comments::ADD {
             schema["not"] = review_comments::add_place_exclusion();
@@ -6693,6 +6721,68 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: design_rules::EXPLAIN,
+        title: "Explain Scoped Rules",
+        summary: "Explain which scoped design rules apply, combine, conflict or are rejected for one addressed copper object or explicit selector tuple without changing the project. Shared by MCP and the Properties inspector. Returns revision, board, mode, resolved target, excluded class-pair count and per-kind effective value, policy, active rules, candidate entries with sources and reasons, warnings and explicit conflicts.",
+        params: &[
+            Param { required: true, ..BOARD },
+            Param {
+                name: "mode",
+                kind: ParamKind::DesignRuleMode,
+                required: true,
+                summary: "Check mode: live or full",
+            },
+            Param {
+                name: "object",
+                kind: ParamKind::DesignRuleExplainObject,
+                required: false,
+                summary: "Copper object UUID (track, arc, via or zone) or placed pad address (footprint-N:pad); exclusive with net, part_instance and object_kind",
+            },
+            Param {
+                name: "net",
+                kind: ParamKind::NetId,
+                required: false,
+                summary: "Active persistent net UUID; exclusive with object",
+            },
+            Param {
+                name: "part_instance",
+                kind: ParamKind::ComponentId,
+                required: false,
+                summary: "Part-instance ID such as component-1; exclusive with object",
+            },
+            Param {
+                name: "object_kind",
+                kind: ParamKind::DesignRuleObjectKind,
+                required: false,
+                summary: "Copper object kind (track, arc, via, pad or zone); exclusive with object",
+            },
+            Param {
+                name: "layer",
+                kind: ParamKind::DrawingId,
+                required: false,
+                summary: "Copper layer UUID from board setup; inferred from single-layer objects when omitted",
+            },
+            Param {
+                name: "at",
+                kind: ParamKind::Point,
+                required: false,
+                summary: "Board point in integer nanometers for region scope matching; inferred for vias and pads when omitted",
+            },
+            Param {
+                name: "kind",
+                kind: ParamKind::DesignRuleKind,
+                required: false,
+                summary: "One design rule kind to explain; omit to explain every supported design rule kind",
+            },
+            Param {
+                name: "include_non_matching",
+                kind: ParamKind::Flag,
+                required: false,
+                summary: "Include rules whose scope does not match the target, with their mismatch terms",
+            },
+        ],
+    },
+    Command {
         id: rule_set::EXPORT,
         title: "Export Rule Set",
         summary: "Return board limits, net classes and scoped rules as pcbcraft-rule-set/1 (/2 with drill or slot limits, /3 with net scopes). Net scopes retain persistent IDs. Leaves out class memberships. Edits nothing.",
@@ -9846,6 +9936,7 @@ impl Session {
             | design_rules::UPDATE
             | design_rules::REMOVE
             | design_rules::INSPECT
+            | design_rules::EXPLAIN
             | design_rules::KINDS
             | nets::CREATE_PAIR
             | nets::UPDATE_PAIR
@@ -10723,6 +10814,10 @@ impl Session {
         if id == design_rules::INSPECT {
             self.validate_project_command(id, params)?;
             return self.design_rule_query(params);
+        }
+        if id == design_rules::EXPLAIN {
+            self.validate_project_command(id, params)?;
+            return self.design_rule_explain(params);
         }
         if id == rule_set::EXPORT {
             self.validate_project_command(id, params)?;
@@ -11737,6 +11832,7 @@ impl Session {
                 | design_rules::UPDATE
                 | design_rules::REMOVE
                 | design_rules::INSPECT
+                | design_rules::EXPLAIN
                 | design_rules::KINDS
                 | rule_set::EXPORT
                 | rule_set::PREVIEW
@@ -12201,6 +12297,9 @@ impl Session {
             }
             design_rules::INSPECT => {
                 self.design_rule_query(params)?;
+            }
+            design_rules::EXPLAIN => {
+                self.design_rule_explain(params)?;
             }
             rule_set::EXPORT => {
                 self.export_rule_set(params)?;

@@ -1,5 +1,6 @@
 use super::*;
 
+mod explain;
 mod from_query;
 mod layers;
 mod named_sets;
