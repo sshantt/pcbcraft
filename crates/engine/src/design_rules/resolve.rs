@@ -69,9 +69,7 @@ pub(super) struct Context {
 
 impl Context {
     pub(super) fn scope_matches(&self, scope: &Scope) -> bool {
-        scope.matches(self.board, self.net, &self.classes, &self.part_groups)
-            && self.layer.matches(scope)
-            && self.terms.matches(scope)
+        scope.matches(self.board, self.net, &self.classes, &self.part_groups) && self.layer.matches(scope) && self.terms.matches(scope)
     }
 }
 

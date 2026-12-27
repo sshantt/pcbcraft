@@ -92,22 +92,13 @@ fn explain_shares_resolution_shows_sources_combining_outranked_disabled_and_conf
             "priority":0,"enabled":{"live":false,"full":true}
         }),
     );
-    let bottom_only = create(
-        &mut s,
-        definition("Bottom Clearance", "clearance_nm", json!({"net_classes":[power],"layer":bottom}), 900_000),
-    );
+    let bottom_only = create(&mut s, definition("Bottom Clearance", "clearance_nm", json!({"net_classes":[power],"layer":bottom}), 900_000));
     let pair_rule = create(&mut s, definition("Pair Clearance", "clearance_nm", json!({"class_pair":[power, hv]}), 800_000));
 
     // 2. Layer-axis outranking on min_track_width_nm (all < outer group < top layer).
     let width_all = create(&mut s, definition("Width All", "min_track_width_nm", json!({"net_classes":[power]}), 200_000));
-    let width_group = create(
-        &mut s,
-        definition("Width Outer", "min_track_width_nm", json!({"net_classes":[power],"layer_group":"outer"}), 250_000),
-    );
-    let width_layer = create(
-        &mut s,
-        definition("Width Top", "min_track_width_nm", json!({"net_classes":[power],"layer":top}), 300_000),
-    );
+    let width_group = create(&mut s, definition("Width Outer", "min_track_width_nm", json!({"net_classes":[power],"layer_group":"outer"}), 250_000));
+    let width_layer = create(&mut s, definition("Width Top", "min_track_width_nm", json!({"net_classes":[power],"layer":top}), 300_000));
 
     // 3. Equal-rank preference disagreement on preferred_track_width_nm -> explicit conflict, no effective value.
     let pref_a = create(&mut s, definition("Pref A", "preferred_track_width_nm", json!({"net_classes":[power]}), 350_000));
@@ -128,10 +119,7 @@ fn explain_shares_resolution_shows_sources_combining_outranked_disabled_and_conf
     let before_undo = s.undo.len();
     let before_redo = s.redo.len();
 
-    let live = explain(
-        &mut s,
-        json!({"board":board,"net":net,"layer":top,"mode":"live","include_non_matching":true}),
-    );
+    let live = explain(&mut s, json!({"board":board,"net":net,"layer":top,"mode":"live","include_non_matching":true}));
 
     // Read-only guarantee: project snapshot, revision and undo/redo history untouched.
     assert!(Arc::ptr_eq(&before_snap, &s.snapshot().unwrap()));
@@ -142,9 +130,7 @@ fn explain_shares_resolution_shows_sources_combining_outranked_disabled_and_conf
 
     // Parity against `rules.inspect(resolve=...)` for every single one of the 11 RULE_KINDS.
     for kind in RULE_KINDS {
-        let inspected = s
-            .execute(INSPECT, &json!({"resolve":{"board":board,"net":net,"layer":top,"kind":kind.as_str(),"mode":"live"}}))
-            .unwrap();
+        let inspected = s.execute(INSPECT, &json!({"resolve":{"board":board,"net":net,"layer":top,"kind":kind.as_str(),"mode":"live"}})).unwrap();
         let explained = kind_row(&live, kind.as_str());
         assert_eq!(explained["level"], inspected["level"], "level parity for {}", kind.as_str());
         assert_eq!(explained["conflicts"], inspected["conflicts"], "conflicts parity for {}", kind.as_str());
@@ -193,14 +179,8 @@ fn explain_shares_resolution_shows_sources_combining_outranked_disabled_and_conf
         (&json!("rejected"), &json!("outranked"), &json!("level"))
     );
     assert_eq!((&entry(full_only)["outcome"], &entry(full_only)["status"]), (&json!("rejected"), &json!("disabled")));
-    assert_eq!(
-        (&entry(bottom_only)["status"], &entry(bottom_only)["mismatches"]),
-        (&json!("not_matching"), &json!(["layer"]))
-    );
-    assert_eq!(
-        (&entry(pair_rule)["status"], &entry(pair_rule)["mismatches"]),
-        (&json!("not_matching"), &json!(["class_pair"]))
-    );
+    assert_eq!((&entry(bottom_only)["status"], &entry(bottom_only)["mismatches"]), (&json!("not_matching"), &json!(["layer"])));
+    assert_eq!((&entry(pair_rule)["status"], &entry(pair_rule)["mismatches"]), (&json!("not_matching"), &json!(["class_pair"])));
     // Invariant: outranked_by is NEVER "id".
     for e in clearance["entries"].as_array().unwrap() {
         assert_ne!(e.get("outranked_by").and_then(Value::as_str), Some("id"));
@@ -221,8 +201,7 @@ fn explain_shares_resolution_shows_sources_combining_outranked_disabled_and_conf
     assert_eq!(full_clearance["effective_value_nm"], 450_000);
     assert_eq!(full_clearance["level"], "net");
     assert_eq!(full_clearance["combining"], false);
-    let full_set_entry =
-        full_clearance["entries"].as_array().unwrap().iter().find(|e| e["id"] == set_rule.to_string()).unwrap();
+    let full_set_entry = full_clearance["entries"].as_array().unwrap().iter().find(|e| e["id"] == set_rule.to_string()).unwrap();
     assert_eq!((&full_set_entry["status"], &full_set_entry["outranked_by"]), (&json!("outranked"), &json!("level")));
 
     // Check layer-axis outranking on min_track_width_nm.
@@ -306,12 +285,7 @@ fn explain_addresses_track_arc_via_pad_and_zone_and_validates_errors() {
         Point { x_nm: 5_000_000, y_nm: 5_000_000 },
         Point { x_nm: -5_000_000, y_nm: 5_000_000 },
     ];
-    edit(
-        &mut s,
-        crate::board::zones::ADD_ZONE,
-        json!({"board":board,"layer":bottom,"target":net_target,"points":zone_pts}),
-    )
-    .unwrap();
+    edit(&mut s, crate::board::zones::ADD_ZONE, json!({"board":board,"layer":bottom,"target":net_target,"points":zone_pts})).unwrap();
     let zone_id = view(&s).zones().last().unwrap().id;
 
     // Scoped rules tailored to each inferred selector.
@@ -369,22 +343,13 @@ fn explain_addresses_track_arc_via_pad_and_zone_and_validates_errors() {
     assert_eq!(kind_row(&zone_ex, "clearance_nm")["effective_value_nm"], 310_000);
 
     // Error checks: mutual exclusion, mismatched layer on track/arc/zone, non-copper layer on via, unknown object.
-    assert!(matches!(
-        s.execute(EXPLAIN, &json!({"board":board,"object":track_id,"net":net,"mode":"live"})),
-        Err(CommandError::InvalidParams(_))
-    ));
+    assert!(matches!(s.execute(EXPLAIN, &json!({"board":board,"object":track_id,"net":net,"mode":"live"})), Err(CommandError::InvalidParams(_))));
     assert!(matches!(
         s.execute(EXPLAIN, &json!({"board":board,"object":track_id,"layer":bottom,"mode":"live"})),
         Err(CommandError::InvalidParams(_))
     ));
-    assert!(matches!(
-        s.execute(EXPLAIN, &json!({"board":board,"object":arc_id,"layer":top,"mode":"live"})),
-        Err(CommandError::InvalidParams(_))
-    ));
-    assert!(matches!(
-        s.execute(EXPLAIN, &json!({"board":board,"object":zone_id,"layer":top,"mode":"live"})),
-        Err(CommandError::InvalidParams(_))
-    ));
+    assert!(matches!(s.execute(EXPLAIN, &json!({"board":board,"object":arc_id,"layer":top,"mode":"live"})), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(s.execute(EXPLAIN, &json!({"board":board,"object":zone_id,"layer":top,"mode":"live"})), Err(CommandError::InvalidParams(_))));
     let non_copper = view(&s).setup().unwrap().layers().iter().find(|l| l.purpose != LayerPurpose::Copper).unwrap().id;
     assert!(matches!(
         s.execute(EXPLAIN, &json!({"board":board,"object":via_id,"layer":non_copper,"mode":"live"})),
@@ -394,10 +359,7 @@ fn explain_addresses_track_arc_via_pad_and_zone_and_validates_errors() {
         s.execute(EXPLAIN, &json!({"board":board,"object":Uuid::from_u128(0xdead_beef),"mode":"live"})),
         Err(CommandError::NotFound(_))
     ));
-    assert!(matches!(
-        s.execute(EXPLAIN, &json!({"board":board,"object":"footprint-999:1","mode":"live"})),
-        Err(CommandError::NotFound(_))
-    ));
+    assert!(matches!(s.execute(EXPLAIN, &json!({"board":board,"object":"footprint-999:1","mode":"live"})), Err(CommandError::NotFound(_))));
 }
 
 /// Hard-limit vs preference cross-property conflict invalidates the preference while preserving

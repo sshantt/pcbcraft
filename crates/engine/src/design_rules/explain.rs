@@ -352,17 +352,11 @@ fn resolve_copper_net(view: crate::board::view::BoardView<'_>, object: &str) -> 
     match view.net_class_target_for_copper(object)? {
         Some(target) => match view.project().class_target(&target)? {
             (Some(net), _) => {
-                let active = view
-                    .project()
-                    .net_registry
-                    .record(net)
-                    .is_some_and(|record| matches!(record.state, crate::nets::State::Active {}));
+                let active = view.project().net_registry.record(net).is_some_and(|record| matches!(record.state, crate::nets::State::Active {}));
                 if active {
                     Ok((Some(net), NetState::Persistent))
                 } else {
-                    Err(CommandError::Unavailable(
-                        "The selected copper object belongs to a retired or ambiguous net identity.".into(),
-                    ))
+                    Err(CommandError::Unavailable("The selected copper object belongs to a retired or ambiguous net identity.".into()))
                 }
             }
             (None, _) => Ok((None, NetState::Derived)),
@@ -379,7 +373,12 @@ fn outranked_reason(rule: &Rule, top_rule: &Rule) -> (OutrankedBy, String) {
     if rule_level < top_level {
         (
             OutrankedBy::Level,
-            format!("Outranked by more specific {}-level rule(s) ({} < {}).", level_label(top_level), level_label(rule_level), level_label(top_level)),
+            format!(
+                "Outranked by more specific {}-level rule(s) ({} < {}).",
+                level_label(top_level),
+                level_label(rule_level),
+                level_label(top_level)
+            ),
         )
     } else if rule.scope.layer_rank() < top_rule.scope.layer_rank() {
         (OutrankedBy::Layer, format!("Outranked by more specific {}-scoped rule(s) at {} level.", top_layer.label(), level_label(rule_level)))
@@ -416,13 +415,19 @@ fn top_rank_reason(
             } else {
                 match policy {
                     TiePolicy::StricterMinimum => {
-                        format!("Combines at {level} level ({layer}, priority {priority}) under stricter_minimum; sets effective minimum {value_nm} nm.")
+                        format!(
+                            "Combines at {level} level ({layer}, priority {priority}) under stricter_minimum; sets effective minimum {value_nm} nm."
+                        )
                     }
                     TiePolicy::StricterMaximum => {
-                        format!("Combines at {level} level ({layer}, priority {priority}) under stricter_maximum; sets effective maximum {value_nm} nm.")
+                        format!(
+                            "Combines at {level} level ({layer}, priority {priority}) under stricter_maximum; sets effective maximum {value_nm} nm."
+                        )
                     }
                     TiePolicy::MustAgree => {
-                        format!("Agrees with equally ranked rules at {level} level ({layer}, priority {priority}) under must_agree; sets effective value {value_nm} nm.")
+                        format!(
+                            "Agrees with equally ranked rules at {level} level ({layer}, priority {priority}) under must_agree; sets effective value {value_nm} nm."
+                        )
                     }
                     TiePolicy::IntersectAllowedSet => {
                         format!("Combines at {level} level ({layer}, priority {priority}) under intersect_allowed_set.")
@@ -477,9 +482,7 @@ impl Project {
             super::validate_kind(kind).map_err(CommandError::InvalidParams)?;
         }
         if request.object.is_some() && (request.net.is_some() || request.part_instance.is_some() || request.object_kind.is_some()) {
-            return Err(CommandError::InvalidParams(
-                "Use either object or explicit net, part_instance and object_kind selectors, not both.".into(),
-            ));
+            return Err(CommandError::InvalidParams("Use either object or explicit net, part_instance and object_kind selectors, not both.".into()));
         }
 
         let (context, net_state) = if let Some(object) = request.object.as_deref() {
@@ -538,9 +541,9 @@ impl Project {
                     return Err(CommandError::NotFound(format!("Unknown board copper object {object}.")));
                 }
             } else {
-                let (fp_id, pad_number) = object.split_once(':').ok_or_else(|| {
-                    CommandError::InvalidParams("Expected a non-nil copper object UUID or footprint:pad address.".into())
-                })?;
+                let (fp_id, pad_number) = object
+                    .split_once(':')
+                    .ok_or_else(|| CommandError::InvalidParams("Expected a non-nil copper object UUID or footprint:pad address.".into()))?;
                 let fp = view.footprint(fp_id).ok_or_else(|| CommandError::NotFound(format!("Unknown board copper object {object}.")))?;
                 let pad = fp
                     .pads
@@ -559,11 +562,7 @@ impl Project {
                     Some(CopperLayers::Unconfigured { .. }) | None => request.layer,
                 };
                 let part_instance = crate::part_groups::part_instance_key(&fp.component).filter(|key| self.has_part_instance(*key));
-                let (net, net_state) = if pad.copper.is_some() {
-                    resolve_copper_net(view, object)?
-                } else {
-                    (None, NetState::Unassigned)
-                };
+                let (net, net_state) = if pad.copper.is_some() { resolve_copper_net(view, object)? } else { (None, NetState::Unassigned) };
                 (ObjectKind::Pad, layer, request.at.or(Some(pad.center)), part_instance, net, net_state)
             };
             let context = self.build_rule_context(request.board, net, part_instance, layer, Some(object_kind), at, request.mode)?;
@@ -751,10 +750,7 @@ pub(crate) fn parse_explain_params(params: &Value) -> Result<ExplainRequest, Com
     let part_instance = part_instance
         .map(|address| {
             crate::part_groups::part_instance_key(&address).ok_or_else(|| {
-                CommandError::InvalidParams(format!(
-                    "Expected a part-instance ID such as {}.",
-                    crate::part_groups::part_instance_address(1)
-                ))
+                CommandError::InvalidParams(format!("Expected a part-instance ID such as {}.", crate::part_groups::part_instance_address(1)))
             })
         })
         .transpose()?;
@@ -767,9 +763,7 @@ pub(crate) fn parse_explain_params(params: &Value) -> Result<ExplainRequest, Com
         return Err(CommandError::InvalidParams("Query point is out of range.".into()));
     }
     if object.is_some() && (net.is_some() || part_instance.is_some() || object_kind.is_some()) {
-        return Err(CommandError::InvalidParams(
-            "Use either object or explicit net, part_instance and object_kind selectors, not both.".into(),
-        ));
+        return Err(CommandError::InvalidParams("Use either object or explicit net, part_instance and object_kind selectors, not both.".into()));
     }
     Ok(ExplainRequest {
         board,

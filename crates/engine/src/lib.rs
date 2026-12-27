@@ -6726,24 +6726,14 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         summary: "Explain which scoped design rules apply, combine, conflict or are rejected for one addressed copper object or explicit selector tuple without changing the project. Shared by MCP and the Properties inspector. Returns revision, board, mode, resolved target, excluded class-pair count and per-kind effective value, policy, active rules, candidate entries with sources and reasons, warnings and explicit conflicts.",
         params: &[
             Param { required: true, ..BOARD },
-            Param {
-                name: "mode",
-                kind: ParamKind::DesignRuleMode,
-                required: true,
-                summary: "Check mode: live or full",
-            },
+            Param { name: "mode", kind: ParamKind::DesignRuleMode, required: true, summary: "Check mode: live or full" },
             Param {
                 name: "object",
                 kind: ParamKind::DesignRuleExplainObject,
                 required: false,
                 summary: "Copper object UUID (track, arc, via or zone) or placed pad address (footprint-N:pad); exclusive with net, part_instance and object_kind",
             },
-            Param {
-                name: "net",
-                kind: ParamKind::NetId,
-                required: false,
-                summary: "Active persistent net UUID; exclusive with object",
-            },
+            Param { name: "net", kind: ParamKind::NetId, required: false, summary: "Active persistent net UUID; exclusive with object" },
             Param {
                 name: "part_instance",
                 kind: ParamKind::ComponentId,

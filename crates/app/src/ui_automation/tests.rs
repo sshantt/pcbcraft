@@ -5056,8 +5056,7 @@ fn properties_design_rule_explain_matches_mcp_identically_for_same_selection() {
         let project = h.state().session.project().unwrap();
         let target = project.board_target().unwrap();
         let view = project.board_view(target).unwrap();
-        let copper: Vec<_> =
-            view.setup().unwrap().layers().iter().filter(|l| l.purpose == LayerPurpose::Copper).map(|l| l.id).collect();
+        let copper: Vec<_> = view.setup().unwrap().layers().iter().filter(|l| l.purpose == LayerPurpose::Copper).map(|l| l.id).collect();
         let fp = view.footprints().next().unwrap();
         let pad = fp.pads.iter().find(|p| p.copper.is_some()).unwrap();
         let zone_id = view.zones().last().unwrap().id;
@@ -5087,11 +5086,7 @@ fn properties_design_rule_explain_matches_mcp_identically_for_same_selection() {
     let via_id = h.state().session.project().unwrap().boards().next().unwrap().vias().last().unwrap().id;
 
     // Author a named rule set, combining hard minimums, an outranked project rule, a full-only rule, and an explicit preference conflict.
-    run_edit(
-        &mut h,
-        design_rules::CREATE,
-        json!({"definition":{"name":"Fab Set","values":{"clearance_nm":300_000}}}),
-    );
+    run_edit(&mut h, design_rules::CREATE, json!({"definition":{"name":"Fab Set","values":{"clearance_nm":300_000}}}));
     let set_id = h.state().session.project().unwrap().rule_sets()[0].id;
     run_edit(
         &mut h,
