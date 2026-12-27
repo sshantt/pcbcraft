@@ -165,7 +165,7 @@ fn explain_shares_resolution_shows_sources_combining_outranked_disabled_and_conf
     assert_eq!(clearance["effective_value_nm"], 350_000);
     assert_eq!(clearance["combining"], true);
     let active_ids: Vec<&str> = clearance["active_rules"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
-    let mut expected_active = vec![set_rule.to_string(), tied_inline.to_string()];
+    let mut expected_active = [set_rule.to_string(), tied_inline.to_string()];
     expected_active.sort();
     assert_eq!(active_ids, expected_active.iter().map(String::as_str).collect::<Vec<_>>());
     // Rule-set provenance vs inline provenance.

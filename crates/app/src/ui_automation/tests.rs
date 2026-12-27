@@ -5074,7 +5074,7 @@ fn properties_design_rule_explain_matches_mcp_identically_for_same_selection() {
     };
     let pad_address = format!("{pad_fp}:{pad_num}");
 
-    let mut run_edit = |h: &mut Harness<'_, PcbApp>, cmd: &str, mut params: Value| {
+    let run_edit = |h: &mut Harness<'_, PcbApp>, cmd: &str, mut params: Value| {
         params["expected_revision"] = json!(h.state().session.revision());
         h.state_mut().session.apply(cmd, &params).unwrap();
     };

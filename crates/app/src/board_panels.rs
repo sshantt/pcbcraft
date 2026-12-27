@@ -631,8 +631,11 @@ impl PcbApp {
                             .inner
                             .clicked();
                     }
-                    if state.selection.is_empty() && state.tracks.selected.len() == 1 {
-                        let object_id = state.tracks.selected.iter().next().unwrap().to_string();
+                    if state.selection.is_empty()
+                        && state.tracks.selected.len() == 1
+                        && let Some(single) = state.tracks.selected.iter().next()
+                    {
+                        let object_id = single.to_string();
                         ui.separator();
                         state.rule_explain.show(ui, &mut self.session, target.target.board, &object_id, unit, view_id, revision);
                     }
