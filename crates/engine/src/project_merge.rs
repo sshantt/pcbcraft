@@ -17,8 +17,9 @@ mod three_way;
 use crate::{
     Project,
     board::update::{self, Baseline, Package},
-    directives::AppliedClass,
-    nets::{ClassBinding, State},
+    design_rules::Rule,
+    directives::{AppliedClass, AppliedDirectives, AppliedPair, AppliedRule},
+    nets::{ClassBinding, Pair, State},
     persistence::{
         COMMENT_FLAG_FORMATS, Documents, SIMULATION_SETUP_PATH, UNUSED_DOCUMENT, decode_documents, encode_documents, newest_format,
         oldest_written_format, simulation_setup_flagged,
@@ -216,7 +217,7 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
     if project.board.pad_override_format != pad_history {
         Arc::make_mut(&mut Arc::make_mut(&mut project).board).pad_override_format = pad_history;
     }
-    reconcile_directive_classes(&base_project, &our_project, &their_project, &mut project);
+    reconcile_directive_ownership(&base_project, &our_project, &their_project, &mut project);
     if let Some(packages) = accepted {
         project = accept(project, &packages).map_err(fits)?;
     }
@@ -634,38 +635,265 @@ impl ClassOwnership {
     }
 }
 
-/// Remove active net-class bindings whose last directive owners vanished on opposite sides of the
-/// merge without either copy detaching or manually assigning them. Real manual detachments,
-/// manual assignments and unrelated origins stay untouched.
+/// Reconcile directive-managed board artifacts against manual takeovers, concurrent manual
+/// creations, and opposite-side deletions of the last directive owners.
+fn reconcile_directive_ownership(base: &Project, ours: &Project, theirs: &Project, merged: &mut Arc<Project>) {
+    reconcile_directive_classes(base, ours, theirs, merged);
+    reconcile_directive_rules(base, ours, theirs, merged);
+    reconcile_directive_pairs(base, ours, theirs, merged);
+}
+
+fn active_binding(project: &Project, net: Uuid, binding: &ClassBinding) -> bool {
+    project
+        .net_registry
+        .canonical_record(net)
+        .is_some_and(|record| matches!(record.state, State::Active {}) && record.class_bindings.binary_search(binding).is_ok())
+}
+
+fn owns_binding(map: &BTreeMap<(Uuid, Uuid), ClassOwnership>, net: Uuid, binding: &ClassBinding) -> bool {
+    map.get(&(binding.origin, binding.class)).is_some_and(|entry| entry.owns(net, binding.origin))
+}
+
+fn is_manual_binding(project: &Project, owned: &BTreeMap<(Uuid, Uuid), ClassOwnership>, net: Uuid, binding: &ClassBinding) -> bool {
+    active_binding(project, net, binding) && !owns_binding(owned, net, binding)
+}
+
+/// Reconcile active net-class bindings and directive class ownership across a three-way merge:
+/// restore bindings manually taken over on one side while deleted on the other, detach directive
+/// ownership when either side contributed a manual binding, and prune orphaned bindings whose
+/// last directive owners vanished on opposite sides without either copy detaching them.
 fn reconcile_directive_classes(base: &Project, ours: &Project, theirs: &Project, merged: &mut Arc<Project>) {
-    if base.board.applied_directives.classes.is_empty() {
+    if base.board.applied_directives.classes.is_empty() && merged.board.applied_directives.classes.is_empty() {
         return;
     }
     let base_owned = ClassOwnership::from_applied(&base.board.applied_directives.classes);
     let ours_owned = ClassOwnership::from_applied(&ours.board.applied_directives.classes);
     let theirs_owned = ClassOwnership::from_applied(&theirs.board.applied_directives.classes);
     let merged_owned = ClassOwnership::from_applied(&merged.board.applied_directives.classes);
-    let owns = |map: &BTreeMap<(Uuid, Uuid), ClassOwnership>, net: Uuid, binding: &ClassBinding| {
-        map.get(&(binding.origin, binding.class)).is_some_and(|entry| entry.owns(net, binding.origin))
-    };
     let orphaned = |net: Uuid, binding: &ClassBinding| {
-        owns(&base_owned, net, binding) && owns(&ours_owned, net, binding) && owns(&theirs_owned, net, binding) && !owns(&merged_owned, net, binding)
+        owns_binding(&base_owned, net, binding)
+            && owns_binding(&ours_owned, net, binding)
+            && owns_binding(&theirs_owned, net, binding)
+            && !owns_binding(&merged_owned, net, binding)
     };
-    let needs_prune = merged
-        .net_registry
-        .records
-        .iter()
-        .any(|record| matches!(record.state, State::Active {}) && record.class_bindings.iter().any(|binding| orphaned(record.id, binding)));
-    if !needs_prune {
+
+    let mut restore: BTreeMap<Uuid, Vec<ClassBinding>> = BTreeMap::new();
+    let mut revoke_origins: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
+    let mut detach_descendants: BTreeMap<(Uuid, Uuid), BTreeSet<Uuid>> = BTreeMap::new();
+    let mut needs_prune = false;
+
+    for record in merged.net_registry.records.iter() {
+        if !matches!(record.state, State::Active {}) {
+            continue;
+        }
+        let net = record.id;
+        if !base_owned.is_empty()
+            && let Some(base_record) = base.net_registry.canonical_record(net)
+            && matches!(base_record.state, State::Active {})
+        {
+            let ours_same = ours.net_registry.canonical_record(net) == Some(base_record);
+            let theirs_same = theirs.net_registry.canonical_record(net) == Some(base_record);
+            for binding in &base_record.class_bindings {
+                if record.class_bindings.binary_search(binding).is_ok() || !owns_binding(&base_owned, net, binding) {
+                    continue;
+                }
+                let ours_took_over = ours_same && !owns_binding(&ours_owned, net, binding) && !active_binding(theirs, net, binding);
+                let theirs_took_over = theirs_same && !owns_binding(&theirs_owned, net, binding) && !active_binding(ours, net, binding);
+                if ours_took_over || theirs_took_over {
+                    restore.entry(net).or_default().push(binding.clone());
+                    if owns_binding(&merged_owned, net, binding) {
+                        if binding.origin == net {
+                            revoke_origins.insert((net, binding.class));
+                        } else {
+                            detach_descendants.entry((binding.origin, binding.class)).or_default().insert(net);
+                        }
+                    }
+                }
+            }
+        }
+        for binding in &record.class_bindings {
+            if !merged_owned.is_empty()
+                && owns_binding(&merged_owned, net, binding)
+                && (is_manual_binding(ours, &ours_owned, net, binding) || is_manual_binding(theirs, &theirs_owned, net, binding))
+            {
+                if binding.origin == net {
+                    revoke_origins.insert((net, binding.class));
+                } else {
+                    detach_descendants.entry((binding.origin, binding.class)).or_default().insert(net);
+                }
+            } else if !base_owned.is_empty() && orphaned(net, binding) {
+                needs_prune = true;
+            }
+        }
+    }
+
+    if restore.is_empty() && revoke_origins.is_empty() && detach_descendants.is_empty() && !needs_prune {
+        return;
+    }
+
+    let project = Arc::make_mut(merged);
+    if !restore.is_empty() || needs_prune {
+        let registry = Arc::make_mut(&mut project.net_registry);
+        let records = Arc::make_mut(&mut registry.records);
+        for record in records.iter_mut() {
+            if !matches!(record.state, State::Active {}) {
+                continue;
+            }
+            let net = record.id;
+            if needs_prune && !record.class_bindings.is_empty() {
+                record.class_bindings.retain(|binding| !orphaned(net, binding));
+            }
+            if let Some(restored) = restore.remove(&net) {
+                for binding in restored {
+                    if let Err(pos) = record.class_bindings.binary_search(&binding) {
+                        record.class_bindings.insert(pos, binding);
+                    }
+                }
+            }
+        }
+    }
+    if !detach_descendants.is_empty() {
+        let classes = &mut Arc::make_mut(&mut Arc::make_mut(&mut project.board).applied_directives).classes;
+        for item in classes.iter_mut() {
+            if let Some(nets) = detach_descendants.get(&(item.net, item.class)) {
+                item.detached_descendants.extend(nets.iter().copied());
+            }
+        }
+    }
+    if !revoke_origins.is_empty() || !detach_descendants.is_empty() {
+        let records = project.net_registry.records.clone();
+        AppliedDirectives::revoke_class_on_net(&mut project.board, &records, &revoke_origins);
+    }
+}
+
+fn find_rule(project: &Project, id: Uuid) -> Option<&Arc<Rule>> {
+    project.design_rules().binary_search_by_key(&id, |rule| rule.id).ok().map(|index| &project.design_rules()[index])
+}
+
+fn owns_rule(board: Option<Uuid>, applied: &BTreeMap<Uuid, &AppliedRule>, rule: &Rule) -> bool {
+    board.is_some_and(|board| applied.get(&rule.id).is_some_and(|item| item.matches_rule(rule, board)))
+}
+
+/// Preserve directive-owned rules that one copy manually took over while the other deleted the
+/// directive, and detach directive ownership when a surviving rule matches a manual rule on
+/// either side.
+fn reconcile_directive_rules(base: &Project, ours: &Project, theirs: &Project, merged: &mut Arc<Project>) {
+    if base.board.applied_directives.rules.is_empty() && merged.board.applied_directives.rules.is_empty() {
+        return;
+    }
+    let base_board = base.board_target().map(|target| target.board);
+    let ours_board = ours.board_target().map(|target| target.board);
+    let theirs_board = theirs.board_target().map(|target| target.board);
+    let merged_board = merged.board_target().map(|target| target.board);
+    let ours_applied: BTreeMap<Uuid, &AppliedRule> = ours.board.applied_directives.rules.iter().map(|item| (item.rule, item)).collect();
+    let theirs_applied: BTreeMap<Uuid, &AppliedRule> = theirs.board.applied_directives.rules.iter().map(|item| (item.rule, item)).collect();
+
+    let mut restore: Vec<Arc<Rule>> = Vec::new();
+    let mut revoke: BTreeSet<Uuid> = BTreeSet::new();
+    for item in &base.board.applied_directives.rules {
+        let Some(base_rule) = find_rule(base, item.rule) else { continue };
+        if !base_board.is_some_and(|board| item.matches_rule(base_rule, board)) || find_rule(merged, item.rule).is_some() {
+            continue;
+        }
+        let ours_rule = find_rule(ours, item.rule);
+        let theirs_rule = find_rule(theirs, item.rule);
+        let ours_took_over = ours_rule == Some(base_rule) && !owns_rule(ours_board, &ours_applied, base_rule) && theirs_rule.is_none();
+        let theirs_took_over = theirs_rule == Some(base_rule) && !owns_rule(theirs_board, &theirs_applied, base_rule) && ours_rule.is_none();
+        if ours_took_over || theirs_took_over {
+            restore.push(base_rule.clone());
+            revoke.insert(item.rule);
+        }
+    }
+
+    for item in &merged.board.applied_directives.rules {
+        let Some(merged_rule) = find_rule(merged, item.rule) else { continue };
+        if !merged_board.is_some_and(|board| item.matches_rule(merged_rule, board)) {
+            continue;
+        }
+        let ours_manual = find_rule(ours, item.rule).is_some_and(|rule| rule == merged_rule && !owns_rule(ours_board, &ours_applied, rule));
+        let theirs_manual = find_rule(theirs, item.rule).is_some_and(|rule| rule == merged_rule && !owns_rule(theirs_board, &theirs_applied, rule));
+        if ours_manual || theirs_manual {
+            revoke.insert(item.rule);
+        }
+    }
+
+    if restore.is_empty() && revoke.is_empty() {
         return;
     }
     let project = Arc::make_mut(merged);
-    let registry = Arc::make_mut(&mut project.net_registry);
-    let records = Arc::make_mut(&mut registry.records);
-    for record in records.iter_mut() {
-        if matches!(record.state, State::Active {}) && !record.class_bindings.is_empty() {
-            let net = record.id;
-            record.class_bindings.retain(|binding| !orphaned(net, binding));
+    if !restore.is_empty() {
+        let rules = Arc::make_mut(&mut project.design_rules);
+        for rule in restore {
+            if let Err(pos) = rules.binary_search_by_key(&rule.id, |existing| existing.id) {
+                rules.insert(pos, rule);
+            }
         }
+    }
+    if !revoke.is_empty() {
+        AppliedDirectives::revoke_rules(&mut project.board, &revoke);
+    }
+}
+
+fn find_pair(project: &Project, id: Uuid) -> Option<&Arc<Pair>> {
+    project.differential_pairs().binary_search_by_key(&id, |pair| pair.id).ok().map(|index| &project.differential_pairs()[index])
+}
+
+fn owns_pair(applied: &BTreeMap<Uuid, &AppliedPair>, pair: &Pair) -> bool {
+    applied.get(&pair.id).is_some_and(|item| item.matches_pair_fields(pair))
+}
+
+/// Preserve directive-owned pairs that one copy manually took over while the other deleted the
+/// directive, and detach directive ownership when a surviving pair matches a manual pair on
+/// either side.
+fn reconcile_directive_pairs(base: &Project, ours: &Project, theirs: &Project, merged: &mut Arc<Project>) {
+    if base.board.applied_directives.pairs.is_empty() && merged.board.applied_directives.pairs.is_empty() {
+        return;
+    }
+    let ours_applied: BTreeMap<Uuid, &AppliedPair> = ours.board.applied_directives.pairs.iter().map(|item| (item.pair, item)).collect();
+    let theirs_applied: BTreeMap<Uuid, &AppliedPair> = theirs.board.applied_directives.pairs.iter().map(|item| (item.pair, item)).collect();
+
+    let mut restore: Vec<Arc<Pair>> = Vec::new();
+    let mut revoke: BTreeSet<Uuid> = BTreeSet::new();
+    for item in &base.board.applied_directives.pairs {
+        let Some(base_pair) = find_pair(base, item.pair) else { continue };
+        if !item.matches_pair_fields(base_pair) || find_pair(merged, item.pair).is_some() {
+            continue;
+        }
+        let ours_pair = find_pair(ours, item.pair);
+        let theirs_pair = find_pair(theirs, item.pair);
+        let ours_took_over = ours_pair == Some(base_pair) && !owns_pair(&ours_applied, base_pair) && theirs_pair.is_none();
+        let theirs_took_over = theirs_pair == Some(base_pair) && !owns_pair(&theirs_applied, base_pair) && ours_pair.is_none();
+        if ours_took_over || theirs_took_over {
+            restore.push(base_pair.clone());
+            revoke.insert(item.pair);
+        }
+    }
+
+    for item in &merged.board.applied_directives.pairs {
+        let Some(merged_pair) = find_pair(merged, item.pair) else { continue };
+        if !item.matches_pair_fields(merged_pair) {
+            continue;
+        }
+        let ours_manual = find_pair(ours, item.pair).is_some_and(|pair| pair == merged_pair && !owns_pair(&ours_applied, pair));
+        let theirs_manual = find_pair(theirs, item.pair).is_some_and(|pair| pair == merged_pair && !owns_pair(&theirs_applied, pair));
+        if ours_manual || theirs_manual {
+            revoke.insert(item.pair);
+        }
+    }
+
+    if restore.is_empty() && revoke.is_empty() {
+        return;
+    }
+    let project = Arc::make_mut(merged);
+    if !restore.is_empty() {
+        let pairs = Arc::make_mut(&mut Arc::make_mut(&mut project.net_registry).pairs);
+        for pair in restore {
+            if let Err(pos) = pairs.binary_search_by_key(&pair.id, |existing| existing.id) {
+                pairs.insert(pos, pair);
+            }
+        }
+    }
+    if !revoke.is_empty() && project.board.applied_directives.pairs.iter().any(|item| revoke.contains(&item.pair)) {
+        Arc::make_mut(&mut Arc::make_mut(&mut project.board).applied_directives).pairs.retain(|item| !revoke.contains(&item.pair));
     }
 }

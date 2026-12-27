@@ -825,6 +825,206 @@ fn directive_merge_reconciles_two_owner_opposite_class_deletions() {
     }
 }
 
+/// F1/F2: Manual takeovers of directive-managed classes, rules and pairs must not be silently
+/// deleted when the other copy removes the last owning directive, and a concurrently created
+/// manual class assignment must not acquire directive deletion authority on merge.
+#[test]
+fn directive_merge_preserves_manual_takeovers_and_concurrent_manual_assignments() {
+    let (seed, nets, class) = directive_merge_seed();
+    let net = nets[0];
+    let neg = nets[1];
+    let d1 = json!({"id": uuid::Uuid::from_u128(1), "net": net, "entries": [{"kind": "class", "class": class}]});
+    let d2 = json!({"id": uuid::Uuid::from_u128(2), "net": net, "entries": [{"kind": "class", "class": class}]});
+
+    // F1a: Manual class takeover (remove + re-add C on net) vs removal of all owning directives.
+    let base_two = with_applied_directives(&seed, json!([d1, d2]));
+    let manually_reassigned = edited(&base_two, |session| {
+        let project = session.project().unwrap();
+        let target = json!({"kind": "persistent", "project": project.id(), "scope": project.net_scope(), "net": net});
+        apply(session, crate::nets::SET_CLASSES, json!({"target": target, "classes": []}));
+        apply(session, crate::nets::SET_CLASSES, json!({"target": target, "classes": [class]}));
+    });
+    let expected_class = vec![ClassBinding { class, origin: net }];
+    let clear_all = with_applied_directives(&base_two, json!([]));
+    for (ours, theirs) in [(&manually_reassigned, &clear_all), (&clear_all, &manually_reassigned)] {
+        let merged = merge(&base_two, ours, theirs, None).unwrap();
+        let parsed = parse(&merged.documents).unwrap();
+        assert!(board(&parsed).unwrap().get("applied_directives").is_none());
+        let project = decode_documents(&merged.documents).unwrap();
+        assert!(project.schematic_directives().is_empty());
+        assert!(project.board.applied_directives.is_empty());
+        assert_eq!(project.net_registry.record(net).unwrap().class_bindings, expected_class);
+        let mut session = open(&merged.documents);
+        update_board(&mut session);
+        assert!(session.project().unwrap().board.applied_directives.is_empty());
+        assert_eq!(session.project().unwrap().net_registry.record(net).unwrap().class_bindings, expected_class);
+    }
+    // Negative control: removing the class manually without re-adding must not invent ownership.
+    let manually_removed = edited(&base_two, |session| {
+        let project = session.project().unwrap();
+        let target = json!({"kind": "persistent", "project": project.id(), "scope": project.net_scope(), "net": net});
+        apply(session, crate::nets::SET_CLASSES, json!({"target": target, "classes": []}));
+    });
+    for (ours, theirs) in [(&manually_removed, &clear_all), (&clear_all, &manually_removed)] {
+        let merged = merge(&base_two, ours, theirs, None).unwrap();
+        let project = decode_documents(&merged.documents).unwrap();
+        assert!(project.net_registry.record(net).unwrap().class_bindings.is_empty());
+        assert!(project.board.applied_directives.is_empty());
+    }
+
+    // F1b: Identical revision-1 rule manually reimported under its old ID vs directive deletion.
+    let rule_dir = json!({
+        "id": uuid::Uuid::from_u128(10),
+        "net": net,
+        "entries": [{"kind": "rule", "property": "clearance_nm", "value_nm": 250_000, "priority": 7}]
+    });
+    let base_rule = with_applied_directives(&seed, json!([rule_dir]));
+    let expected_rule = decode_documents(&base_rule).unwrap().design_rules()[0].clone();
+    assert_eq!(expected_rule.revision, 1);
+    let manual_rule = edited(&base_rule, |session| {
+        let exported = session.execute(crate::rule_set::EXPORT, &json!({"name": "Takeover"})).unwrap()["rule_set"].clone();
+        apply(session, crate::design_rules::REMOVE, json!({"rule": expected_rule.id}));
+        let review = session.execute(crate::rule_set::PREVIEW, &json!({"document": exported})).unwrap();
+        assert_eq!((&review["unresolved"], &review["errors"]), (&json!([]), &json!([])), "{review}");
+        apply(session, crate::rule_set::IMPORT, json!({"document": exported, "acceptance": review["acceptance"]}));
+    });
+    assert!(decode_documents(&manual_rule).unwrap().board.applied_directives.rules.is_empty());
+    assert_eq!(decode_documents(&manual_rule).unwrap().design_rules()[0], expected_rule);
+    let deleted_rule_dir = with_applied_directives(&base_rule, json!([]));
+    for (ours, theirs) in [(&manual_rule, &deleted_rule_dir), (&deleted_rule_dir, &manual_rule)] {
+        let merged = merge(&base_rule, ours, theirs, None).unwrap();
+        let parsed = parse(&merged.documents).unwrap();
+        assert!(board(&parsed).unwrap().get("applied_directives").is_none());
+        let project = decode_documents(&merged.documents).unwrap();
+        assert!(project.schematic_directives().is_empty());
+        assert!(project.board.applied_directives.is_empty());
+        assert_eq!(project.design_rules(), std::slice::from_ref(&expected_rule));
+        let mut session = open(&merged.documents);
+        update_board(&mut session);
+        assert_eq!(session.project().unwrap().design_rules(), std::slice::from_ref(&expected_rule));
+        assert!(session.project().unwrap().board.applied_directives.is_empty());
+    }
+    // Negative control: plain manual rule removal vs directive deletion keeps rule absent.
+    let removed_rule_only = edited(&base_rule, |session| {
+        apply(session, crate::design_rules::REMOVE, json!({"rule": expected_rule.id}));
+    });
+    for (ours, theirs) in [(&removed_rule_only, &deleted_rule_dir), (&deleted_rule_dir, &removed_rule_only)] {
+        let merged = merge(&base_rule, ours, theirs, None).unwrap();
+        let project = decode_documents(&merged.documents).unwrap();
+        assert!(project.design_rules().is_empty());
+        assert!(project.board.applied_directives.is_empty());
+    }
+
+    // F1c: Same-ID pair manually recreated vs directive deletion.
+    let pair_dir = json!({
+        "id": uuid::Uuid::from_u128(11),
+        "net": net,
+        "entries": [{"kind": "pair", "negative": neg, "name": "Link", "gap_nm": 150_000}]
+    });
+    let base_pair = with_applied_directives(&seed, json!([pair_dir]));
+    let expected_pair = decode_documents(&base_pair).unwrap().differential_pairs()[0].clone();
+    let manual_pair = edited(&base_pair, |session| {
+        apply(session, crate::nets::REMOVE_PAIR, json!({"pair": expected_pair.id}));
+        apply(
+            session,
+            crate::nets::CREATE_PAIR,
+            json!({"pair": expected_pair.id, "name": expected_pair.name, "positive": expected_pair.positive, "negative": expected_pair.negative}),
+        );
+    });
+    assert!(decode_documents(&manual_pair).unwrap().board.applied_directives.pairs.is_empty());
+    assert_eq!(decode_documents(&manual_pair).unwrap().differential_pairs()[0], expected_pair);
+    let deleted_pair_dir = with_applied_directives(&base_pair, json!([]));
+    for (ours, theirs) in [(&manual_pair, &deleted_pair_dir), (&deleted_pair_dir, &manual_pair)] {
+        let merged = merge(&base_pair, ours, theirs, None).unwrap();
+        let parsed = parse(&merged.documents).unwrap();
+        assert!(board(&parsed).unwrap().get("applied_directives").is_none());
+        let project = decode_documents(&merged.documents).unwrap();
+        assert!(project.schematic_directives().is_empty());
+        assert!(project.board.applied_directives.is_empty());
+        assert_eq!(project.differential_pairs(), std::slice::from_ref(&expected_pair));
+        let mut session = open(&merged.documents);
+        update_board(&mut session);
+        assert_eq!(session.project().unwrap().differential_pairs(), std::slice::from_ref(&expected_pair));
+        assert!(session.project().unwrap().board.applied_directives.is_empty());
+    }
+    // Negative control: plain manual pair removal vs directive deletion keeps pair absent.
+    let removed_pair_only = edited(&base_pair, |session| {
+        apply(session, crate::nets::REMOVE_PAIR, json!({"pair": expected_pair.id}));
+    });
+    for (ours, theirs) in [(&removed_pair_only, &deleted_pair_dir), (&deleted_pair_dir, &removed_pair_only)] {
+        let merged = merge(&base_pair, ours, theirs, None).unwrap();
+        let project = decode_documents(&merged.documents).unwrap();
+        assert!(project.differential_pairs().is_empty());
+        assert!(project.board.applied_directives.is_empty());
+    }
+
+    // F2: Concurrent manual class assignment vs directive class assignment from unassigned seed.
+    let manual_assign = edited(&seed, |session| {
+        let project = session.project().unwrap();
+        let target = json!({"kind": "persistent", "project": project.id(), "scope": project.net_scope(), "net": net});
+        apply(session, crate::nets::SET_CLASSES, json!({"target": target, "classes": [class]}));
+    });
+    let directive_assign = with_applied_directives(&seed, json!([d1]));
+    for (ours, theirs) in [(&manual_assign, &directive_assign), (&directive_assign, &manual_assign)] {
+        let merged = merge(&seed, ours, theirs, None).unwrap();
+        let parsed = parse(&merged.documents).unwrap();
+        assert!(board(&parsed).unwrap().get("applied_directives").is_none());
+        let project = decode_documents(&merged.documents).unwrap();
+        assert_eq!(project.schematic_directives().len(), 1);
+        assert!(project.board.applied_directives.is_empty());
+        assert_eq!(project.net_registry.record(net).unwrap().class_bindings, expected_class);
+        // Reopen, run Update PCB (must not acquire ownership), then delete D1 and apply: C survives.
+        let mut session = open(&merged.documents);
+        update_board(&mut session);
+        assert!(session.project().unwrap().board.applied_directives.is_empty());
+        assert_eq!(session.project().unwrap().net_registry.record(net).unwrap().class_bindings, expected_class);
+        let project_id = session.project().unwrap().id();
+        apply(&mut session, crate::directives::SET, json!({"project": project_id, "directives": []}));
+        update_board(&mut session);
+        assert!(session.project().unwrap().board.applied_directives.is_empty());
+        assert_eq!(session.project().unwrap().net_registry.record(net).unwrap().class_bindings, expected_class);
+    }
+
+    // F2b: Concurrent manual rule import vs directive rule creation with identical rule record.
+    let manual_rule_from_seed = edited(&seed, |session| {
+        let exported = open(&base_rule).execute(crate::rule_set::EXPORT, &json!({"name": "SeedRule"})).unwrap()["rule_set"].clone();
+        let review = session.execute(crate::rule_set::PREVIEW, &json!({"document": exported})).unwrap();
+        assert_eq!((&review["unresolved"], &review["errors"]), (&json!([]), &json!([])), "{review}");
+        apply(session, crate::rule_set::IMPORT, json!({"document": exported, "acceptance": review["acceptance"]}));
+    });
+    for (ours, theirs) in [(&manual_rule_from_seed, &base_rule), (&base_rule, &manual_rule_from_seed)] {
+        let merged = merge(&seed, ours, theirs, None).unwrap();
+        let project = decode_documents(&merged.documents).unwrap();
+        assert!(project.board.applied_directives.is_empty());
+        assert_eq!(project.design_rules(), std::slice::from_ref(&expected_rule));
+        let mut session = open(&merged.documents);
+        let project_id = session.project().unwrap().id();
+        apply(&mut session, crate::directives::SET, json!({"project": project_id, "directives": []}));
+        update_board(&mut session);
+        assert_eq!(session.project().unwrap().design_rules(), std::slice::from_ref(&expected_rule));
+    }
+
+    // F2c: Concurrent manual pair creation vs directive pair creation with identical pair record.
+    let manual_pair_from_seed = edited(&seed, |session| {
+        apply(
+            session,
+            crate::nets::CREATE_PAIR,
+            json!({"pair": expected_pair.id, "name": expected_pair.name, "positive": expected_pair.positive, "negative": expected_pair.negative}),
+        );
+    });
+    for (ours, theirs) in [(&manual_pair_from_seed, &base_pair), (&base_pair, &manual_pair_from_seed)] {
+        let merged = merge(&seed, ours, theirs, None).unwrap();
+        let project = decode_documents(&merged.documents).unwrap();
+        assert!(project.board.applied_directives.is_empty());
+        assert_eq!(project.differential_pairs(), std::slice::from_ref(&expected_pair));
+        let mut session = open(&merged.documents);
+        let project_id = session.project().unwrap().id();
+        apply(&mut session, crate::directives::SET, json!({"project": project_id, "directives": []}));
+        update_board(&mut session);
+        assert_eq!(session.project().unwrap().differential_pairs(), std::slice::from_ref(&expected_pair));
+    }
+}
+
 /// The base holds an unaccepted directive with a differential pair and a design rule. Both
 /// copies run Update PCB and each adds its own track. Because directive transfer derives
 /// repeatable identities, the merge succeeds with exactly one pair, one rule, and both tracks.
