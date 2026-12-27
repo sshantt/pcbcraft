@@ -258,18 +258,24 @@ or dropping a dimension they use. Set and rule identities are not interchangeabl
 `rules.explain` runs the same shared unary rule resolver as `rules.inspect` and
 returns the full resolution explanation for either one selected copper object
 (`object`) or an explicit selector (`net`, `part_instance`, `object_kind`,
-`layer`, `at`). `object` cannot be combined with `net`, `part_instance`, or
-`object_kind`; when `object` is a track, arc, or single-layer zone, an explicit
-`layer` must match that object's layer. Omit `kind` to explain all eleven rule
-kinds together, or pass `kind` to inspect one dimension. Pass
-`"include_non_matching":true` to include rules whose scope does not match the
-target, together with their mismatch axes.
+`layer`, `at`). `object` excludes `net`, `part_instance`, and `object_kind`,
+while `layer` and `at` may accompany either form; when `object` is a track,
+arc, or single-layer zone, an explicit `layer` must match that object's layer.
+UUID object inputs are accepted case-insensitively and normalized to canonical
+lowercase in `target.object`. Copper islands with conflicting intended nets or
+an inactive explicit via assignment are rejected rather than silently retargeted;
+pads without projected copper lands (such as unconfigured stackups or
+center-only markers) resolve from their accepted pad membership. Omit `kind` to
+explain all eleven rule kinds together, or pass `kind` to inspect one
+dimension. Pass `"include_non_matching":true` to include rules whose scope does
+not match the target, together with their mismatch axes.
 
 Each entry in `kinds` reports:
 
-- `status`: `resolved`, `conflict`, or `none`.
-- `effective_value_nm`, `level`, and `policy` (matching `rules.inspect`
-  resolution).
+- `status`: `resolved`, `conflict`, or `no_rule`.
+- `effective_value_nm` and `level` (matching `rules.inspect` resolution), plus
+  `policy` (always present on every kind in `rules.explain`; `rules.inspect`
+  omits `policy` when no rule matched).
 - `combining`: `true` whenever two or more enabled rules tie at the winning
   rank. `rules.explain` never fabricates a single winner when constraints
   combine; instead `active_rules` lists every contributing rule that attains
@@ -280,15 +286,22 @@ Each entry in `kinds` reports:
   `conflicting`, `outranked`, `disabled`, or `not_matching`), `outranked_by`
   (`level`, `layer`, or `priority` — never `id`), `mismatches`, and plain-text
   `reason`.
-- `warnings` and `conflicts`: equal-rank combining warnings, preference
-  disagreements, and cross-property hard-limit/preference contradictions.
+- `warnings`, `conflicts`, and `related_rules`: equal-rank combining warnings,
+  preference disagreements, cross-property hard-limit/preference contradictions,
+  and deduplicated provenance and reasons (`related_rules`, omitted when empty)
+  for rules of other kinds cited in `conflicts` even when filtered to one `kind`.
 
-Class-pair rules (`class_pair`) are unary-incompatible and counted in
-`class_pair_rules_excluded` (and listed with mismatch `"class_pair"` when
-`include_non_matching` is `true`). In PCB Layout, selecting one track, arc,
-via, pad, or zone shows a collapsible read-only **Design rules** section in
-**Properties** populated from `rules.explain`, so the inspector and MCP present
-the same result for the same selection.
+Single-object resolution counts excluded pairwise `class_pair` rules in
+`class_pair_rules_excluded`; with `"include_non_matching":true`, returned
+clearance entries for pairs include `"class_pair"` among their `mismatches`.
+When the query omits `layer` or `at` while enabled rules in scope constrain
+that dimension, `unevaluated_scope_dimensions` lists each omitted dimension
+(`layer` or `region`), rule count, affected kinds, and reason instead of hiding
+incomplete evaluation. In PCB Layout, selecting one track, arc, via, pad, or
+zone shows a collapsible read-only **Design rules** section in **Properties**
+populated from `rules.explain`, displaying rule and rule-set IDs/revisions and
+any unevaluated scope notices so the inspector and MCP present the same result
+for the same selection.
 
 ## Commands
 

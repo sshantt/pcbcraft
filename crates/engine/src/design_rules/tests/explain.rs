@@ -385,3 +385,316 @@ fn explain_preserves_hard_limit_when_preference_conflicts() {
     assert_eq!(pref_row["entries"][0]["status"], "conflicting");
     assert!(!pref_row["conflicts"].as_array().unwrap().is_empty());
 }
+
+/// F1: A via with an inactive (retired) explicit net assignment is rejected as unresolved both on
+/// its own and when touching an active-net pad, and attached routed copper on that island is also
+/// rejected rather than silently adopting the active net's rules.
+#[test]
+fn explain_rejects_retired_via_alone_touching_pad_and_attached_copper() {
+    let mut s = routed_fixture();
+    let board = board_id(&s);
+    let top = copper_layers(&s)[0];
+
+    let (pad_address, pad_center) = {
+        let v = view(&s);
+        let fp = v.footprints().find(|fp| !fp.component.is_empty()).unwrap();
+        let pad = fp.pads.iter().find(|p| p.net.is_some() && p.copper.is_some()).unwrap();
+        (format!("{}:{}", fp.id, pad.number), pad.center)
+    };
+    let sig_class = class(&mut s, "ActiveSig");
+    let _sig_net = assign_pad_to_classes(&mut s, &pad_address, &[sig_class]);
+    create(&mut s, definition("Active Sig Clearance", "clearance_nm", json!({"net_classes":[sig_class]}), 333_000));
+
+    // Create a schematic net label GND, promote it via an explicit via assignment, then retire it
+    // by deleting the net label.
+    edit(&mut s, crate::net_labels::ADD, json!({"name":"GND","style":"global","x_nm":-50_000_000,"y_nm":0})).unwrap();
+    let gnd_label_id = s.project().unwrap().net_labels().iter().find(|label| label.name == "GND").unwrap().object_id();
+    let registry = s.project().unwrap().inspect_net_registry().unwrap();
+    let gnd_row = registry["nets"].as_array().unwrap().iter().find(|row| row["name"] == "GND").unwrap();
+    let gnd_target = json!({"kind":"derived","anchor":gnd_row["anchor"]});
+    let free = Point { x_nm: -30_000_000, y_nm: -30_000_000 };
+    edit(&mut s, crate::ADD_VIA, json!({"board":board,"at":free,"target":gnd_target})).unwrap();
+    let retired_via = view(&s).vias().last().unwrap().id;
+    edit(&mut s, crate::net_labels::DELETE, json!({"id":gnd_label_id})).unwrap();
+    assert_eq!(
+        view(&s).inspect_vias().iter().find(|row| row["id"] == json!(retired_via)).unwrap()["net_state"],
+        "retired",
+        "via must carry a retired explicit net assignment"
+    );
+
+    // 1. Retired via alone must fail closed (never report unassigned).
+    let alone = s.execute(EXPLAIN, &json!({"board":board,"object":retired_via,"mode":"live"}));
+    assert!(matches!(alone, Err(CommandError::Unavailable(_))), "retired via alone must be rejected: {alone:?}");
+
+    // 2. Move the retired via onto the active pad and attach a track segment to that island.
+    let move_params = json!({"vias":[retired_via],"dx_nm":pad_center.x_nm - free.x_nm,"dy_nm":pad_center.y_nm - free.y_nm});
+    edit(&mut s, crate::board::track::MOVE_TRACKS, move_params).unwrap();
+    let track_end = Point { x_nm: pad_center.x_nm + 3_000_000, y_nm: pad_center.y_nm };
+    edit(&mut s, crate::ADD_TRACKS, json!({"board":board,"layer":top,"width_nm":250_000,"points":[pad_center, track_end]})).unwrap();
+    let attached_track = view(&s).tracks().last().unwrap().id;
+
+    // Retired via touching the active pad, the attached track, and the pad itself must all refuse
+    // instead of silently applying ActiveSig's 333k rule.
+    for (label, target_obj) in [("retired via on pad", retired_via.to_string()), ("attached track", attached_track.to_string()), ("pad", pad_address)] {
+        let err = s.execute(EXPLAIN, &json!({"board":board,"object":target_obj,"mode":"live"}));
+        assert!(matches!(err, Err(CommandError::Unavailable(_))), "{label} must reject unresolved copper: {err:?}");
+    }
+}
+
+/// F2: Pads without projected copper lands (boards lacking stack setup and legacy center-only
+/// markers) resolve accepted net membership rather than reporting Unknown or Unassigned.
+#[test]
+fn explain_resolves_pads_without_projected_lands_and_center_only_markers() {
+    use crate::{PLACE_FOOTPRINT, PLACE_SYMBOL, board::view::CopperLayers};
+
+    // 1. Board without stack setup: physical pads have copper geometry but Unconfigured layers
+    //    (so no projected copper land).
+    let mut s = board_fixture();
+    let board = board_id(&s);
+    assert!(view(&s).setup().is_none(), "fresh board has no stack setup");
+    edit(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0})).unwrap();
+    let sym1 = s.project().unwrap().symbols().last().unwrap().id();
+    edit(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":20_000_000,"y_nm":0})).unwrap();
+    let sym2 = s.project().unwrap().symbols().last().unwrap().id();
+    edit(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":sym1,"terminal":"1"},"to":{"symbol":sym2,"terminal":"1"}})).unwrap();
+    edit(&mut s, PLACE_FOOTPRINT, json!({"symbol":sym1,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0})).unwrap();
+    edit(
+        &mut s,
+        PLACE_FOOTPRINT,
+        json!({"symbol":sym2,"definition":crate::board::FOOTPRINT_DEFINITION,"pin_1_pad":1,"x_nm":10_000_000,"y_nm":0}),
+    )
+    .unwrap();
+
+    // Assign the connected schematic net to a class and add a class-scoped rule.
+    let target = {
+        let project = s.project().unwrap();
+        project.net_class_target_for_endpoint(project.sheet_target(), project.wires()[0].endpoints()[0]).unwrap().unwrap()
+    };
+    let cls = class(&mut s, "UnconfiguredClass");
+    edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[cls]})).unwrap();
+    let net = s.project().unwrap().class_target(&target).unwrap().0.expect("expected persistent net");
+    create(&mut s, definition("Unconfigured Pad Rule", "clearance_nm", json!({"net_classes":[cls]}), 320_000));
+
+    let (unconfigured_pad, marker_pad) = {
+        let v = view(&s);
+        let fps: Vec<_> = v.footprints().collect();
+        let physical = fps.iter().find(|fp| fp.definition == "resistor-0402").unwrap();
+        let p_pad = physical.pads.iter().find(|p| p.number == "1").unwrap();
+        assert!(p_pad.copper.is_some());
+        assert!(matches!(p_pad.copper_layers, Some(CopperLayers::Unconfigured { .. })));
+        assert!(p_pad.net_membership.is_some());
+
+        let marker = fps.iter().find(|fp| fp.definition == crate::board::FOOTPRINT_DEFINITION).unwrap();
+        let m_pad = marker.pads.iter().find(|p| p.number == "1").unwrap();
+        assert!(m_pad.copper.is_none());
+        assert!(m_pad.net_membership.is_some());
+        (format!("{}:{}", physical.id, p_pad.number), format!("{}:{}", marker.id, m_pad.number))
+    };
+
+    for pad_address in [&unconfigured_pad, &marker_pad] {
+        let reply = explain(&mut s, json!({"board":board,"object":pad_address,"mode":"live","kind":"clearance_nm"}));
+        assert_eq!(reply["target"]["object_kind"], "pad", "{pad_address}: {reply:#}");
+        assert_eq!(reply["target"]["net"], net.to_string(), "{pad_address}: {reply:#}");
+        assert_eq!(reply["target"]["net_state"], "persistent", "{pad_address}: {reply:#}");
+        assert_eq!(reply["target"]["net_classes"], json!([cls]), "{pad_address}: {reply:#}");
+        assert_eq!(kind_row(&reply, "clearance_nm")["effective_value_nm"], 320_000, "{pad_address}: {reply:#}");
+    }
+}
+
+/// F4: Filtering `rules.explain` by `kind` still returns full provenance (`source`, set revision,
+/// display name and reason) for rules of other kinds participating in a cross-property conflict.
+#[test]
+fn explain_kind_filtered_conflicts_retain_related_rule_provenance() {
+    let mut s = board_fixture();
+    let board = board_id(&s);
+    let set_id = create_set(&mut s, "Via Cap Set", json!({"max_via_diameter_nm": 700_000, "preferred_track_width_nm": 180_000}));
+
+    let via_min = create(&mut s, definition("Inline Min Via", "min_via_diameter_nm", json!({"boards":[board]}), 800_000));
+    let via_max = create(
+        &mut s,
+        json!({
+            "name":"Named Max Via","kind":"max_via_diameter_nm","scope":{"boards":[board]},"rule_set":set_id,
+            "priority":0,"enabled":{"live":true,"full":true}
+        }),
+    );
+    let width_min = create(&mut s, definition("Inline Min Width", "min_track_width_nm", json!({"boards":[board]}), 350_000));
+    let width_pref = create(
+        &mut s,
+        json!({
+            "name":"Named Pref Width","kind":"preferred_track_width_nm","scope":{"boards":[board]},"rule_set":set_id,
+            "priority":0,"enabled":{"live":true,"full":true}
+        }),
+    );
+
+    // 1. Filtered to min_via_diameter_nm: related_rules supplies full provenance for Named Max Via.
+    let filtered_min = explain(&mut s, json!({"board":board,"mode":"live","kind":"min_via_diameter_nm"}));
+    assert_eq!(filtered_min["kinds"].as_array().unwrap().len(), 1);
+    let min_row = kind_row(&filtered_min, "min_via_diameter_nm");
+    assert_eq!(min_row["status"], "conflict");
+    let related = min_row["related_rules"].as_array().expect("expected related_rules for cross-kind conflict");
+    assert_eq!(related.len(), 1);
+    assert_eq!(related[0]["id"], via_max.to_string());
+    assert_eq!(related[0]["name"], "Named Max Via");
+    assert_eq!(related[0]["kind"], "max_via_diameter_nm");
+    assert_eq!(related[0]["value_nm"], 700_000);
+    assert_eq!(related[0]["source"], json!({"kind":"rule_set","id":set_id,"revision":1,"name":"Via Cap Set"}));
+    assert!(!related[0]["reason"].as_str().unwrap().is_empty());
+
+    // Filtered to max_via_diameter_nm: related_rules supplies full provenance for Inline Min Via.
+    let filtered_max = explain(&mut s, json!({"board":board,"mode":"live","kind":"max_via_diameter_nm"}));
+    let max_related = kind_row(&filtered_max, "max_via_diameter_nm")["related_rules"].as_array().unwrap();
+    assert_eq!(max_related.len(), 1);
+    assert_eq!(max_related[0]["id"], via_min.to_string());
+    assert_eq!(max_related[0]["source"], json!({"kind":"inline"}));
+
+    // 2. Preference vs hard limit: both sides carry related_rules provenance when kind-filtered.
+    let filtered_pref = explain(&mut s, json!({"board":board,"mode":"live","kind":"preferred_track_width_nm"}));
+    let pref_row = kind_row(&filtered_pref, "preferred_track_width_nm");
+    assert_eq!(pref_row["status"], "conflict");
+    let pref_related = pref_row["related_rules"].as_array().unwrap();
+    assert_eq!(pref_related.len(), 1);
+    assert_eq!(pref_related[0]["id"], width_min.to_string());
+    assert_eq!(pref_related[0]["kind"], "min_track_width_nm");
+    assert_eq!(pref_related[0]["source"], json!({"kind":"inline"}));
+    assert_eq!(pref_related[0]["status"], "active");
+
+    let filtered_hard = explain(&mut s, json!({"board":board,"mode":"live","kind":"min_track_width_nm"}));
+    let hard_row = kind_row(&filtered_hard, "min_track_width_nm");
+    assert_eq!(hard_row["status"], "resolved");
+    assert_eq!(hard_row["effective_value_nm"], 350_000);
+    let hard_related = hard_row["related_rules"].as_array().unwrap();
+    assert_eq!(hard_related.len(), 1);
+    assert_eq!(hard_related[0]["id"], width_pref.to_string());
+    assert_eq!(hard_related[0]["source"], json!({"kind":"rule_set","id":set_id,"revision":1,"name":"Via Cap Set"}));
+    assert_eq!(hard_related[0]["status"], "conflicting");
+}
+
+/// F6: Uppercase valid UUIDs for tracks, arcs, vias and zones match lowercase UUIDs identically
+/// and echo canonical lowercase spelling in `target.object`.
+#[test]
+fn explain_normalizes_uppercase_uuid_object_spelling() {
+    let mut s = routed_fixture();
+    let board = board_id(&s);
+    let layers = copper_layers(&s);
+    let top = layers[0];
+    let bottom = layers[1];
+
+    let (pad_address, pad_center) = {
+        let v = view(&s);
+        let fp = v.footprints().find(|fp| !fp.component.is_empty()).unwrap();
+        let pad = fp.pads.iter().find(|p| p.net.is_some() && p.copper.is_some()).unwrap();
+        (format!("{}:{}", fp.id, pad.number), pad.center)
+    };
+    let cls = class(&mut s, "CaseClass");
+    let net = assign_pad_to_classes(&mut s, &pad_address, &[cls]);
+    create(&mut s, definition("Case Clearance", "clearance_nm", json!({"net_classes":[cls]}), 295_000));
+
+    let p2 = Point { x_nm: pad_center.x_nm + 2_000_000, y_nm: pad_center.y_nm };
+    edit(&mut s, crate::ADD_TRACKS, json!({"board":board,"layer":top,"width_nm":250_000,"points":[pad_center, p2]})).unwrap();
+    let track_id = view(&s).tracks().last().unwrap().id;
+
+    let arc_id = Uuid::from_u128(0xabcd_ef01_2345_4000_8000_0000_0000_00ab);
+    edit(
+        &mut s,
+        crate::board::arc::SET_ARCS,
+        json!({"board":board,"arcs":[{"id":arc_id,"layer":bottom,"width_nm":250_000,"center":{"x_nm":30_000_000,"y_nm":30_000_000},"start":{"x_nm":32_000_000,"y_nm":30_000_000},"end":{"x_nm":30_000_000,"y_nm":32_000_000},"direction":"counterclockwise"}]}),
+    )
+    .unwrap();
+
+    let via_at = Point { x_nm: pad_center.x_nm + 4_000_000, y_nm: pad_center.y_nm };
+    let net_target = ClassTarget::Persistent { project: s.project().unwrap().id(), scope: s.project().unwrap().net_scope(), net };
+    edit(&mut s, crate::ADD_VIA, json!({"board":board,"at":via_at,"target":net_target})).unwrap();
+    let via_id = view(&s).vias().last().unwrap().id;
+
+    let zone_pts = [
+        Point { x_nm: -5_000_000, y_nm: -5_000_000 },
+        Point { x_nm: 5_000_000, y_nm: -5_000_000 },
+        Point { x_nm: 5_000_000, y_nm: 5_000_000 },
+        Point { x_nm: -5_000_000, y_nm: 5_000_000 },
+    ];
+    edit(&mut s, crate::board::zones::ADD_ZONE, json!({"board":board,"layer":bottom,"target":net_target,"points":zone_pts})).unwrap();
+    let zone_id = view(&s).zones().last().unwrap().id;
+
+    for id in [track_id, arc_id, via_id, zone_id] {
+        let lower = id.to_string();
+        let upper = lower.to_uppercase();
+        assert_ne!(lower, upper, "UUID must contain hex letters to exercise case normalization: {lower}");
+        let lower_reply = explain(&mut s, json!({"board":board,"object":lower,"mode":"live"}));
+        let upper_reply = explain(&mut s, json!({"board":board,"object":upper,"mode":"live"}));
+        assert_eq!(upper_reply, lower_reply, "uppercase and lowercase UUID must return identical output for {lower}");
+        assert_eq!(upper_reply["target"]["object"], lower, "target.object must be normalized to canonical lowercase");
+    }
+}
+
+/// F7 & F8: Omitted `at`/`layer` dimensions are explicitly reported in `unevaluated_scope_dimensions`
+/// when matching enabled rules constrain them, and empty kinds report `status: "no_rule"` with
+/// `policy` always present (unlike `rules.inspect`, which omits `policy` without a match).
+#[test]
+fn explain_reports_unevaluated_dimensions_and_no_rule_contract() {
+    let mut s = routed_fixture();
+    let board = board_id(&s);
+    let top = copper_layers(&s)[0];
+
+    let p1 = Point { x_nm: 1_000_000, y_nm: 1_000_000 };
+    let p2 = Point { x_nm: 4_000_000, y_nm: 1_000_000 };
+    edit(&mut s, crate::ADD_TRACKS, json!({"board":board,"layer":top,"width_nm":250_000,"points":[p1, p2]})).unwrap();
+    let track_id = view(&s).tracks().last().unwrap().id;
+
+    let via_at = Point { x_nm: 10_000_000, y_nm: 10_000_000 };
+    edit(&mut s, crate::ADD_VIA, json!({"board":board,"at":via_at})).unwrap();
+    let via_id = view(&s).vias().last().unwrap().id;
+
+    // 1. F8: Empty kind status is `no_rule` and `policy` is always present (whereas `rules.inspect` omits `policy`).
+    let empty_explain = explain(&mut s, json!({"board":board,"object":track_id,"mode":"live","kind":"edge_clearance_nm"}));
+    let empty_row = kind_row(&empty_explain, "edge_clearance_nm");
+    assert_eq!(empty_row["status"], "no_rule");
+    assert_eq!(empty_row["policy"], "stricter_minimum");
+    assert_eq!(empty_row["level"], Value::Null);
+    assert_eq!(empty_row["effective_value_nm"], Value::Null);
+    assert_eq!(empty_row["combining"], false);
+    assert_eq!(empty_row["active_rules"], json!([]));
+    assert_eq!(empty_row["entries"], json!([]));
+    assert_eq!(empty_row["conflicts"], json!([]));
+    assert!(empty_explain.get("unevaluated_scope_dimensions").is_none());
+    let empty_inspect = s.execute(INSPECT, &json!({"resolve":{"board":board,"layer":top,"kind":"edge_clearance_nm","mode":"live"}})).unwrap();
+    assert!(empty_inspect.get("policy").is_none(), "rules.inspect omits policy when no rule matches");
+
+    // 2. F7 (region-only rule on track without `at`).
+    create(
+        &mut s,
+        definition(
+            "Track Region Only",
+            "clearance_nm",
+            json!({"boards":[board],"object_kinds":["track"],"regions":[{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":5_000_000,"y_nm":5_000_000}}]}),
+            360_000,
+        ),
+    );
+    let track_without_at = explain(&mut s, json!({"board":board,"object":track_id,"mode":"live","kind":"clearance_nm"}));
+    assert_eq!(kind_row(&track_without_at, "clearance_nm")["status"], "no_rule");
+    let uneval = track_without_at["unevaluated_scope_dimensions"].as_array().expect("region must be flagged unevaluated");
+    assert_eq!(uneval.len(), 1);
+    assert_eq!(uneval[0]["dimension"], "region");
+    assert_eq!(uneval[0]["rule_count"], 1);
+    assert_eq!(uneval[0]["kinds"], json!(["clearance_nm"]));
+
+    // Supplying `at` inside the region evaluates it and clears the unevaluated notice.
+    let track_with_at = explain(&mut s, json!({"board":board,"object":track_id,"at":p1,"mode":"live","kind":"clearance_nm"}));
+    assert_eq!(kind_row(&track_with_at, "clearance_nm")["effective_value_nm"], 360_000);
+    assert!(track_with_at.get("unevaluated_scope_dimensions").is_none());
+
+    // 3. F7 (layer-specific rule on through via without `layer`, with a board fallback).
+    create(&mut s, definition("Via Board Fallback", "min_via_diameter_nm", json!({"boards":[board]}), 600_000));
+    create(&mut s, definition("Via Top Layer", "min_via_diameter_nm", json!({"boards":[board],"layer":top}), 750_000));
+    let via_without_layer = explain(&mut s, json!({"board":board,"object":via_id,"mode":"live","kind":"min_via_diameter_nm"}));
+    assert_eq!(kind_row(&via_without_layer, "min_via_diameter_nm")["effective_value_nm"], 600_000);
+    let via_uneval = via_without_layer["unevaluated_scope_dimensions"].as_array().expect("layer must be flagged unevaluated");
+    assert_eq!(via_uneval.len(), 1);
+    assert_eq!(via_uneval[0]["dimension"], "layer");
+    assert_eq!(via_uneval[0]["rule_count"], 1);
+    assert_eq!(via_uneval[0]["kinds"], json!(["min_via_diameter_nm"]));
+
+    // Supplying `layer` evaluates the stricter layer rule and clears the unevaluated notice.
+    let via_with_layer = explain(&mut s, json!({"board":board,"object":via_id,"layer":top,"mode":"live","kind":"min_via_diameter_nm"}));
+    assert_eq!(kind_row(&via_with_layer, "min_via_diameter_nm")["effective_value_nm"], 750_000);
+    assert!(via_with_layer.get("unevaluated_scope_dimensions").is_none());
+}

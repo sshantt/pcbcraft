@@ -701,7 +701,7 @@ pub(crate) use resolve::{parse_query, query_schema};
 mod explain;
 pub use explain::{
     ActiveRule, EXPLAIN, EntryStatus, ExplainEntry, ExplainRequest, ExplainTarget, Explanation, KindExplanation, KindStatus, LayerScopeKind,
-    MismatchTerm, NetState, Outcome, OutrankedBy, RuleSource,
+    MismatchTerm, NetState, Outcome, OutrankedBy, RelatedRule, RuleSource, UnevaluatedDimension, UnevaluatedScopeDimension,
 };
 pub(crate) use explain::{
     explain_object_kind_schema, explain_object_schema, mode_schema, rule_kind_schema, valid_explain_object, valid_mode, valid_object_kind,

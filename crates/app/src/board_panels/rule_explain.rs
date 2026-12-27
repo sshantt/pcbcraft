@@ -1,17 +1,26 @@
 //! Read-only "Design rules" explanation section inside the Board Properties inspector.
 //!
 //! Executes the exact same `rules.explain` engine command exposed over MCP, cached per
-//! `(revision, board, object, mode)`, so Properties and MCP never diverge.
+//! `(revision, board, object, mode)`, so Properties and MCP never diverge. Authored copper
+//! connectivity is prepared incrementally within a bounded per-frame budget into the snapshot's
+//! revision-keyed cache, so selection and mode changes never trigger a synchronous full-board
+//! island build on the render thread.
 use crate::editor_view::ViewId;
 use egui::Ui;
 use pcbcraft_chrome::{automation, shell, units};
 use pcbcraft_engine::{
     Session,
+    board::track::AuthoredCopperPrep,
     design_rules::{self, Mode},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use uuid::Uuid;
+
+/// Maximum bounded contact-builder units advanced per render frame while warming authored copper
+/// memberships for a revision. Keeps large boards responsive while finishing ordinary boards in
+/// one frame without calling the unbounded synchronous island builder.
+const COPPER_PREP_BUDGET: usize = 2048;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CacheKey {
@@ -27,6 +36,11 @@ struct CacheEntry {
     response: Result<Value, String>,
 }
 
+enum LoadState {
+    Ready,
+    Pending,
+}
+
 /// View-local UI state and revision-keyed cache for `rules.explain` in Board Properties.
 #[derive(Debug)]
 pub(crate) struct State {
@@ -34,6 +48,7 @@ pub(crate) struct State {
     pub(crate) mode: Mode,
     expanded_kinds: BTreeSet<String>,
     cache: Option<CacheEntry>,
+    prep: Option<(u64, Uuid, AuthoredCopperPrep)>,
     #[cfg(test)]
     pub(crate) lookups: usize,
 }
@@ -45,6 +60,7 @@ impl Default for State {
             mode: Mode::Live,
             expanded_kinds: BTreeSet::new(),
             cache: None,
+            prep: None,
             #[cfg(test)]
             lookups: 0,
         }
@@ -58,12 +74,37 @@ impl State {
         self.cache.as_ref().and_then(|entry| entry.response.as_ref().ok())
     }
 
-    /// Ensure the cache holds the current `rules.explain` response for `(revision, board, object, mode)`.
-    fn ensure_loaded(&mut self, session: &mut Session, board: Uuid, object: &str, revision: u64) {
+    /// Ensure the cache holds the current `rules.explain` response for `(revision, board, object, mode)`,
+    /// warming the snapshot's revision-keyed authored copper cache within a bounded per-frame budget
+    /// when needed so render never runs an unbounded synchronous full-board island build.
+    fn ensure_loaded(&mut self, ctx: &egui::Context, session: &mut Session, board: Uuid, object: &str, revision: u64) -> LoadState {
         let key = CacheKey { revision, board, object: object.to_owned(), mode: self.mode };
         if self.cache.as_ref().is_some_and(|entry| entry.key == key) {
-            return;
+            return LoadState::Ready;
         }
+        if let Some(snapshot) = session.snapshot()
+            && snapshot.explain_needs_copper_prep(board, object)
+        {
+            let target = snapshot.boards().find(|view| view.target.board == board).map(|view| view.target);
+            if let Some(target) = target {
+                let stale = self.prep.as_ref().is_none_or(|(rev, b, _)| *rev != revision || *b != board);
+                if stale {
+                    self.prep = Some((revision, board, AuthoredCopperPrep::new(snapshot, target)));
+                }
+                if let Some((_, _, prep)) = self.prep.as_mut()
+                    && !prep.step(COPPER_PREP_BUDGET)
+                {
+                    // Drop any response from a prior selection or revision so stale data is never shown.
+                    self.cache = None;
+                    ctx.request_repaint();
+                    return LoadState::Pending;
+                }
+                self.prep = None;
+            }
+        } else if self.prep.as_ref().is_some_and(|(rev, b, _)| *rev != revision || *b != board) {
+            self.prep = None;
+        }
+
         let params = json!({"board": board, "object": object, "mode": self.mode.as_str()});
         let response = session.execute(design_rules::EXPLAIN, &params).map_err(|error| error.to_string());
         self.cache = Some(CacheEntry { key, response });
@@ -71,6 +112,7 @@ impl State {
         {
             self.lookups += 1;
         }
+        LoadState::Ready
     }
 
     /// Render the collapsible, read-only Design rules explanation for one selected copper object.
@@ -98,12 +140,15 @@ impl State {
             return;
         }
 
-        self.ensure_loaded(session, board, object, revision);
+        if matches!(self.ensure_loaded(ui.ctx(), session, board, object, revision), LoadState::Pending) {
+            ui.add(egui::Label::new(shell::dim("Resolving copper connectivity…")).wrap());
+            return;
+        }
         let Some(entry) = &self.cache else {
             return;
         };
         let value = match &entry.response {
-            Ok(value) => value.clone(),
+            Ok(value) => value,
             Err(message) => {
                 ui.add(egui::Label::new(shell::error(format!("Rules unavailable: {message}"))).wrap());
                 return;
@@ -120,15 +165,33 @@ impl State {
             })
             .collect();
         let excluded_pairs = value["class_pair_rules_excluded"].as_u64().unwrap_or(0);
+        let unevaluated = value["unevaluated_scope_dimensions"].as_array().map(Vec::as_slice).unwrap_or_default();
 
         if relevant.is_empty() {
-            ui.add(egui::Label::new(shell::dim(format!("No scoped design rules apply in {} mode.", self.mode.as_str()))).wrap());
+            if unevaluated.is_empty() {
+                ui.add(egui::Label::new(shell::dim(format!("No scoped design rules apply in {} mode.", self.mode.as_str()))).wrap());
+            } else {
+                ui.add(
+                    egui::Label::new(shell::dim(format!(
+                        "No evaluated scoped design rules apply in {} mode (scope incomplete).",
+                        self.mode.as_str()
+                    )))
+                    .wrap(),
+                );
+                show_unevaluated(ui, unevaluated);
+            }
             if excluded_pairs > 0 {
                 ui.add(egui::Label::new(shell::dim(format!("{excluded_pairs} pairwise class-pair rule(s) excluded (single-object view)."))).wrap());
             }
             return;
         }
 
+        if !unevaluated.is_empty() {
+            ui.add(egui::Label::new(shell::dim("Incomplete scope — omitted selector may exclude stricter rules:")).wrap());
+            show_unevaluated(ui, unevaluated);
+        }
+
+        let mut toggled_kind: Option<String> = None;
         egui::ScrollArea::vertical().id_salt(("design_rule_explain", view.0, object)).max_height(240.0).show(ui, |ui| {
             for kind in relevant {
                 let Some(kind_id) = kind["kind"].as_str() else {
@@ -141,6 +204,7 @@ impl State {
                 let entries = kind["entries"].as_array().map(Vec::as_slice).unwrap_or_default();
                 let warnings = kind["warnings"].as_array().map(Vec::as_slice).unwrap_or_default();
                 let conflicts = kind["conflicts"].as_array().map(Vec::as_slice).unwrap_or_default();
+                let related_rules = kind["related_rules"].as_array().map(Vec::as_slice).unwrap_or_default();
 
                 let expanded = status == "conflict" || self.expanded_kinds.contains(kind_id);
                 let value_summary = match (status, effective) {
@@ -156,17 +220,20 @@ impl State {
                 let row_response = ui.selectable_label(expanded, row_text);
                 automation::publish(ui, &row_response, format!("{scope}:kind:{kind_id}"));
                 if row_response.clicked() && status != "conflict" {
-                    if self.expanded_kinds.contains(kind_id) {
-                        self.expanded_kinds.remove(kind_id);
-                    } else {
-                        self.expanded_kinds.insert(kind_id.to_owned());
-                    }
+                    toggled_kind = Some(kind_id.to_owned());
                 }
 
                 if !active_rules.is_empty() {
                     let summary = active_rules
                         .iter()
-                        .map(|rule| format!("{} ({})", rule["name"].as_str().unwrap_or("Rule"), format_source(&rule["source"])))
+                        .map(|rule| {
+                            format!(
+                                "{} [{}] ({})",
+                                rule["name"].as_str().unwrap_or("Rule"),
+                                format_rule_identity(rule),
+                                format_source(&rule["source"])
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     ui.add(egui::Label::new(shell::dim(format!("Active: {summary}"))).wrap());
@@ -191,19 +258,44 @@ impl State {
                             let entry_status = entry["status"].as_str().unwrap_or("rejected");
                             let level = entry["level"].as_str().unwrap_or("");
                             let priority = entry["priority"].as_u64().unwrap_or(0);
-                            let source = format_source(&entry["source"]);
                             let outranked = entry["outranked_by"].as_str().map(|axis| format!(" by {axis}")).unwrap_or_default();
                             let header = format!(
-                                "{name} — {} [{outcome} · {entry_status}{outranked}] ({level}, p{priority}, {source})",
+                                "{name} — {} [{outcome} · {entry_status}{outranked}] ({level}, p{priority})",
                                 units::label(value_nm, unit)
                             );
-                            if entry_status == "conflicting" {
-                                ui.add(egui::Label::new(shell::error(header)).wrap());
+                            let identity = format!("Rule {} · {}", format_rule_identity(entry), format_source(&entry["source"]));
+                            let response = if entry_status == "conflicting" {
+                                ui.add(egui::Label::new(shell::error(header)).wrap())
                             } else {
-                                ui.add(egui::Label::new(header).wrap());
-                            }
+                                ui.add(egui::Label::new(header).wrap())
+                            };
+                            response.on_hover_text(&identity);
+                            ui.add(egui::Label::new(shell::dim(identity)).wrap());
                             if let Some(reason) = entry["reason"].as_str() {
                                 ui.add(egui::Label::new(shell::dim(reason)).wrap());
+                            }
+                        }
+                        if !related_rules.is_empty() {
+                            ui.add(egui::Label::new(shell::dim("Related conflict rule(s):")).wrap());
+                            for related in related_rules {
+                                let name = related["name"].as_str().unwrap_or("Rule");
+                                let rel_kind = related["kind"].as_str().unwrap_or("");
+                                let value_nm = related["value_nm"].as_i64().unwrap_or(0);
+                                let rel_status = related["status"].as_str().unwrap_or("conflicting");
+                                let level = related["level"].as_str().unwrap_or("");
+                                let priority = related["priority"].as_u64().unwrap_or(0);
+                                let header = format!(
+                                    "{name} ({}) — {} [{rel_status}] ({level}, p{priority})",
+                                    kind_label(rel_kind),
+                                    units::label(value_nm, unit)
+                                );
+                                let identity = format!("Rule {} · {}", format_rule_identity(related), format_source(&related["source"]));
+                                let response = ui.add(egui::Label::new(shell::error(header)).wrap());
+                                response.on_hover_text(&identity);
+                                ui.add(egui::Label::new(shell::dim(identity)).wrap());
+                                if let Some(reason) = related["reason"].as_str() {
+                                    ui.add(egui::Label::new(shell::dim(reason)).wrap());
+                                }
                             }
                         }
                     });
@@ -214,15 +306,38 @@ impl State {
                 ui.add(egui::Label::new(shell::dim(format!("{excluded_pairs} pairwise class-pair rule(s) excluded (single-object view)."))).wrap());
             }
         });
+
+        if let Some(kind_id) = toggled_kind {
+            if self.expanded_kinds.contains(&kind_id) {
+                self.expanded_kinds.remove(&kind_id);
+            } else {
+                self.expanded_kinds.insert(kind_id);
+            }
+        }
     }
+}
+
+fn show_unevaluated(ui: &mut Ui, unevaluated: &[Value]) {
+    for item in unevaluated {
+        if let Some(reason) = item["reason"].as_str() {
+            ui.add(egui::Label::new(shell::dim(reason)).wrap());
+        }
+    }
+}
+
+fn format_rule_identity(rule: &Value) -> String {
+    let id = rule["id"].as_str().unwrap_or("unknown");
+    let rev = rule["revision"].as_u64().unwrap_or(1);
+    format!("{id} r{rev}")
 }
 
 fn format_source(source: &Value) -> String {
     match source["kind"].as_str() {
         Some("rule_set") => {
             let name = source["name"].as_str().unwrap_or("Rule set");
+            let id = source["id"].as_str().unwrap_or("unknown");
             let rev = source["revision"].as_u64().unwrap_or(1);
-            format!("set: {name} r{rev}")
+            format!("set: {name} ({id} r{rev})")
         }
         _ => "inline".to_owned(),
     }

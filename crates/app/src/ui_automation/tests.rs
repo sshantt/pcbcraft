@@ -5218,3 +5218,185 @@ fn properties_design_rule_explain_matches_mcp_identically_for_same_selection() {
     assert_eq!(h.state().files.dirty(&h.state().session), dirty_before);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before);
 }
+
+/// F3, F5, F7 regressions for Board Properties Design rules:
+/// - F3: Changing selection and Live/Full mode on a populated board never triggers a synchronous
+///   full-board copper island build on the render thread (`take_synchronous_contact_builds() == 0`).
+/// - F5: Duplicate rule names and duplicate rule-set names with identical values render distinct
+///   rule IDs and set IDs in the actual painted Properties text.
+/// - F7: Region-only rules on a track (no `at`) and layer-only rules on a through via (no `layer`)
+///   surface explicit incomplete-scope notices in Properties rather than hiding unevaluated rules.
+#[test]
+fn properties_design_rule_explain_bounds_work_disambiguates_names_and_flags_omitted_scopes() {
+    use pcbcraft_engine::{
+        board::{setup::LayerPurpose, track::take_synchronous_contact_builds},
+        design_rules,
+        schematic::Point,
+    };
+
+    pcbcraft_chrome::theme::install_themes();
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600.0, 1000.0));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.state_mut().views.active.board.properties_collapsed = false;
+    h.state_mut().views.active.board.properties_panel_hidden = false;
+
+    let (board, top) = {
+        let project = h.state().session.project().unwrap();
+        let target = project.board_target().unwrap();
+        let view = project.board_view(target).unwrap();
+        let copper: Vec<_> = view.setup().unwrap().layers().iter().filter(|l| l.purpose == LayerPurpose::Copper).map(|l| l.id).collect();
+        (target.board, copper[0])
+    };
+    let run_edit = |h: &mut Harness<'_, PcbApp>, cmd: &str, mut params: Value| {
+        params["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().session.apply(cmd, &params).unwrap();
+    };
+
+    // Populate a larger copper board (40 tracks + 20 vias) so any uncached synchronous island build
+    // during selection or mode switches would be immediately caught by `take_synchronous_contact_builds`.
+    let mut track_ids = Vec::new();
+    for i in 0..40_i64 {
+        let y = 10_000_000 + i * 1_000_000;
+        run_edit(
+            &mut h,
+            pcbcraft_engine::ADD_TRACKS,
+            json!({"board":board,"layer":top,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":y},{"x_nm":8_000_000,"y_nm":y}]}),
+        );
+        track_ids.push(h.state().session.project().unwrap().boards().next().unwrap().tracks().last().unwrap().id);
+    }
+    let mut via_ids = Vec::new();
+    for i in 0..20_i64 {
+        let at = Point { x_nm: 15_000_000 + i * 1_000_000, y_nm: 15_000_000 };
+        run_edit(&mut h, pcbcraft_engine::ADD_VIA, json!({"board":board,"at":at}));
+        via_ids.push(h.state().session.project().unwrap().boards().next().unwrap().vias().last().unwrap().id);
+    }
+
+    let rendered_texts = |h: &Harness<'_, PcbApp>| -> Vec<String> {
+        h.output()
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // --- F7 part A: Region-only rule on a track (no `at`) + layer-only rule on a through via (no `layer`). ---
+    run_edit(
+        &mut h,
+        design_rules::CREATE,
+        json!({"definition":{"name":"Region Only","kind":"clearance_nm","scope":{"boards":[board],"object_kinds":["track"],"regions":[{"min":{"x_nm":-1_000_000,"y_nm":0},"max":{"x_nm":9_000_000,"y_nm":55_000_000}}]},"value_nm":310_000,"priority":0,"enabled":{"live":true,"full":true}}}),
+    );
+    run_edit(
+        &mut h,
+        design_rules::CREATE,
+        json!({"definition":{"name":"Top Via Layer Only","kind":"min_via_diameter_nm","scope":{"boards":[board],"object_kinds":["via"],"layer":top},"value_nm":750_000,"priority":0,"enabled":{"live":true,"full":true}}}),
+    );
+
+    // Warm canvas once with net IDs active so baseline board rendering populates its connectivity
+    // cache, then reset the synchronous full-contact build counter before opening copper selection.
+    h.state_mut().net_inspector.open = true;
+    h.run();
+    h.state_mut().net_inspector.open = false;
+    take_synchronous_contact_builds();
+
+    // Select track 0: budgeted preparation + cached explanation must NEVER trigger a synchronous full build.
+    h.state_mut().views.active.board.tracks.selected = [track_ids[0]].into();
+    for _ in 0..16 {
+        h.run();
+        if h.state().views.active.board.rule_explain.cached_response().is_some() {
+            break;
+        }
+    }
+    assert!(h.state().views.active.board.rule_explain.cached_response().is_some(), "expected track explanation after bounded prep");
+    assert_eq!(take_synchronous_contact_builds(), 0, "F3: initial bounded prep must not run a synchronous full build in render");
+    let track_texts = rendered_texts(&h);
+    assert!(
+        track_texts.iter().any(|t| t.contains("region-scoped rule(s) were not evaluated")),
+        "F7: Properties must flag unevaluated region-scoped rules for track selection: {track_texts:?}"
+    );
+    assert!(
+        !track_texts.iter().any(|t| t == "No scoped design rules apply in live mode."),
+        "F7: Properties must not claim unconditionally that no scoped rules apply when region rules were unevaluated"
+    );
+
+    // --- F3: Switch selection across tracks, vias, and Live/Full mode on the same revision -> 0 builds! ---
+    let view = h.state().views.active.id();
+    let scope = format!("properties:{}:design_rules", view.0);
+    for selected_id in [track_ids[5], track_ids[19], track_ids[39], via_ids[0], via_ids[10], via_ids[19]] {
+        h.state_mut().views.active.board.tracks.selected = [selected_id].into();
+        h.run();
+        assert_eq!(
+            take_synchronous_contact_builds(),
+            0,
+            "F3: changing selection to {selected_id} on the same revision must not trigger a synchronous full island build"
+        );
+    }
+    // On the selected through via, F7 must flag the unevaluated layer-scoped rule!
+    let via_texts = rendered_texts(&h);
+    assert!(
+        via_texts.iter().any(|t| t.contains("layer-scoped rule(s) were not evaluated")),
+        "F7: Properties must flag unevaluated layer-scoped rules for through via selection: {via_texts:?}"
+    );
+    // Toggle Full -> Live mode -> 0 builds!
+    click_handle(&mut h, &format!("{scope}:mode:full"));
+    assert_eq!(take_synchronous_contact_builds(), 0, "F3: switching to Full mode must not trigger a synchronous full island build");
+    click_handle(&mut h, &format!("{scope}:mode:live"));
+    assert_eq!(take_synchronous_contact_builds(), 0, "F3: switching back to Live mode must not trigger a synchronous full island build");
+
+    // --- F5: Duplicate rule names and duplicate rule-set names with identical values render distinct IDs. ---
+    run_edit(&mut h, design_rules::CREATE, json!({"definition":{"name":"Shared Set","values":{"clearance_nm":300_000}}}));
+    let set_a = h.state().session.project().unwrap().rule_sets()[0].id;
+    run_edit(&mut h, design_rules::CREATE, json!({"definition":{"name":"Shared Set","values":{"clearance_nm":300_000}}}));
+    let set_b = h.state().session.project().unwrap().rule_sets().iter().find(|s| s.id != set_a).unwrap().id;
+    assert_ne!(set_a, set_b);
+
+    let before_rules: Vec<_> = h.state().session.project().unwrap().design_rules().iter().map(|r| r.id).collect();
+    run_edit(
+        &mut h,
+        design_rules::CREATE,
+        json!({"definition":{"name":"Same Name","kind":"clearance_nm","scope":{"boards":[board]},"rule_set":set_a,"priority":5,"enabled":{"live":true,"full":true}}}),
+    );
+    let rule_a = h.state().session.project().unwrap().design_rules().iter().find(|r| !before_rules.contains(&r.id)).unwrap().id;
+    run_edit(
+        &mut h,
+        design_rules::CREATE,
+        json!({"definition":{"name":"Same Name","kind":"clearance_nm","scope":{"boards":[board]},"rule_set":set_b,"priority":5,"enabled":{"live":true,"full":true}}}),
+    );
+    let rule_b = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .design_rules()
+        .iter()
+        .find(|r| !before_rules.contains(&r.id) && r.id != rule_a)
+        .unwrap()
+        .id;
+    assert_ne!(rule_a, rule_b);
+
+    h.state_mut().views.active.board.tracks.selected = [track_ids[0]].into();
+    for _ in 0..16 {
+        h.run();
+        if h.state().views.active.board.rule_explain.cached_response().is_some() {
+            break;
+        }
+    }
+    // Expand the clearance_nm row so every contributing entry and its identity/source lines paint.
+    click_handle(&mut h, &format!("{scope}:kind:clearance_nm"));
+    h.run();
+    let dup_texts = rendered_texts(&h);
+    let joined = dup_texts.join("\n");
+    assert!(joined.contains(&rule_a.to_string()), "F5: rendered UI must show first duplicate-name rule UUID {rule_a}");
+    assert!(joined.contains(&rule_b.to_string()), "F5: rendered UI must show second duplicate-name rule UUID {rule_b}");
+    assert!(joined.contains(&set_a.to_string()), "F5: rendered UI must show first duplicate-name set UUID {set_a}");
+    assert!(joined.contains(&set_b.to_string()), "F5: rendered UI must show second duplicate-name set UUID {set_b}");
+    assert!(
+        joined.contains("Incomplete scope"),
+        "F7: rendered UI must also qualify fallback/resolved values when region-scoped rules were omitted"
+    );
+}

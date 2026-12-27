@@ -6723,7 +6723,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: design_rules::EXPLAIN,
         title: "Explain Scoped Rules",
-        summary: "Explain which scoped design rules apply, combine, conflict or are rejected for one addressed copper object or explicit selector tuple without changing the project. Shared by MCP and the Properties inspector. Returns revision, board, mode, resolved target, excluded class-pair count and per-kind effective value, policy, active rules, candidate entries with sources and reasons, warnings and explicit conflicts.",
+        summary: "Explain which scoped design rules apply to one target. Shared by MCP and the Properties inspector without changing the project. Returns revision, board, mode, resolved target, excluded class-pair count, unevaluated scope dimensions, per-kind effective value, policy, active rules, candidate entries with sources and reasons, warnings, conflicts and related conflict rules.",
         params: &[
             Param { required: true, ..BOARD },
             Param { name: "mode", kind: ParamKind::DesignRuleMode, required: true, summary: "Check mode: live or full" },
@@ -9002,6 +9002,9 @@ pub struct Project {
     board_fill: Arc<std::sync::Mutex<board::fill::Cache>>,
     /// One retained physical via-contact report, keyed by the fill observation it came from.
     via_contacts: Arc<std::sync::Mutex<Option<board::via_nets::ViaContactCache>>>,
+    /// Snapshot-keyed authored copper net memberships (without zone fill), shared across
+    /// `rules.explain` queries so selection and mode changes never rebuild whole-board islands.
+    authored_copper: Arc<std::sync::Mutex<Option<board::track::AuthoredCopperCache>>>,
     /// The older format this snapshot was migrated from when it was opened, if any.
     upgraded_from: Option<u32>,
     /// Versioned project storage metadata; absent for untouched flat-board files.
@@ -11988,6 +11991,7 @@ impl Session {
                     board_graphics: Arc::default(),
                     board_fill: Arc::default(),
                     via_contacts: Arc::default(),
+                    authored_copper: Arc::default(),
                     upgraded_from: None,
                     layout: Some(persistence::layout::Layout::default()),
                     circuit_use: Some(fresh_id()?),

@@ -1232,6 +1232,7 @@ fn validate_with_hierarchy(
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
         via_contacts: Arc::default(),
+        authored_copper: Arc::default(),
         upgraded_from,
         layout: None,
         circuit_use: None,

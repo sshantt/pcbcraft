@@ -23,6 +23,7 @@ pub(crate) use net_join::{NetJoin, RouteIndex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Weak};
 use uuid::Uuid;
 
 /// Add a routed path of straight track segments, with any vias where it changes layer, in one undo step.
@@ -706,6 +707,247 @@ impl<'a> BoardView<'a> {
             .filter_map(|(nodes, membership)| membership.map(|membership| (nodes, membership)))
             .flat_map(|(nodes, membership)| routed_ids(nodes, items).map(move |id| (id, membership)))
             .collect())
+    }
+}
+
+/// Snapshot-local authored copper net resolution (excluding zone fill) for tracks, arcs, vias and
+/// projected pad lands. Distinguishes unambiguous membership from shorts and inactive via targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopperMembership {
+    Assigned(usize),
+    Unassigned,
+    Conflict,
+    Unresolved,
+}
+
+/// Snapshot-local authored net memberships keyed by routed object UUID and projected pad address.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AuthoredCopperMemberships {
+    pub(crate) routed: BTreeMap<Uuid, CopperMembership>,
+    pub(crate) pads: BTreeMap<(String, String), CopperMembership>,
+}
+
+/// Snapshot-keyed cache for [`AuthoredCopperMemberships`]. Reused across selection and mode changes
+/// on an unchanged snapshot; automatically invalidated whenever any underlying input allocation moves.
+#[derive(Debug)]
+pub(crate) struct AuthoredCopperCache {
+    board: Weak<crate::Board>,
+    components: Weak<BTreeMap<u64, crate::PartInstance>>,
+    sheets: Weak<Vec<crate::sheets::SchematicSheet>>,
+    pin_functions: Weak<crate::pin_functions::Selections>,
+    net_registry: Weak<crate::nets::Registry>,
+    result: Result<Arc<AuthoredCopperMemberships>, String>,
+}
+
+impl AuthoredCopperCache {
+    fn matches(&self, project: &Project) -> bool {
+        self.board.ptr_eq(&Arc::downgrade(&project.board))
+            && self.components.ptr_eq(&Arc::downgrade(&project.components))
+            && self.sheets.ptr_eq(&Arc::downgrade(&project.sheets))
+            && self.pin_functions.ptr_eq(&Arc::downgrade(&project.pin_functions))
+            && self.net_registry.ptr_eq(&Arc::downgrade(&project.net_registry))
+    }
+
+    fn new(project: &Project, result: Result<Arc<AuthoredCopperMemberships>, String>) -> Self {
+        Self {
+            board: Arc::downgrade(&project.board),
+            components: Arc::downgrade(&project.components),
+            sheets: Arc::downgrade(&project.sheets),
+            pin_functions: Arc::downgrade(&project.pin_functions),
+            net_registry: Arc::downgrade(&project.net_registry),
+            result,
+        }
+    }
+}
+
+fn authored_memberships_from_contacts(
+    project: &Project,
+    lands: &[Land],
+    items: CopperItems<'_>,
+    members: &[Vec<usize>],
+) -> AuthoredCopperMemberships {
+    let intent = project.board_intent_memberships();
+    let (island_net, gaps) = island_memberships(project, items, members, &intent);
+    let mut routed = BTreeMap::new();
+    let mut pads = BTreeMap::new();
+    for ((nodes, &member), &gap) in members.iter().zip(&island_net).zip(&gaps) {
+        let state = match (gap, member) {
+            (Some(NetGap::Conflict), _) => CopperMembership::Conflict,
+            (Some(NetGap::Unresolved), _) => CopperMembership::Unresolved,
+            (None, Some(member)) => CopperMembership::Assigned(member),
+            (None, None) => CopperMembership::Unassigned,
+        };
+        for id in routed_ids(nodes, items) {
+            routed.insert(id, state);
+        }
+        for &node in nodes {
+            if let Some(land) = lands.get(node) {
+                pads.entry(land.key.clone())
+                    .and_modify(|existing| {
+                        if matches!(state, CopperMembership::Conflict)
+                            || (matches!(state, CopperMembership::Unresolved) && !matches!(existing, CopperMembership::Conflict))
+                        {
+                            *existing = state;
+                        }
+                    })
+                    .or_insert(state);
+            }
+        }
+    }
+    AuthoredCopperMemberships { routed, pads }
+}
+
+impl Project {
+    /// Whether this snapshot already holds cached authored copper memberships (so `rules.explain`
+    /// can resolve copper net membership in O(1) without running an island pass).
+    pub fn has_cached_authored_copper(&self) -> bool {
+        let cache = self.authored_copper.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.as_ref().is_some_and(|entry| entry.matches(self))
+    }
+
+    fn store_authored_copper(&self, result: Result<Arc<AuthoredCopperMemberships>, String>) {
+        let mut cache = self.authored_copper.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *cache = Some(AuthoredCopperCache::new(self, result));
+    }
+
+    /// Resolve and cache authored copper memberships (without zone fill) for this exact snapshot.
+    pub(crate) fn authored_copper_memberships(&self, view: BoardView<'_>) -> Result<Arc<AuthoredCopperMemberships>, CommandError> {
+        {
+            let cache = self.authored_copper.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = cache.as_ref().filter(|entry| entry.matches(self)) {
+                return entry.result.clone().map_err(CommandError::Unavailable);
+            }
+        }
+        let computed = (|| -> Result<Arc<AuthoredCopperMemberships>, String> {
+            view.require_no_teardrops()?;
+            let lands = lands(view);
+            let items = CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+            let (copper, members) = islands_with_arcs(items)?;
+            let members = with_logical_pad_contacts(&lands, &copper, members, &DirectPadTies::capture(view));
+            Ok(Arc::new(authored_memberships_from_contacts(self, &lands, items, &members)))
+        })();
+        self.store_authored_copper(computed.clone());
+        computed.map_err(CommandError::Unavailable)
+    }
+}
+
+/// Incremental, budgeted preparation of snapshot-local authored copper memberships.
+///
+/// Advances footprint land projection, routed copper contacts and direct pad contacts within a
+/// caller-supplied per-frame budget, never triggering an unbounded synchronous full-board build on
+/// the editor thread. Upon completion, installs the result into the snapshot's revision-keyed cache
+/// so `rules.explain` resolves any object on that revision in O(1).
+pub struct AuthoredCopperPrep {
+    snapshot: Arc<Project>,
+    target: super::view::BoardTarget,
+    phase: u8,
+    next_footprint: usize,
+    projection: super::view::ProjectionIndex,
+    lands: Vec<Land>,
+    builder: Option<IslandBuilder>,
+    done: bool,
+}
+
+impl std::fmt::Debug for AuthoredCopperPrep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthoredCopperPrep")
+            .field("target", &self.target)
+            .field("phase", &self.phase)
+            .field("next_footprint", &self.next_footprint)
+            .field("done", &self.done)
+            .finish()
+    }
+}
+
+impl AuthoredCopperPrep {
+    /// Start budgeted authored copper membership preparation for one captured board snapshot.
+    pub fn new(snapshot: Arc<Project>, target: super::view::BoardTarget) -> Self {
+        let done = snapshot.has_cached_authored_copper();
+        Self { snapshot, target, phase: 0, next_footprint: 0, projection: Default::default(), lands: Vec::new(), builder: None, done }
+    }
+
+    /// Whether preparation has finished and populated the snapshot cache.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Advance preparation by at most `budget` bounded units. Returns `true` once the snapshot's
+    /// authored copper cache is populated (with either memberships or a geometry error).
+    pub fn step(&mut self, budget: usize) -> bool {
+        if self.done || self.snapshot.has_cached_authored_copper() {
+            self.done = true;
+            return true;
+        }
+        if budget == 0 {
+            return false;
+        }
+        let Some(view) = self.snapshot.board_view(self.target) else {
+            self.done = true;
+            return true;
+        };
+        let mut remaining = budget;
+        if self.phase == 0 {
+            if self.next_footprint == 0
+                && let Err(message) = view.require_no_teardrops()
+            {
+                self.snapshot.store_authored_copper(Err(message));
+                self.done = true;
+                return true;
+            }
+            let total_footprints = self.snapshot.board.footprints.len();
+            let batch = remaining.min(32);
+            let before = self.next_footprint;
+            self.lands.extend(lands_from_footprints(view.footprints_batch(&mut self.projection, self.next_footprint, batch)));
+            self.next_footprint = self.next_footprint.saturating_add(batch).min(total_footprints);
+            let used = (self.next_footprint - before).max(1);
+            if self.next_footprint < total_footprints {
+                return false;
+            }
+            let items = CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+            let mut builder = match IslandBuilder::try_with_arcs(items) {
+                Ok(builder) => builder,
+                Err(message) => {
+                    self.snapshot.store_authored_copper(Err(message));
+                    self.done = true;
+                    return true;
+                }
+            };
+            builder.install_direct_pad_ties(&self.lands, &DirectPadTies::capture(view));
+            self.builder = Some(builder);
+            self.phase = 1;
+            remaining = remaining.saturating_sub(used);
+            if remaining == 0 {
+                return false;
+            }
+        }
+        if self.phase == 1 {
+            let Some(builder) = self.builder.as_mut() else {
+                self.done = true;
+                return true;
+            };
+            if !builder.step(remaining) {
+                return false;
+            }
+            builder.begin_pad_contacts();
+            self.phase = 2;
+        }
+        if self.phase == 2 {
+            let Some(builder) = self.builder.as_mut() else {
+                self.done = true;
+                return true;
+            };
+            if !builder.step_pads(self.lands.len(), remaining) {
+                return false;
+            }
+            let builder = self.builder.take().unwrap();
+            let items = CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+            let (_, members) = builder.finish_with_arcs(items);
+            let memberships = authored_memberships_from_contacts(&self.snapshot, &self.lands, items, &members);
+            self.snapshot.store_authored_copper(Ok(Arc::new(memberships)));
+            self.done = true;
+            return true;
+        }
+        false
     }
 }
 

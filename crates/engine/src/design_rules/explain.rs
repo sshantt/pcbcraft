@@ -10,12 +10,13 @@ use super::{
     resolve::{Context, combine, resolve_groups, rule_rank},
 };
 use crate::{
-    board::{setup::LayerPurpose, view::CopperLayers},
+    board::{setup::LayerPurpose, track::CopperMembership, view::CopperLayers},
     net_classes::ContributionStatus,
     schematic::Point,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Stable command ID for explaining scoped rules in both MCP and the Properties inspector.
 pub const EXPLAIN: &str = "rules.explain";
@@ -205,6 +206,42 @@ pub enum KindStatus {
     NoRule,
 }
 
+/// Provenance and reason for a rule of another kind participating in a cross-property conflict.
+/// Included on [`KindExplanation::related_rules`] so filtering by `kind` never hides the source,
+/// set revision, display name or explanation of the conflicting counterpart rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RelatedRule {
+    pub id: Uuid,
+    pub revision: u32,
+    pub name: String,
+    pub kind: Property,
+    pub source: RuleSource,
+    pub level: Level,
+    pub layer_scope: LayerScopeKind,
+    pub priority: u32,
+    pub value_nm: i64,
+    pub status: ContributionStatus,
+    pub reason: String,
+}
+
+/// A scope dimension omitted from the query while matching enabled rules constrain it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnevaluatedDimension {
+    Layer,
+    Region,
+}
+
+/// Summary of rules that could not be evaluated because the query omitted a scope dimension
+/// (for example a through via without an explicit `layer`, or a track without an explicit `at`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UnevaluatedScopeDimension {
+    pub dimension: UnevaluatedDimension,
+    pub rule_count: usize,
+    pub kinds: Vec<Property>,
+    pub reason: String,
+}
+
 /// Complete explanation for one design-rule kind.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct KindExplanation {
@@ -222,6 +259,9 @@ pub struct KindExplanation {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<TieWarning>,
     pub conflicts: Vec<Conflict>,
+    /// Deduplicated provenance and reasons for rules of other kinds cited in `conflicts`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub related_rules: Vec<RelatedRule>,
 }
 
 /// Complete read-only rule explanation returned by `rules.explain`.
@@ -232,6 +272,9 @@ pub struct Explanation {
     pub target: ExplainTarget,
     /// Count of pairwise `class_pair` rules not evaluated by single-object `rules.explain`.
     pub class_pair_rules_excluded: usize,
+    /// Scope dimensions not supplied by the query that at least one enabled rule in scope constrains.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unevaluated_scope_dimensions: Vec<UnevaluatedScopeDimension>,
     pub kinds: Vec<KindExplanation>,
 }
 
@@ -348,11 +391,11 @@ fn scope_mismatches(context: &Context, scope: &Scope) -> Vec<MismatchTerm> {
     mismatches
 }
 
-fn resolve_copper_net(view: crate::board::view::BoardView<'_>, object: &str) -> Result<(Option<Uuid>, NetState), CommandError> {
-    match view.net_class_target_for_copper(object)? {
-        Some(target) => match view.project().class_target(&target)? {
+fn resolve_board_membership(project: &Project, membership: usize) -> Result<(Option<Uuid>, NetState), CommandError> {
+    match project.net_class_target_for_board_membership(membership)? {
+        Some(target) => match project.class_target(&target)? {
             (Some(net), _) => {
-                let active = view.project().net_registry.record(net).is_some_and(|record| matches!(record.state, crate::nets::State::Active {}));
+                let active = project.net_registry.record(net).is_some_and(|record| matches!(record.state, crate::nets::State::Active {}));
                 if active {
                     Ok((Some(net), NetState::Persistent))
                 } else {
@@ -362,6 +405,107 @@ fn resolve_copper_net(view: crate::board::view::BoardView<'_>, object: &str) -> 
             (None, _) => Ok((None, NetState::Derived)),
         },
         None => Ok((None, NetState::Unassigned)),
+    }
+}
+
+fn resolve_copper_membership(project: &Project, membership: CopperMembership) -> Result<(Option<Uuid>, NetState), CommandError> {
+    match membership {
+        CopperMembership::Assigned(member) => resolve_board_membership(project, member),
+        CopperMembership::Unassigned => Ok((None, NetState::Unassigned)),
+        CopperMembership::Conflict => Err(CommandError::Unavailable(
+            "Selected copper joins distinct intended nets. Resolve its connectivity before explaining net-scoped rules.".into(),
+        )),
+        CopperMembership::Unresolved => {
+            Err(CommandError::Unavailable("The selected copper object belongs to an unresolved net assignment (inactive explicit via target).".into()))
+        }
+    }
+}
+
+fn pad_has_projected_land(pad: &crate::board::view::PadView) -> bool {
+    let has_base = pad.default_copper_land().is_some()
+        && matches!(&pad.copper_layers, Some(CopperLayers::Resolved { layers, .. }) if !layers.is_empty());
+    let has_stack_land = pad.stack.as_ref().is_some_and(|stack| stack.copper.iter().any(|(_, land)| land.is_some()));
+    has_base || has_stack_land
+}
+
+fn collect_unevaluated_dimensions(
+    rules: &[std::sync::Arc<Rule>],
+    context: &Context,
+    requested_kinds: &[Property],
+) -> Vec<UnevaluatedScopeDimension> {
+    let mut layer_count = 0usize;
+    let mut layer_kinds = BTreeSet::new();
+    let mut region_count = 0usize;
+    let mut region_kinds = BTreeSet::new();
+
+    for rule in rules {
+        if !requested_kinds.contains(&rule.kind) || !context.mode.enables(rule.enabled) {
+            continue;
+        }
+        if !rule.scope.matches(context.board, context.net, &context.classes, &context.part_groups)
+            || !context.terms.object_kind_matches(&rule.scope)
+        {
+            continue;
+        }
+        if context.layer.layer().is_none()
+            && (rule.scope.layer.is_some() || rule.scope.layer_group.is_some())
+            && (context.terms.at().is_none() || context.terms.region_matches(&rule.scope))
+        {
+            layer_count += 1;
+            layer_kinds.insert(rule.kind);
+        }
+        if context.terms.at().is_none()
+            && rule.scope.regions.is_some()
+            && (context.layer.layer().is_none() || context.layer.matches(&rule.scope))
+        {
+            region_count += 1;
+            region_kinds.insert(rule.kind);
+        }
+    }
+
+    let mut result = Vec::new();
+    if layer_count > 0 {
+        result.push(UnevaluatedScopeDimension {
+            dimension: UnevaluatedDimension::Layer,
+            rule_count: layer_count,
+            kinds: layer_kinds.into_iter().collect(),
+            reason: format!("No query layer was supplied, so {layer_count} layer-scoped rule(s) were not evaluated."),
+        });
+    }
+    if region_count > 0 {
+        result.push(UnevaluatedScopeDimension {
+            dimension: UnevaluatedDimension::Region,
+            rule_count: region_count,
+            kinds: region_kinds.into_iter().collect(),
+            reason: format!("No query point (at) was supplied, so {region_count} region-scoped rule(s) were not evaluated."),
+        });
+    }
+    result
+}
+
+fn related_rule_reason(
+    rule: &Rule,
+    value_nm: i64,
+    status: ContributionStatus,
+    conflict_message: &str,
+) -> String {
+    let level = level_label(rule.scope.level());
+    let layer = LayerScopeKind::of(&rule.scope).label();
+    let priority = rule.priority;
+    let kind_name = rule.kind.as_str();
+    match status {
+        ContributionStatus::Active => format!(
+            "Active {kind_name} constraint ({value_nm} nm) at {level} level ({layer}, priority {priority}) involved in conflict: {conflict_message}"
+        ),
+        ContributionStatus::LessRestrictive => format!(
+            "Equally ranked {kind_name} rule ({value_nm} nm, less restrictive) at {level} level ({layer}, priority {priority}) alongside conflict: {conflict_message}"
+        ),
+        ContributionStatus::Conflicting => format!(
+            "Conflicting {kind_name} rule ({value_nm} nm) at {level} level ({layer}, priority {priority}): {conflict_message}"
+        ),
+        ContributionStatus::Overridden => format!(
+            "Overridden {kind_name} rule ({value_nm} nm) at {level} level ({layer}, priority {priority}) alongside conflict: {conflict_message}"
+        ),
     }
 }
 
@@ -475,6 +619,30 @@ fn non_matching_reason(mismatches: &[MismatchTerm], disabled_in_mode: bool, mode
 }
 
 impl Project {
+    /// Whether `rules.explain` for `(board, object)` needs authored copper island preparation before
+    /// it can run in O(1). Returns `false` when the snapshot cache is already populated, for zones,
+    /// and for pads without projected copper lands.
+    pub fn explain_needs_copper_prep(&self, board: Uuid, object: &str) -> bool {
+        if self.has_cached_authored_copper() {
+            return false;
+        }
+        let Some(view) = self.boards().find(|view| view.target.board == board) else {
+            return false;
+        };
+        if let Ok(id) = Uuid::parse_str(object) {
+            return view.tracks().iter().any(|t| t.id == id)
+                || view.arc_tracks().iter().any(|a| a.id == id)
+                || view.vias().iter().any(|v| v.id == id);
+        }
+        let Some((fp_id, pad_number)) = object.split_once(':') else {
+            return false;
+        };
+        let Some(fp) = view.footprint(fp_id) else {
+            return false;
+        };
+        fp.pads.iter().find(|pad| pad.number == pad_number).is_some_and(pad_has_projected_land)
+    }
+
     /// Explain which scoped design rules apply, combine, conflict or are rejected for one
     /// addressed copper object or explicit selector tuple without modifying the project.
     pub fn explain_design_rules(&self, request: &ExplainRequest) -> Result<Explanation, CommandError> {
@@ -485,7 +653,7 @@ impl Project {
             return Err(CommandError::InvalidParams("Use either object or explicit net, part_instance and object_kind selectors, not both.".into()));
         }
 
-        let (context, net_state) = if let Some(object) = request.object.as_deref() {
+        let (context, net_state, canonical_object) = if let Some(object) = request.object.as_deref() {
             if !valid_explain_object(object) {
                 return Err(CommandError::InvalidParams("Expected a non-nil copper object UUID or footprint:pad address.".into()));
             }
@@ -502,23 +670,36 @@ impl Project {
             {
                 return Err(CommandError::InvalidParams("Query point is out of range.".into()));
             }
-            let (object_kind, layer, at, part_instance, net, net_state) = if let Ok(id) = Uuid::parse_str(object) {
+            let (canonical_object, object_kind, layer, at, part_instance, net, net_state) = if let Ok(id) = Uuid::parse_str(object) {
+                let canonical = id.to_string();
                 if let Some(track) = view.tracks().iter().find(|track| track.id == id) {
                     if let Some(explicit) = request.layer
                         && explicit != track.layer
                     {
                         return Err(CommandError::InvalidParams("Layer does not match the addressed track.".into()));
                     }
-                    let (net, net_state) = resolve_copper_net(view, object)?;
-                    (ObjectKind::Track, Some(track.layer), request.at, None, net, net_state)
+                    let memberships = self.authored_copper_memberships(view)?;
+                    let membership = memberships
+                        .routed
+                        .get(&id)
+                        .copied()
+                        .ok_or_else(|| CommandError::NotFound(format!("Unknown board copper object {canonical}.")))?;
+                    let (net, net_state) = resolve_copper_membership(self, membership)?;
+                    (canonical, ObjectKind::Track, Some(track.layer), request.at, None, net, net_state)
                 } else if let Some(arc) = view.arc_tracks().iter().find(|arc| arc.id == id) {
                     if let Some(explicit) = request.layer
                         && explicit != arc.layer
                     {
                         return Err(CommandError::InvalidParams("Layer does not match the addressed arc.".into()));
                     }
-                    let (net, net_state) = resolve_copper_net(view, object)?;
-                    (ObjectKind::Arc, Some(arc.layer), request.at, None, net, net_state)
+                    let memberships = self.authored_copper_memberships(view)?;
+                    let membership = memberships
+                        .routed
+                        .get(&id)
+                        .copied()
+                        .ok_or_else(|| CommandError::NotFound(format!("Unknown board copper object {canonical}.")))?;
+                    let (net, net_state) = resolve_copper_membership(self, membership)?;
+                    (canonical, ObjectKind::Arc, Some(arc.layer), request.at, None, net, net_state)
                 } else if let Some(via) = view.vias().iter().find(|via| via.id == id) {
                     if let Some(explicit) = request.layer {
                         let is_copper =
@@ -527,8 +708,14 @@ impl Project {
                             return Err(CommandError::InvalidParams("Layer is outside the addressed via's copper span.".into()));
                         }
                     }
-                    let (net, net_state) = resolve_copper_net(view, object)?;
-                    (ObjectKind::Via, request.layer, request.at.or(Some(via.at)), None, net, net_state)
+                    let memberships = self.authored_copper_memberships(view)?;
+                    let membership = memberships
+                        .routed
+                        .get(&id)
+                        .copied()
+                        .ok_or_else(|| CommandError::NotFound(format!("Unknown board copper object {canonical}.")))?;
+                    let (net, net_state) = resolve_copper_membership(self, membership)?;
+                    (canonical, ObjectKind::Via, request.layer, request.at.or(Some(via.at)), None, net, net_state)
                 } else if let Some(zone) = view.zones().iter().find(|zone| zone.id == id) {
                     if let Some(explicit) = request.layer
                         && !zone.layers.contains(&explicit)
@@ -536,9 +723,9 @@ impl Project {
                         return Err(CommandError::InvalidParams("Layer is not occupied by the addressed zone.".into()));
                     }
                     let inferred = (zone.layers.len() == 1).then(|| zone.layers[0]);
-                    (ObjectKind::Zone, request.layer.or(inferred), request.at, None, Some(zone.net), NetState::Persistent)
+                    (canonical, ObjectKind::Zone, request.layer.or(inferred), request.at, None, Some(zone.net), NetState::Persistent)
                 } else {
-                    return Err(CommandError::NotFound(format!("Unknown board copper object {object}.")));
+                    return Err(CommandError::NotFound(format!("Unknown board copper object {canonical}.")));
                 }
             } else {
                 let (fp_id, pad_number) = object
@@ -562,11 +749,25 @@ impl Project {
                     Some(CopperLayers::Unconfigured { .. }) | None => request.layer,
                 };
                 let part_instance = crate::part_groups::part_instance_key(&fp.component).filter(|key| self.has_part_instance(*key));
-                let (net, net_state) = if pad.copper.is_some() { resolve_copper_net(view, object)? } else { (None, NetState::Unassigned) };
-                (ObjectKind::Pad, layer, request.at.or(Some(pad.center)), part_instance, net, net_state)
+                let (net, net_state) = if pad_has_projected_land(pad) {
+                    let memberships = self.authored_copper_memberships(view)?;
+                    match memberships.pads.get(&(fp_id.to_owned(), pad_number.to_owned())).copied() {
+                        Some(membership) => resolve_copper_membership(self, membership)?,
+                        None => match pad.net_membership {
+                            Some(membership) => resolve_board_membership(self, membership)?,
+                            None => (None, NetState::Unassigned),
+                        },
+                    }
+                } else {
+                    match pad.net_membership {
+                        Some(membership) => resolve_board_membership(self, membership)?,
+                        None => (None, NetState::Unassigned),
+                    }
+                };
+                (object.to_owned(), ObjectKind::Pad, layer, request.at.or(Some(pad.center)), part_instance, net, net_state)
             };
             let context = self.build_rule_context(request.board, net, part_instance, layer, Some(object_kind), at, request.mode)?;
-            (context, net_state)
+            (context, net_state, Some(canonical_object))
         } else {
             let context = self.build_rule_context(
                 request.board,
@@ -578,12 +779,13 @@ impl Project {
                 request.mode,
             )?;
             let net_state = if request.net.is_some() { NetState::Persistent } else { NetState::Unassigned };
-            (context, net_state)
+            (context, net_state, None)
         };
 
         let top_groups = self.collect_top_groups(&context)?;
         let class_pair_rules_excluded = self.design_rules().iter().filter(|rule| rule.scope.class_pair.is_some()).count();
         let requested_kinds: Vec<Property> = request.kind.map_or_else(|| RULE_KINDS.to_vec(), |kind| vec![kind]);
+        let unevaluated_scope_dimensions = collect_unevaluated_dimensions(self.design_rules(), &context, &requested_kinds);
 
         let mut kinds = Vec::with_capacity(requested_kinds.len());
         for kind in requested_kinds {
@@ -681,6 +883,41 @@ impl Project {
             entries_with_rank.sort_by_key(|(bucket, rank, id, _)| (*bucket, *rank, *id));
             let entries = entries_with_rank.into_iter().map(|(_, _, _, entry)| entry).collect();
 
+            // Collect deduplicated provenance & reasons for any rules of OTHER kinds cited in `conflicts`,
+            // so filtering by `kind` never drops the source set, name or explanation of a conflicting counterpart.
+            let mut related_map: BTreeMap<(Property, Uuid), RelatedRule> = BTreeMap::new();
+            for conflict in &resolution.conflicts {
+                for contributor in &conflict.contributors {
+                    if contributor.kind == kind {
+                        continue;
+                    }
+                    let key = (contributor.kind, contributor.id);
+                    if related_map.contains_key(&key) {
+                        continue;
+                    }
+                    if let Some(input) = top_groups.get(&contributor.kind).and_then(|group| group.iter().find(|i| i.rule.id == contributor.id)) {
+                        let rule = input.rule;
+                        related_map.insert(
+                            key,
+                            RelatedRule {
+                                id: rule.id,
+                                revision: rule.revision,
+                                name: rule.name.clone(),
+                                kind: rule.kind,
+                                source: rule_source(input.source),
+                                level: rule.scope.level(),
+                                layer_scope: LayerScopeKind::of(&rule.scope),
+                                priority: rule.priority,
+                                value_nm: input.value_nm,
+                                status: contributor.status,
+                                reason: related_rule_reason(rule, input.value_nm, contributor.status, conflict.message),
+                            },
+                        );
+                    }
+                }
+            }
+            let related_rules: Vec<RelatedRule> = related_map.into_values().collect();
+
             kinds.push(KindExplanation {
                 kind,
                 policy,
@@ -692,11 +929,12 @@ impl Project {
                 entries,
                 warnings: resolution.warnings,
                 conflicts: resolution.conflicts,
+                related_rules,
             });
         }
 
         let target = ExplainTarget {
-            object: request.object.clone(),
+            object: canonical_object,
             object_kind: context.terms.object_kind(),
             net: context.net,
             net_state,
@@ -708,7 +946,7 @@ impl Project {
             at: context.terms.at(),
         };
 
-        Ok(Explanation { board: request.board, mode: request.mode, target, class_pair_rules_excluded, kinds })
+        Ok(Explanation { board: request.board, mode: request.mode, target, class_pair_rules_excluded, unevaluated_scope_dimensions, kinds })
     }
 }
 
