@@ -379,6 +379,8 @@ fn directive_shared_classes_net_retarget_retired_delete_and_malformed_applied_re
     docs.insert(board_path.clone(), serde_json::to_vec(&legacy).unwrap());
     let legacy_reopened = decode_documents(&docs).unwrap();
     assert!(legacy_reopened.board.applied_directives.is_empty());
+    let orig_pair = p2.differential_pairs()[0].id;
+    let orig_rule_rev = p2.design_rules()[0].revision;
     for bad_applied in [
         Value::Null,
         json!({}),
@@ -386,8 +388,12 @@ fn directive_shared_classes_net_retarget_retired_delete_and_malformed_applied_re
         json!({"classes":[]}),
         json!({"pairs":[]}),
         json!({"unknown":true}),
-        json!({"rules":[{"directive":Uuid::nil(),"property":"clearance_nm","rule":orig_rule,"net":net4,"value_nm":250000,"priority":5,"revision":1}]}),
+        json!({"rules":[{"directive":Uuid::nil(),"property":"clearance_nm","rule":orig_rule,"net":net4,"value_nm":250000,"priority":5,"revision":orig_rule_rev}]}),
+        json!({"rules":[{"directive":d1_id,"property":"clearance_nm","rule":Uuid::from_u128(999999),"net":net4,"value_nm":250000,"priority":5,"revision":orig_rule_rev}]}),
+        json!({"rules":[{"directive":d1_id,"property":"clearance_nm","rule":orig_rule,"net":net4,"value_nm":260000,"priority":5,"revision":orig_rule_rev}]}),
         json!({"classes":[{"directive":d1_id,"net":Uuid::from_u128(999999),"class":class1}]}),
+        json!({"pairs":[{"directive":d2_id,"pair":Uuid::from_u128(999999),"positive":net0,"negative":net2,"name":"SharedPair"}]}),
+        json!({"pairs":[{"directive":d2_id,"pair":orig_pair,"positive":net0,"negative":net2,"name":"WrongPair"}]}),
     ] {
         let mut bad = stored.clone();
         bad["applied_directives"] = bad_applied;

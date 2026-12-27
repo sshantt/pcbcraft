@@ -493,7 +493,8 @@ impl AppliedDirectives {
         })
     }
 
-    /// Validate canonical ordering, bounds, field ranges and net registry references.
+    /// Validate canonical ordering, bounds, field ranges, net registry references and matching
+    /// board rule/pair targets.
     pub(crate) fn validate(&self, project: &Project) -> Result<(), String> {
         if self.rules.len() > design_rules::MAX_RULES
             || self.classes.len() > MAX_DIRECTIVES * MAX_ENTRIES
@@ -501,9 +502,17 @@ impl AppliedDirectives {
         {
             return Err("Applied directive record exceeds capacity.".into());
         }
+        let board = project.board_target().map(|target| target.board);
         let mut rule_ids = BTreeSet::new();
         for (index, item) in self.rules.iter().enumerate() {
             let (min, max) = item.property.range();
+            let matches_target = board.is_some_and(|board| {
+                project
+                    .design_rules()
+                    .binary_search_by_key(&item.rule, |rule| rule.id)
+                    .ok()
+                    .is_some_and(|pos| item.matches_rule(&project.design_rules()[pos], board))
+            });
             if item.directive.is_nil()
                 || item.rule.is_nil()
                 || item.net.is_nil()
@@ -511,6 +520,7 @@ impl AppliedDirectives {
                 || !(min..=max).contains(&item.value_nm)
                 || !rule_ids.insert(item.rule)
                 || project.net_registry.canonical_record(item.net).is_none()
+                || !matches_target
             {
                 return Err("Invalid applied directive rule record.".into());
             }
@@ -537,6 +547,11 @@ impl AppliedDirectives {
         let mut pair_ids = BTreeSet::new();
         for (index, item) in self.pairs.iter().enumerate() {
             crate::named_catalog::validate_name("pair", &item.name)?;
+            let matches_target = project
+                .differential_pairs()
+                .binary_search_by_key(&item.pair, |pair| pair.id)
+                .ok()
+                .is_some_and(|pos| item.matches_pair_fields(&project.differential_pairs()[pos]));
             if item.directive.is_nil()
                 || item.pair.is_nil()
                 || item.positive.is_nil()
@@ -545,6 +560,7 @@ impl AppliedDirectives {
                 || !pair_ids.insert(item.pair)
                 || project.net_registry.canonical_record(item.positive).is_none()
                 || project.net_registry.canonical_record(item.negative).is_none()
+                || !matches_target
             {
                 return Err("Invalid applied directive pair record.".into());
             }
