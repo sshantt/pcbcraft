@@ -429,7 +429,8 @@ The rules, in this order, are:
   the primary type applies.
   The finding key is
   `no_connect_pin_connected/<part>/<terminal>`. An intent marker does not suppress it.
-- `net_names`: result `{"net_names": {"findings", "total_findings", "truncated"}}`.
+- `net_names`: result `{"net_names": {"findings", "total_findings", "net_ties",
+  "total_net_ties", "truncated"}}`.
   It reports a `multiple_net_names` warning for each connected net with more than
   one distinct local label, global label or power symbol name. Bus labels and
   hierarchical interface names do not count toward a conflict (hierarchical names
@@ -441,10 +442,26 @@ The rules, in this order, are:
   in uppercase hex (for example `Root::I2C_DATA` gives
   `multiple_net_names/Root%3A%3AI2C_DATA`). The conflict `names` are listed in
   byte order with `placements` (`source` of `local`, `global` or `power`,
-  `sheet`, `object` and `at`) and `total_placements`. Detail lists retain at
-  most 256 findings, 64 names per finding and 16 placements per name; totals
-  include omitted entries and `truncated` flags omitted details. Running the
-  rule does not change the resolved name or connectivity.
+  `sheet`, `object` and `at`) and `total_placements`.
+  `net_ties` lists accepted declared footprint net ties (from each component's
+  effective package assignment and pinned `FootprintDefinition.net_ties`, whether
+  assigned on a schematic-only project or placed on a board) whose pads connect
+  two or more distinct resolved schematic nets, and `total_net_ties` holds the
+  exact count. Each `net_ties` entry records `part` (`component-N`), `reference`,
+  footprint `group` ID, deterministically sorted distinct joined schematic `nets`
+  (`net` and `resolved_name`, with `resolved_name` empty for unnamed generated
+  nets) plus `total_nets`, and bounded navigable schematic `appearances` of the
+  component's placed symbol(s). Accepted net ties are informational only and do not
+  count toward `findings`, `total_findings`, or `total_errors`; a tie group
+  touching fewer than two distinct schematic nets (for example unconnected pads,
+  or pads shorted onto one schematic net by a plain or bypass wire) is omitted
+  from `net_ties`, and any bypass wire shorting two authored names still emits a
+  `multiple_net_names` warning. Detail lists retain at most 256 findings, 64 names
+  per finding and 16 placements per name, and at most 256 net ties, 64 nets per
+  tie and 16 symbol appearances per tie; totals include omitted entries,
+  `truncated` flags omitted details, and the shared reply budget trims `net_ties`
+  before `findings`. Running the rule does not change the resolved name or
+  connectivity.
 - `label_names`: result `{"label_names": {"findings", "total_findings", "total_errors",
   "truncated"}}`. The project-wide `case_only_names` warning groups distinct
   authored names (local labels, global labels or power symbols) with the same

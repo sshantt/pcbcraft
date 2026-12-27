@@ -646,3 +646,644 @@ fn batched_net_names_bounds_wide_rail_active_numbers_and_mid_display_discard() {
     }
     assert!(max_retired > 250, "entry-level teardown of wide rail and named nets should retire >250 entries, got {max_retired}");
 }
+
+/// Load a synthetic `pcbcraft-footprint/14` definition with declared `net_ties` through `library.load_source`.
+fn load_net_tie_footprint(s: &mut Session, library: &str, id: &str, pads: &[&str], groups: &[(&str, &[&str])]) {
+    let pad_rows: Vec<_> = pads
+        .iter()
+        .enumerate()
+        .map(|(i, number)| {
+            json!({
+                "number": number,
+                "center": { "x_nm": i64::try_from(i).unwrap() * 2_000_000, "y_nm": 0 },
+                "width_nm": 1_000_000,
+                "height_nm": 1_000_000,
+                "rotation": 0,
+                "shape": "rectangle",
+                "copper": "component_side"
+            })
+        })
+        .collect();
+    let tie_rows: Vec<_> = groups.iter().map(|(gid, members)| json!({ "id": gid, "pads": members })).collect();
+    let footprint = json!({
+        "format": crate::board::definition::USER_ARTWORK_FORMAT,
+        "library": library,
+        "id": id,
+        "revision": 1,
+        "name": id,
+        "license": "MIT OR Apache-2.0",
+        "source": { "kind": "original", "reference": "test", "locator": "test" },
+        "pads": pad_rows,
+        "graphics": [],
+        "net_ties": tie_rows
+    });
+    let manifest = json!({
+        "format": crate::library::LIBRARY_FORMAT,
+        "id": library,
+        "name": "Net tie test library",
+        "license": "MIT OR Apache-2.0"
+    });
+    s.execute(
+        "library.load_source",
+        &json!({
+            "source": library,
+            "documents": {
+                "library.json": manifest.to_string(),
+                format!("footprints/{id}.json"): footprint.to_string()
+            }
+        }),
+    )
+    .unwrap();
+}
+
+/// Done test + bypass-short safety: joining AGND and GND through a 2-pin component assigned a
+/// footprint with a declared net_ties group emits 0 findings and 1 accepted net tie; joining
+/// AGND and GND by a plain wire or adding a bypass wire in parallel still emits 1 warning.
+#[test]
+fn declared_net_tie_accepts_agnd_and_gnd_while_plain_wire_and_bypass_short_warn() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    load_net_tie_footprint(&mut s, "tie-lib", "net-tie-2", &["1", "2"], &[("bridge", &["1", "2"])]);
+    apply(&mut s, PLACE_RESISTOR, json!({"sheet": sheet.id(), "x_nm": 0, "y_nm": 0}));
+    let (component, symbol_id, symbol_at, pins) = {
+        let p = s.project().unwrap();
+        let sym = &p.for_sheet(sheet).unwrap().symbols()[0];
+        (sym.component_id(), sym.id(), sym.position, sym.pins().to_vec())
+    };
+    let (agnd_end, _) = label(&mut s, sheet, "AGND", "local", pins[0]);
+    let (gnd_end, _) = label(&mut s, sheet, "GND", "local", pins[1]);
+    apply(
+        &mut s,
+        crate::ASSIGN_FOOTPRINT,
+        json!({
+            "component": component,
+            "library": "tie-lib",
+            "definition": "net-tie-2",
+            "definition_revision": 1,
+            "mapping": { "1": "1", "2": "2" }
+        }),
+    );
+
+    let before_rev = s.revision();
+    let before_snap = s.snapshot().unwrap();
+    let before_inspect = s.inspect();
+    let report = s.project().unwrap().check_net_names();
+    assert_eq!(report.total_findings, 0);
+    assert!(report.findings.is_empty());
+    assert_eq!(report.total_net_ties, 1);
+    assert!(!report.truncated);
+    assert_eq!(report.net_ties.len(), 1);
+    let tie = &report.net_ties[0];
+    assert_eq!(tie.part, component);
+    assert_eq!(tie.reference, "R1");
+    assert_eq!(tie.group, "bridge");
+    assert_eq!(tie.total_nets, 2);
+    assert_eq!(
+        tie.nets,
+        vec![
+            TiedNet { net: "AGND".into(), resolved_name: "AGND".into() },
+            TiedNet { net: "GND".into(), resolved_name: "GND".into() },
+        ]
+    );
+    assert_eq!(tie.appearances.len(), 1);
+    assert_eq!(tie.appearances[0].sheet, sheet);
+    assert_eq!(tie.appearances[0].symbol, symbol_id);
+    assert_eq!(tie.appearances[0].at, symbol_at);
+
+    let ran = s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(ran["erc_report"]["total_findings"], 0);
+    assert_eq!(ran["erc_report"]["rules"][9]["total_findings"], 0);
+    assert_eq!(ran["erc_report"]["rules"][9]["result"]["net_names"]["total_net_ties"], 1);
+    assert_eq!(s.revision(), before_rev);
+    assert!(Arc::ptr_eq(&before_snap, &s.snapshot().unwrap()));
+    assert_eq!(s.inspect(), before_inspect);
+    let batched = assert_batched_parity(&s, 1);
+    assert_eq!(batched.total_findings, 0);
+    assert_eq!(batched.total_errors(), 0);
+    assert_eq!(batched.net_names().unwrap().total_net_ties, 1);
+
+    // Bypass-short safety: adding a plain wire connecting AGND and GND in parallel with the
+    // net-tie component must still report one multiple_net_names warning (never suppressed),
+    // and the tie group now touches only one shorted schematic net so net_ties omits it.
+    wire(&mut s, sheet, &agnd_end, &gnd_end);
+    let bypass = s.project().unwrap().check_net_names();
+    assert_eq!(bypass.total_findings, 1);
+    assert_eq!(bypass.findings[0].rule, MULTIPLE_NAMES);
+    assert_eq!(bypass.findings[0].severity, "warning");
+    assert_eq!(bypass.findings[0].names.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["AGND", "GND"]);
+    assert_eq!(bypass.total_net_ties, 0);
+    assert!(bypass.net_ties.is_empty());
+    assert_batched_parity(&s, 1);
+
+    // Plain wire between AGND and GND (no net tie) produces one multiple_net_names warning.
+    let mut plain = session();
+    let plain_sheet = plain.project().unwrap().sheet_target();
+    let (a, _) = label(&mut plain, plain_sheet, "AGND", "local", point(0, 0));
+    let (b, _) = label(&mut plain, plain_sheet, "GND", "local", point(10 * G, 0));
+    wire(&mut plain, plain_sheet, &a, &b);
+    let plain_report = plain.project().unwrap().check_net_names();
+    assert_eq!(plain_report.total_findings, 1);
+    assert_eq!(plain_report.total_net_ties, 0);
+    assert_batched_parity(&plain, 1);
+}
+
+/// Net ties work with a placed board footprint, with legacy placements lacking an explicit
+/// board.assignments entry, and when fewer than two authored label names exist (generated nets).
+/// Unconnected pads and 1-pin unnamed dangling wire stubs do not qualify as distinct tied nets.
+#[test]
+fn declared_net_tie_board_placement_legacy_and_few_authored_labels() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    let sheet = s.project().unwrap().sheet_target();
+    load_net_tie_footprint(&mut s, "tie-lib", "net-tie-2", &["1", "2"], &[("bridge", &["1", "2"])]);
+    apply(&mut s, PLACE_RESISTOR, json!({"sheet": sheet.id(), "x_nm": 0, "y_nm": 0}));
+    let (component, pins) = {
+        let p = s.project().unwrap();
+        let sym = &p.for_sheet(sheet).unwrap().symbols()[0];
+        (sym.component_id(), sym.pins().to_vec())
+    };
+    label(&mut s, sheet, "AGND", "local", pins[0]);
+    label(&mut s, sheet, "GND", "local", pins[1]);
+    apply(
+        &mut s,
+        crate::ASSIGN_FOOTPRINT,
+        json!({
+            "component": component,
+            "library": "tie-lib",
+            "definition": "net-tie-2",
+            "definition_revision": 1,
+            "mapping": { "1": "1", "2": "2" }
+        }),
+    );
+    apply(&mut s, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component": component, "x_nm": 10_000_000, "y_nm": 10_000_000}));
+    let placed = assert_batched_parity(&s, 1);
+    assert_eq!(placed.net_names().unwrap().total_findings, 0);
+    assert_eq!(placed.net_names().unwrap().total_net_ties, 1);
+
+    // Legacy placed footprint fallback (no explicit board.assignments entry).
+    let mut legacy = s.project().unwrap().clone();
+    Arc::make_mut(&mut legacy.board).assignments.clear();
+    let mut legacy_session = Session::default();
+    legacy_session.open_snapshot(legacy);
+    let legacy_report = assert_batched_parity(&legacy_session, 1);
+    assert_eq!(legacy_report.net_names().unwrap().total_net_ties, 1);
+    assert_eq!(legacy_report.net_names().unwrap().net_ties[0].group, "bridge");
+
+    // Zero authored label names: two distinct generated nets (N1 and N2) joined by a net tie
+    // must still be collected without being skipped by the multiple-authored-names fast path.
+    let mut unnamed = session();
+    let usheet = unnamed.project().unwrap().sheet_target();
+    load_net_tie_footprint(&mut unnamed, "tie-lib", "net-tie-2", &["1", "2"], &[("bridge", &["1", "2"])]);
+    apply(&mut unnamed, PLACE_RESISTOR, json!({"sheet": usheet.id(), "x_nm": 0, "y_nm": 0}));
+    apply(&mut unnamed, PLACE_RESISTOR, json!({"sheet": usheet.id(), "x_nm": -20 * G, "y_nm": 0}));
+    apply(&mut unnamed, PLACE_RESISTOR, json!({"sheet": usheet.id(), "x_nm": 20 * G, "y_nm": 0}));
+    let (tie_comp, t1, t2, left_pin, right_pin) = {
+        let p = unnamed.project().unwrap();
+        let syms = p.for_sheet(usheet).unwrap().symbols();
+        (
+            syms[0].component_id(),
+            syms[0].terminals()[0].inspect(),
+            syms[0].terminals()[1].inspect(),
+            syms[1].terminals()[1].inspect(),
+            syms[2].terminals()[0].inspect(),
+        )
+    };
+    apply(
+        &mut unnamed,
+        crate::ASSIGN_FOOTPRINT,
+        json!({
+            "component": tie_comp,
+            "library": "tie-lib",
+            "definition": "net-tie-2",
+            "definition_revision": 1,
+            "mapping": { "1": "1", "2": "2" }
+        }),
+    );
+    // Unconnected pads: 0 ties.
+    assert_eq!(assert_batched_parity(&unnamed, 1).net_names().unwrap().total_net_ties, 0);
+    // Connect pad 1 to left resistor (1 generated net), leave pad 2 with only a dangling stub wire: still 0 ties.
+    wire(&mut unnamed, usheet, &left_pin, &t1);
+    wire(&mut unnamed, usheet, &t2, &json!({"x_nm": 6 * G, "y_nm": 4 * G}));
+    assert_eq!(assert_batched_parity(&unnamed, 1).net_names().unwrap().total_net_ties, 0);
+    // Connect pad 2 to right resistor (second distinct generated net): now 1 accepted net tie with 0 authored labels!
+    wire(&mut unnamed, usheet, &t2, &right_pin);
+    let unnamed_report = assert_batched_parity(&unnamed, 1);
+    let nn = unnamed_report.net_names().unwrap();
+    assert_eq!(nn.total_findings, 0);
+    assert_eq!(nn.total_net_ties, 1);
+    assert_eq!(nn.net_ties[0].total_nets, 2);
+    assert!(nn.net_ties[0].nets.iter().all(|n| !n.net.is_empty() && n.resolved_name.is_empty()));
+}
+
+/// Unrelated label checks (case_only_names, local_global_same_name, lone_global_label) stay
+/// completely unaffected when a project declares accepted net ties.
+#[test]
+fn declared_net_tie_leaves_unrelated_label_checks_unaffected() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    load_net_tie_footprint(&mut s, "tie-lib", "net-tie-2", &["1", "2"], &[("bridge", &["1", "2"])]);
+    apply(&mut s, PLACE_RESISTOR, json!({"sheet": sheet.id(), "x_nm": 0, "y_nm": 0}));
+    let (component, pins) = {
+        let p = s.project().unwrap();
+        let sym = &p.for_sheet(sheet).unwrap().symbols()[0];
+        (sym.component_id(), sym.pins().to_vec())
+    };
+    label(&mut s, sheet, "AGND", "local", pins[0]);
+    label(&mut s, sheet, "GND", "local", pins[1]);
+    apply(
+        &mut s,
+        crate::ASSIGN_FOOTPRINT,
+        json!({
+            "component": component,
+            "library": "tie-lib",
+            "definition": "net-tie-2",
+            "definition_revision": 1,
+            "mapping": { "1": "1", "2": "2" }
+        }),
+    );
+    label(&mut s, sheet, "CLK", "local", point(0, 10 * G));
+    label(&mut s, sheet, "clk", "local", point(10 * G, 10 * G));
+    label(&mut s, sheet, "SHARED", "local", point(0, 20 * G));
+    label(&mut s, sheet, "SHARED", "global", point(10 * G, 20 * G));
+    label(&mut s, sheet, "SHARED", "global", point(20 * G, 20 * G));
+    label(&mut s, sheet, "LONE_SIG", "global", point(0, 30 * G));
+
+    let severities = erc::Severities { lone_global_label: erc::Severity::Error };
+    let expected = erc::run_with(s.project().unwrap(), s.revision(), severities);
+    let mut job = s.prepare_erc(&json!({"severities": {"lone_global_label": "error"}})).unwrap();
+    while !job.step(1) {}
+    let batched = job.take_report().unwrap();
+    assert_eq!(serde_json::to_vec(&batched).unwrap(), serde_json::to_vec(&expected).unwrap());
+    let nn = batched.net_names().unwrap();
+    assert_eq!(nn.total_findings, 0);
+    assert_eq!(nn.total_net_ties, 1);
+    let ln = batched.label_names().unwrap();
+    assert_eq!(ln.total_findings, 3);
+    assert_eq!(ln.total_errors, 1);
+    let rules: Vec<_> = ln.findings.iter().map(|f| f.rule).collect();
+    assert_eq!(
+        rules,
+        [erc::label_names::CASE_ONLY, erc::label_names::LOCAL_GLOBAL, erc::label_names::LONE_GLOBAL]
+    );
+}
+
+/// Cooperative single-step metering, mid-run discard during net-tie resolution, truncation caps
+/// (256 ties, 64 nets per tie, 16 symbol appearances per tie), and reply-budget trimming of
+/// net_ties before findings.
+#[test]
+fn declared_net_tie_metering_discard_truncation_and_budget() {
+    // 1) > 256 ties cap (260 components -> 256 listed, total_net_ties == 260, truncated == true),
+    //    plus single-step metering and mid-run discard during net-tie resolution.
+    let mut many = session();
+    let sheet = many.project().unwrap().sheet_target();
+    load_net_tie_footprint(&mut many, "tie-lib", "net-tie-2", &["1", "2"], &[("bridge", &["1", "2"])]);
+    for i in 0..260i64 {
+        let x = (i % 20) * 20 * G;
+        let y = (i / 20) * 10 * G;
+        apply(&mut many, PLACE_RESISTOR, json!({"sheet": sheet.id(), "x_nm": x, "y_nm": y}));
+        let (component, pins) = {
+            let p = many.project().unwrap();
+            let sym = p.for_sheet(sheet).unwrap().symbols().last().unwrap();
+            (sym.component_id(), sym.pins().to_vec())
+        };
+        label(&mut many, sheet, "AGND", "local", pins[0]);
+        label(&mut many, sheet, "GND", "local", pins[1]);
+        apply(
+            &mut many,
+            crate::ASSIGN_FOOTPRINT,
+            json!({
+                "component": component,
+                "library": "tie-lib",
+                "definition": "net-tie-2",
+                "definition_revision": 1,
+                "mapping": { "1": "1", "2": "2" }
+            }),
+        );
+    }
+    let sync_many = erc::run(many.project().unwrap(), many.revision());
+    let nn_many = sync_many.net_names().unwrap();
+    assert_eq!(nn_many.total_findings, 0);
+    assert_eq!(nn_many.total_net_ties, 260);
+    assert_eq!(nn_many.net_ties.len(), MAX_NET_TIES);
+    assert!(nn_many.truncated);
+    assert_eq!(nn_many.net_ties[0].part, "component-1");
+    assert_eq!(nn_many.net_ties[255].part, "component-256");
+
+    let mut source = many.prepare_erc(&json!({})).unwrap().source().clone();
+    Arc::make_mut(&mut source.snapshot).named_graph = Arc::default();
+    let mut job = ErcJob::new(source.clone());
+    let mut enter_net_names = None;
+    let mut leave_net_names = None;
+    let mut total_steps = 0usize;
+    loop {
+        if enter_net_names.is_none() && job.progress().stage == erc::NET_NAMES.title {
+            enter_net_names = Some(total_steps);
+        }
+        batch::OBSERVED.set(0);
+        let done = job.step(1);
+        assert!(batch::OBSERVED.get() <= 1, "step {total_steps} consumed >1 record");
+        assert!(source.snapshot.named_graph.get().is_none(), "cooperative job must not populate named_graph");
+        total_steps += 1;
+        if enter_net_names.is_some() && leave_net_names.is_none() && job.progress().stage != erc::NET_NAMES.title {
+            leave_net_names = Some(total_steps);
+        }
+        if done {
+            break;
+        }
+    }
+    assert_eq!(serde_json::to_vec(&job.take_report().unwrap()).unwrap(), serde_json::to_vec(&sync_many).unwrap());
+
+    // Mid-run discard inside net_names during net-tie collection retires partial state incrementally.
+    let net_names_steps = leave_net_names.unwrap() - enter_net_names.unwrap();
+    let mut partial = ErcJob::new(source);
+    while partial.progress().stage != erc::NET_NAMES.title {
+        assert!(!partial.step(1));
+    }
+    for _ in 0..(net_names_steps * 80 / 100) {
+        batch::OBSERVED.set(0);
+        assert!(!partial.step(1));
+        assert!(batch::OBSERVED.get() <= 1);
+    }
+    partial.discard();
+    let mut retired = 0usize;
+    loop {
+        batch::OBSERVED.set(0);
+        let done = partial.step(1);
+        assert!(batch::OBSERVED.get() <= 1);
+        retired += batch::OBSERVED.get();
+        if done {
+            break;
+        }
+    }
+    assert!(retired > 100, "expected incremental retirement during net-tie discard, got {retired}");
+    assert!(partial.take_report().is_none());
+
+    // 2) > 64 distinct nets in one tie group (70-pin symbol + 70-pad tie -> 64 listed, total_nets == 70, truncated == true).
+    let mut wide = session();
+    let wsheet = wide.project().unwrap().sheet_target();
+    let pin_nums: Vec<String> = (1..=70).map(|i| i.to_string()).collect();
+    let pad_refs: Vec<&str> = pin_nums.iter().map(String::as_str).collect();
+    let sym_terminals: Vec<_> = pin_nums.iter().map(|n| json!({"id": n, "electrical_type": "passive"})).collect();
+    let sym_pins: Vec<_> = pin_nums.iter().enumerate().map(|(i, n)| json!({"terminal": n, "at_nm": [0, i64::try_from(i).unwrap() * 2 * G]})).collect();
+    let sym_doc = json!({
+        "format": "pcbcraft-symbol/1",
+        "id": "wide-tie-sym",
+        "revision": 1,
+        "name": "Wide tie",
+        "reference_prefix": "NT",
+        "default_value": "NT",
+        "terminals": sym_terminals,
+        "units": [{"id": "main", "drawing": [{"type": "rect", "min_nm": [-G, -G], "max_nm": [G, 140 * G]}], "pins": sym_pins}]
+    });
+    let pad_rows: Vec<_> = pad_refs
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            json!({
+                "number": n,
+                "center": { "x_nm": i64::try_from(i).unwrap() * 2_000_000, "y_nm": 0 },
+                "width_nm": 1_000_000,
+                "height_nm": 1_000_000,
+                "rotation": 0,
+                "shape": "rectangle",
+                "copper": "component_side"
+            })
+        })
+        .collect();
+    let fp_doc = json!({
+        "format": crate::board::definition::USER_ARTWORK_FORMAT,
+        "library": "wide-tie-lib",
+        "id": "wide-tie-fp",
+        "revision": 1,
+        "name": "Wide tie fp",
+        "license": "MIT OR Apache-2.0",
+        "source": { "kind": "original", "reference": "test", "locator": "test" },
+        "pads": pad_rows,
+        "graphics": [],
+        "net_ties": [{ "id": "star", "pads": pad_refs }]
+    });
+    let manifest = json!({"format": crate::library::LIBRARY_FORMAT, "id": "wide-tie-lib", "name": "Wide tie lib", "license": "MIT OR Apache-2.0"});
+    wide.execute(
+        "library.load_source",
+        &json!({
+            "source": "wide-tie-lib",
+            "documents": {
+                "library.json": manifest.to_string(),
+                "symbols/wide-tie-sym.json": sym_doc.to_string(),
+                "footprints/wide-tie-fp.json": fp_doc.to_string()
+            }
+        }),
+    )
+    .unwrap();
+    let sym_def = wide.libraries().latest_symbol("wide-tie-lib", "wide-tie-sym").unwrap();
+    let digest = crate::library::sources::symbol_digest(&sym_def).unwrap();
+    apply(
+        &mut wide,
+        PLACE_SYMBOL,
+        json!({
+            "sheet": wsheet.id(),
+            "library": "wide-tie-lib",
+            "definition": "wide-tie-sym",
+            "definition_revision": sym_def.revision(),
+            "definition_digest": digest,
+            "x_nm": 0,
+            "y_nm": 0
+        }),
+    );
+    let (wcomp, wpins) = {
+        let p = wide.project().unwrap();
+        let sym = &p.for_sheet(wsheet).unwrap().symbols()[0];
+        (sym.component_id(), sym.pins().to_vec())
+    };
+    let mapping: serde_json::Map<String, Value> = pin_nums.iter().map(|n| (n.clone(), json!(n))).collect();
+    apply(
+        &mut wide,
+        crate::ASSIGN_FOOTPRINT,
+        json!({
+            "component": wcomp,
+            "library": "wide-tie-lib",
+            "definition": "wide-tie-fp",
+            "definition_revision": 1,
+            "mapping": mapping
+        }),
+    );
+    for (i, at) in wpins.into_iter().enumerate() {
+        label(&mut wide, wsheet, &format!("NET_{i:02}"), "local", at);
+    }
+    let wide_report = assert_batched_parity(&wide, 1);
+    let wnn = wide_report.net_names().unwrap();
+    assert_eq!(wnn.total_net_ties, 1);
+    assert!(wnn.truncated);
+    assert_eq!(wnn.net_ties[0].total_nets, 70);
+    assert_eq!(wnn.net_ties[0].nets.len(), MAX_TIE_NETS);
+    assert_eq!(wnn.net_ties[0].nets[0].net, "NET_00");
+    assert_eq!(wnn.net_ties[0].nets[63].net, "NET_63");
+
+    // 3) > 16 symbol appearances on one multi-unit net-tie component -> 16 appearances, truncated == true.
+    let mut multi = session();
+    let msheet = multi.project().unwrap().sheet_target();
+    let units: Vec<_> = (0..18)
+        .map(|i| {
+            let pin = if i == 0 {
+                vec![json!({"terminal": "1", "at_nm": [-2 * G, 0]})]
+            } else if i == 1 {
+                vec![json!({"terminal": "2", "at_nm": [2 * G, 0]})]
+            } else {
+                vec![json!({"terminal": format!("{}", i + 1), "at_nm": [0, 2 * G]})]
+            };
+            json!({
+                "id": format!("u{i:02}"),
+                "drawing": [{"type": "rect", "min_nm": [-G, -G], "max_nm": [G, G]}],
+                "pins": pin
+            })
+        })
+        .collect();
+    let mterminals: Vec<_> = (1..=18).map(|i| json!({"id": i.to_string(), "electrical_type": "passive"})).collect();
+    let msym = json!({
+        "format": "pcbcraft-symbol/1",
+        "id": "multi-tie-sym",
+        "revision": 1,
+        "name": "Multi tie",
+        "reference_prefix": "NT",
+        "default_value": "NT",
+        "terminals": mterminals,
+        "units": units
+    });
+    let mpad_nums: Vec<String> = (1..=18).map(|i| i.to_string()).collect();
+    let mpad_rows: Vec<_> = mpad_nums
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            json!({
+                "number": n,
+                "center": { "x_nm": i64::try_from(i).unwrap() * 2_000_000, "y_nm": 0 },
+                "width_nm": 1_000_000,
+                "height_nm": 1_000_000,
+                "rotation": 0,
+                "shape": "rectangle",
+                "copper": "component_side"
+            })
+        })
+        .collect();
+    let mfp = json!({
+        "format": crate::board::definition::USER_ARTWORK_FORMAT,
+        "library": "multi-tie-lib",
+        "id": "multi-tie-fp",
+        "revision": 1,
+        "name": "Multi tie fp",
+        "license": "MIT OR Apache-2.0",
+        "source": { "kind": "original", "reference": "test", "locator": "test" },
+        "pads": mpad_rows,
+        "graphics": [],
+        "net_ties": [{ "id": "bridge", "pads": ["1", "2"] }]
+    });
+    let mmanifest = json!({"format": crate::library::LIBRARY_FORMAT, "id": "multi-tie-lib", "name": "Multi tie lib", "license": "MIT OR Apache-2.0"});
+    multi
+        .execute(
+            "library.load_source",
+            &json!({
+                "source": "multi-tie-lib",
+                "documents": {
+                    "library.json": mmanifest.to_string(),
+                    "symbols/multi-tie-sym.json": msym.to_string(),
+                    "footprints/multi-tie-fp.json": mfp.to_string()
+                }
+            }),
+        )
+        .unwrap();
+    let msym_def = multi.libraries().latest_symbol("multi-tie-lib", "multi-tie-sym").unwrap();
+    let mdigest = crate::library::sources::symbol_digest(&msym_def).unwrap();
+    apply(
+        &mut multi,
+        PLACE_SYMBOL,
+        json!({
+            "sheet": msheet.id(),
+            "library": "multi-tie-lib",
+            "definition": "multi-tie-sym",
+            "definition_revision": msym_def.revision(),
+            "definition_digest": mdigest,
+            "unit": "u00",
+            "x_nm": 0,
+            "y_nm": 0
+        }),
+    );
+    let mcomp = multi.project().unwrap().for_sheet(msheet).unwrap().symbols()[0].component_id();
+    for i in 1..18 {
+        apply(
+            &mut multi,
+            PLACE_SYMBOL,
+            json!({
+                "sheet": msheet.id(),
+                "component": mcomp,
+                "unit": format!("u{i:02}"),
+                "x_nm": i64::try_from(i).unwrap() * 10 * G,
+                "y_nm": 0
+            }),
+        );
+    }
+    let (p1, p2) = {
+        let p = multi.project().unwrap();
+        let syms = p.for_sheet(msheet).unwrap().symbols();
+        (syms[0].pins()[0], syms[1].pins()[0])
+    };
+    label(&mut multi, msheet, "AGND", "local", p1);
+    label(&mut multi, msheet, "GND", "local", p2);
+    let mmapping: serde_json::Map<String, Value> = mpad_nums.iter().map(|n| (n.clone(), json!(n))).collect();
+    apply(
+        &mut multi,
+        crate::ASSIGN_FOOTPRINT,
+        json!({
+            "component": mcomp,
+            "library": "multi-tie-lib",
+            "definition": "multi-tie-fp",
+            "definition_revision": 1,
+            "mapping": mmapping
+        }),
+    );
+    let multi_report = assert_batched_parity(&multi, 1);
+    let mnn = multi_report.net_names().unwrap();
+    assert_eq!(mnn.total_net_ties, 1);
+    assert!(mnn.truncated);
+    assert_eq!(mnn.net_ties[0].appearances.len(), MAX_TIE_APPEARANCES);
+
+    // 4) Reply-budget trimming trims net_ties before findings, keeping totals exact.
+    let mut budgeted = session();
+    let bsheet = budgeted.project().unwrap().sheet_target();
+    load_net_tie_footprint(&mut budgeted, "tie-lib", "net-tie-2", &["1", "2"], &[("bridge", &["1", "2"])]);
+    apply(&mut budgeted, PLACE_RESISTOR, json!({"sheet": bsheet.id(), "x_nm": 0, "y_nm": 0}));
+    let (bcomp, bpins) = {
+        let p = budgeted.project().unwrap();
+        let sym = &p.for_sheet(bsheet).unwrap().symbols()[0];
+        (sym.component_id(), sym.pins().to_vec())
+    };
+    label(&mut budgeted, bsheet, "AGND", "local", bpins[0]);
+    label(&mut budgeted, bsheet, "GND", "local", bpins[1]);
+    apply(
+        &mut budgeted,
+        crate::ASSIGN_FOOTPRINT,
+        json!({
+            "component": bcomp,
+            "library": "tie-lib",
+            "definition": "net-tie-2",
+            "definition_revision": 1,
+            "mapping": { "1": "1", "2": "2" }
+        }),
+    );
+    let (fa, _) = label(&mut budgeted, bsheet, "SDA", "local", point(0, 20 * G));
+    let (fb, _) = label(&mut budgeted, bsheet, "I2C_DATA", "local", point(10 * G, 20 * G));
+    wire(&mut budgeted, bsheet, &fa, &fb);
+    let mut report = erc::run(budgeted.project().unwrap(), budgeted.revision());
+    let base_len = serde_json::to_vec(&json!({"result": erc::budget::current(&report)})).unwrap().len();
+    if let erc::RuleResult::NetNames(nn) = &mut report.rules[9].result {
+        nn.net_ties[0].group = "x".repeat(4096);
+    }
+    let limit = base_len + 512;
+    erc::budget::fit(&mut report, limit);
+    let fitted = report.net_names().unwrap();
+    assert!(fitted.truncated && report.rules[9].truncated);
+    assert!(fitted.net_ties.is_empty(), "net_ties must be trimmed before findings");
+    assert_eq!(fitted.total_net_ties, 1);
+    assert_eq!(fitted.findings.len(), 1, "findings must remain intact when trimming net_ties suffices");
+    assert_eq!(fitted.total_findings, 1);
+    assert!(serde_json::to_vec(&json!({"result": erc::budget::current(&report)})).unwrap().len() <= limit);
+}

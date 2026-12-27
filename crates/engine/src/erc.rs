@@ -314,8 +314,9 @@ pub enum RuleResult {
     CapacitorPolarity(capacitor_polarity::Report),
     /// Pin-addressed findings from a single ERC rule.
     PinFindings(PinFindingsReport),
-    /// Net-name conflicts with exact totals and up to 256 findings, 64 authored names per
-    /// finding and 16 placements per name.
+    /// Net-name conflicts and accepted declared footprint net ties with exact totals and
+    /// bounded detail lists (up to 256 findings, 64 authored names per finding, 16 placements
+    /// per name; up to 256 accepted net ties, 64 nets per tie, 16 symbol appearances per tie).
     NetNames(net_names::Report),
     /// Case-only differences, local/global reuse and, when not ignored for the run, lone global
     /// labels at that run's severity.

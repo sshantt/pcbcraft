@@ -582,13 +582,13 @@ async fn collect<'a>(
                 })
             }
             RuleKind::LabelNames => RuleResult::LabelNames(scratch.label_names_work.evaluate(project, &scratch.contacts, severities, meter).await),
-            RuleKind::NetNames => RuleResult::NetNames(scratch.net_names_work.evaluate(project, &scratch.contacts, meter).await),
+            RuleKind::NetNames => RuleResult::NetNames(scratch.net_names_work.evaluate(project, &scratch.contacts, &scratch.index, meter).await),
         };
         rules.push(RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result });
     }
 }
 
-// Completed bus and driver rules can own net-sized name lists even after all graph scratch is gone.
+// Completed bus, driver and net-name rules can own net-sized detail lists even after scratch is gone.
 async fn retire_rules(mut rules: Vec<RuleRun>, meter: Arc<Meter>) -> Option<Report> {
     for rule in &mut rules {
         drivers::retire_findings(&mut rule.result, &meter).await;
@@ -596,6 +596,15 @@ async fn retire_rules(mut rules: Vec<RuleRun>, meter: Arc<Meter>) -> Option<Repo
             while !report.findings.is_empty() {
                 meter.visit().await;
                 buses::pop_finding(&mut report.findings);
+                observe(());
+            }
+        }
+        if let RuleResult::NetNames(report) = &mut rule.result {
+            while !report.findings.is_empty() || !report.net_ties.is_empty() {
+                meter.visit().await;
+                if !net_names::pop_finding(&mut report.findings) {
+                    net_names::pop_net_tie(&mut report.net_ties);
+                }
                 observe(());
             }
         }

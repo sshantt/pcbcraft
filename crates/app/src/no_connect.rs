@@ -359,10 +359,12 @@ struct Row {
     waiver: Option<Waiver>,
 }
 
-/// Net-name findings have a heading and one read-only navigation row per retained placement.
+/// Net-name findings have a heading and one read-only navigation row per retained placement,
+/// followed by one read-only navigation row per accepted declared net tie.
 enum NetNameRow<'a> {
     Finding(&'a net_names::Finding),
     Placement { usage: &'a net_names::NameUse, index: usize, at: &'a net_names::Placement },
+    NetTie(&'a net_names::NetTie),
 }
 
 /// One span per heading or nonempty name, not one entry per placement. Visible rows
@@ -370,6 +372,7 @@ enum NetNameRow<'a> {
 #[derive(Debug)]
 struct NetNameIndex {
     spans: Vec<NetNameSpan>,
+    findings_len: usize,
     len: usize,
 }
 
@@ -381,24 +384,25 @@ struct NetNameSpan {
 }
 
 impl NetNameIndex {
-    /// Index only retained details; omitted placements have no navigation row.
+    /// Index only retained details; omitted placements and ties have no navigation row.
     fn new(report: &net_names::Report) -> Self {
         let mut spans = Vec::new();
-        let mut len = 0;
+        let mut findings_len = 0;
         for (finding, details) in report.findings.iter().enumerate() {
-            spans.push(NetNameSpan { start: len, finding, name: None });
-            len += 1;
+            spans.push(NetNameSpan { start: findings_len, finding, name: None });
+            findings_len += 1;
             for (name, usage) in details.names.iter().enumerate().filter(|(_, usage)| !usage.placements.is_empty()) {
-                spans.push(NetNameSpan { start: len, finding, name: Some(name) });
-                len += usage.placements.len();
+                spans.push(NetNameSpan { start: findings_len, finding, name: Some(name) });
+                findings_len += usage.placements.len();
             }
         }
-        Self { spans, len }
+        let len = findings_len + report.net_ties.len();
+        Self { spans, findings_len, len }
     }
 
     /// Find the last span starting at or before the requested row; count probes in scale tests.
     fn span(&self, row: usize, mut probe: impl FnMut()) -> Option<&NetNameSpan> {
-        if row >= self.len {
+        if row >= self.findings_len {
             return None;
         }
         let after = self.spans.partition_point(|span| {
@@ -408,8 +412,11 @@ impl NetNameIndex {
         self.spans.get(after.checked_sub(1)?)
     }
 
-    /// Binary-search the span and address its placement directly.
+    /// Binary-search the span and address its placement directly, or index into accepted ties in O(1).
     fn row<'a>(&self, report: &'a net_names::Report, row: usize) -> Option<NetNameRow<'a>> {
+        if row >= self.findings_len {
+            return report.net_ties.get(row - self.findings_len).map(NetNameRow::NetTie);
+        }
         let span = self.span(row, || {})?;
         let finding = &report.findings[span.finding];
         Some(match span.name {
@@ -909,6 +916,20 @@ impl PcbApp {
                     .clicked()
                     .then(|| Navigation::from(at))
             }
+            NetNameRow::NetTie(tie) => {
+                let mut joined = tie.nets.iter().map(|entry| entry.net.as_str()).collect::<Vec<_>>().join(", ");
+                if tie.total_nets > tie.nets.len() {
+                    joined.push_str(&format!(" (+{} more)", tie.total_nets - tie.nets.len()));
+                }
+                let summary = format!("Accepted net tie · {} ({}) · {joined}", tie.reference, tie.group);
+                ui.add(egui::Label::new(&summary).truncate().show_tooltip_when_elided(false)).on_hover_text(summary);
+                let target = tie.appearances.first();
+                let label = format!("Show {}", tie.reference);
+                controls::named_button(ui, can_navigate && target.is_some(), label, format!("erc_report:report:{revision}:row:{row_index}:show"))
+                    .clicked()
+                    .then(|| target.map(Navigation::from))
+                    .flatten()
+            }
         }
     }
 
@@ -1085,6 +1106,9 @@ impl PcbApp {
                         ui.label(format!("No-connect markers: {} · Findings: {}", report.total_markers, ran.total_findings));
                         if let Some(names) = names {
                             ui.label(format!("{}: {}", erc::NET_NAMES.title, names.total_findings));
+                            if names.total_net_ties > 0 {
+                                ui.label(format!("Accepted net ties: {}", names.total_net_ties));
+                            }
                         }
                         if let Some(labels) = labels {
                             ui.label(format!("{}: {}", erc::LABEL_NAMES.title, labels.total_findings));
@@ -1157,11 +1181,24 @@ impl PcbApp {
                 if let Some(names) = names
                     && names.truncated
                 {
-                    ui.label(format!(
-                        "Showing {} of {} net name findings; some names or placements are omitted.",
-                        names.findings.len(),
-                        names.total_findings
-                    ));
+                    if names.total_findings > 0 {
+                        ui.label(format!(
+                            "Showing {} of {} net name findings; some names or placements are omitted.",
+                            names.findings.len(),
+                            names.total_findings
+                        ));
+                    }
+                    if names.total_net_ties > 0
+                        && (names.net_ties.len() < names.total_net_ties
+                            || names.net_ties.iter().any(|tie| tie.nets.len() < tie.total_nets)
+                            || names.total_findings == 0)
+                    {
+                        ui.label(format!(
+                            "Showing {} of {} accepted net ties; some ties, nets or appearances are omitted.",
+                            names.net_ties.len(),
+                            names.total_net_ties
+                        ));
+                    }
                 }
                 if let Some(labels) = labels
                     && labels.truncated
@@ -1361,7 +1398,7 @@ mod tests {
                     .collect(),
             })
             .collect();
-        let report = net_names::Report { findings, total_findings: 16, truncated: false };
+        let report = net_names::Report { findings, total_findings: 16, net_ties: Vec::new(), total_net_ties: 0, truncated: false };
         let index = NetNameIndex::new(&report);
         assert_eq!(index.len, 16_400);
         assert_eq!(index.spans.len(), 1_040);
@@ -1371,5 +1408,25 @@ mod tests {
         assert!(probes <= 12, "{probes} comparisons for one deep row");
         assert!(matches!(index.row(&report, 16_399), Some(NetNameRow::Placement { usage, index: 15, .. }) if usage.name == "63"));
         assert!(index.row(&report, 16_400).is_none());
+
+        let tie_report = net_names::Report {
+            net_ties: vec![net_names::NetTie {
+                part: "component-1".into(),
+                reference: "NT1".into(),
+                group: "bridge".into(),
+                nets: vec![
+                    net_names::TiedNet { net: "AGND".into(), resolved_name: "AGND".into() },
+                    net_names::TiedNet { net: "GND".into(), resolved_name: "GND".into() },
+                ],
+                total_nets: 2,
+                appearances: vec![Appearance { sheet, symbol: "symbol-1".into(), at: Point { x_nm: 0, y_nm: 0 } }],
+            }],
+            total_net_ties: 1,
+            ..report
+        };
+        let tie_index = NetNameIndex::new(&tie_report);
+        assert_eq!(tie_index.len, 16_401);
+        assert!(matches!(tie_index.row(&tie_report, 16_400), Some(NetNameRow::NetTie(tie)) if tie.group == "bridge"));
+        assert!(tie_index.row(&tie_report, 16_401).is_none());
     }
 }

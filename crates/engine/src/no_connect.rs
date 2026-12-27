@@ -255,6 +255,14 @@ impl PinConnectivity {
         PinNumber::new(token).is_some_and(|number| self.pins.contains_key(&(component, number)))
     }
 
+    /// Placed symbol ordinals carrying `number` on `component`, in stable unit-ID order.
+    pub(crate) fn terminal_symbols(&self, component: u64, number: PinNumber) -> impl Iterator<Item = u64> + '_ {
+        self.pins
+            .get(&(component, number))
+            .into_iter()
+            .flat_map(|entry| std::iter::once(entry.first.0).chain(entry.extra.iter().map(|&(symbol, _)| symbol)))
+    }
+
     /// Resolve every placed appearance of one logical part terminal in stable unit-ID order.
     pub(crate) fn appearances(&self, project: &Project, component: u64, token: &str) -> Vec<Appearance> {
         let Some(number) = PinNumber::new(token) else { return Vec::new() };

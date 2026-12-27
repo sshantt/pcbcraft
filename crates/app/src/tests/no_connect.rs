@@ -2053,6 +2053,91 @@ fn erc_dialog_shows_the_resolution_and_visits_both_conflicting_labels() {
     }
 }
 
+/// An accepted declared footprint net tie shows in the ERC dialog's net-names section without
+/// inflating finding counts, and Show navigates to the component symbol read-only.
+#[test]
+fn erc_dialog_shows_accepted_net_tie_and_navigates_to_symbol() {
+    use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_RESISTOR, board::definition::USER_ARTWORK_FORMAT, library::LIBRARY_FORMAT, net_labels};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let manifest = json!({"format": LIBRARY_FORMAT, "id": "ui-tie", "name": "UI tie", "license": "MIT OR Apache-2.0"});
+    let footprint = json!({
+        "format": USER_ARTWORK_FORMAT,
+        "library": "ui-tie",
+        "id": "tie-2",
+        "revision": 1,
+        "name": "Tie 2",
+        "license": "MIT OR Apache-2.0",
+        "source": { "kind": "original", "reference": "test", "locator": "test" },
+        "pads": [
+            { "number": "1", "center": { "x_nm": -1_000_000, "y_nm": 0 }, "width_nm": 1_000_000, "height_nm": 1_000_000, "rotation": 0, "shape": "rectangle", "copper": "component_side" },
+            { "number": "2", "center": { "x_nm": 1_000_000, "y_nm": 0 }, "width_nm": 1_000_000, "height_nm": 1_000_000, "rotation": 0, "shape": "rectangle", "copper": "component_side" }
+        ],
+        "graphics": [],
+        "net_ties": [{ "id": "bridge", "pads": ["1", "2"] }]
+    });
+    app.session
+        .execute(
+            "library.load_source",
+            &json!({"source": "ui-tie", "documents": {"library.json": manifest.to_string(), "footprints/tie-2.json": footprint.to_string()}}),
+        )
+        .unwrap();
+    let target = app.session.project().unwrap().sheet_target();
+    let sheet = target.id();
+    app.run(PLACE_RESISTOR, &json!({"sheet": sheet, "x_nm": 10 * pcbcraft_engine::schematic::GRID_NM, "y_nm": 0, "expected_revision": app.session.revision()}));
+    let (component, symbol_id, symbol_at, pins) = {
+        let p = app.session.project().unwrap();
+        let sym = &p.for_sheet(target).unwrap().symbols()[0];
+        (sym.component_id(), sym.id(), sym.position, sym.pins().to_vec())
+    };
+    for (name, at) in [("AGND", pins[0]), ("GND", pins[1])] {
+        app.run(
+            net_labels::ADD,
+            &json!({"sheet": sheet, "name": name, "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": app.session.revision()}),
+        );
+    }
+    app.run(
+        ASSIGN_FOOTPRINT,
+        &json!({
+            "component": component,
+            "library": "ui-tie",
+            "definition": "tie-2",
+            "definition_revision": 1,
+            "mapping": { "1": "1", "2": "2" },
+            "expected_revision": app.session.revision()
+        }),
+    );
+    let revision = app.session.revision();
+    let snapshot = app.session.snapshot().unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    finish_erc(&mut h);
+    let (report, _) = h.state().session.erc_report().unwrap();
+    assert_eq!(report.total_findings, 0);
+    assert_eq!(report.net_names().unwrap().total_findings, 0);
+    assert_eq!(report.net_names().unwrap().total_net_ties, 1);
+    h.get_by_label("No-connect markers: 0 · Findings: 0");
+    h.get_by_label("Net name conflicts: 0");
+    h.get_by_label("Accepted net ties: 1");
+    h.get_by_label("No problems found.");
+    h.get_by_label("Accepted net tie · R1 (bridge) · AGND, GND");
+    click(&mut h, "Show R1");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let view = &h.state().views.active;
+    assert_eq!(view.schematic.selection.single_symbol(), Some(symbol_id.as_str()));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let center = view.camera.center();
+        assert!(center.x_nm.abs_diff(symbol_at.x_nm) <= 100 && center.y_nm.abs_diff(symbol_at.y_nm) <= 100);
+    }
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+    assert!(Arc::ptr_eq(&report, &h.state().session.erc_report().unwrap().0));
+}
+
 /// Labels CLK and clk show one label name row with the count line; Show selects the first
 /// spelling's label, and the row has no Remove marker.
 #[test]

@@ -107,7 +107,7 @@ fn pop_name_use(names: &mut Vec<net_names::NameUse>) -> bool {
     true
 }
 
-fn pop_finding(findings: &mut Vec<net_names::Finding>) -> bool {
+pub(super) fn pop_finding(findings: &mut Vec<net_names::Finding>) -> bool {
     let Some(last) = findings.last_mut() else {
         return false;
     };
@@ -119,6 +119,26 @@ fn pop_finding(findings: &mut Vec<net_names::Finding>) -> bool {
     }
     findings.pop();
     true
+}
+
+pub(super) fn pop_net_tie(ties: &mut Vec<net_names::NetTie>) -> bool {
+    let Some(last) = ties.last_mut() else {
+        return false;
+    };
+    if last.nets.pop().is_some() || last.appearances.pop().is_some() {
+        if last.nets.is_empty() && last.appearances.is_empty() {
+            ties.pop();
+        }
+        return true;
+    }
+    ties.pop();
+    true
+}
+
+#[derive(Clone, Copy)]
+enum TieSource {
+    PackageAssignment,
+    BoardFootprint(usize),
 }
 
 #[derive(Default)]
@@ -186,6 +206,16 @@ pub(super) struct NetNamesWork {
     detail_uses: DetailUses,
     detail_names: Vec<net_names::NameUse>,
     findings: Vec<net_names::Finding>,
+    tie_seen_board_owners: BTreeSet<u64>,
+    tie_candidates: BTreeMap<u64, TieSource>,
+    tie_pad_to_terminal: BTreeMap<String, String>,
+    tie_group_order: BTreeSet<(String, usize)>,
+    tie_net_indices: BTreeSet<usize>,
+    tie_nets_sorted: BTreeSet<(String, String)>,
+    tie_nets_out: Vec<net_names::TiedNet>,
+    tie_appearances: Vec<(Uuid, u64, crate::no_connect::Appearance)>,
+    tie_appearances_out: Vec<crate::no_connect::Appearance>,
+    net_ties: Vec<net_names::NetTie>,
 }
 
 impl NetNamesWork {
@@ -259,6 +289,16 @@ impl NetNamesWork {
             || pop_detail_use(&mut self.detail_uses)
             || pop_name_use(&mut self.detail_names)
             || pop_finding(&mut self.findings)
+            || self.tie_seen_board_owners.pop_first().is_some()
+            || self.tie_candidates.pop_first().is_some()
+            || self.tie_pad_to_terminal.pop_first().is_some()
+            || self.tie_group_order.pop_first().is_some()
+            || self.tie_net_indices.pop_first().is_some()
+            || self.tie_nets_sorted.pop_first().is_some()
+            || self.tie_nets_out.pop().is_some()
+            || self.tie_appearances.pop().is_some()
+            || self.tie_appearances_out.pop().is_some()
+            || pop_net_tie(&mut self.net_ties)
     }
 
     async fn link_marker(&mut self, end: WireEndpoint, name: &str, at: Point, global: bool, meter: &Meter) {
@@ -1051,35 +1091,227 @@ impl NetNamesWork {
         (resolved, net)
     }
 
-    pub(super) async fn evaluate(&mut self, project: &Project, contacts: &Contacts<'_>, meter: &Meter) -> net_names::Report {
-        if !contacts.multiple_authored {
+    async fn collect_tie_candidates(&mut self, project: &Project, meter: &Meter) {
+        let mut any_tie_definition = false;
+        for definition in project.schematic_packages.definitions.values() {
+            meter.visit().await;
+            if !observe(definition).net_ties.is_empty() {
+                any_tie_definition = true;
+                break;
+            }
+        }
+        if !any_tie_definition {
+            for definition in project.board.definitions.values() {
+                meter.visit().await;
+                if !observe(definition).net_ties.is_empty() {
+                    any_tie_definition = true;
+                    break;
+                }
+            }
+        }
+        if !any_tie_definition {
+            return;
+        }
+        let package_assignments = project.package_assignments();
+        for (&component, assignment) in package_assignments.iter() {
+            meter.visit().await;
+            let component = observe(component);
+            if !project.components.contains_key(&component) {
+                continue;
+            }
+            if project.assignment_definition(&assignment.key()).is_some_and(|def| !def.net_ties.is_empty()) {
+                self.tie_candidates.insert(component, TieSource::PackageAssignment);
+            }
+        }
+        for (fp_idx, footprint) in project.board.footprints().iter().enumerate() {
+            meter.visit().await;
+            let footprint = observe(footprint);
+            let Some(owner) = footprint.schematic_owner() else { continue };
+            if package_assignments.contains_key(&owner) {
+                continue;
+            }
+            let (Some(library), Some(_)) = (&footprint.library, &footprint.mapping) else { continue };
+            if !self.tie_seen_board_owners.insert(owner) {
+                continue;
+            }
+            if !project.components.contains_key(&owner) {
+                continue;
+            }
+            let key = (library.clone(), footprint.definition.clone(), footprint.definition_revision);
+            if project.assignment_definition(&key).is_some_and(|def| !def.net_ties.is_empty()) {
+                self.tie_candidates.insert(owner, TieSource::BoardFootprint(fp_idx));
+            }
+        }
+        while self.tie_seen_board_owners.pop_first().is_some() {
+            meter.visit().await;
+            observe(());
+        }
+    }
+
+    async fn collect_net_ties(
+        &mut self,
+        project: &Project,
+        index: &crate::no_connect::PinConnectivity,
+        meter: &Meter,
+        total_net_ties: &mut usize,
+        truncated: &mut bool,
+    ) {
+        while let Some((component, source)) = self.tie_candidates.pop_first() {
+            meter.visit().await;
+            let component = observe(component);
+            let Some(part) = project.components.get(&component) else { continue };
+            let (mapping, key) = match source {
+                TieSource::PackageAssignment => {
+                    let Some(assignment) = project.package_assignments().get(&component) else { continue };
+                    (&assignment.mapping, assignment.key())
+                }
+                TieSource::BoardFootprint(fp_idx) => {
+                    let Some(footprint) = project.board.footprints().get(fp_idx) else { continue };
+                    let (Some(library), Some(mapping)) = (&footprint.library, &footprint.mapping) else { continue };
+                    (mapping, (library.clone(), footprint.definition.clone(), footprint.definition_revision))
+                }
+            };
+            let Some(definition) = project.assignment_definition(&key) else { continue };
+            if definition.net_ties.is_empty() {
+                continue;
+            }
+            for (terminal_id, pad_ids) in mapping.iter() {
+                meter.visit().await;
+                let terminal_id = observe(terminal_id);
+                for pad in pad_ids.pads() {
+                    meter.visit().await;
+                    self.tie_pad_to_terminal.insert(observe(pad).clone(), terminal_id.clone());
+                }
+            }
+            for (group_idx, group) in definition.net_ties.iter().enumerate() {
+                meter.visit().await;
+                self.tie_group_order.insert((observe(&group.id).clone(), group_idx));
+            }
+            while let Some((_, group_idx)) = self.tie_group_order.pop_first() {
+                meter.visit().await;
+                let group = &definition.net_ties[observe(group_idx)];
+                let full_detail = self.net_ties.len() < net_names::MAX_NET_TIES;
+                let mut first_net: Option<usize> = None;
+                let mut qualifies = false;
+                for pad in &group.pads {
+                    meter.visit().await;
+                    let Some(terminal_id) = self.tie_pad_to_terminal.get(observe(pad).as_str()) else { continue };
+                    let Some(pin_number) = PinNumber::new(terminal_id) else { continue };
+                    for symbol_ordinal in index.terminal_symbols(component, pin_number) {
+                        meter.visit().await;
+                        let terminal = Terminal::with_number(observe(symbol_ordinal), pin_number);
+                        let Some(net_idx) = self.net_of(WireEndpoint::Terminal(terminal)) else { continue };
+                        if self.display_names.get(net_idx).and_then(Option::as_deref).is_none() {
+                            continue;
+                        }
+                        if full_detail {
+                            self.tie_net_indices.insert(net_idx);
+                        } else if first_net.is_some_and(|first| first != net_idx) {
+                            qualifies = true;
+                            break;
+                        } else if first_net.is_none() {
+                            first_net = Some(net_idx);
+                        }
+                    }
+                    if !full_detail && qualifies {
+                        break;
+                    }
+                }
+                if !full_detail {
+                    if qualifies {
+                        *total_net_ties += 1;
+                        *truncated = true;
+                    }
+                    continue;
+                }
+                let total_nets = self.tie_net_indices.len();
+                if total_nets < 2 {
+                    while self.tie_net_indices.pop_first().is_some() {
+                        meter.visit().await;
+                        observe(());
+                    }
+                    continue;
+                }
+                *total_net_ties += 1;
+                *truncated |= total_nets > net_names::MAX_TIE_NETS;
+                while let Some(net_idx) = self.tie_net_indices.pop_first() {
+                    meter.visit().await;
+                    let (resolved_name, net) = self.names_for(observe(net_idx));
+                    self.tie_nets_sorted.insert((net.to_owned(), resolved_name.to_owned()));
+                    if self.tie_nets_sorted.len() > net_names::MAX_TIE_NETS {
+                        self.tie_nets_sorted.pop_last();
+                    }
+                }
+                while let Some((net, resolved_name)) = self.tie_nets_sorted.pop_first() {
+                    meter.visit().await;
+                    observe(&net);
+                    self.tie_nets_out.push(net_names::TiedNet { net, resolved_name });
+                }
+                let mut total_appearances = 0usize;
+                for (_, &symbol_ordinal) in
+                    project.units.range((component, String::new())..).take_while(|((owner, _), _)| *owner == component)
+                {
+                    meter.visit().await;
+                    let symbol_ordinal = observe(symbol_ordinal);
+                    let Some((sheet_idx, symbol_idx)) = index.location(symbol_ordinal) else { continue };
+                    let Some(sheet) = project.sheets.get(sheet_idx) else { continue };
+                    let Some(symbol) = sheet.symbols.get(symbol_idx) else { continue };
+                    total_appearances += 1;
+                    let appearance = crate::no_connect::Appearance {
+                        sheet: SheetTarget { project: project.id(), sheet: sheet.sheet_id },
+                        symbol: symbol.id(),
+                        at: symbol.position,
+                    };
+                    net_names::push_bounded_appearance(&mut self.tie_appearances, (sheet.sheet_id, symbol_ordinal, appearance));
+                }
+                *truncated |= total_appearances > self.tie_appearances.len();
+                self.tie_appearances.reverse();
+                while let Some((_, _, appearance)) = self.tie_appearances.pop() {
+                    meter.visit().await;
+                    self.tie_appearances_out.push(observe(appearance));
+                }
+                let nets = std::mem::take(&mut self.tie_nets_out);
+                let appearances = std::mem::take(&mut self.tie_appearances_out);
+                self.net_ties.push(net_names::NetTie {
+                    part: part.id(),
+                    reference: part.reference().to_owned(),
+                    group: group.id.clone(),
+                    nets,
+                    total_nets,
+                    appearances,
+                });
+            }
+            while self.tie_pad_to_terminal.pop_first().is_some() {
+                meter.visit().await;
+                observe(());
+            }
+        }
+    }
+
+    pub(super) async fn evaluate(
+        &mut self,
+        project: &Project,
+        contacts: &Contacts<'_>,
+        index: &crate::no_connect::PinConnectivity,
+        meter: &Meter,
+    ) -> net_names::Report {
+        self.collect_tie_candidates(project, meter).await;
+        if !contacts.multiple_authored && self.tie_candidates.is_empty() {
             return net_names::Report::default();
         }
         self.ensure_graph(project, contacts, meter).await;
         self.assign_display_names(project, contacts, meter).await;
         let mut total_findings = 0;
-        for index in 0..self.nets.len() {
-            meter.visit().await;
-            let mut first: Option<String> = None;
-            let mut conflicted = false;
-            let term_len = self.nets[index].len();
-            for i in 0..term_len {
+        let mut truncated = false;
+        if contacts.multiple_authored {
+            for index in 0..self.nets.len() {
                 meter.visit().await;
-                let end = WireEndpoint::Terminal(observe(self.nets[index][i]));
-                let Some((name, _)) = self.anchors.get(&end) else { continue };
-                if first.as_deref().is_some_and(|prev| prev != name) {
-                    conflicted = true;
-                    break;
-                }
-                if first.is_none() {
-                    first = Some(name.clone());
-                }
-            }
-            if !conflicted {
-                let port_len = self.interfaces[index].len();
-                for i in 0..port_len {
+                let mut first: Option<String> = None;
+                let mut conflicted = false;
+                let term_len = self.nets[index].len();
+                for i in 0..term_len {
                     meter.visit().await;
-                    let end = observe(self.interfaces[index][i]);
+                    let end = WireEndpoint::Terminal(observe(self.nets[index][i]));
                     let Some((name, _)) = self.anchors.get(&end) else { continue };
                     if first.as_deref().is_some_and(|prev| prev != name) {
                         conflicted = true;
@@ -1089,93 +1321,118 @@ impl NetNamesWork {
                         first = Some(name.clone());
                     }
                 }
-            }
-            if conflicted {
-                total_findings += 1;
-                let (_, net) = self.names_for(index);
-                let key = format!("{}/{}", net_names::MULTIPLE_NAMES, display::token(net));
-                self.kept.insert((key, index));
-                if self.kept.len() > net_names::MAX_FINDINGS {
-                    self.kept.pop_last();
+                if !conflicted {
+                    let port_len = self.interfaces[index].len();
+                    for i in 0..port_len {
+                        meter.visit().await;
+                        let end = observe(self.interfaces[index][i]);
+                        let Some((name, _)) = self.anchors.get(&end) else { continue };
+                        if first.as_deref().is_some_and(|prev| prev != name) {
+                            conflicted = true;
+                            break;
+                        }
+                        if first.is_none() {
+                            first = Some(name.clone());
+                        }
+                    }
                 }
+                if conflicted {
+                    total_findings += 1;
+                    let (_, net) = self.names_for(index);
+                    let key = format!("{}/{}", net_names::MULTIPLE_NAMES, display::token(net));
+                    self.kept.insert((key, index));
+                    if self.kept.len() > net_names::MAX_FINDINGS {
+                        self.kept.pop_last();
+                    }
+                }
+            }
+            truncated |= total_findings > self.kept.len();
+            while let Some((key, index)) = self.kept.pop_first() {
+                meter.visit().await;
+                observe(index);
+                let term_len = self.nets[index].len();
+                for i in 0..term_len {
+                    meter.visit().await;
+                    let end = WireEndpoint::Terminal(observe(self.nets[index][i]));
+                    if let Some((name, _)) = self.anchors.get(&end) {
+                        *self.detail_counts.entry(name.clone()).or_default() += 1;
+                    }
+                }
+                let port_len = self.interfaces[index].len();
+                for i in 0..port_len {
+                    meter.visit().await;
+                    let end = observe(self.interfaces[index][i]);
+                    if let Some((name, _)) = self.anchors.get(&end) {
+                        *self.detail_counts.entry(name.clone()).or_default() += 1;
+                    }
+                }
+                let total_names = self.detail_counts.len();
+                truncated |= total_names > net_names::MAX_NAMES;
+                while let Some((name, count)) = self.detail_counts.pop_first() {
+                    meter.visit().await;
+                    observe(count);
+                    if self.detail_uses.len() < net_names::MAX_NAMES {
+                        self.detail_uses.insert(name, (count, Vec::new()));
+                    }
+                }
+                for i in 0..term_len {
+                    meter.visit().await;
+                    let end = WireEndpoint::Terminal(observe(self.nets[index][i]));
+                    let Some((name, placement)) = self.anchors.get(&end) else { continue };
+                    let Some((_, placements)) = self.detail_uses.get_mut(name.as_str()) else { continue };
+                    let pos = placements.partition_point(|other| net_names::placement_key(other) <= net_names::placement_key(placement));
+                    if pos < net_names::MAX_PLACEMENTS {
+                        if placements.len() == net_names::MAX_PLACEMENTS {
+                            placements.pop();
+                        }
+                        placements.insert(pos, placement.clone());
+                    }
+                }
+                for i in 0..port_len {
+                    meter.visit().await;
+                    let end = observe(self.interfaces[index][i]);
+                    let Some((name, placement)) = self.anchors.get(&end) else { continue };
+                    let Some((_, placements)) = self.detail_uses.get_mut(name.as_str()) else { continue };
+                    let pos = placements.partition_point(|other| net_names::placement_key(other) <= net_names::placement_key(placement));
+                    if pos < net_names::MAX_PLACEMENTS {
+                        if placements.len() == net_names::MAX_PLACEMENTS {
+                            placements.pop();
+                        }
+                        placements.insert(pos, placement.clone());
+                    }
+                }
+                while let Some((name, (total_placements, placements))) = self.detail_uses.pop_first() {
+                    meter.visit().await;
+                    observe(total_placements);
+                    truncated |= total_placements > placements.len();
+                    self.detail_names.push(net_names::NameUse { name, placements, total_placements });
+                }
+                let names = std::mem::take(&mut self.detail_names);
+                meter.note_name_detail();
+                let (resolved_name, net) = self.names_for(index);
+                self.findings.push(net_names::Finding {
+                    key,
+                    rule: net_names::MULTIPLE_NAMES,
+                    severity: "warning",
+                    net: net.to_owned(),
+                    resolved_name: resolved_name.to_owned(),
+                    resolution: net_names::RESOLUTION,
+                    names,
+                    total_names,
+                });
             }
         }
-        let mut truncated = total_findings > self.kept.len();
-        while let Some((key, index)) = self.kept.pop_first() {
-            meter.visit().await;
-            observe(index);
-            let term_len = self.nets[index].len();
-            for i in 0..term_len {
-                meter.visit().await;
-                let end = WireEndpoint::Terminal(observe(self.nets[index][i]));
-                if let Some((name, _)) = self.anchors.get(&end) {
-                    *self.detail_counts.entry(name.clone()).or_default() += 1;
-                }
-            }
-            let port_len = self.interfaces[index].len();
-            for i in 0..port_len {
-                meter.visit().await;
-                let end = observe(self.interfaces[index][i]);
-                if let Some((name, _)) = self.anchors.get(&end) {
-                    *self.detail_counts.entry(name.clone()).or_default() += 1;
-                }
-            }
-            let total_names = self.detail_counts.len();
-            truncated |= total_names > net_names::MAX_NAMES;
-            while let Some((name, count)) = self.detail_counts.pop_first() {
-                meter.visit().await;
-                observe(count);
-                if self.detail_uses.len() < net_names::MAX_NAMES {
-                    self.detail_uses.insert(name, (count, Vec::new()));
-                }
-            }
-            for i in 0..term_len {
-                meter.visit().await;
-                let end = WireEndpoint::Terminal(observe(self.nets[index][i]));
-                let Some((name, placement)) = self.anchors.get(&end) else { continue };
-                let Some((_, placements)) = self.detail_uses.get_mut(name.as_str()) else { continue };
-                let pos = placements.partition_point(|other| net_names::placement_key(other) <= net_names::placement_key(placement));
-                if pos < net_names::MAX_PLACEMENTS {
-                    if placements.len() == net_names::MAX_PLACEMENTS {
-                        placements.pop();
-                    }
-                    placements.insert(pos, placement.clone());
-                }
-            }
-            for i in 0..port_len {
-                meter.visit().await;
-                let end = observe(self.interfaces[index][i]);
-                let Some((name, placement)) = self.anchors.get(&end) else { continue };
-                let Some((_, placements)) = self.detail_uses.get_mut(name.as_str()) else { continue };
-                let pos = placements.partition_point(|other| net_names::placement_key(other) <= net_names::placement_key(placement));
-                if pos < net_names::MAX_PLACEMENTS {
-                    if placements.len() == net_names::MAX_PLACEMENTS {
-                        placements.pop();
-                    }
-                    placements.insert(pos, placement.clone());
-                }
-            }
-            while let Some((name, (total_placements, placements))) = self.detail_uses.pop_first() {
-                meter.visit().await;
-                observe(total_placements);
-                truncated |= total_placements > placements.len();
-                self.detail_names.push(net_names::NameUse { name, placements, total_placements });
-            }
-            let names = std::mem::take(&mut self.detail_names);
-            meter.note_name_detail();
-            let (resolved_name, net) = self.names_for(index);
-            self.findings.push(net_names::Finding {
-                key,
-                rule: net_names::MULTIPLE_NAMES,
-                severity: "warning",
-                net: net.to_owned(),
-                resolved_name: resolved_name.to_owned(),
-                resolution: net_names::RESOLUTION,
-                names,
-                total_names,
-            });
+        let mut total_net_ties = 0;
+        if !self.tie_candidates.is_empty() {
+            self.collect_net_ties(project, index, meter, &mut total_net_ties, &mut truncated).await;
         }
-        net_names::Report { findings: std::mem::take(&mut self.findings), total_findings, truncated }
+        net_names::Report {
+            findings: std::mem::take(&mut self.findings),
+            total_findings,
+            net_ties: std::mem::take(&mut self.net_ties),
+            total_net_ties,
+            truncated,
+        }
     }
 }
 
@@ -1225,5 +1482,37 @@ mod tests {
         assert!(work.networks.is_empty());
         assert!(work.net_names.is_empty());
         assert!(work.qualify_groups.is_empty());
+
+        // Also verify incremental teardown of net-tie working buffers and accepted tie entries.
+        let mut tie_nets = Vec::with_capacity(ENTRIES);
+        let mut tie_appearances = Vec::with_capacity(4);
+        for i in 0..ENTRIES {
+            work.tie_candidates.insert(i as u64 + 1, TieSource::PackageAssignment);
+            work.tie_pad_to_terminal.insert(format!("P{i}"), format!("T{i}"));
+            tie_nets.push(net_names::TiedNet { net: format!("NET_{i}"), resolved_name: format!("NET_{i}") });
+        }
+        for i in 0..4 {
+            tie_appearances.push(crate::no_connect::Appearance {
+                sheet: SheetTarget { project: Uuid::nil(), sheet: Uuid::nil() },
+                symbol: format!("symbol-{}", i + 1),
+                at: Point { x_nm: 0, y_nm: 0 },
+            });
+        }
+        work.net_ties.push(net_names::NetTie {
+            part: "component-1".into(),
+            reference: "NT1".into(),
+            group: "bridge".into(),
+            nets: tie_nets,
+            total_nets: ENTRIES,
+            appearances: tie_appearances,
+        });
+        let mut tie_steps = 0usize;
+        while work.retire_one() {
+            tie_steps += 1;
+        }
+        assert_eq!(tie_steps, ENTRIES * 3 + 4);
+        assert!(work.tie_candidates.is_empty());
+        assert!(work.tie_pad_to_terminal.is_empty());
+        assert!(work.net_ties.is_empty());
     }
 }

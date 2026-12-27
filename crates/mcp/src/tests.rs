@@ -702,6 +702,79 @@ fn erc_net_name_findings_are_visible_without_mcp_inspection() {
     assert_eq!(s.inspect(), inspected, "no undo step or other session-visible change");
 }
 
+/// Read-only MCP reports accepted declared footprint net ties under `net_names.net_ties` with
+/// zero conflict findings and without changing revision, snapshot or undo history.
+#[test]
+fn erc_declared_net_tie_is_reported_through_mcp_without_mutation() {
+    use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_RESISTOR, board::definition::USER_ARTWORK_FORMAT, erc, library::LIBRARY_FORMAT, net_labels};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let manifest = json!({"format": LIBRARY_FORMAT, "id": "mcp-tie", "name": "MCP tie", "license": "MIT OR Apache-2.0"});
+    let footprint = json!({
+        "format": USER_ARTWORK_FORMAT,
+        "library": "mcp-tie",
+        "id": "tie-2",
+        "revision": 1,
+        "name": "Tie 2",
+        "license": "MIT OR Apache-2.0",
+        "source": { "kind": "original", "reference": "test", "locator": "test" },
+        "pads": [
+            { "number": "1", "center": { "x_nm": -1_000_000, "y_nm": 0 }, "width_nm": 1_000_000, "height_nm": 1_000_000, "rotation": 0, "shape": "rectangle", "copper": "component_side" },
+            { "number": "2", "center": { "x_nm": 1_000_000, "y_nm": 0 }, "width_nm": 1_000_000, "height_nm": 1_000_000, "rotation": 0, "shape": "rectangle", "copper": "component_side" }
+        ],
+        "graphics": [],
+        "net_ties": [{ "id": "bridge", "pads": ["1", "2"] }]
+    });
+    s.execute(
+        "library.load_source",
+        &json!({"source": "mcp-tie", "documents": {"library.json": manifest.to_string(), "footprints/tie-2.json": footprint.to_string()}}),
+    )
+    .unwrap();
+    let sheet = s.project().unwrap().sheet_target().id();
+    s.apply(PLACE_RESISTOR, &json!({"sheet": sheet, "x_nm": 0, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let (component, pins) = {
+        let p = s.project().unwrap();
+        let sym = &p.symbols()[0];
+        (sym.component_id(), sym.pins().to_vec())
+    };
+    for (name, at) in [("AGND", pins[0]), ("GND", pins[1])] {
+        s.apply(net_labels::ADD, &json!({"sheet": sheet, "name": name, "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": s.revision()})).unwrap();
+    }
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({
+            "component": component,
+            "library": "mcp-tie",
+            "definition": "tie-2",
+            "definition_revision": 1,
+            "mapping": { "1": "1", "2": "2" },
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let inspected = s.inspect();
+    let call = |s: &mut Session, command: &str| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command": command, "params": {}, "inspect": false})).unwrap()
+    };
+    let ran = call(&mut s, erc::RUN);
+    assert_eq!(ran["erc_report"]["total_findings"], 0);
+    let nn = &ran["erc_report"]["rules"][9]["result"]["net_names"];
+    assert_eq!(nn["total_findings"], 0);
+    assert_eq!(nn["total_net_ties"], 1);
+    assert_eq!(nn["net_ties"][0]["part"], component);
+    assert_eq!(nn["net_ties"][0]["reference"], "R1");
+    assert_eq!(nn["net_ties"][0]["group"], "bridge");
+    assert_eq!(nn["net_ties"][0]["total_nets"], 2);
+    assert_eq!(nn["net_ties"][0]["nets"][0]["net"], "AGND");
+    assert_eq!(nn["net_ties"][0]["nets"][1]["net"], "GND");
+    assert_eq!(call(&mut s, erc::REPORT), ran);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.inspect(), inspected, "no undo step or other session-visible change");
+}
+
 /// Hierarchy pairing findings are returned through the shared `schematic.run_erc` and
 /// `schematic.erc_report` MCP commands without editing the project.
 #[test]

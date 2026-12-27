@@ -110,7 +110,10 @@ pub(super) fn fit(report: &mut Report, limit: usize) {
                 trim(&mut r.findings, &mut excess, &mut r.truncated);
             }
             RuleResult::PinFindings(r) => trim(&mut r.findings, &mut excess, &mut r.truncated),
-            RuleResult::NetNames(r) => trim(&mut r.findings, &mut excess, &mut r.truncated),
+            RuleResult::NetNames(r) => {
+                trim(&mut r.net_ties, &mut excess, &mut r.truncated);
+                trim(&mut r.findings, &mut excess, &mut r.truncated);
+            }
             RuleResult::LabelNames(r) => trim(&mut r.findings, &mut excess, &mut r.truncated),
             RuleResult::VoltageRating(r) => {
                 trim(&mut r.not_checked, &mut excess, &mut r.truncated);
