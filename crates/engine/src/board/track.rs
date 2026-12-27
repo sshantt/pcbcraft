@@ -1047,7 +1047,9 @@ async fn prepare_authored_copper(snapshot: Arc<Project>, target: super::view::Bo
         }
     }
 
-    let index = if indexed { Some(PairIndex::from_bounds_async(pair_bounds, 1).await) } else { None };
+    // Constant-time PairIndex ticks per cooperative unit (matches loops::WORK_CHUNK).
+    const PAIR_INDEX_CHUNK: usize = 64;
+    let index = if indexed { Some(PairIndex::from_bounds_async(pair_bounds, PAIR_INDEX_CHUNK).await) } else { None };
     let mut builder = IslandBuilder::from_prepared(parent, shapes, bounds, layers, index, lands.len(), direct_pad_ties);
 
     // Phase 2: routed copper contact walk (1 walk unit per cooperative yield).
