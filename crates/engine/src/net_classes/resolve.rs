@@ -29,7 +29,8 @@ pub struct Contribution {
 
 /// Read-only participation in one published dimensional result. This does not change policy,
 /// the serialized contribution contract or whether cross-property conflicts make routing valid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ContributionStatus {
     /// Defines the resolved bound, or supplies a valid highest-precedence preference.
     Active,
@@ -39,6 +40,45 @@ pub enum ContributionStatus {
     LessRestrictive,
     /// Participates in a preference that cannot currently resolve to a valid value.
     Conflicting,
+}
+
+/// How equally ranked values of one dimensional property combine.
+/// Exhaustive over [`Property`]: adding a property requires an explicit equal-level policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TiePolicy {
+    /// Hard minimum: keep the largest value (strictest minimum bound).
+    StricterMinimum,
+    /// Hard maximum: keep the smallest value (strictest maximum bound).
+    StricterMaximum,
+    /// Preference: every equally ranked value must agree; disagreement leaves no winner.
+    MustAgree,
+}
+
+impl TiePolicy {
+    /// Combine equally ranked values under this policy.
+    /// Returns `None` when the input is empty or when `MustAgree` values disagree.
+    pub fn combine(self, values: impl IntoIterator<Item = i64>) -> Option<i64> {
+        let mut values = values.into_iter();
+        let first = values.next()?;
+        match self {
+            Self::StricterMinimum => Some(values.fold(first, i64::max)),
+            Self::StricterMaximum => Some(values.fold(first, i64::min)),
+            Self::MustAgree => values.try_fold(first, |agreed, value| (value == agreed).then_some(agreed)),
+        }
+    }
+
+    /// Classify one equally ranked value against the combined effective value of its property.
+    pub fn contribution_status(self, value_nm: i64, effective: Option<i64>) -> ContributionStatus {
+        match effective {
+            None => ContributionStatus::Conflicting,
+            Some(target) if value_nm == target => ContributionStatus::Active,
+            Some(_) => match self {
+                Self::StricterMinimum | Self::StricterMaximum => ContributionStatus::LessRestrictive,
+                Self::MustAgree => ContributionStatus::Overridden,
+            },
+        }
+    }
 }
 
 /// A contradiction names the implicated dimensions and the exact contributing records.
@@ -368,12 +408,9 @@ impl Project {
                     .get(&property)
                     .map(|&value_nm| Contribution { source: Source::Class { rule: class.id, revision: class.revision }, value_nm })
             }));
-            let effective = if property.is_preference() {
-                preferred_value(&candidates)
-            } else if property.is_maximum() {
-                candidates.iter().map(|candidate| candidate.value_nm).min()
-            } else {
-                candidates.iter().map(|candidate| candidate.value_nm).max()
+            let effective = match property.tie_policy() {
+                TiePolicy::MustAgree => preferred_value(&candidates),
+                policy => policy.combine(candidates.iter().map(|candidate| candidate.value_nm)),
             };
             result.values.insert(property, effective);
             result.contributions.insert(property, candidates);

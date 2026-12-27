@@ -114,25 +114,46 @@ region-scoped rule beat an unrestricted rule at the same level, give it a
 higher priority. Within each level, an exact layer beats a matching group,
 which beats an unrestricted rule. Ties (including overlapping groups) go to
 the highest priority. For each kind, combine the rules tied at that level,
-layer specificity and priority:
+layer specificity and priority using the shared per-property policy:
 
-- Take the largest minimum (including clearance and edge clearance). For
-  example, 0.20 mm and 0.30 mm clearances together require 0.30 mm.
-- Take the smallest maximum for via diameter and drill.
-- Preferences must agree. A preference cannot relax a hard bound.
+| Property kind | Policy | Winner | When tied values differ |
+| --- | --- | --- | --- |
+| Hard minimums (`clearance_nm`, `min_track_width_nm`, `edge_clearance_nm`, `min_annular_ring_nm`, `min_via_diameter_nm`, `min_via_drill_nm`) | `stricter_minimum` | Largest value (lowest UUID among equal maximums) | Non-blocking entry in `warnings` naming every tied rule (`active` / `less_restrictive`) |
+| Hard maximums (`max_via_diameter_nm`, `max_via_drill_nm`) | `stricter_maximum` | Smallest value (lowest UUID among equal minimums) | Non-blocking entry in `warnings` naming every tied rule (`active` / `less_restrictive`) |
+| Preferences (`preferred_track_width_nm`, `preferred_via_diameter_nm`, `preferred_via_drill_nm`) | `must_agree` | Lowest UUID if all agree; otherwise `null` | Blocking entry in `conflicts` naming every tied rule (`conflicting`) |
 
-The result contains `revision`, the requested `level` and the complete `winner`
-rule. Only when several rules supply the same effective value does the lowest
-UUID choose which one to display. `contributors` lists the top-ranked inputs
-(`kind`, `id`, `revision`, `value_nm`), grouped by kind and ordered by UUID
-within each kind. It includes related inputs for reported conflicts.
+For example, 0.20 mm and 0.30 mm clearances tied at the same level, layer
+specificity and priority require 0.30 mm and emit a non-blocking warning in
+`warnings`:
+
+```json
+{"property":"clearance_nm","policy":"stricter_minimum","effective_value_nm":300000,
+ "message":"Equally ranked rules set different minimums; the strictest minimum applies.",
+ "contributors":[
+   {"id":"<rule A>","revision":1,"kind":"clearance_nm","value_nm":200000,"status":"less_restrictive"},
+   {"id":"<rule B>","revision":1,"kind":"clearance_nm","value_nm":300000,"status":"active"}
+ ]}
+```
+
+The result contains `revision`, the requested `level`, its `policy` (omitted
+when no rule matched), and the complete `winner` rule. Only when several rules
+supply the same effective value does the lowest UUID choose which one to
+display; UUID order never decides an engineering outcome. `contributors` lists
+the top-ranked inputs (`kind`, `id`, `revision`, `value_nm`), grouped by kind
+and ordered by UUID within each kind. It includes related inputs for reported
+conflicts. `warnings` is omitted when empty (for a single rule, a higher-priority
+winner, or equally ranked rules that agree on the same value).
 
 Check `conflicts` for incompatible requirements involving this dimension.
-Each entry names the `properties` and gives a `message`. For example, a via
+Each entry names the `properties`, an optional `policy` (set for equal-rank
+preference disagreement), a `message` and the implicated `contributors` with
+their status (`active`, `less_restrictive` or `conflicting`). For example, a via
 minimum above its maximum leaves both unresolved. Conflicting preferences
-are unresolved too, but a preference outside a hard limit leaves the hard
-limit in force. An unresolved dimension has a null `winner` and retains its
-`level`. With no match, both are null and both lists are empty.
+are unresolved too; raise one rule's priority to choose. A preference outside a
+hard limit leaves the hard limit in force and never weakens a hard bound. An
+unresolved dimension has a null `winner` and retains its `level`. With no match,
+both are null, `policy` and `warnings` are omitted, and `contributors` and
+`conflicts` are empty.
 
 ## Scopes from a query
 
@@ -208,13 +229,16 @@ both checks enabled. These cells do not participate in unary lookup.
 
 For each matching pair, a board-specific cell beats a project cell, and higher
 priority wins next; equal-priority ties tighten to the strictest (largest)
-clearance, with lowest rule UUID breaking ties only among equal clearances. To
+clearance under `stricter_minimum`, emit a non-blocking `warning` on the cell
+naming every tied cell (`active` / `less_restrictive`) when clearances differ,
+and use lowest rule UUID only to stabilize display order among equal clearances
+(`warning` is omitted when tied cells agree or a single cell wins). To
 override one pair, create a cell for that pair with `boards` and an inline
 `value_nm` or another set.
 `net_classes.resolve` with two class sets reports the selected `cells`,
-including each authored rule, effective value and any source set. The
-strictest selected value, existing `clearance_to` minima and both objects'
-own clearance requirements all contribute to the final maximum.
+including each authored rule, effective value, any source set and any equal-rank
+`warning`. The strictest selected value, existing `clearance_to` minima and both
+objects' own clearance requirements all contribute to the final maximum.
 
 To change a shared value, use `rules.update` with the set UUID as `rule` and
 the complete replacement `name` and `values` as `definition`. All references

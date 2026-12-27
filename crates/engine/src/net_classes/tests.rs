@@ -606,3 +606,51 @@ fn active_board_maximum_keeps_its_identity() {
     let sources: Vec<_> = result.contribution_statuses(Property::MaxViaDiameterNm).map(|(source, status)| (source.source.clone(), status)).collect();
     assert_eq!(sources, vec![(Source::Board { rule: id }, Active), (Source::Class { rule: class, revision: 1 }, LessRestrictive)]);
 }
+
+/// Every net-class property maps exhaustively to one equal-rank combination policy, and the
+/// shared helpers combine bounds, enforce preference agreement and classify contributions.
+#[test]
+fn tie_policy_covers_every_property_and_combines_values() {
+    use ContributionStatus::*;
+    use TiePolicy::*;
+
+    for property in Property::ALL {
+        let policy = property.tie_policy();
+        assert_eq!(property.is_preference(), policy == MustAgree, "{property:?}");
+        assert_eq!(property.is_maximum(), policy == StricterMaximum, "{property:?}");
+        let expected = match property {
+            Property::ClearanceNm
+            | Property::MinTrackWidthNm
+            | Property::EdgeClearanceNm
+            | Property::MinAnnularRingNm
+            | Property::MinViaDiameterNm
+            | Property::MinViaDrillNm
+            | Property::MinPlatedDrillNm
+            | Property::MinPlatedSlotWidthNm => StricterMinimum,
+            Property::MaxViaDiameterNm
+            | Property::MaxViaDrillNm
+            | Property::MaxPlatedDrillNm
+            | Property::MaxPlatedSlotWidthNm => StricterMaximum,
+            Property::PreferredTrackWidthNm | Property::PreferredViaDiameterNm | Property::PreferredViaDrillNm => MustAgree,
+        };
+        assert_eq!(policy, expected, "{property:?}");
+    }
+
+    assert_eq!(StricterMinimum.combine([]), None);
+    assert_eq!(StricterMinimum.combine([200_000, 350_000, 300_000]), Some(350_000));
+    assert_eq!(StricterMaximum.combine([600_000, 450_000, 500_000]), Some(450_000));
+    assert_eq!(MustAgree.combine([250_000, 250_000]), Some(250_000));
+    assert_eq!(MustAgree.combine([250_000, 300_000]), None);
+
+    assert_eq!(StricterMinimum.contribution_status(350_000, Some(350_000)), Active);
+    assert_eq!(StricterMinimum.contribution_status(200_000, Some(350_000)), LessRestrictive);
+    assert_eq!(StricterMaximum.contribution_status(450_000, Some(450_000)), Active);
+    assert_eq!(StricterMaximum.contribution_status(600_000, Some(450_000)), LessRestrictive);
+    assert_eq!(MustAgree.contribution_status(250_000, Some(250_000)), Active);
+    assert_eq!(MustAgree.contribution_status(250_000, None), Conflicting);
+
+    assert_eq!(json!(StricterMinimum), json!("stricter_minimum"));
+    assert_eq!(json!(StricterMaximum), json!("stricter_maximum"));
+    assert_eq!(json!(MustAgree), json!("must_agree"));
+    assert_eq!(json!([Active, Overridden, LessRestrictive, Conflicting]), json!(["active", "overridden", "less_restrictive", "conflicting"]));
+}

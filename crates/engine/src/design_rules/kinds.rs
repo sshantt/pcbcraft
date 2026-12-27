@@ -1,6 +1,6 @@
 //! Discovery only. A kind identifies one authoritative record family, not a second
 //! storage location or an assertion that a particular design meets a target.
-use super::{CREATE, Property, RULE_KINDS};
+use super::{CREATE, Property, RULE_KINDS, TiePolicy};
 use crate::{board::matching_groups, nets::intent};
 use serde_json::{Value, json};
 
@@ -40,12 +40,10 @@ pub fn catalogue() -> Value {
 
 fn dimension(property: Property) -> Value {
     let (minimum, maximum) = property.range();
-    let role = if property.is_preference() {
-        "preference"
-    } else if property.is_maximum() {
-        "maximum"
-    } else {
-        "minimum"
+    let role = match property.tie_policy() {
+        TiePolicy::StricterMinimum => "minimum",
+        TiePolicy::StricterMaximum => "maximum",
+        TiePolicy::MustAgree => "preference",
     };
     let targets: &[&str] = if property == Property::ClearanceNm {
         &["project", "board", "net_class", "part_group", "net", "layer", "layer_group", "object_kind", "region", "class_pair"]

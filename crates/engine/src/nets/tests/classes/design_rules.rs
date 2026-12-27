@@ -1,7 +1,7 @@
 //! Exercise unary rule selection with real promoted nets and class bindings.
 use super::*;
-use crate::design_rules::{CREATE, FORMAT, INSPECT, Mode, NET_FORMAT, RULE_KINDS, SET_FORMAT, UPDATE};
-use crate::net_classes::Property;
+use crate::design_rules::{CREATE, FORMAT, INSPECT, Mode, NET_FORMAT, REMOVE, RULE_KINDS, SET_FORMAT, TiePolicy, UPDATE};
+use crate::net_classes::{ContributionStatus, Property};
 
 fn add(s: &mut Session, scope: &Value, priority: u32, live: bool, full: bool) {
     apply(
@@ -600,4 +600,310 @@ fn sets_and_cells_select_the_set_vocabulary_above_net_scopes() {
     apply(&mut s, "edit.undo", json!({}));
     apply(&mut s, "edit.undo", json!({}));
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), earlier);
+}
+
+/// Every hard-limit rule kind emits a non-blocking warning naming all tied rules with
+/// `active` / `less_restrictive` statuses when equally ranked rules disagree, preserves the
+/// stricter bound regardless of UUID order, omits warnings on agreeing ties or priority overrides,
+/// and leaves the project revision and saved documents unchanged.
+#[test]
+fn equal_rank_hard_limits_emit_non_blocking_warning_for_every_hard_kind() {
+    use ContributionStatus::*;
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let power = class(&mut s, "Power", json!({}));
+    let net = assign(&mut s, &pins[0], &[power]);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let create_rule = |s: &mut Session, kind: Property, scope: Value, value_nm: i64, priority: u32| -> Uuid {
+        let before: Vec<_> = s.project().unwrap().design_rules().iter().map(|r| r.id).collect();
+        apply(
+            s,
+            CREATE,
+            json!({"definition":{"name":"Bound","kind":kind.as_str(),"scope":scope,"value_nm":value_nm,
+            "priority":priority,"enabled":{"live":true,"full":true}}}),
+        );
+        s.project().unwrap().design_rules().iter().find(|r| !before.contains(&r.id)).unwrap().id
+    };
+    let update_rule = |s: &mut Session, id: Uuid, kind: Property, scope: Value, value_nm: i64, priority: u32| {
+        apply(
+            s,
+            UPDATE,
+            json!({"rule":id,"definition":{"name":"Bound","kind":kind.as_str(),"scope":scope,"value_nm":value_nm,
+            "priority":priority,"enabled":{"live":true,"full":true}}}),
+        );
+    };
+
+    for kind in RULE_KINDS.into_iter().filter(|kind| !kind.is_preference()) {
+        let policy = kind.tie_policy();
+        let (min_bound, max_bound) = kind.range();
+        let low_val = (min_bound + 200_000).min(max_bound - 100_000);
+        let high_val = (low_val + 100_000).min(max_bound);
+        let (stricter, looser, policy_str) = match policy {
+            TiePolicy::StricterMinimum => (high_val, low_val, "stricter_minimum"),
+            TiePolicy::StricterMaximum => (low_val, high_val, "stricter_maximum"),
+            TiePolicy::MustAgree => unreachable!(),
+        };
+        let scope = json!({"net_classes":[power]});
+        let a = create_rule(&mut s, kind, scope.clone(), looser, 0);
+        let b = create_rule(&mut s, kind, scope.clone(), looser, 0);
+        let (id_low, id_high) = if a < b { (a, b) } else { (b, a) };
+        let query = json!({"resolve":{"board":board,"net":net,"kind":kind.as_str(),"mode":"full"}});
+
+        // Agreeing tie omits warnings and picks the lowest UUID as display representative.
+        let agreed = s.execute(INSPECT, &query).unwrap();
+        assert_eq!(agreed["policy"], policy_str);
+        assert_eq!(agreed["winner"]["id"], json!(id_low));
+        assert!(agreed.get("warnings").is_none(), "{kind:?}: {agreed}");
+        assert_eq!(agreed["conflicts"], json!([]));
+
+        // Disagreeing equal-rank hard limits tighten regardless of UUID order and emit one warning.
+        for (low_v, high_v, winner_id) in [(looser, stricter, id_high), (stricter, looser, id_low)] {
+            update_rule(&mut s, id_low, kind, scope.clone(), low_v, 0);
+            update_rule(&mut s, id_high, kind, scope.clone(), high_v, 0);
+            let rev = s.revision();
+            let before_docs = encode_documents(s.snapshot().unwrap()).unwrap();
+            let res = s.execute(INSPECT, &query).unwrap();
+            assert_eq!(s.revision(), rev);
+            assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_docs);
+            assert_eq!(res["level"], "class");
+            assert_eq!(res["policy"], policy_str);
+            assert_eq!(res["winner"]["id"], json!(winner_id));
+            assert_eq!(res["winner"]["value_nm"], stricter);
+            assert_eq!(res["conflicts"], json!([]));
+            let warnings = res["warnings"].as_array().unwrap();
+            assert_eq!(warnings.len(), 1, "{kind:?}: {res}");
+            let warning = &warnings[0];
+            assert_eq!(warning["property"], kind.as_str());
+            assert_eq!(warning["policy"], policy_str);
+            assert_eq!(warning["effective_value_nm"], stricter);
+            let rows = warning["contributors"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["id"], json!(id_low));
+            assert_eq!(rows[0]["status"], if low_v == stricter { "active" } else { "less_restrictive" });
+            assert_eq!(rows[1]["id"], json!(id_high));
+            assert_eq!(rows[1]["status"], if high_v == stricter { "active" } else { "less_restrictive" });
+
+            let typed = s.project().unwrap().resolve_design_rule(board, Some(net), kind, Mode::Full).unwrap();
+            let statuses: Vec<_> = typed.contribution_statuses(kind).map(|(c, st)| (c.id, st)).collect();
+            assert_eq!(
+                statuses,
+                vec![
+                    (id_low, if low_v == stricter { Active } else { LessRestrictive }),
+                    (id_high, if high_v == stricter { Active } else { LessRestrictive }),
+                ]
+            );
+        }
+
+        // A third equal-rank rule matching the stricter value shares Active status while the weaker stays LessRestrictive.
+        let c = create_rule(&mut s, kind, scope.clone(), stricter, 0);
+        let res = s.execute(INSPECT, &query).unwrap();
+        let warning_rows = res["warnings"][0]["contributors"].as_array().unwrap();
+        assert_eq!(warning_rows.len(), 3);
+        let active_ids: Vec<Uuid> = warning_rows
+            .iter()
+            .filter(|row| row["status"] == "active")
+            .map(|row| serde_json::from_value(row["id"].clone()).unwrap())
+            .collect();
+        let weaker_ids: Vec<Uuid> = warning_rows
+            .iter()
+            .filter(|row| row["status"] == "less_restrictive")
+            .map(|row| serde_json::from_value(row["id"].clone()).unwrap())
+            .collect();
+        assert_eq!(active_ids.len(), 2);
+        assert_eq!(weaker_ids, vec![id_high]);
+        assert_eq!(res["winner"]["id"], json!(active_ids[0]));
+
+        // Raising priority on one rule breaks the equal-rank tie and clears warnings completely.
+        update_rule(&mut s, id_high, kind, scope.clone(), looser, 1);
+        let prioritized = s.execute(INSPECT, &query).unwrap();
+        assert_eq!(prioritized["winner"]["id"], json!(id_high));
+        assert_eq!(prioritized["winner"]["value_nm"], looser);
+        assert!(prioritized.get("warnings").is_none(), "{kind:?}: {prioritized}");
+        assert_eq!(prioritized["conflicts"], json!([]));
+
+        for id in [a, b, c] {
+            apply(&mut s, REMOVE, json!({"rule":id}));
+        }
+    }
+}
+
+/// Every preference kind requires agreement at equal rank, names every conflicting rule with
+/// `conflicting` status, breaks ties cleanly by priority, and never weakens a hard bound;
+/// cross-property conflicts name the implicated contributors and statuses per conflict.
+#[test]
+fn equal_rank_preferences_and_cross_property_conflicts_name_contributors_and_statuses() {
+    use ContributionStatus::*;
+    let (mut s, _) = circuit(1, true);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let create_rule = |s: &mut Session, kind: Property, value_nm: i64, priority: u32| -> Uuid {
+        let before: Vec<_> = s.project().unwrap().design_rules().iter().map(|r| r.id).collect();
+        apply(
+            s,
+            CREATE,
+            json!({"definition":{"name":"Rule","kind":kind.as_str(),"scope":{},"value_nm":value_nm,
+            "priority":priority,"enabled":{"live":true,"full":true}}}),
+        );
+        s.project().unwrap().design_rules().iter().find(|r| !before.contains(&r.id)).unwrap().id
+    };
+    let update_rule = |s: &mut Session, id: Uuid, kind: Property, value_nm: i64, priority: u32| {
+        apply(
+            s,
+            UPDATE,
+            json!({"rule":id,"definition":{"name":"Rule","kind":kind.as_str(),"scope":{},"value_nm":value_nm,
+            "priority":priority,"enabled":{"live":true,"full":true}}}),
+        );
+    };
+
+    for kind in RULE_KINDS.into_iter().filter(|kind| kind.is_preference()) {
+        let (min_bound, max_bound) = kind.range();
+        let v1 = (min_bound + 200_000).min(max_bound - 100_000);
+        let v2 = (v1 + 100_000).min(max_bound);
+        let a = create_rule(&mut s, kind, v1, 0);
+        let b = create_rule(&mut s, kind, v1, 0);
+        let (id_low, id_high) = if a < b { (a, b) } else { (b, a) };
+        let query = json!({"resolve":{"board":board,"kind":kind.as_str(),"mode":"full"}});
+
+        // Agreeing equal-rank preferences resolve with no conflict and no warning.
+        let agreed = s.execute(INSPECT, &query).unwrap();
+        assert_eq!(agreed["policy"], "must_agree");
+        assert_eq!(agreed["winner"]["id"], json!(id_low));
+        assert!(agreed.get("warnings").is_none());
+        assert_eq!(agreed["conflicts"], json!([]));
+
+        // Disagreeing equal-rank preferences leave winner null, retain level, and name both rules as conflicting.
+        update_rule(&mut s, id_high, kind, v2, 0);
+        let conflict = s.execute(INSPECT, &query).unwrap();
+        assert_eq!(conflict["level"], "project");
+        assert_eq!(conflict["policy"], "must_agree");
+        assert!(conflict["winner"].is_null());
+        assert!(conflict.get("warnings").is_none());
+        let conflicts = conflict["conflicts"].as_array().unwrap();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0]["properties"], json!([kind.as_str()]));
+        assert_eq!(conflicts[0]["policy"], "must_agree");
+        let rows = conflicts[0]["contributors"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!((&rows[0]["id"], &rows[0]["status"]), (&json!(id_low), &json!("conflicting")));
+        assert_eq!((&rows[1]["id"], &rows[1]["status"]), (&json!(id_high), &json!("conflicting")));
+        let typed = s.project().unwrap().resolve_design_rule(board, None, kind, Mode::Full).unwrap();
+        assert_eq!(
+            typed.contribution_statuses(kind).map(|(c, st)| (c.id, st)).collect::<Vec<_>>(),
+            vec![(id_low, Conflicting), (id_high, Conflicting)]
+        );
+
+        // Priority resolves the equal-level preference conflict cleanly.
+        update_rule(&mut s, id_high, kind, v2, 1);
+        let chosen = s.execute(INSPECT, &query).unwrap();
+        assert_eq!(chosen["winner"]["id"], json!(id_high));
+        assert_eq!(chosen["winner"]["value_nm"], v2);
+        assert_eq!(chosen["conflicts"], json!([]));
+        assert!(chosen.get("warnings").is_none());
+
+        apply(&mut s, REMOVE, json!({"rule":a}));
+        apply(&mut s, REMOVE, json!({"rule":b}));
+    }
+
+    // Cross-property contradictory hard bounds name all implicated contributors with exact statuses,
+    // alongside any hard-limit tie warning on the requested property.
+    let min_id = create_rule(&mut s, Property::MinViaDiameterNm, 550_000, 0);
+    let max_tight = create_rule(&mut s, Property::MaxViaDiameterNm, 500_000, 0);
+    let max_loose = create_rule(&mut s, Property::MaxViaDiameterNm, 600_000, 0);
+    let max_res = s.execute(INSPECT, &json!({"resolve":{"board":board,"kind":"max_via_diameter_nm","mode":"full"}})).unwrap();
+    assert!(max_res["winner"].is_null());
+    assert_eq!(max_res["warnings"].as_array().unwrap().len(), 1);
+    assert_eq!(max_res["warnings"][0]["effective_value_nm"], 500_000);
+    let cross = &max_res["conflicts"][0];
+    assert_eq!(cross["properties"], json!(["min_via_diameter_nm", "max_via_diameter_nm"]));
+    assert!(cross.get("policy").is_none());
+    let cross_rows = cross["contributors"].as_array().unwrap();
+    assert_eq!(cross_rows.len(), 3);
+    assert!(cross_rows.iter().any(|r| r["id"] == json!(min_id) && r["status"] == "active"));
+    assert!(cross_rows.iter().any(|r| r["id"] == json!(max_tight) && r["status"] == "active"));
+    assert!(cross_rows.iter().any(|r| r["id"] == json!(max_loose) && r["status"] == "less_restrictive"));
+
+    // A preference below a hard minimum marks the preference conflicting and leaves the hard minimum active.
+    let pref_id = create_rule(&mut s, Property::PreferredTrackWidthNm, 200_000, 1);
+    let width_min = create_rule(&mut s, Property::MinTrackWidthNm, 300_000, 0);
+    let pref_res = s.execute(INSPECT, &json!({"resolve":{"board":board,"kind":"preferred_track_width_nm","mode":"full"}})).unwrap();
+    assert!(pref_res["winner"].is_null());
+    let pref_conflict_rows = pref_res["conflicts"][0]["contributors"].as_array().unwrap();
+    assert!(pref_conflict_rows.iter().any(|r| r["id"] == json!(pref_id) && r["status"] == "conflicting"));
+    assert!(pref_conflict_rows.iter().any(|r| r["id"] == json!(width_min) && r["status"] == "active"));
+    let min_res = s.execute(INSPECT, &json!({"resolve":{"board":board,"kind":"min_track_width_nm","mode":"full"}})).unwrap();
+    assert_eq!(min_res["winner"]["id"], json!(width_min));
+    assert_eq!(min_res["winner"]["value_nm"], 300_000);
+}
+
+/// Equal-rank conflict and warning policy applies uniformly across overlapping layer groups,
+/// combined object-kind/region filters, named rule sets and part-group vs net-class scopes.
+#[test]
+fn equal_rank_policy_applies_across_layer_region_kind_set_and_part_group_scopes() {
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let power = class(&mut s, "Power", json!({}));
+    let net = assign(&mut s, &pins[0], &[power]);
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
+    let setup = s.project().unwrap().board_setup().unwrap().clone();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let inner_layer = setup.copper_stack().nth(1).unwrap().layer;
+    let mut draft = json!(setup);
+    draft["stackup"]["strata"][2]["role"] = json!("mixed");
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"setup":draft}));
+
+    // 1. Overlapping layer groups (`plane` and `signal`) on a mixed inner layer tie at equal rank.
+    apply(
+        &mut s,
+        CREATE,
+        json!({"definition":{"name":"Plane gap","kind":"clearance_nm","value_nm":250_000,"scope":{"layer_group":"plane"},
+        "priority":0,"enabled":{"live":true,"full":true}}}),
+    );
+    apply(
+        &mut s,
+        CREATE,
+        json!({"definition":{"name":"Signal gap","kind":"clearance_nm","value_nm":400_000,"scope":{"layer_group":"signal"},
+        "priority":0,"enabled":{"live":true,"full":true}}}),
+    );
+    let layer_res = s.execute(INSPECT, &json!({"resolve":{"board":board,"layer":inner_layer,"kind":"clearance_nm","mode":"full"}})).unwrap();
+    assert_eq!(layer_res["winner"]["value_nm"], 400_000);
+    assert_eq!(layer_res["warnings"].as_array().unwrap().len(), 1);
+    assert_eq!(layer_res["warnings"][0]["policy"], "stricter_minimum");
+    assert_eq!(layer_res["warnings"][0]["contributors"].as_array().unwrap().len(), 2);
+
+    // 2. Named rule set vs inline rule at Level::Class (`net_classes` vs `part_groups`) with
+    // object-kind and region filters.
+    apply(&mut s, crate::part_groups::CREATE, json!({"name":"Hot"}));
+    let part_group = s.project().unwrap().part_groups().groups[0].id;
+    let part = s.project().unwrap().part_instance_addresses().next().unwrap();
+    apply(&mut s, crate::part_groups::SET_GROUPS, json!({"part_instance":part,"groups":[part_group]}));
+    apply(&mut s, CREATE, json!({"definition":{"name":"Shared HV","values":{"clearance_nm":500_000}}}));
+    let set = s.project().unwrap().rule_sets()[0].id;
+    let rect = json!({"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":1_000_000,"y_nm":1_000_000}});
+    apply(
+        &mut s,
+        CREATE,
+        json!({"definition":{"name":"Class filter","kind":"clearance_nm","value_nm":300_000,
+        "scope":{"boards":[board],"net_classes":[power],"object_kinds":["track"]},"priority":0,"enabled":{"live":true,"full":true}}}),
+    );
+    apply(
+        &mut s,
+        CREATE,
+        json!({"definition":{"name":"Part group set","kind":"clearance_nm","rule_set":set,
+        "scope":{"boards":[board],"part_groups":[part_group],"regions":[rect]},"priority":0,"enabled":{"live":true,"full":true}}}),
+    );
+    let combined = s
+        .execute(
+            INSPECT,
+            &json!({"resolve":{"board":board,"net":net,"part_instance":part,"object_kind":"track",
+            "at":{"x_nm":500_000,"y_nm":500_000},"kind":"clearance_nm","mode":"full"}}),
+        )
+        .unwrap();
+    assert_eq!(combined["level"], "class");
+    assert_eq!(combined["winner"]["value_nm"], 500_000);
+    assert_eq!(combined["rule_set"]["id"], json!(set));
+    assert_eq!(combined["conflicts"], json!([]));
+    assert_eq!(combined["warnings"].as_array().unwrap().len(), 1);
+    let rows = combined["warnings"][0]["contributors"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|r| r["value_nm"] == 500_000 && r["status"] == "active"));
+    assert!(rows.iter().any(|r| r["value_nm"] == 300_000 && r["status"] == "less_restrictive"));
 }

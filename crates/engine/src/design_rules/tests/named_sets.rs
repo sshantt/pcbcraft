@@ -228,6 +228,15 @@ fn equal_rank_matrix_cells_tighten_minimum_clearance_before_uuid_tie_break() {
     assert_eq!(resolved.clearance_nm, 450_000);
     assert_eq!(resolved.cells.len(), 1);
     assert_eq!((resolved.cells[0].rule.id, resolved.cells[0].value_nm), (high, 450_000));
+    let warning = resolved.cells[0].warning.as_ref().unwrap();
+    assert_eq!((warning.property, warning.policy, warning.effective_value_nm), (Property::ClearanceNm, TiePolicy::StricterMinimum, 450_000));
+    assert_eq!(warning.contributors.len(), 2);
+    assert_eq!((warning.contributors[0].id, warning.contributors[0].status), (low, crate::net_classes::ContributionStatus::LessRestrictive));
+    assert_eq!((warning.contributors[1].id, warning.contributors[1].status), (high, crate::net_classes::ContributionStatus::Active));
+    assert_eq!(resolved, s.project().unwrap().resolve_class_clearance(&[b], &[a], Some(board)).unwrap());
+    let wire_disagree = s.execute(crate::net_classes::RESOLVE, &json!({"classes":[a],"other_classes":[b],"board":board.board})).unwrap();
+    assert_eq!(wire_disagree["resolution"]["cells"][0]["warning"]["policy"], "stricter_minimum");
+    assert_eq!(wire_disagree["resolution"]["cells"][0]["warning"]["effective_value_nm"], 450_000);
 
     // A higher-UUID named-set cell with a stricter value also beats a looser lower-UUID inline cell.
     edit(&mut s, UPDATE, json!({"rule":high,"definition":reference(set, pair_scope.clone())})).unwrap();
@@ -235,22 +244,27 @@ fn equal_rank_matrix_cells_tighten_minimum_clearance_before_uuid_tie_break() {
     assert_eq!(resolved.clearance_nm, 300_000);
     assert_eq!((resolved.cells[0].rule.id, resolved.cells[0].value_nm), (high, 300_000));
     assert_eq!(resolved.cells[0].rule_set.as_ref().unwrap().id, set);
+    assert!(resolved.cells[0].warning.is_some());
 
-    // When effective clearances match at equal specificity and priority, lowest UUID breaks the tie.
+    // When effective clearances match at equal specificity and priority, lowest UUID breaks the tie and warning is omitted.
     edit(&mut s, UPDATE, json!({"rule":set,"definition":shared(250_000)})).unwrap();
     let resolved = s.project().unwrap().resolve_class_clearance(&[a], &[b], Some(board)).unwrap();
     assert_eq!(resolved.clearance_nm, 250_000);
     assert_eq!((resolved.cells[0].rule.id, resolved.cells[0].value_nm), (low, 250_000));
     assert!(resolved.cells[0].rule_set.is_none());
+    assert!(resolved.cells[0].warning.is_none());
+    let wire_agreed = s.execute(crate::net_classes::RESOLVE, &json!({"classes":[a],"other_classes":[b],"board":board.board})).unwrap();
+    assert!(wire_agreed["resolution"]["cells"][0].get("warning").is_none(), "{wire_agreed}");
 
-    // Higher priority still outranks a stricter lower-priority cell at the same specificity.
+    // Higher priority still outranks a stricter lower-priority cell at the same specificity, with no warning.
     edit(&mut s, UPDATE, json!({"rule":set,"definition":shared(500_000)})).unwrap();
     edit(&mut s, UPDATE, json!({"rule":low,"definition":inline("Higher priority", pair_scope, 220_000, 2)})).unwrap();
     let resolved = s.project().unwrap().resolve_class_clearance(&[a], &[b], Some(board)).unwrap();
     assert_eq!(resolved.clearance_nm, 220_000);
     assert_eq!((resolved.cells[0].rule.id, resolved.cells[0].value_nm), (low, 220_000));
+    assert!(resolved.cells[0].warning.is_none());
 
-    // Board-specific equal-priority cells also tighten to the stricter clearance before UUID order.
+    // Board-specific equal-priority cells also tighten to the stricter clearance before UUID order and report a warning.
     let board_scope = json!({"class_pair":[a,b],"boards":[board.board]});
     let b1 = create(&mut s, inline("Board A", board_scope.clone(), 260_000, 0));
     let b2 = create(&mut s, inline("Board B", board_scope.clone(), 260_000, 0));
@@ -260,4 +274,7 @@ fn equal_rank_matrix_cells_tighten_minimum_clearance_before_uuid_tie_break() {
     let resolved = s.project().unwrap().resolve_class_clearance(&[a], &[b], Some(board)).unwrap();
     assert_eq!(resolved.clearance_nm, 380_000);
     assert_eq!((resolved.cells[0].rule.id, resolved.cells[0].value_nm), (board_high, 380_000));
+    let board_warning = resolved.cells[0].warning.as_ref().unwrap();
+    assert_eq!(board_warning.effective_value_nm, 380_000);
+    assert_eq!(board_warning.contributors.len(), 2);
 }

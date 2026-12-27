@@ -1,6 +1,9 @@
 //! Resolve a single dimension for one board object without editing the project.
 use super::{CommandError, Level, ObjectKind, Project, Property, Rule, Scope, Uuid, Value, json};
-use crate::schematic::Point;
+use crate::{
+    net_classes::{ContributionStatus, TiePolicy},
+    schematic::Point,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,7 +27,7 @@ impl Scope {
 }
 
 /// A top-ranked input, without duplicating potentially large scope lists.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Contributor {
     pub id: Uuid,
     pub revision: u32,
@@ -32,24 +35,76 @@ pub struct Contributor {
     pub value_nm: i64,
 }
 
-/// Incompatible dimensions or equally ranked preferences that disagree.
-#[derive(Debug, Serialize)]
-pub struct Conflict {
-    pub properties: Vec<Property>,
-    pub message: &'static str,
+/// One top-ranked rule participating in an explicit conflict or equal-rank tie warning,
+/// paired with its [`ContributionStatus`] under the property's [`TiePolicy`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TiedContributor {
+    pub id: Uuid,
+    pub revision: u32,
+    pub kind: Property,
+    pub value_nm: i64,
+    pub status: ContributionStatus,
 }
 
-/// One requested dimension and the sources of its value or conflicts.
+/// Non-blocking notice emitted when equally ranked hard-limit rules supply different values.
+/// The stricter bound remains active; both stricter (`active`) and weaker (`less_restrictive`)
+/// rules are named in ascending rule UUID order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TieWarning {
+    pub property: Property,
+    pub policy: TiePolicy,
+    pub effective_value_nm: i64,
+    pub message: &'static str,
+    pub contributors: Vec<TiedContributor>,
+}
+
+/// Incompatible dimensions or equally ranked preferences that disagree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Conflict {
+    pub properties: Vec<Property>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<TiePolicy>,
+    pub message: &'static str,
+    pub contributors: Vec<TiedContributor>,
+}
+
+/// One requested dimension and the sources of its value, warnings or conflicts.
 #[derive(Debug, Default, Serialize)]
 pub struct Resolution<'a> {
     pub level: Option<Level>,
+    /// Equal-rank combination policy of the requested dimension; absent when no rule matched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<TiePolicy>,
     /// Representative of the tightest bound or agreed preference; absent if unresolved.
     pub winner: Option<&'a Rule>,
     /// Shared source of the winning dimension, if it was not authored inline.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule_set: Option<&'a super::RuleSet>,
     pub contributors: Vec<Contributor>,
+    /// Non-blocking warnings when equally ranked hard-limit rules supply different values.
+    /// Omitted when empty so single-rule, higher-priority and agreeing-tie replies keep their shape.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<TieWarning>,
     pub conflicts: Vec<Conflict>,
+}
+
+impl Resolution<'_> {
+    /// Classify the top-ranked contributors of `property` without re-resolving or mutating.
+    /// Mirrors [`crate::net_classes::Resolution::contribution_statuses`]: bound-defining rules
+    /// are `Active`, weaker hard-limit rules are `LessRestrictive`, and invalidated preferences
+    /// are `Conflicting`.
+    pub fn contribution_statuses(&self, property: Property) -> impl Iterator<Item = (&Contributor, ContributionStatus)> + '_ {
+        let policy = property.tie_policy();
+        let effective = if property.is_preference() && self.conflicts.iter().any(|conflict| conflict.properties.contains(&property)) {
+            None
+        } else {
+            policy.combine(self.contributors.iter().filter(|contributor| contributor.kind == property).map(|contributor| contributor.value_nm))
+        };
+        self.contributors
+            .iter()
+            .filter(move |contributor| contributor.kind == property)
+            .map(move |contributor| (contributor, policy.contribution_status(contributor.value_nm, effective)))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -59,23 +114,37 @@ struct Input<'a> {
     source: Option<&'a super::RuleSet>,
 }
 
-/// Keep the tightest bound, or require agreement for preferences. Rules arrive in UUID
-/// order, so the first equivalent representative is stable without ranking values by ID.
-fn combine<'a>(rules: &[Input<'a>]) -> Option<Input<'a>> {
-    let mut best = *rules.first()?;
-    for &input in &rules[1..] {
-        if input.value_nm == best.value_nm {
-            continue;
-        }
-        if input.rule.kind.is_preference() {
-            return None;
-        }
-        let tighter = if input.rule.kind.is_maximum() { input.value_nm < best.value_nm } else { input.value_nm > best.value_nm };
-        if tighter {
-            best = input;
-        }
+/// Keep the tightest bound, or require agreement for preferences, using the shared per-property
+/// [`TiePolicy`]. Rules arrive in ascending UUID order, so the first equivalent representative
+/// is stable without letting UUID order decide an engineering outcome.
+fn combine<'a>(kind: Property, rules: &[Input<'a>]) -> Option<Input<'a>> {
+    let effective = kind.tie_policy().combine(rules.iter().map(|input| input.value_nm))?;
+    rules.iter().copied().find(|input| input.value_nm == effective)
+}
+
+/// Build a non-blocking warning when equally ranked hard-limit rules supply different values.
+/// Returns `None` when all values agree (including a single rule) or for preferences.
+pub(super) fn hard_tie_warning<'a>(property: Property, rules: impl IntoIterator<Item = (&'a Rule, i64)>, effective: i64) -> Option<TieWarning> {
+    let policy = property.tie_policy();
+    let message = match policy {
+        TiePolicy::StricterMinimum => "Equally ranked rules set different minimums; the strictest minimum applies.",
+        TiePolicy::StricterMaximum => "Equally ranked rules set different maximums; the strictest maximum applies.",
+        TiePolicy::MustAgree => return None,
+    };
+    let contributors: Vec<_> = rules
+        .into_iter()
+        .map(|(rule, value_nm)| TiedContributor {
+            id: rule.id,
+            revision: rule.revision,
+            kind: rule.kind,
+            value_nm,
+            status: policy.contribution_status(value_nm, Some(effective)),
+        })
+        .collect();
+    if !contributors.iter().any(|contributor| contributor.value_nm != effective) {
+        return None;
     }
-    Some(best)
+    Some(TieWarning { property, policy, effective_value_nm: effective, message, contributors })
 }
 
 impl Project {
@@ -165,22 +234,54 @@ fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<Input<'a>>>, kind: Propert
     let Some(requested) = groups.get(&kind) else {
         return Resolution::default();
     };
-    let mut winner = combine(requested);
+    let policy = kind.tie_policy();
+    let mut winner = combine(kind, requested);
+    let mut warnings = Vec::new();
     let mut conflicts = Vec::new();
     let mut sources = BTreeSet::from([kind]);
-    if winner.is_none() {
-        conflicts.push(Conflict { properties: vec![kind], message: "Equally ranked preferences disagree." });
-    } else {
-        let values = groups.iter().filter_map(|(&property, rules)| combine(rules).map(|rule| (property, rule.value_nm))).collect();
+    let status_rows = |property: Property, effective: Option<i64>| -> Vec<TiedContributor> {
+        let prop_policy = property.tie_policy();
+        groups
+            .get(&property)
+            .into_iter()
+            .flatten()
+            .map(|input| TiedContributor {
+                id: input.rule.id,
+                revision: input.rule.revision,
+                kind: input.rule.kind,
+                value_nm: input.value_nm,
+                status: prop_policy.contribution_status(input.value_nm, effective),
+            })
+            .collect()
+    };
+    if let Some(selected) = winner {
+        if let Some(warning) = hard_tie_warning(kind, requested.iter().map(|input| (input.rule, input.value_nm)), selected.value_nm) {
+            warnings.push(warning);
+        }
+        let values = groups.iter().filter_map(|(&property, rules)| combine(property, rules).map(|rule| (property, rule.value_nm))).collect();
         for (properties, message) in crate::net_classes::relationships(&values) {
             if properties.contains(&kind) {
                 if kind.is_preference() || !properties.iter().any(|property| property.is_preference()) {
                     winner = None;
                 }
                 sources.extend(properties.iter().copied());
-                conflicts.push(Conflict { properties, message });
+                let conflict_contributors = properties
+                    .iter()
+                    .flat_map(|&property| {
+                        let effective = if property.is_preference() { None } else { values.get(&property).copied() };
+                        status_rows(property, effective)
+                    })
+                    .collect();
+                conflicts.push(Conflict { properties, policy: None, message, contributors: conflict_contributors });
             }
         }
+    } else {
+        conflicts.push(Conflict {
+            properties: vec![kind],
+            policy: Some(policy),
+            message: "Equally ranked preferences disagree; raise one rule's priority to choose.",
+            contributors: status_rows(kind, None),
+        });
     }
     let contributors = sources
         .iter()
@@ -190,9 +291,11 @@ fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<Input<'a>>>, kind: Propert
         .collect();
     Resolution {
         level: Some(requested[0].rule.scope.level()),
+        policy: Some(policy),
         winner: winner.map(|input| input.rule),
         rule_set: winner.and_then(|input| input.source),
         contributors,
+        warnings,
         conflicts,
     }
 }

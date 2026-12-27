@@ -2,7 +2,7 @@
 //! dimension by stable identity, so changing a set never rewrites its consumers.
 use super::*;
 use crate::net_classes::{Rules, unique_rules, validate_rules};
-use std::{cmp::Reverse, collections::BTreeMap};
+use std::collections::BTreeMap;
 
 /// A shared, revisioned collection of named dimensions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -144,13 +144,16 @@ impl Catalog {
     }
 }
 
-/// A selected matrix rule and its effective clearance, including both source revisions.
+/// A selected matrix rule and its effective clearance, including both source revisions
+/// and any non-blocking warning when equally ranked cells supplied different clearances.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Cell {
     pub rule: Arc<Rule>,
     pub value_nm: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule_set: Option<Arc<RuleSet>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<super::TieWarning>,
 }
 
 impl Project {
@@ -161,24 +164,43 @@ impl Project {
 
     /// Choose once per unordered pair, even if both objects belong to both classes.
     /// Board selectors outrank project cells, then priority wins; equal-priority ties tighten to
-    /// the largest clearance, and lowest rule identity breaks ties only among equal clearances.
+    /// the largest clearance under [`Property::ClearanceNm`]'s [`TiePolicy`], emit a non-blocking
+    /// [`TieWarning`] when values differ, and use lowest rule identity only to stabilize display
+    /// order among equal clearances.
     pub(crate) fn matrix_cells(&self, left: &[Uuid], right: &[Uuid], board: Option<Uuid>) -> Result<Vec<Cell>, CommandError> {
-        let mut cells = BTreeMap::new();
-        let rank = |rule: &Rule, value_nm: i64| (rule.scope.boards.is_some(), rule.priority, value_nm, Reverse(rule.id));
+        let mut groups: BTreeMap<[Uuid; 2], Vec<(&Arc<Rule>, i64, Option<&Arc<RuleSet>>)>> = BTreeMap::new();
+        let rank = |rule: &Rule| (rule.scope.boards.is_some(), rule.priority);
         for rule in self.design_rules() {
             let Some(pair @ [a, b]) = rule.scope.class_pair else { continue };
             if rule.scope.boards.as_ref().is_some_and(|ids| board.is_none_or(|id| !ids.contains(&id))) {
                 continue;
             }
             if (left.contains(&a) && right.contains(&b)) || (left.contains(&b) && right.contains(&a)) {
-                let (value_nm, source) = self.design_rules.dimension(rule)?;
-                let candidate = (rule, value_nm, source);
-                let current = cells.entry(pair).or_insert(candidate);
-                if rank(rule, value_nm) > rank(current.0, current.1) {
-                    *current = candidate;
+                let group = groups.entry(pair).or_default();
+                if let Some((first, _, _)) = group.first() {
+                    match rank(rule).cmp(&rank(first)) {
+                        std::cmp::Ordering::Less => continue,
+                        std::cmp::Ordering::Greater => group.clear(),
+                        std::cmp::Ordering::Equal => {}
+                    }
                 }
+                let (value_nm, source) = self.design_rules.dimension(rule)?;
+                group.push((rule, value_nm, source));
             }
         }
-        Ok(cells.into_values().map(|(rule, value_nm, source)| Cell { rule: Arc::clone(rule), value_nm, rule_set: source.cloned() }).collect())
+        let policy = Property::ClearanceNm.tie_policy();
+        Ok(groups
+            .into_values()
+            .filter_map(|group| {
+                let effective = policy.combine(group.iter().map(|(_, value_nm, _)| *value_nm))?;
+                let (rule, value_nm, source) = group.iter().copied().find(|(_, value_nm, _)| *value_nm == effective)?;
+                let warning = super::resolve::hard_tie_warning(
+                    Property::ClearanceNm,
+                    group.iter().map(|(rule, value_nm, _)| (rule.as_ref(), *value_nm)),
+                    effective,
+                );
+                Some(Cell { rule: Arc::clone(rule), value_nm, rule_set: source.cloned(), warning })
+            })
+            .collect())
     }
 }

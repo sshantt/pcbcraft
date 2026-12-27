@@ -11,7 +11,7 @@ use crate::{Project, board::track};
 pub(crate) use commands::{clearances_schema, parse_clearances, parse_set, parse_thermal, rules_schema, set_schema, thermal_schema};
 pub use resolve::{
     ClassPairContribution, Conflict, Contribution, ContributionStatus, PairResolution, Resolution, Source, ThermalContribution, ThermalResolution,
-    ThermalSetting,
+    ThermalSetting, TiePolicy,
 };
 pub(crate) use resolve::{pair_clearance, relationships};
 use serde::{Deserialize, Serialize};
@@ -120,14 +120,34 @@ impl Property {
         }
     }
 
+    /// Equal-precedence combination policy for this property. Exhaustive: adding a property
+    /// requires an explicit policy decision here, and `is_preference`/`is_maximum` derive from it.
+    pub fn tie_policy(self) -> TiePolicy {
+        match self {
+            Self::ClearanceNm
+            | Self::MinTrackWidthNm
+            | Self::EdgeClearanceNm
+            | Self::MinAnnularRingNm
+            | Self::MinViaDiameterNm
+            | Self::MinViaDrillNm
+            | Self::MinPlatedDrillNm
+            | Self::MinPlatedSlotWidthNm => TiePolicy::StricterMinimum,
+            Self::MaxViaDiameterNm
+            | Self::MaxViaDrillNm
+            | Self::MaxPlatedDrillNm
+            | Self::MaxPlatedSlotWidthNm => TiePolicy::StricterMaximum,
+            Self::PreferredTrackWidthNm | Self::PreferredViaDiameterNm | Self::PreferredViaDrillNm => TiePolicy::MustAgree,
+        }
+    }
+
     /// Whether this property is a nonbinding route-size preference rather than a hard limit.
     pub fn is_preference(self) -> bool {
-        matches!(self, Self::PreferredTrackWidthNm | Self::PreferredViaDiameterNm | Self::PreferredViaDrillNm)
+        self.tie_policy() == TiePolicy::MustAgree
     }
 
     /// Hard maximums intersect by taking the smallest applicable value; other limits take the largest.
     pub fn is_maximum(self) -> bool {
-        matches!(self, Self::MaxViaDiameterNm | Self::MaxViaDrillNm | Self::MaxPlatedDrillNm | Self::MaxPlatedSlotWidthNm)
+        self.tie_policy() == TiePolicy::StricterMaximum
     }
 
     /// Supported geometry range, before relationships between dimensions are evaluated.

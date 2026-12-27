@@ -2,9 +2,13 @@
 //! separate enabling for live and full checks. Each rule keeps a stable UUID across edits. Rules
 //! live beside the net-class catalog, so class rules can be authored before a board exists.
 //!
-//! Unary resolution ranks enabled matches by scope, priority and finally stable identity.
+//! Unary resolution ranks enabled matches by scope, layer specificity and priority, then combines
+//! equal-rank rules per property policy before using stable identity only to stabilize display.
 //! Applying the result to routing and checks is separate from inspecting the winner.
-use crate::{CommandError, Project, Session, net_classes::Property};
+use crate::{
+    CommandError, Project, Session,
+    net_classes::{Property, TiePolicy},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -692,7 +696,8 @@ mod from_query;
 pub use from_query::{ScopeRefusal, ScopeRefusalKind};
 pub(crate) use from_query::{parse_scope_query, scope_query_schema};
 mod resolve;
-pub use resolve::{Conflict, Contributor, Mode, Resolution};
+pub use crate::net_classes::TiePolicy;
+pub use resolve::{Conflict, Contributor, Mode, Resolution, TieWarning, TiedContributor};
 pub(crate) use resolve::{parse_query, query_schema};
 
 impl Project {
@@ -760,9 +765,11 @@ impl Session {
     ///
     /// Without a parameter, return `{revision, rules, sets}` with each list in ascending id order.
     /// With `resolve` (`board`, optional `net`, `part_instance`, `layer`, `object_kind` and `at`,
-    /// `kind` and `mode`), return `{revision, winner, level, contributors, conflicts}` from
-    /// [`Project::resolve_design_rule_for`].
+    /// `kind` and `mode`), return `{revision, winner, level, policy, contributors, warnings?, conflicts}`
+    /// from [`Project::resolve_design_rule_for`].
     /// No match gives null winner and level; an unresolved match retains its level and conflicts.
+    /// Equally ranked hard-limit rules that disagree preserve the stricter bound and emit a
+    /// non-blocking entry in `warnings` (omitted when empty).
     /// A winner borrowing a dimension includes the effective `value_nm` and returns its source
     /// as the top-level `rule_set`.
     /// With `scope_query` (`board` and object-query `text`), return `{revision, scope}` from
