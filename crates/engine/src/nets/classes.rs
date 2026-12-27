@@ -128,7 +128,7 @@ impl Project {
 
     /// Resolve a scoped target without allocating identities. Historical targets may be inspected
     /// but must not be assigned or consumed as current dimensional authority.
-    pub(super) fn class_target(&self, target: &ClassTarget) -> Result<(Option<Uuid>, Option<usize>), CommandError> {
+    pub(crate) fn class_target(&self, target: &ClassTarget) -> Result<(Option<Uuid>, Option<usize>), CommandError> {
         use super::bulk_classes::TargetLookup;
         let lookup = TargetLookup::for_targets(self, std::iter::once(target))?;
         let (slot, network) = lookup.resolve(target)?;

@@ -25,10 +25,8 @@ fn create_set(session: &mut Session, name: &str, values: Value) -> Uuid {
 fn assign_pad_to_classes(session: &mut Session, pad_address: &str, classes: &[Uuid]) -> Uuid {
     let target = view(session).net_class_target_for_copper(pad_address).unwrap().unwrap();
     edit(session, crate::nets::SET_CLASSES, json!({"target": target, "classes": classes})).unwrap();
-    match view(session).net_class_target_for_copper(pad_address).unwrap().unwrap() {
-        ClassTarget::Persistent { net, .. } => net,
-        ClassTarget::Derived { .. } => panic!("expected persistent net after class assignment"),
-    }
+    let updated = view(session).net_class_target_for_copper(pad_address).unwrap().unwrap();
+    session.project().unwrap().class_target(&updated).unwrap().0.expect("expected persistent net after class assignment")
 }
 
 /// `rules.explain` shares the exact resolution core with `rules.inspect`: every kind's effective
@@ -298,7 +296,7 @@ fn explain_addresses_track_arc_via_pad_and_zone_and_validates_errors() {
     let arc_id = view(&s).arc_tracks().last().unwrap().id;
 
     let via_at = Point { x_nm: pad_center.x_nm + 4_000_000, y_nm: pad_center.y_nm };
-    let net_target = view(&s).net_class_target_for_copper(&pad_address).unwrap().unwrap();
+    let net_target = ClassTarget::Persistent { project: s.project().unwrap().id(), scope: s.project().unwrap().net_scope(), net };
     edit(&mut s, crate::ADD_VIA, json!({"board":board,"at":via_at,"target":net_target})).unwrap();
     let via_id = view(&s).vias().last().unwrap().id;
 

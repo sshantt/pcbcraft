@@ -350,8 +350,23 @@ fn scope_mismatches(context: &Context, scope: &Scope) -> Vec<MismatchTerm> {
 
 fn resolve_copper_net(view: crate::board::view::BoardView<'_>, object: &str) -> Result<(Option<Uuid>, NetState), CommandError> {
     match view.net_class_target_for_copper(object)? {
-        Some(crate::nets::ClassTarget::Persistent { net, .. }) => Ok((Some(net), NetState::Persistent)),
-        Some(crate::nets::ClassTarget::Derived { .. }) => Ok((None, NetState::Derived)),
+        Some(target) => match view.project().class_target(&target)? {
+            (Some(net), _) => {
+                let active = view
+                    .project()
+                    .net_registry
+                    .record(net)
+                    .is_some_and(|record| matches!(record.state, crate::nets::State::Active {}));
+                if active {
+                    Ok((Some(net), NetState::Persistent))
+                } else {
+                    Err(CommandError::Unavailable(
+                        "The selected copper object belongs to a retired or ambiguous net identity.".into(),
+                    ))
+                }
+            }
+            (None, _) => Ok((None, NetState::Derived)),
+        },
         None => Ok((None, NetState::Unassigned)),
     }
 }
