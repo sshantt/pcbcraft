@@ -5210,6 +5210,7 @@ fn properties_design_rule_explain_matches_mcp_identically_for_same_selection() {
 
     // 5. Pad selection: identical output without disturbing pad properties form.
     h.state_mut().views.active.board.zones.selected = None;
+    h.state_mut().views.active.filters.pads = true;
     let board_target = h.state().session.project().unwrap().board_target().unwrap();
     let pad_source = Source::Pad(PadTarget { board: board_target, pad: Pad::parse(&pad_fp, &pad_num).unwrap().on_board(board) });
     h.state_mut().select_inspection(view, vec![pad_source], "replace").unwrap();
