@@ -898,10 +898,10 @@ fn directive_merge_preserves_manual_takeovers_and_concurrent_manual_assignments(
         let project = decode_documents(&merged.documents).unwrap();
         assert!(project.schematic_directives().is_empty());
         assert!(project.board.applied_directives.is_empty());
-        assert_eq!(project.design_rules(), &[expected_rule.clone()]);
+        assert_eq!(project.design_rules(), std::slice::from_ref(&expected_rule));
         let mut session = open(&merged.documents);
         update_board(&mut session);
-        assert_eq!(session.project().unwrap().design_rules(), &[expected_rule.clone()]);
+        assert_eq!(session.project().unwrap().design_rules(), std::slice::from_ref(&expected_rule));
         assert!(session.project().unwrap().board.applied_directives.is_empty());
     }
     // Negative control: plain manual rule removal vs directive deletion keeps rule absent.
@@ -941,10 +941,10 @@ fn directive_merge_preserves_manual_takeovers_and_concurrent_manual_assignments(
         let project = decode_documents(&merged.documents).unwrap();
         assert!(project.schematic_directives().is_empty());
         assert!(project.board.applied_directives.is_empty());
-        assert_eq!(project.differential_pairs(), &[expected_pair.clone()]);
+        assert_eq!(project.differential_pairs(), std::slice::from_ref(&expected_pair));
         let mut session = open(&merged.documents);
         update_board(&mut session);
-        assert_eq!(session.project().unwrap().differential_pairs(), &[expected_pair.clone()]);
+        assert_eq!(session.project().unwrap().differential_pairs(), std::slice::from_ref(&expected_pair));
         assert!(session.project().unwrap().board.applied_directives.is_empty());
     }
     // Negative control: plain manual pair removal vs directive deletion keeps pair absent.
@@ -996,12 +996,12 @@ fn directive_merge_preserves_manual_takeovers_and_concurrent_manual_assignments(
         let merged = merge(&seed, ours, theirs, None).unwrap();
         let project = decode_documents(&merged.documents).unwrap();
         assert!(project.board.applied_directives.is_empty());
-        assert_eq!(project.design_rules(), &[expected_rule.clone()]);
+        assert_eq!(project.design_rules(), std::slice::from_ref(&expected_rule));
         let mut session = open(&merged.documents);
         let project_id = session.project().unwrap().id();
         apply(&mut session, crate::directives::SET, json!({"project": project_id, "directives": []}));
         update_board(&mut session);
-        assert_eq!(session.project().unwrap().design_rules(), &[expected_rule.clone()]);
+        assert_eq!(session.project().unwrap().design_rules(), std::slice::from_ref(&expected_rule));
     }
 
     // F2c: Concurrent manual pair creation vs directive pair creation with identical pair record.
@@ -1016,12 +1016,12 @@ fn directive_merge_preserves_manual_takeovers_and_concurrent_manual_assignments(
         let merged = merge(&seed, ours, theirs, None).unwrap();
         let project = decode_documents(&merged.documents).unwrap();
         assert!(project.board.applied_directives.is_empty());
-        assert_eq!(project.differential_pairs(), &[expected_pair.clone()]);
+        assert_eq!(project.differential_pairs(), std::slice::from_ref(&expected_pair));
         let mut session = open(&merged.documents);
         let project_id = session.project().unwrap().id();
         apply(&mut session, crate::directives::SET, json!({"project": project_id, "directives": []}));
         update_board(&mut session);
-        assert_eq!(session.project().unwrap().differential_pairs(), &[expected_pair.clone()]);
+        assert_eq!(session.project().unwrap().differential_pairs(), std::slice::from_ref(&expected_pair));
     }
 }
 
