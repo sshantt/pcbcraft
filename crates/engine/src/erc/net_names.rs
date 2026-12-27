@@ -133,9 +133,7 @@ impl Report {
 
     /// Whether any accepted net tie, tied net or symbol appearance was omitted.
     pub fn net_ties_truncated(&self) -> bool {
-        self.tie_appearances_truncated
-            || self.net_ties.len() < self.total_net_ties
-            || self.net_ties.iter().any(|tie| tie.nets.len() < tie.total_nets)
+        self.tie_appearances_truncated || self.net_ties.len() < self.total_net_ties || self.net_ties.iter().any(|tie| tie.nets.len() < tie.total_nets)
     }
 }
 

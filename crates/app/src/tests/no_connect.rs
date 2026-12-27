@@ -2173,9 +2173,8 @@ fn erc_dialog_mixed_complete_conflict_and_appearance_truncated_tie_attributes_om
             })
         })
         .collect();
-    let terminals: Vec<_> = (1..=18)
-        .map(|i| json!({"id": i.to_string(), "electrical_type": if i <= 2 { "passive" } else { "no_connect" }}))
-        .collect();
+    let terminals: Vec<_> =
+        (1..=18).map(|i| json!({"id": i.to_string(), "electrical_type": if i <= 2 { "passive" } else { "no_connect" }})).collect();
     let sym = json!({
         "format": "pcbcraft-symbol/8",
         "id": "ui-multi-tie-sym",
@@ -2295,10 +2294,7 @@ fn erc_dialog_mixed_complete_conflict_and_appearance_truncated_tie_attributes_om
         &json!({"sheet": sheet, "name": "I2C_DATA", "style": "local", "x_nm": 10 * G, "y_nm": 20 * G, "expected_revision": app.session.revision()}),
     );
     let end_b = app.session.project().unwrap().for_sheet(target).unwrap().net_labels().last().unwrap().inspect()["endpoint"].clone();
-    app.run(
-        DRAW_WIRE,
-        &json!({"sheet": sheet, "from": end_a, "to": end_b, "bends": [], "expected_revision": app.session.revision()}),
-    );
+    app.run(DRAW_WIRE, &json!({"sheet": sheet, "from": end_a, "to": end_b, "bends": [], "expected_revision": app.session.revision()}));
 
     let revision = app.session.revision();
     let snapshot = app.session.snapshot().unwrap();
