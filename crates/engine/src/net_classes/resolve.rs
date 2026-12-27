@@ -1,5 +1,5 @@
 //! Deterministic intersection of dimensional requirements and explicit preference conflicts.
-use super::{MAX_CLASSES, Property, Rules};
+use super::{Definition, MAX_CLASSES, Property, Rules, Thermal};
 use crate::{CommandError, Project, board::view::BoardTarget};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,7 +29,8 @@ pub struct Contribution {
 
 /// Read-only participation in one published dimensional result. This does not change policy,
 /// the serialized contribution contract or whether cross-property conflicts make routing valid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ContributionStatus {
     /// Defines the resolved bound, or supplies a valid highest-precedence preference.
     Active,
@@ -39,6 +40,45 @@ pub enum ContributionStatus {
     LessRestrictive,
     /// Participates in a preference that cannot currently resolve to a valid value.
     Conflicting,
+}
+
+/// How equally ranked values of one dimensional property combine.
+/// Exhaustive over [`Property`]: adding a property requires an explicit equal-level policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TiePolicy {
+    /// Hard minimum: keep the largest value (strictest minimum bound).
+    StricterMinimum,
+    /// Hard maximum: keep the smallest value (strictest maximum bound).
+    StricterMaximum,
+    /// Preference: every equally ranked value must agree; disagreement leaves no winner.
+    MustAgree,
+}
+
+impl TiePolicy {
+    /// Combine equally ranked values under this policy.
+    /// Returns `None` when the input is empty or when `MustAgree` values disagree.
+    pub fn combine(self, values: impl IntoIterator<Item = i64>) -> Option<i64> {
+        let mut values = values.into_iter();
+        let first = values.next()?;
+        match self {
+            Self::StricterMinimum => Some(values.fold(first, i64::max)),
+            Self::StricterMaximum => Some(values.fold(first, i64::min)),
+            Self::MustAgree => values.try_fold(first, |agreed, value| (value == agreed).then_some(agreed)),
+        }
+    }
+
+    /// Classify one equally ranked value against the combined effective value of its property.
+    pub fn contribution_status(self, value_nm: i64, effective: Option<i64>) -> ContributionStatus {
+        match effective {
+            None => ContributionStatus::Conflicting,
+            Some(target) if value_nm == target => ContributionStatus::Active,
+            Some(_) => match self {
+                Self::StricterMinimum | Self::StricterMaximum => ContributionStatus::LessRestrictive,
+                Self::MustAgree => ContributionStatus::Overridden,
+            },
+        }
+    }
 }
 
 /// A contradiction names the implicated dimensions and the exact contributing records.
@@ -58,6 +98,105 @@ pub struct Resolution {
     pub values: BTreeMap<Property, Option<i64>>,
     pub contributions: BTreeMap<Property, Vec<Contribution>>,
     pub conflicts: Vec<Conflict>,
+    /// Class thermal intent for pads joining a zone of a net with these classes. Omitted when
+    /// no class in the set has thermal settings, so dimensional results keep their shape.
+    #[serde(skip_serializing_if = "ThermalResolution::is_empty")]
+    pub thermal: ThermalResolution,
+}
+
+/// One zone-connection setting a class can author.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThermalSetting {
+    Connection,
+    ThermalGapNm,
+    SpokeWidthNm,
+}
+
+impl ThermalSetting {
+    /// Stable vocabulary order, shared by inspection and the editors.
+    pub const ALL: [Self; 3] = [Self::Connection, Self::ThermalGapNm, Self::SpokeWidthNm];
+
+    /// Exact JSON field name, shared with the zone's own settings.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Connection => "connection",
+            Self::ThermalGapNm => "thermal_gap_nm",
+            Self::SpokeWidthNm => "spoke_width_nm",
+        }
+    }
+
+    /// Whether `thermal` holds an opinion on this setting.
+    pub fn authored_in(self, thermal: &Thermal) -> bool {
+        match self {
+            Self::Connection => thermal.connection.is_some(),
+            Self::ThermalGapNm => thermal.thermal_gap_nm.is_some(),
+            Self::SpokeWidthNm => thermal.spoke_width_nm.is_some(),
+        }
+    }
+}
+
+/// One class's complete thermal intent, qualified by its definition revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ThermalContribution {
+    pub rule: Uuid,
+    pub revision: u32,
+    pub thermal: Thermal,
+}
+
+/// Equal-precedence class thermal intent. Classes have no order among themselves: a setting
+/// on which every authoring class agrees resolves to that value, and a setting on which they
+/// differ is listed in `conflicts` and left out of `values`. A setting absent from `values`
+/// falls back to the zone's own setting; pad and footprint overrides outrank both.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ThermalResolution {
+    pub values: Thermal,
+    pub contributions: Vec<ThermalContribution>,
+    pub conflicts: Vec<ThermalSetting>,
+}
+
+impl ThermalResolution {
+    /// No class in the set has thermal settings.
+    pub fn is_empty(&self) -> bool {
+        self.contributions.is_empty()
+    }
+
+    /// Classes authoring `setting`, in class UUID order, whether or not they agree.
+    pub fn sources(&self, setting: ThermalSetting) -> impl Iterator<Item = &ThermalContribution> + '_ {
+        self.contributions.iter().filter(move |contribution| setting.authored_in(&contribution.thermal))
+    }
+
+    /// Resolve definitions already sorted and deduplicated by UUID. Agreement keeps the shared
+    /// value; disagreement leaves the setting unresolved and records a conflict.
+    pub(crate) fn resolve<'a>(definitions: impl IntoIterator<Item = &'a Definition>) -> Self {
+        let contributions: Vec<_> = definitions
+            .into_iter()
+            .filter(|class| !class.thermal.is_empty())
+            .map(|class| ThermalContribution { rule: class.id, revision: class.revision, thermal: class.thermal })
+            .collect();
+        let mut conflicts = Vec::new();
+        /// Keep one value when every authoring class agrees; otherwise record a conflict.
+        fn agree<T: PartialEq + Copy>(values: impl Iterator<Item = T>, setting: ThermalSetting, conflicts: &mut Vec<ThermalSetting>) -> Option<T> {
+            let mut agreed = None;
+            for value in values {
+                match agreed {
+                    None => agreed = Some(value),
+                    Some(previous) if previous == value => {}
+                    Some(_) => {
+                        conflicts.push(setting);
+                        return None;
+                    }
+                }
+            }
+            agreed
+        }
+        let values = Thermal {
+            connection: agree(contributions.iter().filter_map(|c| c.thermal.connection), ThermalSetting::Connection, &mut conflicts),
+            thermal_gap_nm: agree(contributions.iter().filter_map(|c| c.thermal.thermal_gap_nm), ThermalSetting::ThermalGapNm, &mut conflicts),
+            spoke_width_nm: agree(contributions.iter().filter_map(|c| c.thermal.spoke_width_nm), ThermalSetting::SpokeWidthNm, &mut conflicts),
+        };
+        Self { values, contributions, conflicts }
+    }
 }
 
 /// Symmetric pair spacing with independent per-object dimensional resolutions. Different route
@@ -71,14 +210,36 @@ pub struct PairResolution {
     pub objects: [Resolution; 2],
     /// Deduplicated conflicts from the two independently resolved objects.
     pub conflicts: Vec<Conflict>,
+    /// Class-to-class entries linking a class of one object to a class of the other, in
+    /// (holder, other) UUID order. They only tighten `clearance_nm`; omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub class_pairs: Vec<ClassPairContribution>,
+    /// Scoped matrix cells, in canonical class-pair order. Existing hard minima still apply.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cells: Vec<crate::design_rules::Cell>,
+}
+
+/// One authored class-to-class clearance: the class holding the entry, its definition
+/// revision, the other class it names and the required spacing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ClassPairContribution {
+    pub rule: Uuid,
+    pub revision: u32,
+    pub other: Uuid,
+    pub value_nm: i64,
 }
 
 /// Evaluate relationships only where authored operands exist, except supported geometry bounds.
 /// Missing preferences remain unspecified; this never inserts board/built-in policy into a class.
-pub(super) fn relationships(values: &Rules) -> Vec<(Vec<Property>, &'static str)> {
+pub(crate) fn relationships(values: &Rules) -> Vec<(Vec<Property>, &'static str)> {
     use Property::*;
     let mut result = Vec::new();
-    for (min, max) in [(MinViaDiameterNm, MaxViaDiameterNm), (MinViaDrillNm, MaxViaDrillNm)] {
+    for (min, max) in [
+        (MinViaDiameterNm, MaxViaDiameterNm),
+        (MinViaDrillNm, MaxViaDrillNm),
+        (MinPlatedDrillNm, MaxPlatedDrillNm),
+        (MinPlatedSlotWidthNm, MaxPlatedSlotWidthNm),
+    ] {
         if let (Some(lo), Some(hi)) = (values.get(&min), values.get(&max))
             && lo > hi
         {
@@ -175,6 +336,20 @@ fn preferred_value(contributions: &[Contribution]) -> Option<i64> {
 }
 
 impl Project {
+    /// Resolve only the thermal intent of explicit class IDs, without board defaults or
+    /// dimensional work. Unknown IDs are errors and repeated IDs count once.
+    pub fn resolve_class_thermal(&self, classes: &[Uuid]) -> Result<ThermalResolution, CommandError> {
+        if classes.len() > MAX_CLASSES {
+            return Err(CommandError::InvalidParams("Too many explicit class IDs.".into()));
+        }
+        let classes: BTreeSet<_> = classes.iter().copied().collect();
+        let definitions = classes
+            .iter()
+            .map(|id| self.net_classes.get(*id).ok_or_else(|| CommandError::NotFound(format!("Unknown net class {id}."))))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ThermalResolution::resolve(definitions))
+    }
+
     /// Resolve explicit class IDs with built-ins or an explicitly addressed board's defaults.
     /// Classes tighten hard bounds; equally specific differing preferences are conflicts. Board
     /// defaults replace built-ins as in #242, but cannot weaken class limits. Unknown/foreign IDs
@@ -214,6 +389,7 @@ impl Project {
             values: BTreeMap::new(),
             contributions: BTreeMap::new(),
             conflicts: Vec::new(),
+            thermal: ThermalResolution::resolve(definitions.iter().copied()),
         };
         for property in Property::ALL {
             let base = property.value(&defaults);
@@ -232,12 +408,9 @@ impl Project {
                     .get(&property)
                     .map(|&value_nm| Contribution { source: Source::Class { rule: class.id, revision: class.revision }, value_nm })
             }));
-            let effective = if property.is_preference() {
-                preferred_value(&candidates)
-            } else if property.is_maximum() {
-                candidates.iter().map(|candidate| candidate.value_nm).min()
-            } else {
-                candidates.iter().map(|candidate| candidate.value_nm).max()
+            let effective = match property.tie_policy() {
+                TiePolicy::MustAgree => preferred_value(&candidates),
+                policy => policy.combine(candidates.iter().map(|candidate| candidate.value_nm)),
             };
             result.values.insert(property, effective);
             result.contributions.insert(property, candidates);
@@ -255,6 +428,8 @@ impl Project {
     /// Resolve each object's dimensions independently, then take the larger clearance. Sources
     /// and object reports are canonicalized so swapping sides is identical, including conflicts.
     /// Different preferences across objects do not conflict or change either object's route sizes.
+    /// A class-to-class entry from a class on one side naming a class on the other side also
+    /// applies, in either direction; the result is the largest of all of them, so it only tightens.
     pub fn resolve_class_clearance(&self, left: &[Uuid], right: &[Uuid], board: Option<BoardTarget>) -> Result<PairResolution, CommandError> {
         let mut objects = [self.resolve_net_classes(left, board)?, self.resolve_net_classes(right, board)?];
         objects.sort_by(|a, b| a.classes.cmp(&b.classes));
@@ -283,7 +458,28 @@ impl Project {
         let (Some(Some(left)), Some(Some(right))) = (spacing.next(), spacing.next()) else {
             return Err(CommandError::InvalidParams("Missing clearance baseline.".into()));
         };
-        let clearance_nm = pair_clearance(left, right);
-        Ok(PairResolution { board, clearance_nm, contributions, objects, conflicts })
+        // Both traversals may visit one directed entry when class sets overlap. Its UUID
+        // key deduplicates it without scanning the results and retains canonical order.
+        let mut class_pairs = BTreeMap::new();
+        for (holders, others) in [(&objects[0].classes, &objects[1].classes), (&objects[1].classes, &objects[0].classes)] {
+            for holder in holders {
+                let Some(class) = self.net_classes.get(*holder) else { continue };
+                for other in others {
+                    if let Some(&value_nm) = class.clearance_to.get(other) {
+                        class_pairs.entry((class.id, *other)).or_insert_with(|| ClassPairContribution {
+                            rule: class.id,
+                            revision: class.revision,
+                            other: *other,
+                            value_nm,
+                        });
+                    }
+                }
+            }
+        }
+        let class_pairs: Vec<_> = class_pairs.into_values().collect();
+        let cells = self.matrix_cells(&objects[0].classes, &objects[1].classes, board.map(|target| target.board))?;
+        let minima = class_pairs.iter().map(|entry| entry.value_nm).chain(cells.iter().map(|cell| cell.value_nm));
+        let clearance_nm = minima.fold(pair_clearance(left, right), pair_clearance);
+        Ok(PairResolution { board, clearance_nm, contributions, objects, conflicts, class_pairs, cells })
     }
 }
