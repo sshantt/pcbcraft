@@ -42,8 +42,9 @@ pub enum ContributionStatus {
     Conflicting,
 }
 
-/// How equally ranked values of one dimensional property combine.
-/// Exhaustive over [`Property`]: adding a property requires an explicit equal-level policy.
+/// How equally ranked values of one rule kind combine.
+/// Exhaustive over [`Property`] (for scalar dimensions) and allowed-set policies:
+/// adding a property or rule kind requires an explicit equal-level policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TiePolicy {
@@ -51,19 +52,23 @@ pub enum TiePolicy {
     StricterMinimum,
     /// Hard maximum: keep the smallest value (strictest maximum bound).
     StricterMaximum,
+    /// Allowed set: intersect equally ranked allowed sets; an empty intersection is a conflict.
+    IntersectAllowedSet,
     /// Preference: every equally ranked value must agree; disagreement leaves no winner.
     MustAgree,
 }
 
 impl TiePolicy {
-    /// Combine equally ranked values under this policy.
-    /// Returns `None` when the input is empty or when `MustAgree` values disagree.
+    /// Combine equally ranked scalar values under this policy.
+    /// Returns `None` when the input is empty, when `MustAgree` values disagree, or for
+    /// `IntersectAllowedSet` (use [`resolve_allowed_set`] for set-valued rules).
     pub fn combine(self, values: impl IntoIterator<Item = i64>) -> Option<i64> {
         let mut values = values.into_iter();
         let first = values.next()?;
         match self {
             Self::StricterMinimum => Some(values.fold(first, i64::max)),
             Self::StricterMaximum => Some(values.fold(first, i64::min)),
+            Self::IntersectAllowedSet => None,
             Self::MustAgree => values.try_fold(first, |agreed, value| (value == agreed).then_some(agreed)),
         }
     }
@@ -74,11 +79,143 @@ impl TiePolicy {
             None => ContributionStatus::Conflicting,
             Some(target) if value_nm == target => ContributionStatus::Active,
             Some(_) => match self {
-                Self::StricterMinimum | Self::StricterMaximum => ContributionStatus::LessRestrictive,
+                Self::StricterMinimum | Self::StricterMaximum | Self::IntersectAllowedSet => ContributionStatus::LessRestrictive,
                 Self::MustAgree => ContributionStatus::Overridden,
             },
         }
     }
+}
+
+/// One equally ranked rule supplying an allowed set of values (such as permitted copper layers
+/// or via constructions), qualified by its stable identity and authored revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AllowedSetContribution<T: Ord> {
+    pub id: Uuid,
+    pub revision: u32,
+    pub allowed: BTreeSet<T>,
+}
+
+/// One equally ranked allowed-set rule paired with its [`ContributionStatus`] under
+/// [`TiePolicy::IntersectAllowedSet`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AllowedSetContributor<T: Ord> {
+    pub id: Uuid,
+    pub revision: u32,
+    pub allowed: BTreeSet<T>,
+    pub status: ContributionStatus,
+}
+
+/// Non-blocking notice emitted when equally ranked allowed-set rules supply different sets
+/// whose intersection is still non-empty.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AllowedSetWarning<T: Ord> {
+    pub policy: TiePolicy,
+    pub effective: BTreeSet<T>,
+    pub message: &'static str,
+    pub contributors: Vec<AllowedSetContributor<T>>,
+}
+
+/// Blocking diagnostic emitted when equally ranked allowed-set rules intersect to the empty set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AllowedSetConflict<T: Ord> {
+    pub policy: TiePolicy,
+    pub message: &'static str,
+    pub contributors: Vec<AllowedSetContributor<T>>,
+}
+
+/// Result of intersecting equally ranked allowed-set rules under [`TiePolicy::IntersectAllowedSet`].
+/// A non-empty intersection populates `allowed` (and omits `conflict`); an empty intersection leaves
+/// `allowed` as `None` and populates `conflict` naming every contributor with `Conflicting` status.
+/// When no inputs are provided, `policy`, `allowed`, `warning` and `conflict` are all `None`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AllowedSetResolution<T: Ord> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<TiePolicy>,
+    pub allowed: Option<BTreeSet<T>>,
+    pub contributors: Vec<AllowedSetContributor<T>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<AllowedSetWarning<T>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<AllowedSetConflict<T>>,
+}
+
+impl<T: Ord> Default for AllowedSetResolution<T> {
+    fn default() -> Self {
+        Self { policy: None, allowed: None, contributors: Vec::new(), warning: None, conflict: None }
+    }
+}
+
+impl<T: Ord> AllowedSetResolution<T> {
+    /// Inspect each contributor paired with its [`ContributionStatus`] without re-resolving.
+    pub fn contribution_statuses(&self) -> impl Iterator<Item = (&AllowedSetContributor<T>, ContributionStatus)> + '_ {
+        self.contributors.iter().map(|contributor| (contributor, contributor.status))
+    }
+}
+
+/// Intersect equally ranked allowed-set rules under [`TiePolicy::IntersectAllowedSet`].
+///
+/// Order and UUIDs never determine the effective set: inputs are canonicalized by
+/// `(id, revision, allowed)` for display stability only. Callers supply validated catalog inputs
+/// (bounded by `MAX_RULES` or `MAX_CLASSES`).
+/// - Empty input yields an empty resolution (`policy: None`, `allowed: None`, no conflict).
+/// - A non-empty intersection populates `allowed`. Contributors whose set is a strict superset of
+///   another contributor are marked [`ContributionStatus::LessRestrictive`]; all others are
+///   [`ContributionStatus::Active`]. When equally ranked inputs supply different sets, a
+///   non-blocking [`AllowedSetWarning`] names every contributor and the effective intersection.
+/// - An empty intersection (including a single empty set, disjoint pairs, or pairwise-overlapping
+///   sets whose joint intersection is empty) leaves `allowed` as `None`, marks every contributor
+///   [`ContributionStatus::Conflicting`], and emits an explicit [`AllowedSetConflict`].
+pub fn resolve_allowed_set<T: Ord + Clone>(contributions: impl IntoIterator<Item = AllowedSetContribution<T>>) -> AllowedSetResolution<T> {
+    let mut inputs: Vec<_> = contributions.into_iter().collect();
+    if inputs.is_empty() {
+        return AllowedSetResolution::default();
+    }
+    inputs.sort_by(|a, b| (a.id, a.revision, &a.allowed).cmp(&(b.id, b.revision, &b.allowed)));
+
+    let smallest_index = inputs.iter().enumerate().min_by_key(|(_, item)| item.allowed.len()).map_or(0, |(index, _)| index);
+    let mut effective = inputs[smallest_index].allowed.clone();
+    for (index, item) in inputs.iter().enumerate() {
+        if index != smallest_index {
+            effective.retain(|value| item.allowed.contains(value));
+            if effective.is_empty() {
+                break;
+            }
+        }
+    }
+
+    let policy = TiePolicy::IntersectAllowedSet;
+    if effective.is_empty() {
+        let contributors: Vec<_> = inputs
+            .into_iter()
+            .map(|item| AllowedSetContributor {
+                id: item.id,
+                revision: item.revision,
+                allowed: item.allowed,
+                status: ContributionStatus::Conflicting,
+            })
+            .collect();
+        let conflict =
+            AllowedSetConflict { policy, message: "Equally ranked allowed sets have an empty intersection.", contributors: contributors.clone() };
+        return AllowedSetResolution { policy: Some(policy), allowed: None, contributors, warning: None, conflict: Some(conflict) };
+    }
+
+    let contributors: Vec<_> = inputs
+        .iter()
+        .map(|item| {
+            let strictly_looser = inputs.iter().any(|other| other.allowed.len() < item.allowed.len() && other.allowed.is_subset(&item.allowed));
+            let status = if strictly_looser { ContributionStatus::LessRestrictive } else { ContributionStatus::Active };
+            AllowedSetContributor { id: item.id, revision: item.revision, allowed: item.allowed.clone(), status }
+        })
+        .collect();
+
+    let warning = contributors.iter().any(|contributor| contributor.allowed != effective).then(|| AllowedSetWarning {
+        policy,
+        effective: effective.clone(),
+        message: "Equally ranked rules set different allowed sets; their intersection applies.",
+        contributors: contributors.clone(),
+    });
+
+    AllowedSetResolution { policy: Some(policy), allowed: Some(effective), contributors, warning, conflict: None }
 }
 
 /// A contradiction names the implicated dimensions and the exact contributing records.

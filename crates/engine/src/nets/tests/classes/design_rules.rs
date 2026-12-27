@@ -642,7 +642,7 @@ fn equal_rank_hard_limits_emit_non_blocking_warning_for_every_hard_kind() {
         let (stricter, looser, policy_str) = match policy {
             TiePolicy::StricterMinimum => (high_val, low_val, "stricter_minimum"),
             TiePolicy::StricterMaximum => (low_val, high_val, "stricter_maximum"),
-            TiePolicy::MustAgree => continue,
+            TiePolicy::IntersectAllowedSet | TiePolicy::MustAgree => continue,
         };
         checked += 1;
         let scope = json!({"net_classes":[power]});

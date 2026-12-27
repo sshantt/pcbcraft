@@ -129,7 +129,7 @@ pub(super) fn hard_tie_warning<'a>(property: Property, rules: impl IntoIterator<
     let message = match policy {
         TiePolicy::StricterMinimum => "Equally ranked rules set different minimums; the strictest minimum applies.",
         TiePolicy::StricterMaximum => "Equally ranked rules set different maximums; the strictest maximum applies.",
-        TiePolicy::MustAgree => return None,
+        TiePolicy::IntersectAllowedSet | TiePolicy::MustAgree => return None,
     };
     let contributors: Vec<_> = rules
         .into_iter()

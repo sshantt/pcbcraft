@@ -120,6 +120,7 @@ layer specificity and priority using the shared per-property policy:
 | --- | --- | --- | --- |
 | Hard minimums (`clearance_nm`, `min_track_width_nm`, `edge_clearance_nm`, `min_annular_ring_nm`, `min_via_diameter_nm`, `min_via_drill_nm`) | `stricter_minimum` | Largest value (lowest UUID among equal maximums) | Non-blocking entry in `warnings` naming every tied rule (`active` / `less_restrictive`) |
 | Hard maximums (`max_via_diameter_nm`, `max_via_drill_nm`) | `stricter_maximum` | Smallest value (lowest UUID among equal minimums) | Non-blocking entry in `warnings` naming every tied rule (`active` / `less_restrictive`) |
+| Allowed sets (`allowed_layers`, `allowed_vias`, authoring reserved in `rules.kinds`) | `intersect_allowed_set` | Intersection of equally ranked sets; `null` when empty | Non-blocking warning when differing sets still overlap (`active` / `less_restrictive`); blocking conflict naming every contributor (`conflicting`) when the intersection is empty |
 | Preferences (`preferred_track_width_nm`, `preferred_via_diameter_nm`, `preferred_via_drill_nm`) | `must_agree` | Lowest UUID if all agree; otherwise `null` | Blocking entry in `conflicts` naming every tied rule (`conflicting`) |
 
 For example, 0.20 mm and 0.30 mm clearances tied at the same level, layer
