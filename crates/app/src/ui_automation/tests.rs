@@ -5043,26 +5043,16 @@ fn properties_design_rule_explain_matches_mcp_identically_for_same_selection() {
     };
 
     pcbcraft_chrome::theme::install_themes();
-    let mut h = ready_with_board();
-    let app = h.state_mut();
-    app.views.active.switch(crate::Workspace::Board, &app.session);
-    app.views.active.board.properties_collapsed = false;
-    app.views.active.board.properties_panel_hidden = false;
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600.0, 1000.0));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.state_mut().views.active.board.properties_collapsed = false;
+    h.state_mut().views.active.board.properties_panel_hidden = false;
     h.run();
 
-    if h.state().session.project().unwrap().board_setup().is_none() {
-        let rev = h.state().session.revision();
-        h.state_mut()
-            .session
-            .apply(
-                pcbcraft_engine::INITIALIZE_BOARD_SETUP,
-                &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":rev}),
-            )
-            .unwrap();
-        h.run();
-    }
-
-    let (board, top, bottom, pad_fp, pad_num, pad_center) = {
+    let (board, top, bottom, pad_fp, pad_num, pad_center, zone_id) = {
         let project = h.state().session.project().unwrap();
         let target = project.board_target().unwrap();
         let view = project.board_view(target).unwrap();
@@ -5070,7 +5060,8 @@ fn properties_design_rule_explain_matches_mcp_identically_for_same_selection() {
             view.setup().unwrap().layers().iter().filter(|l| l.purpose == LayerPurpose::Copper).map(|l| l.id).collect();
         let fp = view.footprints().next().unwrap();
         let pad = fp.pads.iter().find(|p| p.copper.is_some()).unwrap();
-        (target.board, copper[0], copper[1], fp.id, pad.number.clone(), pad.center)
+        let zone_id = view.zones().last().unwrap().id;
+        (target.board, copper[0], copper[1], fp.id, pad.number.clone(), pad.center, zone_id)
     };
     let pad_address = format!("{pad_fp}:{pad_num}");
 
@@ -5079,33 +5070,21 @@ fn properties_design_rule_explain_matches_mcp_identically_for_same_selection() {
         h.state_mut().session.apply(cmd, &params).unwrap();
     };
 
-    // Place one track (top), one arc (bottom), one via, and one zone (bottom) on the board.
+    // Place one track (top), one arc (bottom), and one via on the board (a zone already exists in fill_harness).
     let p2 = Point { x_nm: pad_center.x_nm + 4_000_000, y_nm: pad_center.y_nm };
     run_edit(&mut h, pcbcraft_engine::ADD_TRACKS, json!({"board":board,"layer":top,"width_nm":250_000,"points":[pad_center, p2]}));
     let track_id = h.state().session.project().unwrap().boards().next().unwrap().tracks().last().unwrap().id;
 
+    let arc_id = uuid::Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_00a2);
     run_edit(
         &mut h,
         pcbcraft_engine::board::arc::SET_ARCS,
-        json!({"board":board,"arcs":[{"layer":bottom,"width_nm":250_000,"center":{"x_nm":25_000_000,"y_nm":25_000_000},"start":{"x_nm":27_000_000,"y_nm":25_000_000},"end":{"x_nm":25_000_000,"y_nm":27_000_000},"clockwise":false}]}),
+        json!({"board":board,"arcs":[{"id":arc_id,"layer":bottom,"width_nm":250_000,"center":{"x_nm":25_000_000,"y_nm":25_000_000},"start":{"x_nm":27_000_000,"y_nm":25_000_000},"end":{"x_nm":25_000_000,"y_nm":27_000_000},"direction":"counterclockwise"}]}),
     );
-    let arc_id = h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().last().unwrap().id;
 
     let via_at = Point { x_nm: pad_center.x_nm + 6_000_000, y_nm: pad_center.y_nm };
     run_edit(&mut h, pcbcraft_engine::ADD_VIA, json!({"board":board,"at":via_at}));
     let via_id = h.state().session.project().unwrap().boards().next().unwrap().vias().last().unwrap().id;
-
-    // Place a zone on an existing net from the net registry.
-    let registry = h.state().session.project().unwrap().inspect_net_registry().unwrap();
-    let first_net = &registry["nets"][0];
-    let mut zone_params = json!({"board":board,"layer":bottom,"points":[{"x_nm":10_000_000,"y_nm":10_000_000},{"x_nm":15_000_000,"y_nm":10_000_000},{"x_nm":15_000_000,"y_nm":15_000_000},{"x_nm":10_000_000,"y_nm":15_000_000}]});
-    if let Some(id) = first_net["id"].as_str() {
-        zone_params["net"] = json!(id);
-    } else {
-        zone_params["target"] = json!({"kind":"derived","anchor":first_net["anchor"]});
-    }
-    run_edit(&mut h, pcbcraft_engine::board::zones::ADD_ZONE, zone_params);
-    let zone_id = h.state().session.project().unwrap().boards().next().unwrap().zones().last().unwrap().id;
 
     // Author a named rule set, combining hard minimums, an outranked project rule, a full-only rule, and an explicit preference conflict.
     run_edit(

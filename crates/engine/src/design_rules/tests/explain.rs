@@ -284,16 +284,16 @@ fn explain_addresses_track_arc_via_pad_and_zone_and_validates_errors() {
     edit(&mut s, crate::ADD_TRACKS, json!({"board":board,"layer":top,"width_nm":250_000,"points":[pad_center, p2]})).unwrap();
     let track_id = view(&s).tracks().last().unwrap().id;
 
+    let arc_id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_00a1);
     let arc_center = Point { x_nm: 30_000_000, y_nm: 30_000_000 };
     let arc_start = Point { x_nm: 32_000_000, y_nm: 30_000_000 };
     let arc_end = Point { x_nm: 30_000_000, y_nm: 32_000_000 };
     edit(
         &mut s,
         crate::board::arc::SET_ARCS,
-        json!({"board":board,"arcs":[{"layer":bottom,"width_nm":250_000,"center":arc_center,"start":arc_start,"end":arc_end,"clockwise":false}]}),
+        json!({"board":board,"arcs":[{"id":arc_id,"layer":bottom,"width_nm":250_000,"center":arc_center,"start":arc_start,"end":arc_end,"direction":"counterclockwise"}]}),
     )
     .unwrap();
-    let arc_id = view(&s).arc_tracks().last().unwrap().id;
 
     let via_at = Point { x_nm: pad_center.x_nm + 4_000_000, y_nm: pad_center.y_nm };
     let net_target = ClassTarget::Persistent { project: s.project().unwrap().id(), scope: s.project().unwrap().net_scope(), net };
