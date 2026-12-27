@@ -5086,7 +5086,7 @@ fn properties_design_rule_explain_matches_mcp_identically_for_same_selection() {
 
     run_edit(
         &mut h,
-        pcbcraft_engine::SET_ARCS,
+        pcbcraft_engine::board::arc::SET_ARCS,
         json!({"board":board,"arcs":[{"layer":bottom,"width_nm":250_000,"center":{"x_nm":25_000_000,"y_nm":25_000_000},"start":{"x_nm":27_000_000,"y_nm":25_000_000},"end":{"x_nm":25_000_000,"y_nm":27_000_000},"clockwise":false}]}),
     );
     let arc_id = h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().last().unwrap().id;
@@ -5095,17 +5095,16 @@ fn properties_design_rule_explain_matches_mcp_identically_for_same_selection() {
     run_edit(&mut h, pcbcraft_engine::ADD_VIA, json!({"board":board,"at":via_at}));
     let via_id = h.state().session.project().unwrap().boards().next().unwrap().vias().last().unwrap().id;
 
-    // Create a persistent net via net label so we can place a zone on it.
-    run_edit(&mut h, pcbcraft_engine::net_labels::ADD, json!({"name":"GND","style":"local","x_nm":0,"y_nm":0}));
-    let zone_net = h.state().session.project().unwrap().net_registry.records[0].id;
-    let project_id = h.state().session.project().unwrap().id();
-    let net_scope = h.state().session.project().unwrap().net_scope();
-    let zone_target = json!({"kind":"persistent","project":project_id,"scope":net_scope,"net":zone_net});
-    run_edit(
-        &mut h,
-        pcbcraft_engine::board::zones::ADD_ZONE,
-        json!({"board":board,"layer":bottom,"target":zone_target,"points":[{"x_nm":10_000_000,"y_nm":10_000_000},{"x_nm":15_000_000,"y_nm":10_000_000},{"x_nm":15_000_000,"y_nm":15_000_000},{"x_nm":10_000_000,"y_nm":15_000_000}]}),
-    );
+    // Place a zone on an existing net from the net registry.
+    let registry = h.state().session.project().unwrap().inspect_net_registry().unwrap();
+    let first_net = &registry["nets"][0];
+    let mut zone_params = json!({"board":board,"layer":bottom,"points":[{"x_nm":10_000_000,"y_nm":10_000_000},{"x_nm":15_000_000,"y_nm":10_000_000},{"x_nm":15_000_000,"y_nm":15_000_000},{"x_nm":10_000_000,"y_nm":15_000_000}]});
+    if let Some(id) = first_net["id"].as_str() {
+        zone_params["net"] = json!(id);
+    } else {
+        zone_params["target"] = json!({"kind":"derived","anchor":first_net["anchor"]});
+    }
+    run_edit(&mut h, pcbcraft_engine::board::zones::ADD_ZONE, zone_params);
     let zone_id = h.state().session.project().unwrap().boards().next().unwrap().zones().last().unwrap().id;
 
     // Author a named rule set, combining hard minimums, an outranked project rule, a full-only rule, and an explicit preference conflict.

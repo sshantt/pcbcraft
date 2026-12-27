@@ -291,7 +291,7 @@ fn explain_addresses_track_arc_via_pad_and_zone_and_validates_errors() {
     let arc_end = Point { x_nm: 30_000_000, y_nm: 32_000_000 };
     edit(
         &mut s,
-        crate::SET_ARCS,
+        crate::board::arc::SET_ARCS,
         json!({"board":board,"arcs":[{"layer":bottom,"width_nm":250_000,"center":arc_center,"start":arc_start,"end":arc_end,"clockwise":false}]}),
     )
     .unwrap();
@@ -393,7 +393,7 @@ fn explain_addresses_track_arc_via_pad_and_zone_and_validates_errors() {
         Err(CommandError::InvalidParams(_))
     ));
     assert!(matches!(
-        s.execute(EXPLAIN, &json!({"board":board,"object":Uuid::new_v4(),"mode":"live"})),
+        s.execute(EXPLAIN, &json!({"board":board,"object":Uuid::from_u128(0xdead_beef),"mode":"live"})),
         Err(CommandError::NotFound(_))
     ));
     assert!(matches!(

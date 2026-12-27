@@ -7,7 +7,7 @@
 use super::{
     CommandError, Conflict, LayerGroup, Level, Mode, ObjectKind, Project, Property, RULE_KINDS, Rule, Scope, Session, TiePolicy, TieWarning, Uuid,
     Value, json,
-    resolve::{Context, Input, combine, resolve_groups, rule_rank},
+    resolve::{Context, combine, resolve_groups, rule_rank},
 };
 use crate::{
     board::{setup::LayerPurpose, view::CopperLayers},
