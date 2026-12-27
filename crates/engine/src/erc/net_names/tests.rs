@@ -944,6 +944,7 @@ fn declared_net_tie_metering_discard_truncation_and_budget() {
     apply(&mut many, crate::sheets::CREATE_SHEET, json!({"name": "Sheet3"}));
     let sheets: Vec<_> = many.project().unwrap().sheets().map(|s| s.target).collect();
     load_net_tie_footprint(&mut many, "tie-lib", "net-tie-2", &["1", "2"], &[("bridge", &["1", "2"])]);
+    let mut parts = Vec::new();
     for (sheet_idx, &sheet) in sheets.iter().enumerate() {
         for i in 0..90i64 {
             let x = (i % 15) * 20 * G;
@@ -955,6 +956,7 @@ fn declared_net_tie_metering_discard_truncation_and_budget() {
                 let sym = view.symbols().last().unwrap();
                 (sym.component_id(), sym.pins().to_vec())
             };
+            parts.push(component.clone());
             label(&mut many, sheet, &format!("AGND_{sheet_idx}"), "local", pins[0]);
             label(&mut many, sheet, &format!("GND_{sheet_idx}"), "local", pins[1]);
             apply(
@@ -976,8 +978,8 @@ fn declared_net_tie_metering_discard_truncation_and_budget() {
     assert_eq!(nn_many.total_net_ties, 270);
     assert_eq!(nn_many.net_ties.len(), MAX_NET_TIES);
     assert!(nn_many.truncated);
-    assert_eq!(nn_many.net_ties[0].part, "component-1");
-    assert_eq!(nn_many.net_ties[255].part, "component-256");
+    assert_eq!(nn_many.net_ties[0].part, parts[0]);
+    assert_eq!(nn_many.net_ties[255].part, parts[255]);
 
     let mut source = many.prepare_erc(&json!({})).unwrap().source().clone();
     Arc::make_mut(&mut source.snapshot).named_graph = Arc::default();
