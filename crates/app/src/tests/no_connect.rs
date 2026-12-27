@@ -2086,7 +2086,10 @@ fn erc_dialog_shows_accepted_net_tie_and_navigates_to_symbol() {
         .unwrap();
     let target = app.session.project().unwrap().sheet_target();
     let sheet = target.id();
-    app.run(PLACE_RESISTOR, &json!({"sheet": sheet, "x_nm": 10 * pcbcraft_engine::schematic::GRID_NM, "y_nm": 0, "expected_revision": app.session.revision()}));
+    app.run(
+        PLACE_RESISTOR,
+        &json!({"sheet": sheet, "x_nm": 10 * pcbcraft_engine::schematic::GRID_NM, "y_nm": 0, "expected_revision": app.session.revision()}),
+    );
     let (component, symbol_id, symbol_at, pins) = {
         let p = app.session.project().unwrap();
         let view = p.for_sheet(target).unwrap();

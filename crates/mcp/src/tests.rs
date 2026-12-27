@@ -738,7 +738,11 @@ fn erc_declared_net_tie_is_reported_through_mcp_without_mutation() {
         (sym.component_id(), sym.pins().to_vec())
     };
     for (name, at) in [("AGND", pins[0]), ("GND", pins[1])] {
-        s.apply(net_labels::ADD, &json!({"sheet": sheet, "name": name, "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": s.revision()})).unwrap();
+        s.apply(
+            net_labels::ADD,
+            &json!({"sheet": sheet, "name": name, "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": s.revision()}),
+        )
+        .unwrap();
     }
     s.apply(
         ASSIGN_FOOTPRINT,

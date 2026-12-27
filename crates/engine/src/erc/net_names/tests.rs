@@ -839,7 +839,7 @@ fn declared_net_tie_board_placement_legacy_and_few_authored_labels() {
     apply(&mut unnamed, PLACE_RESISTOR, json!({"sheet": usheet.id(), "x_nm": 0, "y_nm": 0}));
     apply(&mut unnamed, PLACE_RESISTOR, json!({"sheet": usheet.id(), "x_nm": -20 * G, "y_nm": 0}));
     apply(&mut unnamed, PLACE_RESISTOR, json!({"sheet": usheet.id(), "x_nm": 20 * G, "y_nm": 0}));
-    let (tie_comp, t1, t2, left_pin, right_pin) = {
+    let (tie_comp, t1, t2, p2, left_pin, right_pin) = {
         let p = unnamed.project().unwrap();
         let view = p.for_sheet(usheet).unwrap();
         let syms = view.symbols();
@@ -847,6 +847,7 @@ fn declared_net_tie_board_placement_legacy_and_few_authored_labels() {
             syms[0].component_id(),
             syms[0].terminals()[0].inspect(),
             syms[0].terminals()[1].inspect(),
+            syms[0].pins()[1],
             syms[1].terminals()[1].inspect(),
             syms[2].terminals()[0].inspect(),
         )
@@ -866,7 +867,7 @@ fn declared_net_tie_board_placement_legacy_and_few_authored_labels() {
     assert_eq!(assert_batched_parity(&unnamed, 1).net_names().unwrap().total_net_ties, 0);
     // Connect pad 1 to left resistor (1 generated net), leave pad 2 with only a dangling stub wire: still 0 ties.
     wire(&mut unnamed, usheet, &left_pin, &t1);
-    wire(&mut unnamed, usheet, &t2, &json!({"x_nm": 6 * G, "y_nm": 4 * G}));
+    wire(&mut unnamed, usheet, &t2, &json!({"x_nm": p2.x_nm, "y_nm": p2.y_nm + 4 * G}));
     assert_eq!(assert_batched_parity(&unnamed, 1).net_names().unwrap().total_net_ties, 0);
     // Connect pad 2 to right resistor (second distinct generated net): now 1 accepted net tie with 0 authored labels!
     wire(&mut unnamed, usheet, &t2, &right_pin);
@@ -936,39 +937,43 @@ fn declared_net_tie_leaves_unrelated_label_checks_unaffected() {
 /// net_ties before findings.
 #[test]
 fn declared_net_tie_metering_discard_truncation_and_budget() {
-    // 1) > 256 ties cap (260 components -> 256 listed, total_net_ties == 260, truncated == true),
-    //    plus single-step metering and mid-run discard during net-tie resolution.
+    // 1) > 256 ties cap (270 components across 3 sheets -> 256 listed, total_net_ties == 270,
+    //    truncated == true), plus single-step metering and mid-run discard during net-tie resolution.
     let mut many = session();
-    let sheet = many.project().unwrap().sheet_target();
+    apply(&mut many, crate::sheets::CREATE_SHEET, json!({"name": "Sheet2"}));
+    apply(&mut many, crate::sheets::CREATE_SHEET, json!({"name": "Sheet3"}));
+    let sheets: Vec<_> = many.project().unwrap().sheets().map(|s| s.target).collect();
     load_net_tie_footprint(&mut many, "tie-lib", "net-tie-2", &["1", "2"], &[("bridge", &["1", "2"])]);
-    for i in 0..260i64 {
-        let x = (i % 20) * 20 * G;
-        let y = (i / 20) * 10 * G;
-        apply(&mut many, PLACE_RESISTOR, json!({"sheet": sheet.id(), "x_nm": x, "y_nm": y}));
-        let (component, pins) = {
-            let p = many.project().unwrap();
-            let view = p.for_sheet(sheet).unwrap();
-            let sym = view.symbols().last().unwrap();
-            (sym.component_id(), sym.pins().to_vec())
-        };
-        label(&mut many, sheet, "AGND", "local", pins[0]);
-        label(&mut many, sheet, "GND", "local", pins[1]);
-        apply(
-            &mut many,
-            crate::ASSIGN_FOOTPRINT,
-            json!({
-                "component": component,
-                "library": "tie-lib",
-                "definition": "net-tie-2",
-                "definition_revision": 1,
-                "mapping": { "1": "1", "2": "2" }
-            }),
-        );
+    for (sheet_idx, &sheet) in sheets.iter().enumerate() {
+        for i in 0..90i64 {
+            let x = (i % 15) * 20 * G;
+            let y = (i / 15) * 10 * G;
+            apply(&mut many, PLACE_RESISTOR, json!({"sheet": sheet.id(), "x_nm": x, "y_nm": y}));
+            let (component, pins) = {
+                let p = many.project().unwrap();
+                let view = p.for_sheet(sheet).unwrap();
+                let sym = view.symbols().last().unwrap();
+                (sym.component_id(), sym.pins().to_vec())
+            };
+            label(&mut many, sheet, &format!("AGND_{sheet_idx}"), "local", pins[0]);
+            label(&mut many, sheet, &format!("GND_{sheet_idx}"), "local", pins[1]);
+            apply(
+                &mut many,
+                crate::ASSIGN_FOOTPRINT,
+                json!({
+                    "component": component,
+                    "library": "tie-lib",
+                    "definition": "net-tie-2",
+                    "definition_revision": 1,
+                    "mapping": { "1": "1", "2": "2" }
+                }),
+            );
+        }
     }
     let sync_many = erc::run(many.project().unwrap(), many.revision());
     let nn_many = sync_many.net_names().unwrap();
     assert_eq!(nn_many.total_findings, 0);
-    assert_eq!(nn_many.total_net_ties, 260);
+    assert_eq!(nn_many.total_net_ties, 270);
     assert_eq!(nn_many.net_ties.len(), MAX_NET_TIES);
     assert!(nn_many.truncated);
     assert_eq!(nn_many.net_ties[0].part, "component-1");
@@ -1029,7 +1034,15 @@ fn declared_net_tie_metering_discard_truncation_and_budget() {
     let pin_nums: Vec<String> = (1..=70).map(|i| i.to_string()).collect();
     let pad_refs: Vec<&str> = pin_nums.iter().map(String::as_str).collect();
     let sym_terminals: Vec<_> = pin_nums.iter().map(|n| json!({"id": n, "electrical_type": "passive"})).collect();
-    let sym_pins: Vec<_> = pin_nums.iter().enumerate().map(|(i, n)| json!({"terminal": n, "at_nm": [0, i64::try_from(i).unwrap() * 2 * G]})).collect();
+    let sym_pins: Vec<_> = pin_nums
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let x = if i < 35 { -2 * G } else { 2 * G };
+            let y = (i64::try_from(i % 35).unwrap() - 17) * 2 * G;
+            json!({"terminal": n, "at_nm": [x, y]})
+        })
+        .collect();
     let sym_doc = json!({
         "format": "pcbcraft-symbol/1",
         "id": "wide-tie-sym",
@@ -1038,7 +1051,7 @@ fn declared_net_tie_metering_discard_truncation_and_budget() {
         "reference_prefix": "NT",
         "default_value": "NT",
         "terminals": sym_terminals,
-        "units": [{"id": "main", "drawing": [{"type": "rect", "min_nm": [-G, -G], "max_nm": [G, 140 * G]}], "pins": sym_pins}]
+        "units": [{"id": "main", "drawing": [{"type": "rect", "min_nm": [-G, -36 * G], "max_nm": [G, 36 * G]}], "pins": sym_pins}]
     });
     let pad_rows: Vec<_> = pad_refs
         .iter()
@@ -1146,7 +1159,7 @@ fn declared_net_tie_metering_discard_truncation_and_budget() {
         .collect();
     let mterminals: Vec<_> = (1..=18).map(|i| json!({"id": i.to_string(), "electrical_type": "passive"})).collect();
     let msym = json!({
-        "format": "pcbcraft-symbol/1",
+        "format": "pcbcraft-symbol/4",
         "id": "multi-tie-sym",
         "revision": 1,
         "name": "Multi tie",
@@ -1217,7 +1230,7 @@ fn declared_net_tie_metering_discard_truncation_and_budget() {
     for i in 1..18 {
         apply(
             &mut multi,
-            PLACE_SYMBOL,
+            crate::PLACE_UNIT,
             json!({
                 "sheet": msheet.id(),
                 "component": mcomp,
