@@ -435,7 +435,8 @@ fn explain_rejects_retired_via_alone_touching_pad_and_attached_copper() {
 
     // Retired via touching the active pad, the attached track, and the pad itself must all refuse
     // instead of silently applying ActiveSig's 333k rule.
-    for (label, target_obj) in [("retired via on pad", retired_via.to_string()), ("attached track", attached_track.to_string()), ("pad", pad_address)] {
+    for (label, target_obj) in [("retired via on pad", retired_via.to_string()), ("attached track", attached_track.to_string()), ("pad", pad_address)]
+    {
         let err = s.execute(EXPLAIN, &json!({"board":board,"object":target_obj,"mode":"live"}));
         assert!(matches!(err, Err(CommandError::Unavailable(_))), "{label} must reject unresolved copper: {err:?}");
     }
@@ -458,12 +459,8 @@ fn explain_resolves_pads_without_projected_lands_and_center_only_markers() {
     let sym2 = s.project().unwrap().symbols().last().unwrap().id();
     edit(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":sym1,"terminal":"1"},"to":{"symbol":sym2,"terminal":"1"}})).unwrap();
     edit(&mut s, PLACE_FOOTPRINT, json!({"symbol":sym1,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0})).unwrap();
-    edit(
-        &mut s,
-        PLACE_FOOTPRINT,
-        json!({"symbol":sym2,"definition":crate::board::FOOTPRINT_DEFINITION,"pin_1_pad":1,"x_nm":10_000_000,"y_nm":0}),
-    )
-    .unwrap();
+    edit(&mut s, PLACE_FOOTPRINT, json!({"symbol":sym2,"definition":crate::board::FOOTPRINT_DEFINITION,"pin_1_pad":1,"x_nm":10_000_000,"y_nm":0}))
+        .unwrap();
 
     // Assign the connected schematic net to a class and add a class-scoped rule.
     let target = {

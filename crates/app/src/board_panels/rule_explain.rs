@@ -259,10 +259,8 @@ impl State {
                             let level = entry["level"].as_str().unwrap_or("");
                             let priority = entry["priority"].as_u64().unwrap_or(0);
                             let outranked = entry["outranked_by"].as_str().map(|axis| format!(" by {axis}")).unwrap_or_default();
-                            let header = format!(
-                                "{name} — {} [{outcome} · {entry_status}{outranked}] ({level}, p{priority})",
-                                units::label(value_nm, unit)
-                            );
+                            let header =
+                                format!("{name} — {} [{outcome} · {entry_status}{outranked}] ({level}, p{priority})", units::label(value_nm, unit));
                             let identity = format!("Rule {} · {}", format_rule_identity(entry), format_source(&entry["source"]));
                             let response = if entry_status == "conflicting" {
                                 ui.add(egui::Label::new(shell::error(header)).wrap())

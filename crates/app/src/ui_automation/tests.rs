@@ -5367,16 +5367,7 @@ fn properties_design_rule_explain_bounds_work_disambiguates_names_and_flags_omit
         design_rules::CREATE,
         json!({"definition":{"name":"Same Name","kind":"clearance_nm","scope":{"boards":[board]},"rule_set":set_b,"priority":5,"enabled":{"live":true,"full":true}}}),
     );
-    let rule_b = h
-        .state()
-        .session
-        .project()
-        .unwrap()
-        .design_rules()
-        .iter()
-        .find(|r| !before_rules.contains(&r.id) && r.id != rule_a)
-        .unwrap()
-        .id;
+    let rule_b = h.state().session.project().unwrap().design_rules().iter().find(|r| !before_rules.contains(&r.id) && r.id != rule_a).unwrap().id;
     assert_ne!(rule_a, rule_b);
 
     h.state_mut().views.active.board.tracks.selected = [track_ids[0]].into();
@@ -5395,8 +5386,5 @@ fn properties_design_rule_explain_bounds_work_disambiguates_names_and_flags_omit
     assert!(joined.contains(&rule_b.to_string()), "F5: rendered UI must show second duplicate-name rule UUID {rule_b}");
     assert!(joined.contains(&set_a.to_string()), "F5: rendered UI must show first duplicate-name set UUID {set_a}");
     assert!(joined.contains(&set_b.to_string()), "F5: rendered UI must show second duplicate-name set UUID {set_b}");
-    assert!(
-        joined.contains("Incomplete scope"),
-        "F7: rendered UI must also qualify fallback/resolved values when region-scoped rules were omitted"
-    );
+    assert!(joined.contains("Incomplete scope"), "F7: rendered UI must also qualify fallback/resolved values when region-scoped rules were omitted");
 }

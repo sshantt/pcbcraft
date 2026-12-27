@@ -415,24 +415,20 @@ fn resolve_copper_membership(project: &Project, membership: CopperMembership) ->
         CopperMembership::Conflict => Err(CommandError::Unavailable(
             "Selected copper joins distinct intended nets. Resolve its connectivity before explaining net-scoped rules.".into(),
         )),
-        CopperMembership::Unresolved => {
-            Err(CommandError::Unavailable("The selected copper object belongs to an unresolved net assignment (inactive explicit via target).".into()))
-        }
+        CopperMembership::Unresolved => Err(CommandError::Unavailable(
+            "The selected copper object belongs to an unresolved net assignment (inactive explicit via target).".into(),
+        )),
     }
 }
 
 fn pad_has_projected_land(pad: &crate::board::view::PadView) -> bool {
-    let has_base = pad.default_copper_land().is_some()
-        && matches!(&pad.copper_layers, Some(CopperLayers::Resolved { layers, .. }) if !layers.is_empty());
+    let has_base =
+        pad.default_copper_land().is_some() && matches!(&pad.copper_layers, Some(CopperLayers::Resolved { layers, .. }) if !layers.is_empty());
     let has_stack_land = pad.stack.as_ref().is_some_and(|stack| stack.copper.iter().any(|(_, land)| land.is_some()));
     has_base || has_stack_land
 }
 
-fn collect_unevaluated_dimensions(
-    rules: &[std::sync::Arc<Rule>],
-    context: &Context,
-    requested_kinds: &[Property],
-) -> Vec<UnevaluatedScopeDimension> {
+fn collect_unevaluated_dimensions(rules: &[std::sync::Arc<Rule>], context: &Context, requested_kinds: &[Property]) -> Vec<UnevaluatedScopeDimension> {
     let mut layer_count = 0usize;
     let mut layer_kinds = BTreeSet::new();
     let mut region_count = 0usize;
@@ -442,8 +438,7 @@ fn collect_unevaluated_dimensions(
         if !requested_kinds.contains(&rule.kind) || !context.mode.enables(rule.enabled) {
             continue;
         }
-        if !rule.scope.matches(context.board, context.net, &context.classes, &context.part_groups)
-            || !context.terms.object_kind_matches(&rule.scope)
+        if !rule.scope.matches(context.board, context.net, &context.classes, &context.part_groups) || !context.terms.object_kind_matches(&rule.scope)
         {
             continue;
         }
@@ -454,10 +449,7 @@ fn collect_unevaluated_dimensions(
             layer_count += 1;
             layer_kinds.insert(rule.kind);
         }
-        if context.terms.at().is_none()
-            && rule.scope.regions.is_some()
-            && (context.layer.layer().is_none() || context.layer.matches(&rule.scope))
-        {
+        if context.terms.at().is_none() && rule.scope.regions.is_some() && (context.layer.layer().is_none() || context.layer.matches(&rule.scope)) {
             region_count += 1;
             region_kinds.insert(rule.kind);
         }
@@ -483,12 +475,7 @@ fn collect_unevaluated_dimensions(
     result
 }
 
-fn related_rule_reason(
-    rule: &Rule,
-    value_nm: i64,
-    status: ContributionStatus,
-    conflict_message: &str,
-) -> String {
+fn related_rule_reason(rule: &Rule, value_nm: i64, status: ContributionStatus, conflict_message: &str) -> String {
     let level = level_label(rule.scope.level());
     let layer = LayerScopeKind::of(&rule.scope).label();
     let priority = rule.priority;
@@ -500,9 +487,9 @@ fn related_rule_reason(
         ContributionStatus::LessRestrictive => format!(
             "Equally ranked {kind_name} rule ({value_nm} nm, less restrictive) at {level} level ({layer}, priority {priority}) alongside conflict: {conflict_message}"
         ),
-        ContributionStatus::Conflicting => format!(
-            "Conflicting {kind_name} rule ({value_nm} nm) at {level} level ({layer}, priority {priority}): {conflict_message}"
-        ),
+        ContributionStatus::Conflicting => {
+            format!("Conflicting {kind_name} rule ({value_nm} nm) at {level} level ({layer}, priority {priority}): {conflict_message}")
+        }
         ContributionStatus::Overridden => format!(
             "Overridden {kind_name} rule ({value_nm} nm) at {level} level ({layer}, priority {priority}) alongside conflict: {conflict_message}"
         ),
