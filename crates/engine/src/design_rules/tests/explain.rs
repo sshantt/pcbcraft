@@ -1513,14 +1513,21 @@ fn authored_copper_prep_and_warm_explain_bound_graph_and_terminal_work_with_assi
 
     // 3. Fallback pad (legacy center-only marker): uses AuthorityOnly cooperative prep without an
     //    island pass, and subsequent Live/Full mode switches do zero graph or terminal work.
+    //    Place a legacy center-only marker for one of the extra schematic resistors.
+    let legacy_sym = s.project().unwrap().symbols().last().unwrap().id();
+    edit(
+        &mut s,
+        crate::PLACE_FOOTPRINT,
+        json!({"symbol":legacy_sym,"definition":crate::board::FOOTPRINT_DEFINITION,"pin_1_pad":1,"x_nm":-35_000_000,"y_nm":-35_000_000}),
+    )
+    .unwrap();
+    let legacy_pad_addr = {
+        let v = view(&s);
+        let marker = v.footprints().find(|fp| fp.definition == crate::board::FOOTPRINT_DEFINITION).unwrap();
+        format!("{}:1", marker.id)
+    };
     let mut legacy_project = s.snapshot().unwrap().as_ref().clone();
     legacy_project.authored_copper = Default::default();
-    let legacy_pad_addr = {
-        let physical = Arc::make_mut(&mut legacy_project.board);
-        let fp = &mut physical.footprints[0];
-        fp.library = None;
-        format!("footprint-{}:1", fp.id)
-    };
     let legacy_snap = Arc::new(legacy_project);
     let mut legacy_session = Session::default();
     legacy_session.open_snapshot(Arc::clone(&legacy_snap));

@@ -537,7 +537,7 @@ pub struct FootprintView<'a> {
     pub mechanical_slots: Vec<super::slot::ResolvedPlatedSlot>,
     pub graphics: Vec<GraphicView>,
     pub user_graphics: Vec<UserGraphicView>,
-    pub(super) pad_copper_error: Option<String>,
+    pub(crate) pad_copper_error: Option<String>,
     /// Use generated silk rather than an editor-only label. A definition-owned reference
     /// retains this mode while hidden; definitions without one require explicitly enabled local ink.
     pub physical_reference: bool,

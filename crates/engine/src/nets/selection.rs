@@ -83,7 +83,7 @@ pub(crate) async fn prepare_board_net_authority(project: &Project) -> Arc<BoardN
     // `bulk_classes.rs`) in one cooperative pass over `net_registry.records`.
     let mut active_by_network = BTreeMap::<usize, Uuid>::new();
     let mut first_active_by_network = BTreeMap::<usize, Uuid>::new();
-    for record in &project.net_registry.records {
+    for record in project.net_registry.records.iter() {
         crate::board::work::yield_unit().await;
         if matches!(record.state, super::State::Active {})
             && let Some(network) = graph.network(&record.primary)
