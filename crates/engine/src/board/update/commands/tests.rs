@@ -854,6 +854,167 @@ fn manual_pair_remove_and_recreate_same_id_detaches_directive_ownership() {
     assert!(p2.board.applied_directives.is_empty());
 }
 
+/// F1: Manually removing, updating or rule-set importing a directive-created rule detaches
+/// ownership atomically so reimporting under the same UUID (renamed or identical) survives
+/// directive deletion and blocks conflicting directive edits, while no-ops keep ownership.
+#[test]
+fn manual_rule_remove_and_reimport_same_id_detaches_directive_ownership() {
+    let import_set = |s: &mut Session, document: &Value, options: Value| {
+        let mut params = options;
+        params["document"] = document.clone();
+        let review = s.execute(crate::rule_set::PREVIEW, &params).unwrap();
+        assert_eq!((&review["unresolved"], &review["errors"]), (&json!([]), &json!([])), "{review}");
+        params["acceptance"] = review["acceptance"].clone();
+        edit(s, crate::rule_set::IMPORT, params);
+    };
+
+    let (mut s, mut request) = directive_fixture();
+    let project_id = s.project().unwrap().id();
+    let net0: Uuid = serde_json::from_value(request["directives"][0]["net"].clone()).unwrap();
+    let dir_id = Uuid::from_u128(55);
+    request["directives"] = json!([{
+        "id": dir_id,
+        "net": net0,
+        "entries": [{"kind": "rule", "property": "clearance_nm", "value_nm": 250_000, "priority": 7}]
+    }]);
+    edit(&mut s, crate::directives::SET, request.clone());
+    let r1 = plan(&mut s);
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token": r1["plan_token"]}));
+    let created = s.project().unwrap().design_rules()[0].clone();
+    assert_eq!(created.revision, 1);
+    assert_eq!(s.project().unwrap().board.applied_directives.rules.len(), 1);
+
+    // No-op rules.update and no-op rules.import_set preserve directive ownership.
+    let exported = s.execute(crate::rule_set::EXPORT, &json!({"name": "Exported"})).unwrap()["rule_set"].clone();
+    let noop_def = json!({
+        "name": created.name,
+        "kind": created.kind,
+        "scope": created.scope,
+        "value_nm": created.value_nm,
+        "priority": created.priority,
+        "enabled": created.enabled
+    });
+    let rev_before_noop = s.revision();
+    edit(&mut s, crate::design_rules::UPDATE, json!({"rule": created.id, "definition": noop_def}));
+    assert_eq!(s.revision(), rev_before_noop);
+    import_set(&mut s, &exported, json!({}));
+    assert_eq!(s.revision(), rev_before_noop);
+    assert_eq!(s.project().unwrap().board.applied_directives.rules.len(), 1);
+    let after_apply = s.snapshot().unwrap();
+
+    // Case 1: Export -> rules.remove (verify atomic undo/redo) -> renamed same-ID import (rev 1) ->
+    // save/reopen -> delete directive -> full Apply: imported rule survives.
+    let before_remove = encode_documents(s.snapshot().unwrap()).unwrap();
+    edit(&mut s, crate::design_rules::REMOVE, json!({"rule": created.id}));
+    assert!(s.project().unwrap().board.applied_directives.rules.is_empty());
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_remove);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert!(s.project().unwrap().board.applied_directives.rules.is_empty());
+
+    let mut renamed = exported.clone();
+    renamed["scoped_rules"][0]["name"] = json!("User renamed clearance");
+    import_set(&mut s, &renamed, json!({}));
+    assert_eq!(s.project().unwrap().design_rules()[0].id, created.id);
+    assert_eq!(s.project().unwrap().design_rules()[0].revision, 1);
+    assert_eq!(s.project().unwrap().design_rules()[0].name, "User renamed clearance");
+    assert!(s.project().unwrap().board.applied_directives.rules.is_empty());
+
+    // Undo/redo across import and reopen preserves detached state.
+    let after_import = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(s.project().unwrap().design_rules().is_empty());
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after_import);
+    let reopened = decode_documents(&after_import).unwrap();
+    assert!(reopened.board.applied_directives.rules.is_empty());
+    s.open_snapshot(reopened);
+
+    edit(&mut s, crate::directives::SET, json!({"project": project_id, "directives": []}));
+    let r2 = plan(&mut s);
+    assert_eq!(r2["can_apply"], true, "{r2}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token": r2["plan_token"]}));
+    let p_after_delete = s.snapshot().unwrap();
+    assert_eq!(p_after_delete.design_rules().len(), 1);
+    assert_eq!(p_after_delete.design_rules()[0].id, created.id);
+    assert_eq!(p_after_delete.design_rules()[0].name, "User renamed clearance");
+    assert!(p_after_delete.board.applied_directives.is_empty());
+
+    // Case 2: Reimporting with the exact original generated name after rules.remove still stays
+    // manual (deletion preserves it; conflicting directive edit blocks Apply instead of overwriting).
+    s.open_snapshot(after_apply.clone());
+    edit(&mut s, crate::design_rules::REMOVE, json!({"rule": created.id}));
+    import_set(&mut s, &exported, json!({}));
+    assert!(s.project().unwrap().board.applied_directives.rules.is_empty());
+    let mut edited_req = request.clone();
+    edited_req["directives"][0]["entries"][0]["value_nm"] = json!(280_000);
+    edit(&mut s, crate::directives::SET, edited_req);
+    let blocked = plan(&mut s);
+    assert_eq!(blocked["can_apply"], false, "{blocked}");
+    assert!(blocked["directives"]["conflicts"].to_string().contains("250000"));
+    edit(&mut s, crate::directives::SET, json!({"project": project_id, "directives": []}));
+    let r3 = plan(&mut s);
+    assert_eq!(r3["can_apply"], true, "{r3}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token": r3["plan_token"]}));
+    assert_eq!(s.project().unwrap().design_rules().len(), 1);
+    assert_eq!(s.project().unwrap().design_rules()[0].id, created.id);
+
+    // Case 3: Rule-set import removing a managed rule revokes ownership atomically (undo restores),
+    // and modifying one managed rule revokes only that rule while keeping an untouched sibling rule
+    // eligible for genuine in-place directive edits.
+    s.open_snapshot(after_apply);
+    let mut two_rules = request;
+    two_rules["directives"][0]["entries"] = json!([
+        {"kind": "rule", "property": "clearance_nm", "value_nm": 250_000, "priority": 7},
+        {"kind": "rule", "property": "min_track_width_nm", "value_nm": 180_000, "priority": 4}
+    ]);
+    edit(&mut s, crate::directives::SET, two_rules.clone());
+    let r4 = plan(&mut s);
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token": r4["plan_token"]}));
+    assert_eq!(s.project().unwrap().board.applied_directives.rules.len(), 2);
+    let width_id = s.project().unwrap().design_rules().iter().find(|r| r.kind == crate::net_classes::Property::MinTrackWidthNm).unwrap().id;
+
+    let exported_two = s.execute(crate::rule_set::EXPORT, &json!({"name": "Two"})).unwrap()["rule_set"].clone();
+    let mut drop_clearance = exported_two.clone();
+    drop_clearance["scoped_rules"].as_array_mut().unwrap().retain(|r| r["id"] != json!(created.id));
+    let before_drop = encode_documents(s.snapshot().unwrap()).unwrap();
+    import_set(&mut s, &drop_clearance, json!({"remove_missing": true, "apply_looser_limits": true}));
+    assert_eq!(s.project().unwrap().board.applied_directives.rules.len(), 1);
+    assert_eq!(s.project().unwrap().board.applied_directives.rules[0].rule, width_id);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_drop);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    // Reimporting the dropped rule keeps it manual while the untouched width rule updates in place.
+    import_set(&mut s, &exported_two, json!({}));
+    assert_eq!(s.project().unwrap().board.applied_directives.rules.len(), 1);
+    assert_eq!(s.project().unwrap().board.applied_directives.rules[0].rule, width_id);
+
+    // Modifying one rule via rule_set.import detaches only that rule (verified on a snapshot copy).
+    let before_rename_import = s.snapshot().unwrap();
+    let mut rename_width = exported_two.clone();
+    for rule in rename_width["scoped_rules"].as_array_mut().unwrap() {
+        if rule["id"] == json!(width_id) {
+            rule["name"] = json!("Imported width name");
+        }
+    }
+    import_set(&mut s, &rename_width, json!({}));
+    assert!(s.project().unwrap().board.applied_directives.rules.is_empty());
+    s.open_snapshot(before_rename_import);
+
+    two_rules["directives"][0]["entries"] = json!([{"kind": "rule", "property": "min_track_width_nm", "value_nm": 200_000, "priority": 4}]);
+    edit(&mut s, crate::directives::SET, two_rules);
+    let r5 = plan(&mut s);
+    assert_eq!(r5["can_apply"], true, "{r5}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token": r5["plan_token"]}));
+    let final_p = s.snapshot().unwrap();
+    assert!(final_p.design_rules().iter().any(|r| r.id == created.id && r.value_nm == 250_000));
+    let width_rule = final_p.design_rules().iter().find(|r| r.id == width_id).unwrap();
+    assert_eq!(width_rule.value_nm, 200_000);
+    assert_eq!(width_rule.revision, 2);
+    assert_eq!(final_p.board.applied_directives.rules.len(), 1);
+    assert_eq!(final_p.board.applied_directives.rules[0].rule, width_id);
+}
+
 /// Clipboard and board edits check a geometry copy without the net registry. Transferred
 /// electrical targets and rules scoped to exact nets must not refuse them, and survive unchanged.
 #[test]

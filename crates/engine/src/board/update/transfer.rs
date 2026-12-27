@@ -577,7 +577,7 @@ impl DirectiveReview {
                 return Ok(());
             };
             let id = old.rule;
-            let name = format!("Schematic {} {}", directive.id, kind.as_str());
+            let name = AppliedRule::generated_name(directive.id, kind);
             let rule = Rule { id, revision, name, kind, scope, value_nm, priority, enabled: Enabled { live: true, full: true } };
             let rules = Arc::make_mut(&mut next.design_rules);
             rules.insert(rules.partition_point(|r| r.id < id), Arc::new(rule));
@@ -598,7 +598,7 @@ impl DirectiveReview {
                 hash.update(priority.to_le_bytes());
             });
             let id = if next.design_rules().binary_search_by_key(&candidate, |r| r.id).is_ok() { crate::fresh_id()? } else { candidate };
-            let name = format!("Schematic {} {}", directive.id, kind.as_str());
+            let name = AppliedRule::generated_name(directive.id, kind);
             let rule = Rule { id, revision: 1, name, kind, scope, value_nm, priority, enabled: Enabled { live: true, full: true } };
             let rules = Arc::make_mut(&mut next.design_rules);
             rules.insert(rules.partition_point(|r| r.id < id), Arc::new(rule));

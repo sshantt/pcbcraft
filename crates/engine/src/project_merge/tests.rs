@@ -733,6 +733,98 @@ fn directive_merge_combines_disjoint_rules_classes_and_pairs_by_identity() {
     assert_eq!(project.differential_pairs(), expected.differential_pairs());
 }
 
+/// F2: Opposite deletions of the last two directive owners of a shared class binding must not
+/// leave an orphaned effective class on the net, while real manual detachments, manual classes,
+/// unrelated origins and surviving third owners stay intact in both merge orders.
+#[test]
+fn directive_merge_reconciles_two_owner_opposite_class_deletions() {
+    let (seed, nets, class) = directive_merge_seed();
+    let net = nets[0];
+    let other_net = nets[1];
+    let d1 = json!({"id": uuid::Uuid::from_u128(1), "net": net, "entries": [{"kind": "class", "class": class}]});
+    let d2 = json!({"id": uuid::Uuid::from_u128(2), "net": net, "entries": [{"kind": "class", "class": class}]});
+    let d3 = json!({"id": uuid::Uuid::from_u128(3), "net": net, "entries": [{"kind": "class", "class": class}]});
+
+    // Case 1: Two owners D1 and D2 share (net, class). Ours deletes D1 + updates; theirs deletes
+    // D2 + updates. Both merge orders prune the orphaned binding; reopening and updating is a no-op.
+    let base_two = with_applied_directives(&seed, json!([d1, d2]));
+    let base_project = decode_documents(&base_two).unwrap();
+    assert_eq!(base_project.board.applied_directives.classes.len(), 2);
+    assert_eq!(base_project.net_registry.record(net).unwrap().class_bindings.len(), 1);
+    let keep_d2 = with_applied_directives(&base_two, json!([d2]));
+    let keep_d1 = with_applied_directives(&base_two, json!([d1]));
+    for (ours, theirs) in [(&keep_d2, &keep_d1), (&keep_d1, &keep_d2)] {
+        let merged = merge(&base_two, ours, theirs, None).unwrap();
+        let parsed = parse(&merged.documents).unwrap();
+        assert!(parsed[ENTRY_POINT].get("schematic_directives").is_none());
+        assert!(board(&parsed).unwrap().get("applied_directives").is_none());
+        let project = decode_documents(&merged.documents).unwrap();
+        assert!(project.schematic_directives().is_empty());
+        assert!(project.board.applied_directives.is_empty());
+        assert!(project.net_registry.record(net).unwrap().class_bindings.is_empty());
+        let mut session = open(&merged.documents);
+        let preview = session.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision": session.revision()})).unwrap();
+        assert!(preview["board_update_preview"].get("directives").is_none(), "{preview}");
+        assert!(session.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+    }
+
+    // Case 2: A surviving third owner D3 keeps the shared binding owned by D3.
+    let base_three = with_applied_directives(&seed, json!([d1, d2, d3]));
+    let keep_d2_d3 = with_applied_directives(&base_three, json!([d2, d3]));
+    let keep_d1_d3 = with_applied_directives(&base_three, json!([d1, d3]));
+    for (ours, theirs) in [(&keep_d2_d3, &keep_d1_d3), (&keep_d1_d3, &keep_d2_d3)] {
+        let merged = merge(&base_three, ours, theirs, None).unwrap();
+        let project = decode_documents(&merged.documents).unwrap();
+        assert_eq!(project.board.applied_directives.classes.len(), 1);
+        assert_eq!(project.board.applied_directives.classes[0].directive, uuid::Uuid::from_u128(3));
+        assert_eq!(project.net_registry.record(net).unwrap().class_bindings, vec![crate::nets::ClassBinding { class, origin: net }]);
+    }
+
+    // Case 3: Real manual detachment (remove + re-add C on net, revoking ownership) survives when
+    // the other copy deletes one owner.
+    let manually_reassigned = edited(&base_two, |session| {
+        let project = session.project().unwrap();
+        let target = json!({"kind": "persistent", "project": project.id(), "scope": project.net_scope(), "net": net});
+        apply(session, crate::nets::SET_CLASSES, json!({"target": target, "classes": []}));
+        apply(session, crate::nets::SET_CLASSES, json!({"target": target, "classes": [class]}));
+    });
+    assert!(decode_documents(&manually_reassigned).unwrap().board.applied_directives.classes.is_empty());
+    for (ours, theirs) in [(&manually_reassigned, &keep_d1), (&keep_d1, &manually_reassigned)] {
+        let merged = merge(&base_two, ours, theirs, None).unwrap();
+        let project = decode_documents(&merged.documents).unwrap();
+        assert!(project.board.applied_directives.classes.is_empty());
+        assert_eq!(project.net_registry.record(net).unwrap().class_bindings, vec![crate::nets::ClassBinding { class, origin: net }]);
+    }
+
+    // Case 4: Unrelated origins and manual classes on the same net survive opposite owner deletion.
+    let base_extra = edited(&base_two, |session| {
+        apply(session, crate::net_classes::CREATE, json!({"name": "ManualOnly", "rules": {}}));
+        let manual_class = session.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "ManualOnly").unwrap().id;
+        let project = session.project().unwrap();
+        let target = json!({"kind": "persistent", "project": project.id(), "scope": project.net_scope(), "net": net});
+        apply(session, crate::nets::SET_CLASSES, json!({"target": target, "classes": [class, manual_class]}));
+        // Add an unrelated-origin binding (origin: other_net) directly on `net` in the saved base.
+        let mut snap = (*session.snapshot().unwrap()).clone();
+        let records = Arc::make_mut(&mut Arc::make_mut(&mut snap.net_registry).records);
+        let row = records.iter_mut().find(|r| r.id == net).unwrap();
+        row.class_bindings.push(crate::nets::ClassBinding { class, origin: other_net });
+        row.class_bindings.sort();
+        session.open_snapshot(Arc::new(snap));
+    });
+    let manual_class = decode_documents(&base_extra).unwrap().net_classes().definitions.iter().find(|c| c.name == "ManualOnly").unwrap().id;
+    let extra_keep_d2 = with_applied_directives(&base_extra, json!([d2]));
+    let extra_keep_d1 = with_applied_directives(&base_extra, json!([d1]));
+    let mut expected_bindings =
+        vec![crate::nets::ClassBinding { class, origin: other_net }, crate::nets::ClassBinding { class: manual_class, origin: net }];
+    expected_bindings.sort();
+    for (ours, theirs) in [(&extra_keep_d2, &extra_keep_d1), (&extra_keep_d1, &extra_keep_d2)] {
+        let merged = merge(&base_extra, ours, theirs, None).unwrap();
+        let project = decode_documents(&merged.documents).unwrap();
+        assert!(project.board.applied_directives.is_empty());
+        assert_eq!(project.net_registry.record(net).unwrap().class_bindings, expected_bindings);
+    }
+}
+
 /// The base holds an unaccepted directive with a differential pair and a design rule. Both
 /// copies run Update PCB and each adds its own track. Because directive transfer derives
 /// repeatable identities, the merge succeeds with exactly one pair, one rule, and both tracks.

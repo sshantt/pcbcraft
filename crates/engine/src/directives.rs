@@ -208,11 +208,17 @@ impl<'de> Deserialize<'de> for AppliedRule {
 }
 
 impl AppliedRule {
-    /// True only while the board rule still matches the exact fields and revision last written by
-    /// Update PCB, so manual edits via `rules.update` are never silently overwritten or deleted.
+    /// Deterministic rule name written by directive board update.
+    pub(crate) fn generated_name(directive: Uuid, property: Property) -> String {
+        format!("Schematic {directive} {}", property.as_str())
+    }
+
+    /// True only while the board rule still matches the exact name, fields and revision last
+    /// written by Update PCB, so manual edits or reimports are never silently overwritten or deleted.
     pub(crate) fn matches_rule(&self, rule: &design_rules::Rule, board: Uuid) -> bool {
         rule.id == self.rule
             && rule.revision == self.revision
+            && rule.name == Self::generated_name(self.directive, self.property)
             && rule.kind == self.property
             && rule.value_nm == self.value_nm
             && rule.priority == self.priority
@@ -435,6 +441,22 @@ impl AppliedDirectives {
         });
         if changed {
             Arc::make_mut(&mut Arc::make_mut(board).applied_directives).classes = next;
+        }
+    }
+
+    /// Detach directive ownership of `rule` when a manual rule command removes, updates or
+    /// creates that rule UUID. Leaves `board` shared and untouched when not managed.
+    pub(crate) fn revoke_rule(board: &mut Arc<crate::board::Board>, rule: Uuid) {
+        if board.applied_directives.rules.iter().any(|applied| applied.rule == rule) {
+            Arc::make_mut(&mut Arc::make_mut(board).applied_directives).rules.retain(|applied| applied.rule != rule);
+        }
+    }
+
+    /// Detach directive ownership of every rule in `rules` when a rule-set import removes,
+    /// modifies or inserts rules under those UUIDs. Leaves `board` shared when unaffected.
+    pub(crate) fn revoke_rules(board: &mut Arc<crate::board::Board>, rules: &BTreeSet<Uuid>) {
+        if !rules.is_empty() && board.applied_directives.rules.iter().any(|applied| rules.contains(&applied.rule)) {
+            Arc::make_mut(&mut Arc::make_mut(board).applied_directives).rules.retain(|applied| !rules.contains(&applied.rule));
         }
     }
 

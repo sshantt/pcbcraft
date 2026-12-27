@@ -469,6 +469,16 @@ impl Next {
             candidate.net_classes = Arc::new(catalog);
         }
         if let Some(rules) = rules {
+            let previous: BTreeMap<Uuid, &Arc<Rule>> = project.design_rules().iter().map(|rule| (rule.id, rule)).collect();
+            let mut revoked: BTreeSet<Uuid> = previous.keys().copied().collect();
+            for rule in &rules {
+                if previous.get(&rule.id).is_some_and(|old| *old == rule) {
+                    revoked.remove(&rule.id);
+                } else {
+                    revoked.insert(rule.id);
+                }
+            }
+            crate::directives::AppliedDirectives::revoke_rules(&mut candidate.board, &revoked);
             candidate.design_rules = Arc::new(rules);
         }
         if let Some(settings) = board {

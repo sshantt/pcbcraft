@@ -502,13 +502,15 @@ impl Session {
             serde_json::from_value(params["rule"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))
         };
         let draft = || -> Result<Draft, CommandError> { parse_draft(&params["definition"]).map_err(CommandError::InvalidParams) };
-        match command {
+        let touched = match command {
             CREATE => {
                 if rules.len() >= MAX_RULES {
                     return Err(CommandError::CapExceeded(format!("A project holds at most {MAX_RULES} design rules.")));
                 }
                 let draft = draft()?;
-                rules.push(Arc::new(Rule::from_draft(crate::fresh_id()?, 1, draft)));
+                let id = crate::fresh_id()?;
+                rules.push(Arc::new(Rule::from_draft(id, 1, draft)));
+                id
             }
             UPDATE => {
                 let id = rule_id()?;
@@ -519,6 +521,7 @@ impl Session {
                 }
                 let revision = rule.revision.checked_add(1).ok_or_else(|| CommandError::CapExceeded("Design rule revision exhausted.".into()))?;
                 *rule = Arc::new(Rule::from_draft(id, revision, draft));
+                id
             }
             REMOVE => {
                 let id = rule_id()?;
@@ -527,9 +530,10 @@ impl Session {
                 if rules.len() == before {
                     return Err(CommandError::NotFound("Unknown design rule.".into()));
                 }
+                id
             }
             _ => return Err(CommandError::Unknown(command.to_owned())),
-        }
+        };
         rules.sort_by_key(|rule| rule.id);
         let mut candidate = project.clone();
         // Saved rules need adopted storage, so the edit adopts it as class and lock edits do.
@@ -537,6 +541,7 @@ impl Session {
             candidate.prepare_storage_metadata().map_err(CommandError::InvalidParams)?;
         }
         validate(&candidate, &rules).map_err(CommandError::InvalidParams)?;
+        crate::directives::AppliedDirectives::revoke_rule(&mut candidate.board, touched);
         candidate.design_rules = Arc::new(rules);
         self.change(candidate)
     }

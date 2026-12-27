@@ -17,6 +17,8 @@ mod three_way;
 use crate::{
     Project,
     board::update::{self, Baseline, Package},
+    directives::AppliedClass,
+    nets::{ClassBinding, State},
     persistence::{
         COMMENT_FLAG_FORMATS, Documents, SIMULATION_SETUP_PATH, UNUSED_DOCUMENT, decode_documents, encode_documents, newest_format,
         oldest_written_format, simulation_setup_flagged,
@@ -29,6 +31,7 @@ use std::{
     sync::Arc,
 };
 use three_way::Merger;
+use uuid::Uuid;
 
 const ENTRY_POINT: &str = "project.json";
 
@@ -213,6 +216,7 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
     if project.board.pad_override_format != pad_history {
         Arc::make_mut(&mut Arc::make_mut(&mut project).board).pad_override_format = pad_history;
     }
+    reconcile_directive_classes(&base_project, &our_project, &their_project, &mut project);
     if let Some(packages) = accepted {
         project = accept(project, &packages).map_err(fits)?;
     }
@@ -602,4 +606,66 @@ fn accept(project: Arc<Project>, components: &Value) -> Result<Arc<Project>, Str
     let mut project = (*project).clone();
     Arc::make_mut(&mut project.board).baseline = Some(Arc::new(baseline));
     Ok(Arc::new(project))
+}
+
+/// Combined ownership of one `(origin, class)` binding across all directive rows that manage it.
+struct ClassOwnership {
+    owns_origin: bool,
+    detached_descendants: BTreeSet<Uuid>,
+}
+
+impl ClassOwnership {
+    fn from_applied(classes: &[AppliedClass]) -> BTreeMap<(Uuid, Uuid), Self> {
+        let mut grouped: BTreeMap<(Uuid, Uuid), Self> = BTreeMap::new();
+        for item in classes {
+            grouped
+                .entry((item.net, item.class))
+                .and_modify(|entry| {
+                    entry.owns_origin |= !item.origin_detached;
+                    entry.detached_descendants.retain(|net| item.detached_descendants.contains(net));
+                })
+                .or_insert_with(|| Self { owns_origin: !item.origin_detached, detached_descendants: item.detached_descendants.clone() });
+        }
+        grouped
+    }
+
+    fn owns(&self, net: Uuid, origin: Uuid) -> bool {
+        if net == origin { self.owns_origin } else { !self.detached_descendants.contains(&net) }
+    }
+}
+
+/// Remove active net-class bindings whose last directive owners vanished on opposite sides of the
+/// merge without either copy detaching or manually assigning them. Real manual detachments,
+/// manual assignments and unrelated origins stay untouched.
+fn reconcile_directive_classes(base: &Project, ours: &Project, theirs: &Project, merged: &mut Arc<Project>) {
+    if base.board.applied_directives.classes.is_empty() {
+        return;
+    }
+    let base_owned = ClassOwnership::from_applied(&base.board.applied_directives.classes);
+    let ours_owned = ClassOwnership::from_applied(&ours.board.applied_directives.classes);
+    let theirs_owned = ClassOwnership::from_applied(&theirs.board.applied_directives.classes);
+    let merged_owned = ClassOwnership::from_applied(&merged.board.applied_directives.classes);
+    let owns = |map: &BTreeMap<(Uuid, Uuid), ClassOwnership>, net: Uuid, binding: &ClassBinding| {
+        map.get(&(binding.origin, binding.class)).is_some_and(|entry| entry.owns(net, binding.origin))
+    };
+    let orphaned = |net: Uuid, binding: &ClassBinding| {
+        owns(&base_owned, net, binding) && owns(&ours_owned, net, binding) && owns(&theirs_owned, net, binding) && !owns(&merged_owned, net, binding)
+    };
+    let needs_prune = merged
+        .net_registry
+        .records
+        .iter()
+        .any(|record| matches!(record.state, State::Active {}) && record.class_bindings.iter().any(|binding| orphaned(record.id, binding)));
+    if !needs_prune {
+        return;
+    }
+    let project = Arc::make_mut(merged);
+    let registry = Arc::make_mut(&mut project.net_registry);
+    let records = Arc::make_mut(&mut registry.records);
+    for record in records.iter_mut() {
+        if matches!(record.state, State::Active {}) && !record.class_bindings.is_empty() {
+            let net = record.id;
+            record.class_bindings.retain(|binding| !orphaned(net, binding));
+        }
+    }
 }
