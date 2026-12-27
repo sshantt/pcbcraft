@@ -939,7 +939,10 @@ impl AuthoredCopperPrep {
             if !builder.step_pads(self.lands.len(), remaining) {
                 return false;
             }
-            let builder = self.builder.take().unwrap();
+            let Some(builder) = self.builder.take() else {
+                self.done = true;
+                return true;
+            };
             let items = CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
             let (_, members) = builder.finish_with_arcs(items);
             let memberships = authored_memberships_from_contacts(&self.snapshot, &self.lands, items, &members);
