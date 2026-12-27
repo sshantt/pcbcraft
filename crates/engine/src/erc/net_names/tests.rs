@@ -741,10 +741,7 @@ fn declared_net_tie_accepts_agnd_and_gnd_while_plain_wire_and_bypass_short_warn(
     assert_eq!(tie.total_nets, 2);
     assert_eq!(
         tie.nets,
-        vec![
-            TiedNet { net: "AGND".into(), resolved_name: "AGND".into() },
-            TiedNet { net: "GND".into(), resolved_name: "GND".into() },
-        ]
+        vec![TiedNet { net: "AGND".into(), resolved_name: "AGND".into() }, TiedNet { net: "GND".into(), resolved_name: "GND".into() },]
     );
     assert_eq!(tie.appearances.len(), 1);
     assert_eq!(tie.appearances[0].sheet, sheet);
@@ -926,10 +923,7 @@ fn declared_net_tie_leaves_unrelated_label_checks_unaffected() {
     assert_eq!(ln.total_findings, 3);
     assert_eq!(ln.total_errors, 1);
     let rules: Vec<_> = ln.findings.iter().map(|f| f.rule).collect();
-    assert_eq!(
-        rules,
-        [erc::label_names::CASE_ONLY, erc::label_names::LOCAL_GLOBAL, erc::label_names::LONE_GLOBAL]
-    );
+    assert_eq!(rules, [erc::label_names::CASE_ONLY, erc::label_names::LOCAL_GLOBAL, erc::label_names::LONE_GLOBAL]);
 }
 
 /// Cooperative single-step metering, mid-run discard during net-tie resolution, truncation caps

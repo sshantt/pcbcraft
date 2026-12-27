@@ -1248,9 +1248,7 @@ impl NetNamesWork {
                     self.tie_nets_out.push(net_names::TiedNet { net, resolved_name });
                 }
                 let mut total_appearances = 0usize;
-                for (_, &symbol_ordinal) in
-                    project.units.range((component, String::new())..).take_while(|((owner, _), _)| *owner == component)
-                {
+                for (_, &symbol_ordinal) in project.units.range((component, String::new())..).take_while(|((owner, _), _)| *owner == component) {
                     meter.visit().await;
                     let symbol_ordinal = observe(symbol_ordinal);
                     let Some((sheet_idx, symbol_idx)) = index.location(symbol_ordinal) else { continue };

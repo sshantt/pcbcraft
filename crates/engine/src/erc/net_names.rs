@@ -325,18 +325,13 @@ pub(super) fn evaluate(project: &Project) -> Report {
                 });
                 let mut bounded = Vec::new();
                 let mut total_appearances = 0usize;
-                for (_, &symbol_ordinal) in
-                    project.units.range((component, String::new())..).take_while(|((owner, _), _)| *owner == component)
-                {
+                for (_, &symbol_ordinal) in project.units.range((component, String::new())..).take_while(|((owner, _), _)| *owner == component) {
                     let Some(&(sheet_idx, symbol_idx)) = locations.get(&symbol_ordinal) else { continue };
                     let Some(sheet) = project.sheets.get(sheet_idx) else { continue };
                     let Some(symbol) = sheet.symbols.get(symbol_idx) else { continue };
                     total_appearances += 1;
-                    let appearance = Appearance {
-                        sheet: SheetTarget { project: project.id(), sheet: sheet.sheet_id },
-                        symbol: symbol.id(),
-                        at: symbol.position,
-                    };
+                    let appearance =
+                        Appearance { sheet: SheetTarget { project: project.id(), sheet: sheet.sheet_id }, symbol: symbol.id(), at: symbol.position };
                     push_bounded_appearance(&mut bounded, (sheet.sheet_id, symbol_ordinal, appearance));
                 }
                 truncated |= total_appearances > bounded.len();
@@ -380,10 +375,7 @@ pub(super) fn placement_key(at: &Placement) -> (Source, uuid::Uuid, i64, i64, &s
 
 /// Insert one symbol appearance in fixed order `(sheet, symbol_ordinal)`, keeping at most
 /// `MAX_TIE_APPEARANCES`.
-pub(super) fn push_bounded_appearance(
-    appearances: &mut Vec<(uuid::Uuid, u64, Appearance)>,
-    item: (uuid::Uuid, u64, Appearance),
-) {
+pub(super) fn push_bounded_appearance(appearances: &mut Vec<(uuid::Uuid, u64, Appearance)>, item: (uuid::Uuid, u64, Appearance)) {
     let key = (item.0, item.1);
     let pos = appearances.partition_point(|other| (other.0, other.1) <= key);
     if pos < MAX_TIE_APPEARANCES {
