@@ -825,6 +825,128 @@ fn directive_merge_reconciles_two_owner_opposite_class_deletions() {
     }
 }
 
+/// Deleting the original owner D1 on one copy while the other copy adds and applies a second
+/// owner D2 for the same `(net, class)` must preserve C as effective under D2 in both merge
+/// orders (with or without an unrelated manual class M), while never resurrecting a manual
+/// removal of C when D1 was not deleted.
+#[test]
+fn directive_merge_preserves_shared_class_for_new_applied_owner() {
+    let (seed, nets, class) = directive_merge_seed();
+    let net = nets[0];
+    let d1_id = uuid::Uuid::from_u128(1);
+    let d2_id = uuid::Uuid::from_u128(2);
+    let d1 = json!({"id": d1_id, "net": net, "entries": [{"kind": "class", "class": class}]});
+    let d2 = json!({"id": d2_id, "net": net, "entries": [{"kind": "class", "class": class}]});
+    let seed = edited(&seed, |session| {
+        apply(session, crate::net_classes::UPDATE, json!({"class": class, "name": "Fast", "rules": {"clearance_nm": 350_000}}));
+    });
+
+    let check_effective_clearance = |project: &Project, expected: Option<i64>| {
+        let address = crate::nets::NetAddress { project: project.id(), scope: project.net_scope(), net };
+        let resolved = project.resolve_net_assignment(address).unwrap();
+        assert_eq!(resolved.resolution.values[&crate::net_classes::Property::ClearanceNm], expected);
+    };
+
+    // Case 1: Base [D1], left applies [], right applies [D1, D2], without an unrelated manual class.
+    let base_one = with_applied_directives(&seed, json!([d1]));
+    let left = with_applied_directives(&base_one, json!([]));
+    let right = with_applied_directives(&base_one, json!([d1, d2]));
+    let class_only = vec![ClassBinding { class, origin: net }];
+    for (ours, theirs) in [(&left, &right), (&right, &left)] {
+        let merged = merge(&base_one, ours, theirs, None).unwrap();
+        let project = decode_documents(&merged.documents).unwrap();
+        assert_eq!(project.schematic_directives().len(), 1);
+        assert_eq!(project.schematic_directives()[0].id, d2_id);
+        assert_eq!(project.board.applied_directives.classes.len(), 1);
+        assert_eq!(project.board.applied_directives.classes[0].directive, d2_id);
+        assert!(!project.board.applied_directives.classes[0].origin_detached);
+        assert_eq!(project.net_registry.record(net).unwrap().class_bindings, class_only);
+        check_effective_clearance(&project, Some(350_000));
+
+        let mut session = open(&merged.documents);
+        let preview = session.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision": session.revision()})).unwrap();
+        assert!(preview["board_update_preview"].get("directives").is_none(), "{preview}");
+
+        let project_id = session.project().unwrap().id();
+        apply(&mut session, crate::directives::SET, json!({"project": project_id, "directives": []}));
+        update_board(&mut session);
+        let after = session.project().unwrap();
+        assert!(after.board.applied_directives.is_empty());
+        assert!(after.net_registry.record(net).unwrap().class_bindings.is_empty());
+        check_effective_clearance(after, None);
+    }
+
+    // Case 2: Base [D1] with unrelated manual class M added via SET_CLASSES [C, M].
+    let base_with_manual = edited(&base_one, |session| {
+        apply(session, crate::net_classes::CREATE, json!({"name": "ManualOnly", "rules": {"min_track_width_nm": 220_000}}));
+        let manual_class = session.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "ManualOnly").unwrap().id;
+        let project = session.project().unwrap();
+        let target = json!({"kind": "persistent", "project": project.id(), "scope": project.net_scope(), "net": net});
+        apply(session, crate::nets::SET_CLASSES, json!({"target": target, "classes": [class, manual_class]}));
+    });
+    let base_manual_project = decode_documents(&base_with_manual).unwrap();
+    let manual_class = base_manual_project.net_classes().definitions.iter().find(|c| c.name == "ManualOnly").unwrap().id;
+    assert_eq!(base_manual_project.board.applied_directives.classes.len(), 1);
+    let left_manual = with_applied_directives(&base_with_manual, json!([]));
+    let right_manual = with_applied_directives(&base_with_manual, json!([d1, d2]));
+    let mut both_bindings = vec![ClassBinding { class, origin: net }, ClassBinding { class: manual_class, origin: net }];
+    both_bindings.sort();
+    let manual_only = vec![ClassBinding { class: manual_class, origin: net }];
+    for (ours, theirs) in [(&left_manual, &right_manual), (&right_manual, &left_manual)] {
+        let merged = merge(&base_with_manual, ours, theirs, None).unwrap();
+        let project = decode_documents(&merged.documents).unwrap();
+        assert_eq!(project.schematic_directives().len(), 1);
+        assert_eq!(project.schematic_directives()[0].id, d2_id);
+        assert_eq!(project.board.applied_directives.classes.len(), 1);
+        assert_eq!(project.board.applied_directives.classes[0].directive, d2_id);
+        assert!(!project.board.applied_directives.classes[0].origin_detached);
+        assert_eq!(project.net_registry.record(net).unwrap().class_bindings, both_bindings);
+        check_effective_clearance(&project, Some(350_000));
+
+        let mut session = open(&merged.documents);
+        let preview = session.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision": session.revision()})).unwrap();
+        assert!(preview["board_update_preview"].get("directives").is_none(), "{preview}");
+
+        let project_id = session.project().unwrap().id();
+        apply(&mut session, crate::directives::SET, json!({"project": project_id, "directives": []}));
+        update_board(&mut session);
+        let after = session.project().unwrap();
+        assert!(after.board.applied_directives.is_empty());
+        assert_eq!(after.net_registry.record(net).unwrap().class_bindings, manual_only);
+        check_effective_clearance(after, None);
+    }
+
+    // Negative control: Manual removal of C while keeping D1 vs adding D2 must not resurrect C
+    // or leave D2 claiming non-detached ownership of an absent binding.
+    let manually_removed = edited(&base_one, |session| {
+        let project = session.project().unwrap();
+        let target = json!({"kind": "persistent", "project": project.id(), "scope": project.net_scope(), "net": net});
+        apply(session, crate::nets::SET_CLASSES, json!({"target": target, "classes": []}));
+    });
+    for (ours, theirs) in [(&manually_removed, &right), (&right, &manually_removed)] {
+        let merged = merge(&base_one, ours, theirs, None).unwrap();
+        let project = decode_documents(&merged.documents).unwrap();
+        assert_eq!(project.schematic_directives().len(), 2);
+        assert!(project.board.applied_directives.classes.is_empty());
+        assert!(project.net_registry.record(net).unwrap().class_bindings.is_empty());
+        check_effective_clearance(&project, None);
+    }
+
+    let manually_removed_with_m = edited(&base_with_manual, |session| {
+        let project = session.project().unwrap();
+        let target = json!({"kind": "persistent", "project": project.id(), "scope": project.net_scope(), "net": net});
+        apply(session, crate::nets::SET_CLASSES, json!({"target": target, "classes": [manual_class]}));
+    });
+    for (ours, theirs) in [(&manually_removed_with_m, &right_manual), (&right_manual, &manually_removed_with_m)] {
+        let merged = merge(&base_with_manual, ours, theirs, None).unwrap();
+        let project = decode_documents(&merged.documents).unwrap();
+        assert_eq!(project.schematic_directives().len(), 2);
+        assert!(project.board.applied_directives.classes.is_empty());
+        assert_eq!(project.net_registry.record(net).unwrap().class_bindings, manual_only);
+        check_effective_clearance(&project, None);
+    }
+}
+
 /// F1/F2: Manual takeovers of directive-managed classes, rules and pairs must not be silently
 /// deleted when the other copy removes the last owning directive, and a concurrently created
 /// manual class assignment must not acquire directive deletion authority on merge.
