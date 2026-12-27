@@ -701,11 +701,8 @@ fn equal_rank_hard_limits_emit_non_blocking_warning_for_every_hard_kind() {
         let res = s.execute(INSPECT, &query).unwrap();
         let warning_rows = res["warnings"][0]["contributors"].as_array().unwrap();
         assert_eq!(warning_rows.len(), 3);
-        let active_ids: Vec<Uuid> = warning_rows
-            .iter()
-            .filter(|row| row["status"] == "active")
-            .map(|row| serde_json::from_value(row["id"].clone()).unwrap())
-            .collect();
+        let active_ids: Vec<Uuid> =
+            warning_rows.iter().filter(|row| row["status"] == "active").map(|row| serde_json::from_value(row["id"].clone()).unwrap()).collect();
         let weaker_ids: Vec<Uuid> = warning_rows
             .iter()
             .filter(|row| row["status"] == "less_restrictive")

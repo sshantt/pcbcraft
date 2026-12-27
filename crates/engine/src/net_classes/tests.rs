@@ -627,10 +627,7 @@ fn tie_policy_covers_every_property_and_combines_values() {
             | Property::MinViaDrillNm
             | Property::MinPlatedDrillNm
             | Property::MinPlatedSlotWidthNm => StricterMinimum,
-            Property::MaxViaDiameterNm
-            | Property::MaxViaDrillNm
-            | Property::MaxPlatedDrillNm
-            | Property::MaxPlatedSlotWidthNm => StricterMaximum,
+            Property::MaxViaDiameterNm | Property::MaxViaDrillNm | Property::MaxPlatedDrillNm | Property::MaxPlatedSlotWidthNm => StricterMaximum,
             Property::PreferredTrackWidthNm | Property::PreferredViaDiameterNm | Property::PreferredViaDrillNm => MustAgree,
         };
         assert_eq!(policy, expected, "{property:?}");

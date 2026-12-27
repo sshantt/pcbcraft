@@ -132,10 +132,7 @@ impl Property {
             | Self::MinViaDrillNm
             | Self::MinPlatedDrillNm
             | Self::MinPlatedSlotWidthNm => TiePolicy::StricterMinimum,
-            Self::MaxViaDiameterNm
-            | Self::MaxViaDrillNm
-            | Self::MaxPlatedDrillNm
-            | Self::MaxPlatedSlotWidthNm => TiePolicy::StricterMaximum,
+            Self::MaxViaDiameterNm | Self::MaxViaDrillNm | Self::MaxPlatedDrillNm | Self::MaxPlatedSlotWidthNm => TiePolicy::StricterMaximum,
             Self::PreferredTrackWidthNm | Self::PreferredViaDiameterNm | Self::PreferredViaDrillNm => TiePolicy::MustAgree,
         }
     }
