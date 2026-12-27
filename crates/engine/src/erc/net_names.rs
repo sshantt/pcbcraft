@@ -116,6 +116,27 @@ pub struct Report {
     /// Whether any list (findings, names, placements, net_ties, tied nets or appearances) omits
     /// entries its total counts.
     pub truncated: bool,
+    /// Whether any retained net tie omitted symbol appearances beyond `MAX_TIE_APPEARANCES`.
+    /// Omitted from JSON because `truncated` already summarizes all omissions on the wire.
+    #[serde(skip)]
+    pub tie_appearances_truncated: bool,
+}
+
+impl Report {
+    /// Whether any conflict finding, authored name or name placement was omitted.
+    pub fn findings_truncated(&self) -> bool {
+        self.findings.len() < self.total_findings
+            || self.findings.iter().any(|finding| {
+                finding.names.len() < finding.total_names || finding.names.iter().any(|usage| usage.placements.len() < usage.total_placements)
+            })
+    }
+
+    /// Whether any accepted net tie, tied net or symbol appearance was omitted.
+    pub fn net_ties_truncated(&self) -> bool {
+        self.tie_appearances_truncated
+            || self.net_ties.len() < self.total_net_ties
+            || self.net_ties.iter().any(|tie| tie.nets.len() < tie.total_nets)
+    }
 }
 
 fn pin_position(symbol: &crate::schematic::SymbolPlacement, offset: Point) -> Point {
@@ -254,6 +275,7 @@ pub(super) fn evaluate(project: &Project) -> Report {
     }
     let mut net_ties = Vec::new();
     let mut total_net_ties = 0;
+    let mut tie_appearances_truncated = false;
     if !tie_assignments.is_empty() {
         let mut symbol_locations: Option<BTreeMap<u64, (usize, usize)>> = None;
         for (component, assignment) in tie_assignments {
@@ -334,7 +356,9 @@ pub(super) fn evaluate(project: &Project) -> Report {
                         Appearance { sheet: SheetTarget { project: project.id(), sheet: sheet.sheet_id }, symbol: symbol.id(), at: symbol.position };
                     push_bounded_appearance(&mut bounded, (sheet.sheet_id, symbol_ordinal, appearance));
                 }
-                truncated |= total_appearances > bounded.len();
+                let appearance_clipped = total_appearances > bounded.len();
+                tie_appearances_truncated |= appearance_clipped;
+                truncated |= appearance_clipped;
                 let appearances = bounded.into_iter().map(|(_, _, appearance)| appearance).collect();
                 net_ties.push(NetTie {
                     part: part.id(),
@@ -347,7 +371,7 @@ pub(super) fn evaluate(project: &Project) -> Report {
             }
         }
     }
-    Report { findings, total_findings, net_ties, total_net_ties, truncated }
+    Report { findings, total_findings, net_ties, total_net_ties, truncated, tie_appearances_truncated }
 }
 
 /// Borrow the resolved and qualified names exactly as published by connectivity.

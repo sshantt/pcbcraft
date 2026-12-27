@@ -1153,9 +1153,10 @@ impl NetNamesWork {
         project: &Project,
         index: &crate::no_connect::PinConnectivity,
         meter: &Meter,
-        total_net_ties: &mut usize,
         truncated: &mut bool,
-    ) {
+    ) -> (usize, bool) {
+        let mut total_net_ties = 0usize;
+        let mut tie_appearances_truncated = false;
         while let Some((component, source)) = self.tie_candidates.pop_first() {
             meter.visit().await;
             let component = observe(component);
@@ -1219,7 +1220,7 @@ impl NetNamesWork {
                 }
                 if !full_detail {
                     if qualifies {
-                        *total_net_ties += 1;
+                        total_net_ties += 1;
                         *truncated = true;
                     }
                     continue;
@@ -1232,7 +1233,7 @@ impl NetNamesWork {
                     }
                     continue;
                 }
-                *total_net_ties += 1;
+                total_net_ties += 1;
                 *truncated |= total_nets > net_names::MAX_TIE_NETS;
                 while let Some(net_idx) = self.tie_net_indices.pop_first() {
                     meter.visit().await;
@@ -1262,7 +1263,9 @@ impl NetNamesWork {
                     };
                     net_names::push_bounded_appearance(&mut self.tie_appearances, (sheet.sheet_id, symbol_ordinal, appearance));
                 }
-                *truncated |= total_appearances > self.tie_appearances.len();
+                let appearance_clipped = total_appearances > self.tie_appearances.len();
+                tie_appearances_truncated |= appearance_clipped;
+                *truncated |= appearance_clipped;
                 self.tie_appearances.reverse();
                 while let Some((_, _, appearance)) = self.tie_appearances.pop() {
                     meter.visit().await;
@@ -1284,6 +1287,7 @@ impl NetNamesWork {
                 observe(());
             }
         }
+        (total_net_ties, tie_appearances_truncated)
     }
 
     pub(super) async fn evaluate(
@@ -1420,16 +1424,15 @@ impl NetNamesWork {
                 });
             }
         }
-        let mut total_net_ties = 0;
-        if !self.tie_candidates.is_empty() {
-            self.collect_net_ties(project, index, meter, &mut total_net_ties, &mut truncated).await;
-        }
+        let (total_net_ties, tie_appearances_truncated) =
+            if self.tie_candidates.is_empty() { (0, false) } else { self.collect_net_ties(project, index, meter, &mut truncated).await };
         net_names::Report {
             findings: std::mem::take(&mut self.findings),
             total_findings,
             net_ties: std::mem::take(&mut self.net_ties),
             total_net_ties,
             truncated,
+            tie_appearances_truncated,
         }
     }
 }

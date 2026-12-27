@@ -374,6 +374,8 @@ struct NetNameIndex {
     spans: Vec<NetNameSpan>,
     findings_len: usize,
     len: usize,
+    findings_truncated: bool,
+    net_ties_truncated: bool,
 }
 
 #[derive(Debug)]
@@ -388,16 +390,22 @@ impl NetNameIndex {
     fn new(report: &net_names::Report) -> Self {
         let mut spans = Vec::new();
         let mut findings_len = 0;
+        let mut findings_truncated = report.findings.len() < report.total_findings;
         for (finding, details) in report.findings.iter().enumerate() {
+            findings_truncated |= details.names.len() < details.total_names;
             spans.push(NetNameSpan { start: findings_len, finding, name: None });
             findings_len += 1;
-            for (name, usage) in details.names.iter().enumerate().filter(|(_, usage)| !usage.placements.is_empty()) {
-                spans.push(NetNameSpan { start: findings_len, finding, name: Some(name) });
-                findings_len += usage.placements.len();
+            for (name, usage) in details.names.iter().enumerate() {
+                findings_truncated |= usage.placements.len() < usage.total_placements;
+                if !usage.placements.is_empty() {
+                    spans.push(NetNameSpan { start: findings_len, finding, name: Some(name) });
+                    findings_len += usage.placements.len();
+                }
             }
         }
+        let net_ties_truncated = report.net_ties_truncated();
         let len = findings_len + report.net_ties.len();
-        Self { spans, findings_len, len }
+        Self { spans, findings_len, len, findings_truncated, net_ties_truncated }
     }
 
     /// Find the last span starting at or before the requested row; count probes in scale tests.
@@ -875,6 +883,36 @@ impl RowBuilder<'_> {
     }
 }
 
+/// Build truthful omission notices for a truncated `net_names` report without attributing
+/// accepted net-tie omissions to net-name conflicts or vice versa.
+fn net_name_truncation_notices(names: &net_names::Report, findings_truncated: bool, ties_truncated: bool) -> Vec<String> {
+    if !names.truncated {
+        return Vec::new();
+    }
+    let mut notices = Vec::new();
+    if findings_truncated {
+        notices.push(format!(
+            "Showing {} of {} net name findings; some names or placements are omitted.",
+            names.findings.len(),
+            names.total_findings
+        ));
+    }
+    if ties_truncated {
+        let omitted = if names.net_ties.len() < names.total_net_ties { "ties, nets or appearances" } else { "nets or appearances" };
+        notices.push(format!("Showing {} of {} accepted net ties; some {omitted} are omitted.", names.net_ties.len(), names.total_net_ties));
+    }
+    if notices.is_empty() {
+        notices.push(format!(
+            "Showing {} of {} net name findings and {} of {} accepted net ties; some details are omitted.",
+            names.findings.len(),
+            names.total_findings,
+            names.net_ties.len(),
+            names.total_net_ties
+        ));
+    }
+    notices
+}
+
 /// The live target of a row's waiver button. A bus finding needs its sheet to be unique.
 fn waiver_target(action: &str, FindingId { key, sheet }: &FindingId) -> String {
     let sheet = sheet.map(|sheet| format!("@{sheet}")).unwrap_or_default();
@@ -1181,23 +1219,11 @@ impl PcbApp {
                 if let Some(names) = names
                     && names.truncated
                 {
-                    if names.total_findings > 0 {
-                        ui.label(format!(
-                            "Showing {} of {} net name findings; some names or placements are omitted.",
-                            names.findings.len(),
-                            names.total_findings
-                        ));
-                    }
-                    if names.total_net_ties > 0
-                        && (names.net_ties.len() < names.total_net_ties
-                            || names.net_ties.iter().any(|tie| tie.nets.len() < tie.total_nets)
-                            || names.total_findings == 0)
-                    {
-                        ui.label(format!(
-                            "Showing {} of {} accepted net ties; some ties, nets or appearances are omitted.",
-                            names.net_ties.len(),
-                            names.total_net_ties
-                        ));
+                    let (findings_truncated, ties_truncated) = name_index
+                        .map(|index| (index.findings_truncated, index.net_ties_truncated))
+                        .unwrap_or_else(|| (names.findings_truncated(), names.net_ties_truncated()));
+                    for line in net_name_truncation_notices(names, findings_truncated, ties_truncated) {
+                        ui.label(line);
                     }
                 }
                 if let Some(labels) = labels
@@ -1398,7 +1424,14 @@ mod tests {
                     .collect(),
             })
             .collect();
-        let report = net_names::Report { findings, total_findings: 16, net_ties: Vec::new(), total_net_ties: 0, truncated: false };
+        let report = net_names::Report {
+            findings,
+            total_findings: 16,
+            net_ties: Vec::new(),
+            total_net_ties: 0,
+            truncated: false,
+            tie_appearances_truncated: false,
+        };
         let index = NetNameIndex::new(&report);
         assert_eq!(index.len, 16_400);
         assert_eq!(index.spans.len(), 1_040);
@@ -1428,5 +1461,131 @@ mod tests {
         assert_eq!(tie_index.len, 16_401);
         assert!(matches!(tie_index.row(&tie_report, 16_400), Some(NetNameRow::NetTie(tie)) if tie.group == "bridge"));
         assert!(tie_index.row(&tie_report, 16_401).is_none());
+    }
+
+    #[test]
+    fn net_name_truncation_notices_attribute_each_cause_truthfully() {
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let sheet = session.project().unwrap().sheet_target();
+        let placement =
+            net_names::Placement { source: net_names::Source::Local, sheet, object: "net-label-1".into(), at: Point { x_nm: 0, y_nm: 0 } };
+        let complete_finding = net_names::Finding {
+            key: "multiple_net_names/I2C_DATA".into(),
+            rule: net_names::MULTIPLE_NAMES,
+            severity: "warning",
+            net: "I2C_DATA".into(),
+            resolved_name: "I2C_DATA".into(),
+            resolution: net_names::RESOLUTION,
+            names: vec![
+                net_names::NameUse { name: "I2C_DATA".into(), placements: vec![placement.clone()], total_placements: 1 },
+                net_names::NameUse { name: "SDA".into(), placements: vec![placement.clone()], total_placements: 1 },
+            ],
+            total_names: 2,
+        };
+        let clipped_finding = net_names::Finding {
+            names: vec![
+                net_names::NameUse { name: "I2C_DATA".into(), placements: vec![placement.clone()], total_placements: 17 },
+                net_names::NameUse { name: "SDA".into(), placements: vec![placement], total_placements: 1 },
+            ],
+            ..complete_finding.clone()
+        };
+        let complete_tie = net_names::NetTie {
+            part: "component-1".into(),
+            reference: "NT1".into(),
+            group: "bridge".into(),
+            nets: vec![
+                net_names::TiedNet { net: "AGND".into(), resolved_name: "AGND".into() },
+                net_names::TiedNet { net: "GND".into(), resolved_name: "GND".into() },
+            ],
+            total_nets: 2,
+            appearances: vec![Appearance { sheet, symbol: "symbol-1".into(), at: Point { x_nm: 0, y_nm: 0 } }],
+        };
+        let notices_for = |report: &net_names::Report| {
+            let index = NetNameIndex::new(report);
+            assert_eq!(index.findings_truncated, report.findings_truncated());
+            assert_eq!(index.net_ties_truncated, report.net_ties_truncated());
+            net_name_truncation_notices(report, index.findings_truncated, index.net_ties_truncated)
+        };
+
+        // Untruncated report produces no omission notices.
+        assert!(notices_for(&net_names::Report::default()).is_empty());
+
+        // Mixed: complete conflict + appearance-only truncated tie must only cite net ties.
+        let mixed_appearance = net_names::Report {
+            findings: vec![complete_finding.clone()],
+            total_findings: 1,
+            net_ties: vec![complete_tie.clone()],
+            total_net_ties: 1,
+            truncated: true,
+            tie_appearances_truncated: true,
+        };
+        assert_eq!(notices_for(&mixed_appearance), vec!["Showing 1 of 1 accepted net ties; some nets or appearances are omitted."]);
+
+        // Mixed: complete conflict + net-count truncated tie must only cite net ties.
+        let mut net_clipped_tie = complete_tie.clone();
+        net_clipped_tie.total_nets = 70;
+        let mixed_nets = net_names::Report {
+            findings: vec![complete_finding.clone()],
+            total_findings: 1,
+            net_ties: vec![net_clipped_tie],
+            total_net_ties: 1,
+            truncated: true,
+            tie_appearances_truncated: false,
+        };
+        assert_eq!(notices_for(&mixed_nets), vec!["Showing 1 of 1 accepted net ties; some nets or appearances are omitted."]);
+
+        // Mixed: complete conflict + tie-count truncated (e.g. cap or reply budget) must only cite net ties.
+        let mixed_tie_count = net_names::Report {
+            findings: vec![complete_finding.clone()],
+            total_findings: 1,
+            net_ties: Vec::new(),
+            total_net_ties: 1,
+            truncated: true,
+            tie_appearances_truncated: false,
+        };
+        assert_eq!(notices_for(&mixed_tie_count), vec!["Showing 0 of 1 accepted net ties; some ties, nets or appearances are omitted."]);
+
+        // Mixed: truncated conflict + complete tie must only cite net name findings.
+        let mixed_conflict_only = net_names::Report {
+            findings: vec![clipped_finding.clone()],
+            total_findings: 1,
+            net_ties: vec![complete_tie.clone()],
+            total_net_ties: 1,
+            truncated: true,
+            tie_appearances_truncated: false,
+        };
+        assert_eq!(notices_for(&mixed_conflict_only), vec!["Showing 1 of 1 net name findings; some names or placements are omitted."]);
+
+        // Mixed: truncated conflict + appearance-truncated tie cites both.
+        let mixed_both = net_names::Report {
+            findings: vec![clipped_finding],
+            total_findings: 1,
+            net_ties: vec![complete_tie],
+            total_net_ties: 1,
+            truncated: true,
+            tie_appearances_truncated: true,
+        };
+        assert_eq!(
+            notices_for(&mixed_both),
+            vec![
+                "Showing 1 of 1 net name findings; some names or placements are omitted.",
+                "Showing 1 of 1 accepted net ties; some nets or appearances are omitted.",
+            ]
+        );
+
+        // Synthetic fallback: `truncated: true` with no observable per-list cause uses a truthful combined notice.
+        let fallback = net_names::Report {
+            findings: vec![complete_finding],
+            total_findings: 1,
+            net_ties: Vec::new(),
+            total_net_ties: 0,
+            truncated: true,
+            tie_appearances_truncated: false,
+        };
+        assert_eq!(
+            notices_for(&fallback),
+            vec!["Showing 1 of 1 net name findings and 0 of 0 accepted net ties; some details are omitted."]
+        );
     }
 }

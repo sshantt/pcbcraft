@@ -2142,6 +2142,195 @@ fn erc_dialog_shows_accepted_net_tie_and_navigates_to_symbol() {
     assert!(Arc::ptr_eq(&report, &h.state().session.erc_report().unwrap().0));
 }
 
+/// A mixed report with one fully retained net-name conflict and one appearance-only truncated
+/// accepted net tie (18 placed units capped at 16 appearances) must show the accepted net-tie
+/// omission notice without falsely claiming conflict names or placements are omitted.
+#[test]
+fn erc_dialog_mixed_complete_conflict_and_appearance_truncated_tie_attributes_omission_truthfully() {
+    use pcbcraft_engine::{
+        ASSIGN_FOOTPRINT, DRAW_WIRE, PLACE_UNIT,
+        library::{LIBRARY_FORMAT, sources::symbol_digest},
+        net_labels,
+        schematic::GRID_NM as G,
+    };
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let units: Vec<_> = (0..18)
+        .map(|i| {
+            let pin = if i == 0 {
+                vec![json!({"terminal": "1", "at_nm": [-2 * G, 0]})]
+            } else if i == 1 {
+                vec![json!({"terminal": "2", "at_nm": [2 * G, 0]})]
+            } else {
+                vec![json!({"terminal": format!("{}", i + 1), "at_nm": [0, 2 * G]})]
+            };
+            json!({
+                "id": format!("u{i:02}"),
+                "drawing": [{"type": "rect", "min_nm": [-G, -G], "max_nm": [G, G]}],
+                "pins": pin
+            })
+        })
+        .collect();
+    let terminals: Vec<_> = (1..=18).map(|i| json!({"id": i.to_string(), "electrical_type": "passive"})).collect();
+    let sym = json!({
+        "format": "pcbcraft-symbol/8",
+        "id": "ui-multi-tie-sym",
+        "revision": 1,
+        "name": "UI multi tie",
+        "reference_prefix": "NT",
+        "default_value": "NT",
+        "terminals": terminals,
+        "units": units
+    });
+    let pad_nums: Vec<String> = (1..=18).map(|i| i.to_string()).collect();
+    let pads: Vec<_> = pad_nums
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            json!({
+                "number": n,
+                "center": { "x_nm": i64::try_from(i).unwrap() * 2_000_000, "y_nm": 0 },
+                "width_nm": 1_000_000,
+                "height_nm": 1_000_000,
+                "rotation": 0,
+                "shape": "rectangle",
+                "copper": "component_side"
+            })
+        })
+        .collect();
+    let fp = json!({
+        "format": "pcbcraft-footprint/14",
+        "library": "ui-multi-tie",
+        "id": "ui-multi-tie-fp",
+        "revision": 1,
+        "name": "UI multi tie fp",
+        "license": "MIT OR Apache-2.0",
+        "source": { "kind": "original", "reference": "test", "locator": "test" },
+        "pads": pads,
+        "graphics": [],
+        "net_ties": [{ "id": "bridge", "pads": ["1", "2"] }]
+    });
+    let manifest = json!({"format": LIBRARY_FORMAT, "id": "ui-multi-tie", "name": "UI multi tie", "license": "MIT OR Apache-2.0"});
+    app.session
+        .execute(
+            "library.load_source",
+            &json!({
+                "source": "ui-multi-tie",
+                "documents": {
+                    "library.json": manifest.to_string(),
+                    "symbols/ui-multi-tie-sym.json": sym.to_string(),
+                    "footprints/ui-multi-tie-fp.json": fp.to_string()
+                }
+            }),
+        )
+        .unwrap();
+    let target = app.session.project().unwrap().sheet_target();
+    let sheet = target.id();
+    let sym_def = app.session.libraries().latest_symbol("ui-multi-tie", "ui-multi-tie-sym").unwrap();
+    let digest = symbol_digest(&sym_def).unwrap();
+    app.run(
+        PLACE_SYMBOL,
+        &json!({
+            "sheet": sheet,
+            "library": "ui-multi-tie",
+            "definition": "ui-multi-tie-sym",
+            "definition_revision": sym_def.revision(),
+            "definition_digest": digest,
+            "unit": "u00",
+            "x_nm": 0,
+            "y_nm": 0,
+            "expected_revision": app.session.revision()
+        }),
+    );
+    let component = app.session.project().unwrap().for_sheet(target).unwrap().symbols()[0].component_id();
+    for i in 1..18 {
+        app.run(
+            PLACE_UNIT,
+            &json!({
+                "sheet": sheet,
+                "component": component,
+                "unit": format!("u{i:02}"),
+                "x_nm": i64::from(i) * 10 * G,
+                "y_nm": 0,
+                "expected_revision": app.session.revision()
+            }),
+        );
+    }
+    let (p1, p2) = {
+        let p = app.session.project().unwrap();
+        let syms = p.for_sheet(target).unwrap().symbols();
+        (syms[0].pins()[0], syms[1].pins()[0])
+    };
+    for (name, at) in [("AGND", p1), ("GND", p2)] {
+        app.run(
+            net_labels::ADD,
+            &json!({"sheet": sheet, "name": name, "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": app.session.revision()}),
+        );
+    }
+    let mapping: serde_json::Map<String, Value> = pad_nums.iter().map(|n| (n.clone(), json!(n))).collect();
+    app.run(
+        ASSIGN_FOOTPRINT,
+        &json!({
+            "component": component,
+            "library": "ui-multi-tie",
+            "definition": "ui-multi-tie-fp",
+            "definition_revision": 1,
+            "mapping": mapping,
+            "expected_revision": app.session.revision()
+        }),
+    );
+    // Add one completely retained two-name conflict (SDA + I2C_DATA joined by a wire).
+    app.run(
+        net_labels::ADD,
+        &json!({"sheet": sheet, "name": "SDA", "style": "local", "x_nm": 0, "y_nm": 20 * G, "expected_revision": app.session.revision()}),
+    );
+    let end_a = app.session.project().unwrap().for_sheet(target).unwrap().net_labels().last().unwrap().inspect()["endpoint"].clone();
+    app.run(
+        net_labels::ADD,
+        &json!({"sheet": sheet, "name": "I2C_DATA", "style": "local", "x_nm": 10 * G, "y_nm": 20 * G, "expected_revision": app.session.revision()}),
+    );
+    let end_b = app.session.project().unwrap().for_sheet(target).unwrap().net_labels().last().unwrap().inspect()["endpoint"].clone();
+    app.run(
+        DRAW_WIRE,
+        &json!({"sheet": sheet, "from": end_a, "to": end_b, "bends": [], "expected_revision": app.session.revision()}),
+    );
+
+    let revision = app.session.revision();
+    let snapshot = app.session.snapshot().unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    finish_erc(&mut h);
+
+    let (report, _) = h.state().session.erc_report().unwrap();
+    let nn = report.net_names().unwrap();
+    assert_eq!(report.total_findings, 1);
+    assert_eq!(nn.total_findings, 1);
+    assert_eq!(nn.findings.len(), 1);
+    assert!(!nn.findings_truncated());
+    assert_eq!(nn.total_net_ties, 1);
+    assert_eq!(nn.net_ties.len(), 1);
+    assert_eq!(nn.net_ties[0].total_nets, 2);
+    assert_eq!(nn.net_ties[0].nets.len(), 2);
+    assert_eq!(nn.net_ties[0].appearances.len(), 16);
+    assert!(nn.tie_appearances_truncated);
+    assert!(nn.net_ties_truncated());
+    assert!(nn.truncated);
+
+    h.get_by_label("Net name conflicts: 1");
+    h.get_by_label("Accepted net ties: 1");
+    h.get_by_label("Showing 1 of 1 accepted net ties; some nets or appearances are omitted.");
+    assert!(
+        h.query_by_label_contains("some names or placements are omitted").is_none(),
+        "complete conflict must not trigger a conflict omission notice"
+    );
+    h.get_by_label("Accepted net tie · NT1 (bridge) · AGND, GND");
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+}
+
 /// Labels CLK and clk show one label name row with the count line; Show selects the first
 /// spelling's label, and the row has no Remove marker.
 #[test]

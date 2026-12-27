@@ -54,6 +54,12 @@ fn assert_batched_parity(s: &Session, step_size: usize) -> erc::Report {
     let batched = job.take_report().unwrap();
     assert_eq!(batched.total_errors(), expected.total_errors(), "batched ErcJob total_errors must match synchronous erc::run");
     assert_eq!(serde_json::to_vec(&batched).unwrap(), serde_json::to_vec(&expected).unwrap(), "batched ErcJob must match synchronous erc::run");
+    if let (Some(b_nn), Some(e_nn)) = (batched.net_names(), expected.net_names()) {
+        assert_eq!(b_nn.tie_appearances_truncated, e_nn.tie_appearances_truncated);
+        assert_eq!(b_nn.findings_truncated(), e_nn.findings_truncated());
+        assert_eq!(b_nn.net_ties_truncated(), e_nn.net_ties_truncated());
+        assert_eq!(b_nn.truncated, b_nn.findings_truncated() || b_nn.net_ties_truncated());
+    }
     batched
 }
 
@@ -972,6 +978,9 @@ fn declared_net_tie_metering_discard_truncation_and_budget() {
     assert_eq!(nn_many.total_net_ties, 270);
     assert_eq!(nn_many.net_ties.len(), MAX_NET_TIES);
     assert!(nn_many.truncated);
+    assert!(!nn_many.findings_truncated());
+    assert!(nn_many.net_ties_truncated());
+    assert!(!nn_many.tie_appearances_truncated);
     assert_eq!(nn_many.net_ties[0].part, parts[0]);
     assert_eq!(nn_many.net_ties[255].part, parts[255]);
 
@@ -1129,6 +1138,9 @@ fn declared_net_tie_metering_discard_truncation_and_budget() {
     let wnn = wide_report.net_names().unwrap();
     assert_eq!(wnn.total_net_ties, 1);
     assert!(wnn.truncated);
+    assert!(!wnn.findings_truncated());
+    assert!(wnn.net_ties_truncated());
+    assert!(!wnn.tie_appearances_truncated);
     assert_eq!(wnn.net_ties[0].total_nets, 70);
     assert_eq!(wnn.net_ties[0].nets.len(), MAX_TIE_NETS);
     assert_eq!(wnn.net_ties[0].nets[0].net, "NET_00");
@@ -1260,6 +1272,9 @@ fn declared_net_tie_metering_discard_truncation_and_budget() {
     let mnn = multi_report.net_names().unwrap();
     assert_eq!(mnn.total_net_ties, 1);
     assert!(mnn.truncated);
+    assert!(!mnn.findings_truncated());
+    assert!(mnn.net_ties_truncated());
+    assert!(mnn.tie_appearances_truncated);
     assert_eq!(mnn.net_ties[0].appearances.len(), MAX_TIE_APPEARANCES);
 
     // 4) Reply-budget trimming trims net_ties before findings, keeping totals exact.
@@ -1298,6 +1313,9 @@ fn declared_net_tie_metering_discard_truncation_and_budget() {
     erc::budget::fit(&mut report, limit);
     let fitted = report.net_names().unwrap();
     assert!(fitted.truncated && report.rules[9].truncated);
+    assert!(!fitted.findings_truncated());
+    assert!(fitted.net_ties_truncated());
+    assert!(!fitted.tie_appearances_truncated);
     assert!(fitted.net_ties.is_empty(), "net_ties must be trimmed before findings");
     assert_eq!(fitted.total_net_ties, 1);
     assert_eq!(fitted.findings.len(), 1, "findings must remain intact when trimming net_ties suffices");
