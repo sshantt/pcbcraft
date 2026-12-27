@@ -18,7 +18,7 @@ use crate::{
     Project,
     board::update::{self, Baseline, Package},
     design_rules::Rule,
-    directives::{AppliedClass, AppliedDirectives, AppliedPair, AppliedRule},
+    directives::{AppliedClass, AppliedDirectives, AppliedPair, AppliedRule, Entry},
     nets::{ClassBinding, Pair, State},
     persistence::{
         COMMENT_FLAG_FORMATS, Documents, SIMULATION_SETUP_PATH, UNUSED_DOCUMENT, decode_documents, encode_documents, newest_format,
@@ -612,6 +612,7 @@ fn accept(project: Arc<Project>, components: &Value) -> Result<Arc<Project>, Str
 /// Combined ownership of one `(origin, class)` binding across all directive rows that manage it.
 struct ClassOwnership {
     owns_origin: bool,
+    origin_owners: Vec<Uuid>,
     detached_descendants: BTreeSet<Uuid>,
 }
 
@@ -622,10 +623,17 @@ impl ClassOwnership {
             grouped
                 .entry((item.net, item.class))
                 .and_modify(|entry| {
-                    entry.owns_origin |= !item.origin_detached;
+                    if !item.origin_detached {
+                        entry.owns_origin = true;
+                        entry.origin_owners.push(item.directive);
+                    }
                     entry.detached_descendants.retain(|net| item.detached_descendants.contains(net));
                 })
-                .or_insert_with(|| Self { owns_origin: !item.origin_detached, detached_descendants: item.detached_descendants.clone() });
+                .or_insert_with(|| Self {
+                    owns_origin: !item.origin_detached,
+                    origin_owners: (!item.origin_detached).then_some(item.directive).into_iter().collect(),
+                    detached_descendants: item.detached_descendants.clone(),
+                });
         }
         grouped
     }
@@ -658,11 +666,38 @@ fn is_manual_binding(project: &Project, owned: &BTreeMap<(Uuid, Uuid), ClassOwne
     active_binding(project, net, binding) && !owns_binding(owned, net, binding)
 }
 
+fn requested_classes(project: &Project) -> BTreeSet<(Uuid, Uuid, Uuid)> {
+    let mut requested = BTreeSet::new();
+    for directive in project.schematic_directives() {
+        for entry in &directive.entries {
+            if let Entry::Class { class } = entry {
+                requested.insert((directive.id, directive.net, *class));
+            }
+        }
+    }
+    requested
+}
+
+fn lost_by_owner_deletion(
+    base_owned: &BTreeMap<(Uuid, Uuid), ClassOwnership>,
+    side: &Project,
+    side_owned: &BTreeMap<(Uuid, Uuid), ClassOwnership>,
+    side_requested: &BTreeSet<(Uuid, Uuid, Uuid)>,
+    net: Uuid,
+    binding: &ClassBinding,
+) -> bool {
+    let Some(entry) = base_owned.get(&(net, binding.class)) else { return false };
+    !active_binding(side, net, binding)
+        && !owns_binding(side_owned, net, binding)
+        && entry.origin_owners.iter().all(|&directive| !side_requested.contains(&(directive, net, binding.class)))
+}
+
 /// Reconcile active net-class bindings and directive class ownership across a three-way merge:
-/// restore bindings manually taken over on one side while deleted on the other, detach directive
-/// ownership when either side contributed a new or detached manual binding, and prune orphaned
-/// bindings whose last directive owners vanished on opposite sides without either copy detaching
-/// them.
+/// restore bindings manually taken over on one side while deleted on the other, preserve active
+/// origin bindings backed by a surviving non-detached directive owner when the opposite side lost
+/// the binding solely by deleting its previous directive owners, detach directive ownership when
+/// either side contributed a new or detached manual binding, and prune orphaned bindings whose
+/// last directive owners vanished on opposite sides without either copy detaching them.
 fn reconcile_directive_classes(base: &Project, ours: &Project, theirs: &Project, merged: &mut Arc<Project>) {
     if base.board.applied_directives.classes.is_empty() && merged.board.applied_directives.classes.is_empty() {
         return;
@@ -671,6 +706,11 @@ fn reconcile_directive_classes(base: &Project, ours: &Project, theirs: &Project,
     let ours_owned = ClassOwnership::from_applied(&ours.board.applied_directives.classes);
     let theirs_owned = ClassOwnership::from_applied(&theirs.board.applied_directives.classes);
     let merged_owned = ClassOwnership::from_applied(&merged.board.applied_directives.classes);
+    let (ours_requested, theirs_requested) = if !base_owned.is_empty() && !merged_owned.is_empty() {
+        (requested_classes(ours), requested_classes(theirs))
+    } else {
+        (BTreeSet::new(), BTreeSet::new())
+    };
     let orphaned = |net: Uuid, binding: &ClassBinding| {
         owns_binding(&base_owned, net, binding)
             && owns_binding(&ours_owned, net, binding)
@@ -681,7 +721,7 @@ fn reconcile_directive_classes(base: &Project, ours: &Project, theirs: &Project,
         is_manual_binding(side, side_owned, net, binding) && !is_manual_binding(base, &base_owned, net, binding)
     };
 
-    let mut restore: BTreeMap<Uuid, Vec<ClassBinding>> = BTreeMap::new();
+    let mut restore: BTreeMap<Uuid, BTreeSet<ClassBinding>> = BTreeMap::new();
     let mut revoke_origins: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
     let mut detach_descendants: BTreeMap<(Uuid, Uuid), BTreeSet<Uuid>> = BTreeMap::new();
     let mut needs_prune = false;
@@ -704,7 +744,7 @@ fn reconcile_directive_classes(base: &Project, ours: &Project, theirs: &Project,
                 let ours_took_over = ours_same && !owns_binding(&ours_owned, net, binding) && !active_binding(theirs, net, binding);
                 let theirs_took_over = theirs_same && !owns_binding(&theirs_owned, net, binding) && !active_binding(ours, net, binding);
                 if ours_took_over || theirs_took_over {
-                    restore.entry(net).or_default().push(binding.clone());
+                    restore.entry(net).or_default().insert(binding.clone());
                     if owns_binding(&merged_owned, net, binding) {
                         if binding.origin == net {
                             revoke_origins.insert((net, binding.class));
@@ -712,6 +752,19 @@ fn reconcile_directive_classes(base: &Project, ours: &Project, theirs: &Project,
                             detach_descendants.entry((binding.origin, binding.class)).or_default().insert(net);
                         }
                     }
+                    continue;
+                }
+                if binding.origin != net || !owns_binding(&merged_owned, net, binding) {
+                    continue;
+                }
+                let ours_retained_owner = ours_same
+                    && owns_binding(&ours_owned, net, binding)
+                    && lost_by_owner_deletion(&base_owned, theirs, &theirs_owned, &theirs_requested, net, binding);
+                let theirs_retained_owner = theirs_same
+                    && owns_binding(&theirs_owned, net, binding)
+                    && lost_by_owner_deletion(&base_owned, ours, &ours_owned, &ours_requested, net, binding);
+                if ours_retained_owner || theirs_retained_owner {
+                    restore.entry(net).or_default().insert(binding.clone());
                 }
             }
         }
@@ -728,6 +781,19 @@ fn reconcile_directive_classes(base: &Project, ours: &Project, theirs: &Project,
             } else if !base_owned.is_empty() && orphaned(net, binding) {
                 needs_prune = true;
             }
+        }
+    }
+    for (&(origin, class), ownership) in &merged_owned {
+        if !ownership.owns_origin {
+            continue;
+        }
+        let binding = ClassBinding { class, origin };
+        if let Some(record) = merged.net_registry.canonical_record(origin)
+            && matches!(record.state, State::Active {})
+            && record.class_bindings.binary_search(&binding).is_err()
+            && !restore.get(&origin).is_some_and(|bindings| bindings.contains(&binding))
+        {
+            revoke_origins.insert((origin, class));
         }
     }
 
