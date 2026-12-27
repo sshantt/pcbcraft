@@ -1222,7 +1222,7 @@ fn declared_net_tie_metering_discard_truncation_and_budget() {
                 "sheet": msheet.id(),
                 "component": mcomp,
                 "unit": format!("u{i:02}"),
-                "x_nm": i64::try_from(i).unwrap() * 10 * G,
+                "x_nm": i64::from(i) * 10 * G,
                 "y_nm": 0
             }),
         );
