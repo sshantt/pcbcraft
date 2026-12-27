@@ -5,10 +5,7 @@
 //! Unary resolution ranks enabled matches by scope, layer specificity and priority, then combines
 //! equal-rank rules per property policy before using stable identity only to stabilize display.
 //! Applying the result to routing and checks is separate from inspecting the winner.
-use crate::{
-    CommandError, Project, Session,
-    net_classes::{Property, TiePolicy},
-};
+use crate::{CommandError, Project, Session, net_classes::Property};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
