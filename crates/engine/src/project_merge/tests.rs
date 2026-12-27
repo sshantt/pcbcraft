@@ -1023,6 +1023,88 @@ fn directive_merge_preserves_manual_takeovers_and_concurrent_manual_assignments(
         update_board(&mut session);
         assert_eq!(session.project().unwrap().differential_pairs(), std::slice::from_ref(&expected_pair));
     }
+
+    // One-sided conversion from manual base class to directive-owned class vs unrelated track edit.
+    let converted_class = edited(&manual_assign, |session| {
+        let project = session.project().unwrap();
+        let project_id = project.id();
+        let target = json!({"kind": "persistent", "project": project_id, "scope": project.net_scope(), "net": net});
+        apply(session, crate::nets::SET_CLASSES, json!({"target": target, "classes": []}));
+        apply(session, crate::directives::SET, json!({"project": project_id, "directives": [d1]}));
+        update_board(session);
+    });
+    assert_eq!(decode_documents(&converted_class).unwrap().board.applied_directives.classes.len(), 1);
+    let class_track_only = edited(&manual_assign, |session| add_track(session, 4_000_000));
+    for (ours, theirs) in [(&converted_class, &class_track_only), (&class_track_only, &converted_class)] {
+        let merged = merge(&manual_assign, ours, theirs, None).unwrap();
+        let mut session = open(&merged.documents);
+        let project = session.project().unwrap();
+        assert_eq!(project.schematic_directives().len(), 1);
+        assert_eq!(project.board.applied_directives.classes.len(), 1);
+        assert_eq!(project.net_registry.record(net).unwrap().class_bindings, expected_class);
+        assert_eq!(project.boards().next().unwrap().tracks().len(), 1);
+        let project_id = project.id();
+        apply(&mut session, crate::directives::SET, json!({"project": project_id, "directives": []}));
+        update_board(&mut session);
+        let project = session.project().unwrap();
+        assert!(project.board.applied_directives.is_empty());
+        assert!(project.net_registry.record(net).unwrap().class_bindings.is_empty());
+        assert_eq!(project.boards().next().unwrap().tracks().len(), 1);
+    }
+
+    // One-sided conversion from manual base rule to identical managed rule vs unrelated track edit.
+    let converted_rule = edited(&manual_rule_from_seed, |session| {
+        let project_id = session.project().unwrap().id();
+        apply(session, crate::design_rules::REMOVE, json!({"rule": expected_rule.id}));
+        apply(session, crate::directives::SET, json!({"project": project_id, "directives": [rule_dir]}));
+        update_board(session);
+    });
+    assert_eq!(decode_documents(&converted_rule).unwrap().board.applied_directives.rules.len(), 1);
+    assert_eq!(decode_documents(&converted_rule).unwrap().design_rules(), std::slice::from_ref(&expected_rule));
+    let rule_track_only = edited(&manual_rule_from_seed, |session| add_track(session, 4_000_000));
+    for (ours, theirs) in [(&converted_rule, &rule_track_only), (&rule_track_only, &converted_rule)] {
+        let merged = merge(&manual_rule_from_seed, ours, theirs, None).unwrap();
+        let mut session = open(&merged.documents);
+        let project = session.project().unwrap();
+        assert_eq!(project.schematic_directives().len(), 1);
+        assert_eq!(project.board.applied_directives.rules.len(), 1);
+        assert_eq!(project.design_rules(), std::slice::from_ref(&expected_rule));
+        assert_eq!(project.boards().next().unwrap().tracks().len(), 1);
+        let project_id = project.id();
+        apply(&mut session, crate::directives::SET, json!({"project": project_id, "directives": []}));
+        update_board(&mut session);
+        let project = session.project().unwrap();
+        assert!(project.board.applied_directives.is_empty());
+        assert!(project.design_rules().is_empty());
+        assert_eq!(project.boards().next().unwrap().tracks().len(), 1);
+    }
+
+    // One-sided conversion from manual base pair to identical managed pair vs unrelated track edit.
+    let converted_pair = edited(&manual_pair_from_seed, |session| {
+        let project_id = session.project().unwrap().id();
+        apply(session, crate::nets::REMOVE_PAIR, json!({"pair": expected_pair.id}));
+        apply(session, crate::directives::SET, json!({"project": project_id, "directives": [pair_dir]}));
+        update_board(session);
+    });
+    assert_eq!(decode_documents(&converted_pair).unwrap().board.applied_directives.pairs.len(), 1);
+    assert_eq!(decode_documents(&converted_pair).unwrap().differential_pairs(), std::slice::from_ref(&expected_pair));
+    let pair_track_only = edited(&manual_pair_from_seed, |session| add_track(session, 4_000_000));
+    for (ours, theirs) in [(&converted_pair, &pair_track_only), (&pair_track_only, &converted_pair)] {
+        let merged = merge(&manual_pair_from_seed, ours, theirs, None).unwrap();
+        let mut session = open(&merged.documents);
+        let project = session.project().unwrap();
+        assert_eq!(project.schematic_directives().len(), 1);
+        assert_eq!(project.board.applied_directives.pairs.len(), 1);
+        assert_eq!(project.differential_pairs(), std::slice::from_ref(&expected_pair));
+        assert_eq!(project.boards().next().unwrap().tracks().len(), 1);
+        let project_id = project.id();
+        apply(&mut session, crate::directives::SET, json!({"project": project_id, "directives": []}));
+        update_board(&mut session);
+        let project = session.project().unwrap();
+        assert!(project.board.applied_directives.is_empty());
+        assert!(project.differential_pairs().is_empty());
+        assert_eq!(project.boards().next().unwrap().tracks().len(), 1);
+    }
 }
 
 /// The base holds an unaccepted directive with a differential pair and a design rule. Both

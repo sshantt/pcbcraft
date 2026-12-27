@@ -660,8 +660,9 @@ fn is_manual_binding(project: &Project, owned: &BTreeMap<(Uuid, Uuid), ClassOwne
 
 /// Reconcile active net-class bindings and directive class ownership across a three-way merge:
 /// restore bindings manually taken over on one side while deleted on the other, detach directive
-/// ownership when either side contributed a manual binding, and prune orphaned bindings whose
-/// last directive owners vanished on opposite sides without either copy detaching them.
+/// ownership when either side contributed a new or detached manual binding, and prune orphaned
+/// bindings whose last directive owners vanished on opposite sides without either copy detaching
+/// them.
 fn reconcile_directive_classes(base: &Project, ours: &Project, theirs: &Project, merged: &mut Arc<Project>) {
     if base.board.applied_directives.classes.is_empty() && merged.board.applied_directives.classes.is_empty() {
         return;
@@ -675,6 +676,9 @@ fn reconcile_directive_classes(base: &Project, ours: &Project, theirs: &Project,
             && owns_binding(&ours_owned, net, binding)
             && owns_binding(&theirs_owned, net, binding)
             && !owns_binding(&merged_owned, net, binding)
+    };
+    let contributed_manual = |side: &Project, side_owned: &BTreeMap<(Uuid, Uuid), ClassOwnership>, net: Uuid, binding: &ClassBinding| {
+        is_manual_binding(side, side_owned, net, binding) && !is_manual_binding(base, &base_owned, net, binding)
     };
 
     let mut restore: BTreeMap<Uuid, Vec<ClassBinding>> = BTreeMap::new();
@@ -714,7 +718,7 @@ fn reconcile_directive_classes(base: &Project, ours: &Project, theirs: &Project,
         for binding in &record.class_bindings {
             if !merged_owned.is_empty()
                 && owns_binding(&merged_owned, net, binding)
-                && (is_manual_binding(ours, &ours_owned, net, binding) || is_manual_binding(theirs, &theirs_owned, net, binding))
+                && (contributed_manual(ours, &ours_owned, net, binding) || contributed_manual(theirs, &theirs_owned, net, binding))
             {
                 if binding.origin == net {
                     revoke_origins.insert((net, binding.class));
@@ -775,8 +779,8 @@ fn owns_rule(board: Option<Uuid>, applied: &BTreeMap<Uuid, &AppliedRule>, rule: 
 }
 
 /// Preserve directive-owned rules that one copy manually took over while the other deleted the
-/// directive, and detach directive ownership when a surviving rule matches a manual rule on
-/// either side.
+/// directive, and detach directive ownership when either side contributed a new, changed or
+/// detached manual rule matching the merged rule.
 fn reconcile_directive_rules(base: &Project, ours: &Project, theirs: &Project, merged: &mut Arc<Project>) {
     if base.board.applied_directives.rules.is_empty() && merged.board.applied_directives.rules.is_empty() {
         return;
@@ -785,6 +789,7 @@ fn reconcile_directive_rules(base: &Project, ours: &Project, theirs: &Project, m
     let ours_board = ours.board_target().map(|target| target.board);
     let theirs_board = theirs.board_target().map(|target| target.board);
     let merged_board = merged.board_target().map(|target| target.board);
+    let base_applied: BTreeMap<Uuid, &AppliedRule> = base.board.applied_directives.rules.iter().map(|item| (item.rule, item)).collect();
     let ours_applied: BTreeMap<Uuid, &AppliedRule> = ours.board.applied_directives.rules.iter().map(|item| (item.rule, item)).collect();
     let theirs_applied: BTreeMap<Uuid, &AppliedRule> = theirs.board.applied_directives.rules.iter().map(|item| (item.rule, item)).collect();
 
@@ -808,6 +813,10 @@ fn reconcile_directive_rules(base: &Project, ours: &Project, theirs: &Project, m
     for item in &merged.board.applied_directives.rules {
         let Some(merged_rule) = find_rule(merged, item.rule) else { continue };
         if !merged_board.is_some_and(|board| item.matches_rule(merged_rule, board)) {
+            continue;
+        }
+        let base_manual = find_rule(base, item.rule).is_some_and(|rule| rule == merged_rule && !owns_rule(base_board, &base_applied, rule));
+        if base_manual {
             continue;
         }
         let ours_manual = find_rule(ours, item.rule).is_some_and(|rule| rule == merged_rule && !owns_rule(ours_board, &ours_applied, rule));
@@ -843,12 +852,13 @@ fn owns_pair(applied: &BTreeMap<Uuid, &AppliedPair>, pair: &Pair) -> bool {
 }
 
 /// Preserve directive-owned pairs that one copy manually took over while the other deleted the
-/// directive, and detach directive ownership when a surviving pair matches a manual pair on
-/// either side.
+/// directive, and detach directive ownership when either side contributed a new, changed or
+/// detached manual pair matching the merged pair.
 fn reconcile_directive_pairs(base: &Project, ours: &Project, theirs: &Project, merged: &mut Arc<Project>) {
     if base.board.applied_directives.pairs.is_empty() && merged.board.applied_directives.pairs.is_empty() {
         return;
     }
+    let base_applied: BTreeMap<Uuid, &AppliedPair> = base.board.applied_directives.pairs.iter().map(|item| (item.pair, item)).collect();
     let ours_applied: BTreeMap<Uuid, &AppliedPair> = ours.board.applied_directives.pairs.iter().map(|item| (item.pair, item)).collect();
     let theirs_applied: BTreeMap<Uuid, &AppliedPair> = theirs.board.applied_directives.pairs.iter().map(|item| (item.pair, item)).collect();
 
@@ -872,6 +882,10 @@ fn reconcile_directive_pairs(base: &Project, ours: &Project, theirs: &Project, m
     for item in &merged.board.applied_directives.pairs {
         let Some(merged_pair) = find_pair(merged, item.pair) else { continue };
         if !item.matches_pair_fields(merged_pair) {
+            continue;
+        }
+        let base_manual = find_pair(base, item.pair).is_some_and(|pair| pair == merged_pair && !owns_pair(&base_applied, pair));
+        if base_manual {
             continue;
         }
         let ours_manual = find_pair(ours, item.pair).is_some_and(|pair| pair == merged_pair && !owns_pair(&ours_applied, pair));
