@@ -718,10 +718,7 @@ fn allowed_set_resolution_intersects_or_reports_empty_conflict_independent_of_or
     let warning = overlap_fwd.warning.as_ref().unwrap();
     assert_eq!(warning.policy, IntersectAllowedSet);
     assert_eq!(warning.effective, BTreeSet::from([l2]));
-    assert_eq!(
-        warning.contributors.iter().map(|c| (c.id, c.revision, c.status)).collect::<Vec<_>>(),
-        vec![(id_a, 1, Active), (id_b, 2, Active)]
-    );
+    assert_eq!(warning.contributors.iter().map(|c| (c.id, c.revision, c.status)).collect::<Vec<_>>(), vec![(id_a, 1, Active), (id_b, 2, Active)]);
 
     // A strict superset is LessRestrictive while strictly narrower sets remain Active, in both orders
     // and regardless of which rule holds the lower UUID.
