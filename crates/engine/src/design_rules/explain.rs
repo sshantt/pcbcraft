@@ -21,12 +21,14 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Stable command ID for explaining scoped rules in both MCP and the Properties inspector.
 pub const EXPLAIN: &str = "rules.explain";
 
-/// Whether an addressed object's net is persistent, derived (not yet persisted) or unassigned.
+/// Whether an addressed object's net is persistent, derived (not yet persisted), board-local
+/// (authored on the board without a persistent schematic identity), or unassigned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NetState {
     Persistent,
     Derived,
+    Local,
     Unassigned,
 }
 
@@ -392,6 +394,9 @@ fn scope_mismatches(context: &Context, scope: &Scope) -> Vec<MismatchTerm> {
 }
 
 fn resolve_board_membership(project: &Project, membership: usize) -> Result<(Option<Uuid>, NetState), CommandError> {
+    if project.board.local_nets.name(membership).is_some() {
+        return Ok((None, NetState::Local));
+    }
     match project.net_class_target_for_board_membership(membership)? {
         Some(target) => match project.class_target(&target)? {
             (Some(net), _) => {
@@ -527,12 +532,14 @@ fn outranked_reason(rule: &Rule, top_rule: &Rule) -> (OutrankedBy, String) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn top_rank_reason(
     rule: &Rule,
     value_nm: i64,
     policy: TiePolicy,
     status: ContributionStatus,
     effective: Option<i64>,
+    combined: Option<i64>,
     combining: bool,
     conflicts: &[Conflict],
 ) -> String {
@@ -567,16 +574,17 @@ fn top_rank_reason(
             }
         }
         ContributionStatus::LessRestrictive => {
-            let eff = effective.unwrap_or(value_nm);
+            let target = effective.or(combined).unwrap_or(value_nm);
+            let qualifier = if effective.is_some() { "effective" } else { "combined conflicting" };
             match policy {
                 TiePolicy::StricterMinimum => format!(
-                    "Equally ranked at {level} level ({layer}, priority {priority}), but {value_nm} nm is less restrictive than the effective {eff} nm minimum."
+                    "Equally ranked at {level} level ({layer}, priority {priority}), but {value_nm} nm is less restrictive than the {qualifier} {target} nm minimum."
                 ),
                 TiePolicy::StricterMaximum => format!(
-                    "Equally ranked at {level} level ({layer}, priority {priority}), but {value_nm} nm is less restrictive than the effective {eff} nm maximum."
+                    "Equally ranked at {level} level ({layer}, priority {priority}), but {value_nm} nm is less restrictive than the {qualifier} {target} nm maximum."
                 ),
                 TiePolicy::IntersectAllowedSet | TiePolicy::MustAgree => {
-                    format!("Equally ranked at {level} level ({layer}, priority {priority}), but superseded by the effective value {eff} nm.")
+                    format!("Equally ranked at {level} level ({layer}, priority {priority}), but superseded by the {qualifier} value {target} nm.")
                 }
             }
         }
@@ -779,10 +787,8 @@ impl Project {
             let resolution = resolve_groups(&top_groups, kind);
             let policy = kind.tie_policy();
             let top = top_groups.get(&kind);
-            let effective_value_nm = match (resolution.winner, top) {
-                (Some(_), Some(group)) => combine(kind, group).map(|input| input.value_nm),
-                _ => None,
-            };
+            let combined_value_nm = top.and_then(|group| combine(kind, group)).map(|input| input.value_nm);
+            let effective_value_nm = resolution.winner.and(combined_value_nm);
             let combining = top.is_some_and(|group| group.len() > 1);
             let status = match (top, effective_value_nm) {
                 (None, _) => KindStatus::NoRule,
@@ -835,14 +841,21 @@ impl Project {
                     let (axis, reason) = outranked_reason(rule, best_rule);
                     (Outcome::Rejected, EntryStatus::Outranked, reason, Some(axis), None)
                 } else {
-                    let contrib = policy.contribution_status(value_nm, effective_value_nm);
+                    let contrib = match (effective_value_nm, combined_value_nm) {
+                        (Some(eff), _) => policy.contribution_status(value_nm, Some(eff)),
+                        (None, Some(combined)) => match policy.contribution_status(value_nm, Some(combined)) {
+                            ContributionStatus::Active => ContributionStatus::Conflicting,
+                            other => other,
+                        },
+                        (None, None) => ContributionStatus::Conflicting,
+                    };
                     let (outcome, entry_status) = match contrib {
                         ContributionStatus::Active => (Outcome::Applied, EntryStatus::Active),
                         ContributionStatus::LessRestrictive => (Outcome::Rejected, EntryStatus::LessRestrictive),
                         ContributionStatus::Conflicting => (Outcome::Rejected, EntryStatus::Conflicting),
                         ContributionStatus::Overridden => (Outcome::Rejected, EntryStatus::Outranked),
                     };
-                    let reason = top_rank_reason(rule, value_nm, policy, contrib, effective_value_nm, combining, &resolution.conflicts);
+                    let reason = top_rank_reason(rule, value_nm, policy, contrib, effective_value_nm, combined_value_nm, combining, &resolution.conflicts);
                     (outcome, entry_status, reason, None, None)
                 };
 

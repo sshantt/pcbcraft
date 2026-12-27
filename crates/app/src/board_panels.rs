@@ -367,9 +367,29 @@ impl PcbApp {
                     if let Some(pad) = pad {
                         let address = pad.inspect();
                         if let (Some(footprint), Some(number)) = (address["footprint"].as_str(), address["pad"].as_str())
-                            && target.pad_properties(footprint, number).is_some()
+                            && crate::inspection_selection::pad(target, pad).is_some()
                         {
-                            copper_edit = crate::pad_properties::placed(ui, target, (footprint, number), unit, view_id, settings_enabled);
+                            if target.pad_properties(footprint, number).is_some() {
+                                copper_edit = crate::pad_properties::placed(ui, target, (footprint, number), unit, view_id, settings_enabled);
+                            } else {
+                                if let [label] = inspection_labels.as_slice() {
+                                    ui.label(label);
+                                }
+                                if names_pending {
+                                    ui.label("Net names: Schematic update pending");
+                                }
+                                if state.selection.is_empty()
+                                    && let Some(net) = selected_net
+                                    && ui
+                                        .add_enabled_ui(settings_enabled && !state.tracks.committing(), |ui| {
+                                            pcbcraft_chrome::controls::button(ui, "Net color…")
+                                        })
+                                        .inner
+                                        .clicked()
+                                {
+                                    net_color_pick = Some((net, None));
+                                }
+                            }
                             ui.separator();
                             state.rule_explain.show(
                                 ui,

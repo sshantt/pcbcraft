@@ -741,6 +741,32 @@ impl<'a> BoardView<'a> {
     where
         'a: 's,
     {
+        self.footprints_batch_with_artwork(index, start, count, ProjectionArtwork::All)
+    }
+
+    /// Resolve a bounded placement range projecting only pad copper and holes.
+    pub(super) fn footprints_copper_batch<'s>(
+        self,
+        index: &'s mut ProjectionIndex,
+        start: usize,
+        count: usize,
+    ) -> impl Iterator<Item = FootprintView<'a>> + 's
+    where
+        'a: 's,
+    {
+        self.footprints_batch_with_artwork(index, start, count, ProjectionArtwork::PadCopper)
+    }
+
+    fn footprints_batch_with_artwork<'s>(
+        self,
+        index: &'s mut ProjectionIndex,
+        start: usize,
+        count: usize,
+        artwork: ProjectionArtwork,
+    ) -> impl Iterator<Item = FootprintView<'a>> + 's
+    where
+        'a: 's,
+    {
         let placements = self.project.board.footprints();
         let baseline = self.project.board.baseline.as_ref().filter(|_| start < placements.len() && count > 0);
         if let Some(baseline) = baseline
@@ -750,7 +776,7 @@ impl<'a> BoardView<'a> {
         }
         let index: &'s ProjectionIndex = index;
         let accepted = baseline.zip(index.0.as_deref()).map(|(baseline, nets)| (&**baseline, AcceptedTerminals::Kept(nets)));
-        self.resolve_with(placements.iter().skip(start).take(count), accepted, ProjectionArtwork::All)
+        self.resolve_with(placements.iter().skip(start).take(count), accepted, artwork)
     }
 
     /// Resolve only the placements `keep` accepts, in board order, without constructing
@@ -1503,6 +1529,13 @@ pub(super) fn rectangle_points(footprint: &super::Footprint, center: Point, widt
 /// projection builds it once per captured snapshot instead of once per batch.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ProjectionIndex(Option<Arc<super::update::TerminalNets>>);
+
+impl ProjectionIndex {
+    /// Seed the index with a cooperatively prepared [`TerminalNets`] table.
+    pub(crate) fn from_terminal_nets(nets: Arc<super::update::TerminalNets>) -> Self {
+        Self(Some(nets))
+    }
+}
 
 /// The accepted terminal index one projection reads: built for this traversal, or kept by a
 /// resumable job across batches.

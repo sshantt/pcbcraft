@@ -136,6 +136,28 @@ impl PairIndex {
             order.push(item);
             scratch.push(item);
         }
+        Self::build_async(bounds, order, scratch, &mut ticks, chunk).await
+    }
+
+    /// Build the same hierarchy shape as [`Self::from_bounds`] in resumable constant-time units
+    /// for cooperative callers, suspending after every `chunk` steps.
+    pub(super) async fn from_bounds_async(bounds: Vec<Bounds>, chunk: usize) -> Self {
+        let chunk = chunk.max(1);
+        let n = bounds.len();
+        let mut ticks = 0usize;
+        let mut order = Vec::with_capacity(n);
+        let mut scratch = Vec::with_capacity(n);
+        for item in 0..n {
+            tick(&mut ticks, chunk).await;
+            order.push(item);
+            scratch.push(item);
+        }
+        Self::build_async(bounds, order, scratch, &mut ticks, chunk).await
+    }
+
+    /// Shared iterative post-order async tree builder for [`Self::new_async`] and [`Self::from_bounds_async`].
+    async fn build_async(bounds: Vec<Bounds>, mut order: Vec<usize>, mut scratch: Vec<usize>, ticks: &mut usize, chunk: usize) -> Self {
+        let n = bounds.len();
         // Post-order build with an explicit stack: left subtree, right subtree, then parent,
         // matching the recursion in `build`. The stack holds O(log n) tasks.
         enum Task {
@@ -159,7 +181,7 @@ impl PairIndex {
                     let mut lo = std::array::from_fn::<_, 4, _>(|axis| envelope.center(axis));
                     let mut hi = lo;
                     for &item in &order[offset + 1..offset + len] {
-                        tick(&mut ticks, chunk).await;
+                        tick(ticks, chunk).await;
                         let b = bounds[item];
                         envelope = envelope.union(b);
                         min_item = min_item.min(item);
@@ -178,7 +200,7 @@ impl PairIndex {
                     let axis = (1..4).fold(0, |best, axis| if spread(axis) >= spread(best) { axis } else { best });
                     let less = |a: usize, b: usize| bounds[a].center(axis).total_cmp(&bounds[b].center(axis)).then(a.cmp(&b)).is_lt();
                     let range = offset..offset + len;
-                    merge_sort(&mut order[range.clone()], &mut scratch[range], less, &mut ticks, chunk).await;
+                    merge_sort(&mut order[range.clone()], &mut scratch[range], less, ticks, chunk).await;
                     let pivot = len / 2;
                     tasks.push(Task::Exit(envelope, min_item));
                     tasks.push(Task::Enter(offset + pivot, len - pivot));

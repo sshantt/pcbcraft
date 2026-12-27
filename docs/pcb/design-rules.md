@@ -262,10 +262,14 @@ returns the full resolution explanation for either one selected copper object
 while `layer` and `at` may accompany either form; when `object` is a track,
 arc, or single-layer zone, an explicit `layer` must match that object's layer.
 UUID object inputs are accepted case-insensitively and normalized to canonical
-lowercase in `target.object`. Copper islands with conflicting intended nets or
-an inactive explicit via assignment are rejected rather than silently retargeted;
-pads without projected copper lands (such as unconfigured stackups or
-center-only markers) resolve from their accepted pad membership. Omit `kind` to
+lowercase in `target.object`. `target.net_state` distinguishes `persistent`
+(active registry net), `derived` (schematic net without a persistent record),
+`local` (board-local net assignment without schematic class authority), and
+`unassigned` copper. Copper islands with conflicting intended nets, an inactive
+explicit via assignment, or unprojectable compound pad geometry are rejected
+rather than silently retargeted; pads without projected copper lands (such as
+unconfigured stackups or center-only markers) resolve from their accepted or
+board-local pad membership. Omit `kind` to
 explain all eleven rule kinds together, or pass `kind` to inspect one
 dimension. Pass `"include_non_matching":true` to include rules whose scope does
 not match the target, together with their mismatch axes.

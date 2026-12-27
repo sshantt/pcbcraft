@@ -611,6 +611,21 @@ impl Baseline {
         TerminalNets { baseline: Arc::clone(self), nets }
     }
 
+    /// Cooperative version of [`Self::terminal_nets`] that yields one unit per accepted terminal,
+    /// so incremental preparation never builds a large baseline lookup synchronously in one frame.
+    pub(crate) async fn terminal_nets_async(self: &Arc<Self>) -> TerminalNets {
+        #[cfg(test)]
+        TERMINAL_NET_INDEX_BUILDS.with(|builds| builds.set(builds.get() + 1));
+        let mut nets: BTreeMap<u64, BTreeMap<String, usize>> = BTreeMap::new();
+        for (index, net) in self.nets.iter().enumerate() {
+            for terminal in &net.terminals {
+                super::work::yield_unit().await;
+                nets.entry(terminal.component).or_default().insert(terminal.terminal.clone(), index);
+            }
+        }
+        TerminalNets { baseline: Arc::clone(self), nets }
+    }
+
     /// Resolve frozen selector name by accepted-net index without synthetic fallback text.
     /// Unnamed pad-only, legacy or fallback nets have no selector name.
     pub(crate) fn resolved_net_name(&self, index: usize) -> Option<String> {

@@ -17,9 +17,10 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-/// Maximum bounded contact-builder units advanced per render frame while warming authored copper
-/// memberships for a revision. Keeps large boards responsive while finishing ordinary boards in
-/// one frame without calling the unbounded synchronous island builder.
+/// Maximum cooperative preparation units advanced per render frame while warming authored copper
+/// memberships for a revision. Every phase (terminal indexing, footprint projection, material
+/// validation, contour/arc/index setup, contact walks, root grouping and membership mapping)
+/// debits from this single shared budget.
 const COPPER_PREP_BUDGET: usize = 2048;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,7 +289,11 @@ impl State {
                                     units::label(value_nm, unit)
                                 );
                                 let identity = format!("Rule {} · {}", format_rule_identity(related), format_source(&related["source"]));
-                                let response = ui.add(egui::Label::new(shell::error(header)).wrap());
+                                let response = if rel_status == "less_restrictive" {
+                                    ui.add(egui::Label::new(shell::dim(header)).wrap())
+                                } else {
+                                    ui.add(egui::Label::new(shell::error(header)).wrap())
+                                };
                                 response.on_hover_text(&identity);
                                 ui.add(egui::Label::new(shell::dim(identity)).wrap());
                                 if let Some(reason) = related["reason"].as_str() {

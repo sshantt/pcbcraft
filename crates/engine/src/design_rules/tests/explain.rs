@@ -695,3 +695,346 @@ fn explain_reports_unevaluated_dimensions_and_no_rule_contract() {
     assert_eq!(kind_row(&via_with_layer, "min_via_diameter_nm")["effective_value_nm"], 750_000);
     assert!(via_with_layer.get("unevaluated_scope_dimensions").is_none());
 }
+
+/// F1: When equally ranked hard bounds combine and the stricter bound conflicts with another
+/// dimension, weaker tied rules remain `less_restrictive` (not `conflicting`) in `entries`,
+/// `warnings`, `conflicts` and kind-filtered `related_rules`, while `effective_value_nm` is
+/// `null` and `active_rules` is empty. Covers both minima-vs-max and mirrored maxima-vs-min.
+#[test]
+fn explain_distinguishes_weaker_tied_bounds_from_conflicting_binding_inputs() {
+    let mut s = board_fixture();
+    let board = board_id(&s);
+
+    // Case 1: equal-rank via diameter minima (600_000 weaker, 800_000 binding) vs maximum (700_000).
+    let weak_min = create(&mut s, definition("Weak Min Via", "min_via_diameter_nm", json!({"boards":[board]}), 600_000));
+    let strict_min = create(&mut s, definition("Strict Min Via", "min_via_diameter_nm", json!({"boards":[board]}), 800_000));
+    let max_via = create(&mut s, definition("Max Via", "max_via_diameter_nm", json!({"boards":[board]}), 700_000));
+
+    let min_reply = explain(&mut s, json!({"board":board,"mode":"live","kind":"min_via_diameter_nm"}));
+    let min_row = kind_row(&min_reply, "min_via_diameter_nm");
+    assert_eq!(min_row["status"], "conflict");
+    assert_eq!(min_row["effective_value_nm"], Value::Null);
+    assert_eq!(min_row["active_rules"], json!([]));
+    assert_eq!(min_row["combining"], true);
+
+    let min_entries = min_row["entries"].as_array().unwrap();
+    let strict_entry = min_entries.iter().find(|e| e["id"] == strict_min.to_string()).unwrap();
+    let weak_entry = min_entries.iter().find(|e| e["id"] == weak_min.to_string()).unwrap();
+    assert_eq!(strict_entry["outcome"], "rejected");
+    assert_eq!(strict_entry["status"], "conflicting");
+    assert!(strict_entry["reason"].as_str().unwrap().contains("conflict"), "{strict_entry:#}");
+    assert_eq!(weak_entry["outcome"], "rejected");
+    assert_eq!(weak_entry["status"], "less_restrictive");
+    assert!(weak_entry["reason"].as_str().unwrap().contains("800000"), "{weak_entry:#}");
+
+    let min_warn = &min_row["warnings"].as_array().unwrap()[0]["contributors"].as_array().unwrap();
+    assert_eq!(min_warn.iter().find(|c| c["id"] == strict_min.to_string()).unwrap()["status"], "active");
+    assert_eq!(min_warn.iter().find(|c| c["id"] == weak_min.to_string()).unwrap()["status"], "less_restrictive");
+
+    let min_conflict = &min_row["conflicts"].as_array().unwrap()[0]["contributors"].as_array().unwrap();
+    assert_eq!(min_conflict.iter().find(|c| c["id"] == strict_min.to_string()).unwrap()["status"], "active");
+    assert_eq!(min_conflict.iter().find(|c| c["id"] == weak_min.to_string()).unwrap()["status"], "less_restrictive");
+    assert_eq!(min_conflict.iter().find(|c| c["id"] == max_via.to_string()).unwrap()["status"], "active");
+
+    let max_reply = explain(&mut s, json!({"board":board,"mode":"live","kind":"max_via_diameter_nm"}));
+    let max_related = kind_row(&max_reply, "max_via_diameter_nm")["related_rules"].as_array().unwrap();
+    assert_eq!(max_related.iter().find(|r| r["id"] == strict_min.to_string()).unwrap()["status"], "active");
+    assert_eq!(max_related.iter().find(|r| r["id"] == weak_min.to_string()).unwrap()["status"], "less_restrictive");
+
+    // Case 2 (mirrored maxima): equal-rank via drill maxima (500_000 weaker, 300_000 binding) vs minimum (400_000).
+    let weak_max = create(&mut s, definition("Weak Max Drill", "max_via_drill_nm", json!({"boards":[board]}), 500_000));
+    let strict_max = create(&mut s, definition("Strict Max Drill", "max_via_drill_nm", json!({"boards":[board]}), 300_000));
+    let min_drill = create(&mut s, definition("Min Drill", "min_via_drill_nm", json!({"boards":[board]}), 400_000));
+
+    let drill_max_reply = explain(&mut s, json!({"board":board,"mode":"live","kind":"max_via_drill_nm"}));
+    let drill_max_row = kind_row(&drill_max_reply, "max_via_drill_nm");
+    assert_eq!(drill_max_row["status"], "conflict");
+    assert_eq!(drill_max_row["effective_value_nm"], Value::Null);
+    assert_eq!(drill_max_row["active_rules"], json!([]));
+    assert_eq!(drill_max_row["combining"], true);
+
+    let drill_entries = drill_max_row["entries"].as_array().unwrap();
+    let strict_max_entry = drill_entries.iter().find(|e| e["id"] == strict_max.to_string()).unwrap();
+    let weak_max_entry = drill_entries.iter().find(|e| e["id"] == weak_max.to_string()).unwrap();
+    assert_eq!(strict_max_entry["outcome"], "rejected");
+    assert_eq!(strict_max_entry["status"], "conflicting");
+    assert_eq!(weak_max_entry["outcome"], "rejected");
+    assert_eq!(weak_max_entry["status"], "less_restrictive");
+    assert!(weak_max_entry["reason"].as_str().unwrap().contains("300000"), "{weak_max_entry:#}");
+
+    let drill_warn = &drill_max_row["warnings"].as_array().unwrap()[0]["contributors"].as_array().unwrap();
+    assert_eq!(drill_warn.iter().find(|c| c["id"] == strict_max.to_string()).unwrap()["status"], "active");
+    assert_eq!(drill_warn.iter().find(|c| c["id"] == weak_max.to_string()).unwrap()["status"], "less_restrictive");
+
+    let drill_conflict = &drill_max_row["conflicts"].as_array().unwrap()[0]["contributors"].as_array().unwrap();
+    assert_eq!(drill_conflict.iter().find(|c| c["id"] == strict_max.to_string()).unwrap()["status"], "active");
+    assert_eq!(drill_conflict.iter().find(|c| c["id"] == weak_max.to_string()).unwrap()["status"], "less_restrictive");
+    assert_eq!(drill_conflict.iter().find(|c| c["id"] == min_drill.to_string()).unwrap()["status"], "active");
+
+    let drill_min_reply = explain(&mut s, json!({"board":board,"mode":"live","kind":"min_via_drill_nm"}));
+    let drill_min_related = kind_row(&drill_min_reply, "min_via_drill_nm")["related_rules"].as_array().unwrap();
+    assert_eq!(drill_min_related.iter().find(|r| r["id"] == strict_max.to_string()).unwrap()["status"], "active");
+    assert_eq!(drill_min_related.iter().find(|r| r["id"] == weak_max.to_string()).unwrap()["status"], "less_restrictive");
+}
+
+/// F3: Board-local net assignments on an isolated track and a standalone pad report
+/// `net_state: "local"` without inventing a persistent UUID or matching schematic nets by name,
+/// distinct from genuinely unassigned copper (`net_state: "unassigned"`).
+#[test]
+fn explain_distinguishes_board_local_nets_from_unassigned_and_persistent_copper() {
+    use crate::board::local_nets::{LocalNets, Row as LocalRow};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let mut s = routed_fixture();
+    let board = board_id(&s);
+    let top = copper_layers(&s)[0];
+
+    let (persistent_pad_address, persistent_net_name) = {
+        let v = view(&s);
+        let fp = v.footprints().find(|fp| !fp.component.is_empty()).unwrap();
+        let pad = fp.pads.iter().find(|p| p.net.is_some() && p.copper.is_some()).unwrap();
+        (format!("{}:{}", fp.id, pad.number), pad.net.clone().unwrap())
+    };
+    let cls = class(&mut s, "PersistentOnly");
+    let _persistent_net = assign_pad_to_classes(&mut s, &persistent_pad_address, &[cls]);
+    create(&mut s, definition("Board Clearance", "clearance_nm", json!({"boards":[board]}), 220_000));
+    create(&mut s, definition("Class Clearance", "clearance_nm", json!({"net_classes":[cls]}), 410_000));
+
+    // Place three isolated tracks far from existing footprints: local-assigned, colliding-name local, and unassigned.
+    let add_track = |s: &mut Session, y_nm: i64| -> Uuid {
+        edit(
+            s,
+            crate::ADD_TRACKS,
+            json!({"board":board,"layer":top,"width_nm":250_000,"points":[{"x_nm":-45_000_000,"y_nm":y_nm},{"x_nm":-42_000_000,"y_nm":y_nm}]}),
+        )
+        .unwrap();
+        view(s).tracks().last().unwrap().id
+    };
+    let local_track = add_track(&mut s, -40_000_000);
+    let colliding_local_track = add_track(&mut s, -45_000_000);
+    let unassigned_track = add_track(&mut s, -50_000_000);
+
+    // Add a standalone board-local footprint with pad 1 assigned to LOCAL_ASSIGNED and pad 2 unassigned.
+    let mut project = s.snapshot().unwrap().as_ref().clone();
+    let (local_pad_addr, unassigned_pad_addr) = {
+        let b = Arc::make_mut(&mut project.board);
+        let mut standalone = b.footprints()[0].clone();
+        standalone.id = b.footprints().iter().map(|f| f.id).max().unwrap_or(0) + 1;
+        standalone.component = 0;
+        standalone.board_reference = Some("MH1".into());
+        standalone.mapping = Some(BTreeMap::new());
+        standalone.unconnected_pads = vec!["1".into(), "2".into()];
+        standalone.x_nm = -60_000_000;
+        standalone.y_nm = -60_000_000;
+        let fp_id = standalone.id;
+        b.append(standalone).unwrap();
+        let rows = vec![
+            LocalRow::Net { id: 1, name: "LOCAL_ASSIGNED".into() },
+            LocalRow::Net { id: 2, name: persistent_net_name },
+            LocalRow::Copper { object: local_track, net: 1 },
+            LocalRow::Copper { object: colliding_local_track, net: 2 },
+            LocalRow::Pad { footprint: fp_id, pad: "1".into(), net: 1 },
+        ];
+        b.local_nets = Arc::new(LocalNets::from_rows(rows, b).unwrap());
+        (format!("footprint-{fp_id}:1"), format!("footprint-{fp_id}:2"))
+    };
+    s.open_snapshot(Arc::new(project));
+
+    // Local track, colliding-name local track, and local pad all report `local` without a persistent UUID or class match.
+    for obj in [local_track.to_string(), colliding_local_track.to_string(), local_pad_addr] {
+        let reply = explain(&mut s, json!({"board":board,"object":obj,"mode":"live","kind":"clearance_nm"}));
+        assert_eq!(reply["target"]["net_state"], "local", "{obj}: {reply:#}");
+        assert!(reply["target"].get("net").is_none(), "local net must not invent a persistent UUID: {obj}: {reply:#}");
+        assert_eq!(reply["target"]["net_classes"], json!([]), "{obj}: {reply:#}");
+        assert_eq!(kind_row(&reply, "clearance_nm")["effective_value_nm"], 220_000, "{obj}: {reply:#}");
+    }
+
+    // Genuinely unassigned track and pad continue to report `unassigned`.
+    for obj in [unassigned_track.to_string(), unassigned_pad_addr] {
+        let reply = explain(&mut s, json!({"board":board,"object":obj,"mode":"live","kind":"clearance_nm"}));
+        assert_eq!(reply["target"]["net_state"], "unassigned", "{obj}: {reply:#}");
+        assert!(reply["target"].get("net").is_none(), "{obj}: {reply:#}");
+        assert_eq!(kind_row(&reply, "clearance_nm")["effective_value_nm"], 220_000, "{obj}: {reply:#}");
+    }
+}
+
+/// F4: Unprojectable compound pad geometry is refused identically by cold synchronous MCP
+/// `rules.explain` and an independently warmed `AuthoredCopperPrep` snapshot (caching the same
+/// error rather than silently returning an empty-material contact result).
+#[test]
+fn explain_and_incremental_prep_refuse_invalid_compound_pad_geometry() {
+    use crate::board::{
+        compound_pad::{Anchor, CompoundPad},
+        definition::PadShape,
+        track::AuthoredCopperPrep,
+    };
+    use std::sync::Arc;
+
+    let mut s = routed_fixture();
+    let board = board_id(&s);
+    let top = copper_layers(&s)[0];
+    let pad_center = view(&s).footprints().next().unwrap().pads[0].center;
+    let p2 = Point { x_nm: pad_center.x_nm + 3_000_000, y_nm: pad_center.y_nm };
+    edit(&mut s, crate::ADD_TRACKS, json!({"board":board,"layer":top,"width_nm":250_000,"points":[pad_center, p2]})).unwrap();
+    let track_id = view(&s).tracks().last().unwrap().id;
+    let target = view(&s).target;
+
+    let mut corrupted = s.snapshot().unwrap().as_ref().clone();
+    {
+        let b = Arc::make_mut(&mut corrupted.board);
+        let key = b.footprints()[0].key().unwrap();
+        let def = Arc::make_mut(b.definitions.get_mut(&key).unwrap());
+        def.pads[0].shape = PadShape::Compound {
+            geometry: Arc::new(CompoundPad { anchor: Anchor::Rectangle, primitives: Vec::new() }),
+            offset_nm: 0,
+            paste_anchor_height_nm: None,
+        };
+    }
+
+    // 1. Cold synchronous path (MCP).
+    let mut cold_session = Session::default();
+    cold_session.open_snapshot(Arc::new(corrupted.clone()));
+    let cold_err = cold_session
+        .execute(EXPLAIN, &json!({"board":board,"object":track_id,"mode":"live","kind":"clearance_nm"}))
+        .expect_err("cold MCP rules.explain must refuse unprojectable compound pad");
+    let CommandError::Unavailable(cold_msg) = cold_err else {
+        panic!("expected Unavailable for cold MCP path, got {cold_err:?}");
+    };
+    assert!(cold_msg.contains("Compound material"), "unexpected cold error: {cold_msg}");
+
+    // 2. Independently warmed incremental path (Properties inspector `AuthoredCopperPrep`).
+    let mut warm_session = Session::default();
+    warm_session.open_snapshot(Arc::new(corrupted));
+    let snapshot = warm_session.snapshot().unwrap();
+    let mut prep = AuthoredCopperPrep::new(Arc::clone(&snapshot), target);
+    let mut steps = 0usize;
+    while !prep.step(16) {
+        assert!(prep.last_step_units() <= 16);
+        steps += 1;
+        assert!(steps < 10_000, "incremental prep did not converge");
+    }
+    assert!(snapshot.has_cached_authored_copper(), "error must be cached on snapshot");
+    let warm_err = warm_session
+        .execute(EXPLAIN, &json!({"board":board,"object":track_id,"mode":"live","kind":"clearance_nm"}))
+        .expect_err("warmed inspector snapshot must refuse unprojectable compound pad identically");
+    let CommandError::Unavailable(warm_msg) = warm_err else {
+        panic!("expected Unavailable for warmed path, got {warm_err:?}");
+    };
+    assert_eq!(warm_msg, cold_msg, "cold MCP and warmed inspector must cache and report the exact same geometry error");
+}
+
+/// F5: `AuthoredCopperPrep::step(budget)` enforces a single shared per-step work budget across
+/// every phase and phase transition — both below `PAIRWISE_BELOW` (60-pad footprint + 20 tracks
+/// transitioning from routed to pad walk) and above `PAIRWISE_BELOW` (large indexed board setup,
+/// `PairIndex::from_bounds_async`, walks, and finalization) — and matches synchronous memberships.
+#[test]
+fn authored_copper_prep_strictly_bounds_step_units_across_transitions_and_large_indexed_boards() {
+    use crate::board::track::AuthoredCopperPrep;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    // --- Part A: 60-land footprint + 20 tracks (< PAIRWISE_BELOW = 128), budget = 2048. ---
+    let mut s = routed_fixture();
+    let board = board_id(&s);
+    let top = copper_layers(&s)[0];
+    let target = view(&s).target;
+    for i in 0..20_i64 {
+        let y = 10_000_000 + i * 1_000_000;
+        edit(
+            &mut s,
+            crate::ADD_TRACKS,
+            json!({"board":board,"layer":top,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":y},{"x_nm":5_000_000,"y_nm":y}]}),
+        )
+        .unwrap();
+    }
+    let mut sixty_project = s.snapshot().unwrap().as_ref().clone();
+    {
+        let b = Arc::make_mut(&mut sixty_project.board);
+        let src_key = b.footprints()[0].key().unwrap();
+        let mut def = (*b.definitions.get(&src_key).unwrap()).as_ref().clone();
+        let template = def.pads[0].clone();
+        def.id = "bga-60-test".into();
+        def.pads = (1..=60)
+            .map(|n| {
+                let mut pad = template.clone();
+                pad.number = n.to_string();
+                pad.center = Point { x_nm: (n as i64) * 1_000_000, y_nm: -25_000_000 };
+                pad
+            })
+            .collect();
+        let new_key = (def.library.clone(), def.id.clone(), def.revision);
+        b.definitions.insert(new_key, Arc::new(def));
+        let mut fp = b.footprints()[0].clone();
+        fp.id = b.footprints().iter().map(|f| f.id).max().unwrap_or(0) + 1;
+        fp.component = 0;
+        fp.board_reference = Some("U60".into());
+        fp.definition = "bga-60-test".into();
+        fp.mapping = Some(BTreeMap::new());
+        fp.unconnected_pads = (1..=60).map(|n| n.to_string()).collect();
+        fp.x_nm = 0;
+        fp.y_nm = -25_000_000;
+        b.append(fp).unwrap();
+    }
+
+    let sync_snap = Arc::new(sixty_project.clone());
+    let sync_memberships = sync_snap.authored_copper_memberships(sync_snap.board_view(target).unwrap()).unwrap();
+
+    let inc_snap = Arc::new(sixty_project);
+    let mut prep = AuthoredCopperPrep::new(Arc::clone(&inc_snap), target);
+    assert!(!prep.step(0), "zero budget must do no work and not complete");
+    assert_eq!(prep.last_step_units(), 0);
+    // Step 1 with budget=2048 must NOT complete both routed (1430+) and pad (1890+) walks in one step.
+    assert!(!prep.step(2048), "60-land + 20-track transition must yield before exceeding 2048 units");
+    assert!(prep.last_step_units() <= 2048);
+    let mut steps = 1usize;
+    while !prep.step(2048) {
+        assert!(prep.last_step_units() <= 2048, "step exceeded 2048 budget: {}", prep.last_step_units());
+        steps += 1;
+        assert!(steps < 1000);
+    }
+    assert!(prep.last_step_units() <= 2048);
+    steps += 1;
+    assert!(steps >= 2, "expected multiple bounded steps across routed->pad transition, got {steps}");
+    assert!(prep.total_units() > 3320, "expected aggregate units across all phases > 3320, got {}", prep.total_units());
+    let inc_memberships = inc_snap.authored_copper_memberships(inc_snap.board_view(target).unwrap()).unwrap();
+    assert_eq!(*inc_memberships, *sync_memberships, "incremental prep must match synchronous memberships identically");
+
+    // --- Part B: Large indexed board (>= PAIRWISE_BELOW = 128), tiny budget = 32. ---
+    let mut s_large = routed_fixture();
+    let board_large = board_id(&s_large);
+    let top_large = copper_layers(&s_large)[0];
+    let target_large = view(&s_large).target;
+    for i in 0..150_i64 {
+        let y = 10_000_000 + i * 500_000;
+        edit(
+            &mut s_large,
+            crate::ADD_TRACKS,
+            json!({"board":board_large,"layer":top_large,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":y},{"x_nm":4_000_000,"y_nm":y}]}),
+        )
+        .unwrap();
+    }
+    for i in 0..10_i64 {
+        let at = Point { x_nm: 2_000_000, y_nm: 10_000_000 + i * 500_000 };
+        edit(&mut s_large, crate::ADD_VIA, json!({"board":board_large,"at":at})).unwrap();
+    }
+    let large_project = s_large.snapshot().unwrap().as_ref().clone();
+    let sync_large = Arc::new(large_project.clone());
+    let sync_large_mem = sync_large.authored_copper_memberships(sync_large.board_view(target_large).unwrap()).unwrap();
+
+    let inc_large = Arc::new(large_project);
+    let mut prep_large = AuthoredCopperPrep::new(Arc::clone(&inc_large), target_large);
+    let mut large_steps = 0usize;
+    loop {
+        let done = prep_large.step(32);
+        assert!(prep_large.last_step_units() <= 32, "indexed step exceeded 32-unit budget: {}", prep_large.last_step_units());
+        large_steps += 1;
+        if done {
+            break;
+        }
+        assert!(large_steps < 50_000, "large indexed prep did not converge");
+    }
+    assert!(large_steps > 100, "expected large indexed setup, PairIndex, walks and finalization to span >100 32-unit steps, got {large_steps}");
+    let inc_large_mem = inc_large.authored_copper_memberships(inc_large.board_view(target_large).unwrap()).unwrap();
+    assert_eq!(*inc_large_mem, *sync_large_mem, "indexed incremental prep must match synchronous memberships identically");
+}

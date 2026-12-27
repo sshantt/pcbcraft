@@ -721,7 +721,7 @@ pub(crate) enum CopperMembership {
 }
 
 /// Snapshot-local authored net memberships keyed by routed object UUID and projected pad address.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AuthoredCopperMemberships {
     pub(crate) routed: BTreeMap<Uuid, CopperMembership>,
     pub(crate) pads: BTreeMap<(String, String), CopperMembership>,
@@ -821,6 +821,7 @@ impl Project {
         let computed = (|| -> Result<Arc<AuthoredCopperMemberships>, String> {
             view.require_no_teardrops()?;
             let lands = lands(view);
+            lands.iter().try_for_each(Land::validate_material)?;
             let items = CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
             let (copper, members) = islands_with_arcs(items)?;
             let members = with_logical_pad_contacts(&lands, &copper, members, &DirectPadTies::capture(view));
@@ -831,31 +832,30 @@ impl Project {
     }
 }
 
+type AuthoredCopperFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<Result<Arc<AuthoredCopperMemberships>, String>>> + Send>>;
+
 /// Incremental, budgeted preparation of snapshot-local authored copper memberships.
 ///
-/// Advances footprint land projection, routed copper contacts and direct pad contacts within a
-/// caller-supplied per-frame budget, never triggering an unbounded synchronous full-board build on
-/// the editor thread. Upon completion, installs the result into the snapshot's revision-keyed cache
-/// so `rules.explain` resolves any object on that revision in O(1).
+/// Advances baseline terminal indexing, footprint land projection and material validation,
+/// copper contour/arc/index construction, routed and direct-pad contact walks, root grouping,
+/// and membership finalization under a single shared per-step work budget. Upon completion,
+/// installs the result (or geometry error) into the snapshot's revision-keyed cache so
+/// `rules.explain` resolves any object on that revision in O(1).
 pub struct AuthoredCopperPrep {
     snapshot: Arc<Project>,
     target: super::view::BoardTarget,
-    phase: u8,
-    next_footprint: usize,
-    projection: super::view::ProjectionIndex,
-    lands: Vec<Land>,
-    builder: Option<IslandBuilder>,
+    work: Option<AuthoredCopperFuture>,
     done: bool,
+    #[cfg(test)]
+    last_step_units: usize,
+    #[cfg(test)]
+    total_units: usize,
 }
 
 impl std::fmt::Debug for AuthoredCopperPrep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AuthoredCopperPrep")
-            .field("target", &self.target)
-            .field("phase", &self.phase)
-            .field("next_footprint", &self.next_footprint)
-            .field("done", &self.done)
-            .finish()
+        f.debug_struct("AuthoredCopperPrep").field("target", &self.target).field("done", &self.done).finish()
     }
 }
 
@@ -863,7 +863,20 @@ impl AuthoredCopperPrep {
     /// Start budgeted authored copper membership preparation for one captured board snapshot.
     pub fn new(snapshot: Arc<Project>, target: super::view::BoardTarget) -> Self {
         let done = snapshot.has_cached_authored_copper();
-        Self { snapshot, target, phase: 0, next_footprint: 0, projection: Default::default(), lands: Vec::new(), builder: None, done }
+        let work: Option<AuthoredCopperFuture> = (!done).then(|| {
+            let snap = Arc::clone(&snapshot);
+            Box::pin(prepare_authored_copper(snap, target)) as AuthoredCopperFuture
+        });
+        Self {
+            snapshot,
+            target,
+            work,
+            done,
+            #[cfg(test)]
+            last_step_units: 0,
+            #[cfg(test)]
+            total_units: 0,
+        }
     }
 
     /// Whether preparation has finished and populated the snapshot cache.
@@ -871,87 +884,294 @@ impl AuthoredCopperPrep {
         self.done
     }
 
-    /// Advance preparation by at most `budget` bounded units. Returns `true` once the snapshot's
-    /// authored copper cache is populated (with either memberships or a geometry error).
+    /// Cooperative units consumed by the most recent [`Self::step`] call.
+    #[cfg(test)]
+    pub(crate) fn last_step_units(&self) -> usize {
+        self.last_step_units
+    }
+
+    /// Cumulative cooperative units consumed across all [`Self::step`] calls.
+    #[cfg(test)]
+    pub(crate) fn total_units(&self) -> usize {
+        self.total_units
+    }
+
+    /// Advance preparation by at most `budget` cooperative work units across all phases combined.
+    /// Returns `true` once the snapshot's authored copper cache is populated (with either
+    /// memberships or a geometry error).
     pub fn step(&mut self, budget: usize) -> bool {
+        #[cfg(test)]
+        {
+            self.last_step_units = 0;
+        }
         if self.done || self.snapshot.has_cached_authored_copper() {
             self.done = true;
+            self.work = None;
             return true;
         }
         if budget == 0 {
             return false;
         }
-        let Some(view) = self.snapshot.board_view(self.target) else {
+        let Some(work) = self.work.as_mut() else {
             self.done = true;
             return true;
         };
-        let mut remaining = budget;
-        if self.phase == 0 {
-            if self.next_footprint == 0
-                && let Err(message) = view.require_no_teardrops()
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..budget {
+            #[cfg(test)]
             {
-                self.snapshot.store_authored_copper(Err(message));
-                self.done = true;
-                return true;
+                self.last_step_units += 1;
+                self.total_units += 1;
             }
-            let total_footprints = self.snapshot.board.footprints.len();
-            let batch = remaining.min(32);
-            let before = self.next_footprint;
-            self.lands.extend(lands_from_footprints(view.footprints_batch(&mut self.projection, self.next_footprint, batch)));
-            self.next_footprint = self.next_footprint.saturating_add(batch).min(total_footprints);
-            let used = (self.next_footprint - before).max(1);
-            if self.next_footprint < total_footprints {
-                return false;
-            }
-            let items = CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
-            let mut builder = match IslandBuilder::try_with_arcs(items) {
-                Ok(builder) => builder,
-                Err(message) => {
-                    self.snapshot.store_authored_copper(Err(message));
+            match work.as_mut().poll(&mut context) {
+                std::task::Poll::Ready(result) => {
+                    if let Some(result) = result {
+                        self.snapshot.store_authored_copper(result);
+                    }
+                    self.work = None;
                     self.done = true;
                     return true;
                 }
-            };
-            builder.install_direct_pad_ties(&self.lands, &DirectPadTies::capture(view));
-            self.builder = Some(builder);
-            self.phase = 1;
-            remaining = remaining.saturating_sub(used);
-            if remaining == 0 {
-                return false;
+                std::task::Poll::Pending => {}
             }
-        }
-        if self.phase == 1 {
-            let Some(builder) = self.builder.as_mut() else {
-                self.done = true;
-                return true;
-            };
-            if !builder.step(remaining) {
-                return false;
-            }
-            builder.begin_pad_contacts();
-            self.phase = 2;
-        }
-        if self.phase == 2 {
-            let Some(builder) = self.builder.as_mut() else {
-                self.done = true;
-                return true;
-            };
-            if !builder.step_pads(self.lands.len(), remaining) {
-                return false;
-            }
-            let Some(builder) = self.builder.take() else {
-                self.done = true;
-                return true;
-            };
-            let items = CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
-            let (_, members) = builder.finish_with_arcs(items);
-            let memberships = authored_memberships_from_contacts(&self.snapshot, &self.lands, items, &members);
-            self.snapshot.store_authored_copper(Ok(Arc::new(memberships)));
-            self.done = true;
-            return true;
         }
         false
     }
+}
+
+/// Cooperatively build [`AuthoredCopperMemberships`] yielding once per constant-time unit across
+/// every phase so no single `AuthoredCopperPrep::step(budget)` call can exceed `budget` units.
+async fn prepare_authored_copper(
+    snapshot: Arc<Project>,
+    target: super::view::BoardTarget,
+) -> Option<Result<Arc<AuthoredCopperMemberships>, String>> {
+    let view = snapshot.board_view(target)?;
+    if let Err(message) = view.require_no_teardrops() {
+        return Some(Err(message));
+    }
+
+    // Phase 0: baseline terminal index (if present), footprint land projection and material validation.
+    let terminal_nets = if let Some(baseline) = &snapshot.board.baseline {
+        Some(Arc::new(baseline.terminal_nets_async().await))
+    } else {
+        None
+    };
+    let mut projection = terminal_nets
+        .as_ref()
+        .map_or_else(super::view::ProjectionIndex::default, |nets| super::view::ProjectionIndex::from_terminal_nets(Arc::clone(nets)));
+    let total_footprints = snapshot.board.footprints.len();
+    let mut lands = Vec::new();
+    for fp_idx in 0..total_footprints {
+        super::work::yield_unit().await;
+        let fp_lands: Vec<Land> = view
+            .footprints_copper_batch(&mut projection, fp_idx, 1)
+            .flat_map(|footprint| {
+                let id = footprint.id;
+                footprint.pads.into_iter().flat_map(move |pad| split_lands(&id, pad))
+            })
+            .collect();
+        for land in fp_lands {
+            super::work::yield_unit().await;
+            if let Err(message) = land.validate_material() {
+                return Some(Err(message));
+            }
+            lands.push(land);
+        }
+    }
+
+    // Phase 1: copper shapes, bounds, layers, plated land joins, direct pad ties and PairIndex.
+    let tracks = view.tracks();
+    let vias = view.vias();
+    let arcs = view.arc_tracks();
+    let total_nodes = lands.len() + tracks.len() + vias.len() + arcs.len();
+    let indexed = !compares_every_pair(total_nodes);
+    let mut shapes = Vec::with_capacity(total_nodes);
+    let mut bounds = Vec::with_capacity(total_nodes);
+    let mut layers = Vec::with_capacity(total_nodes);
+    let mut parent = Vec::with_capacity(total_nodes);
+    let mut pair_bounds = if indexed { Vec::with_capacity(total_nodes) } else { Vec::new() };
+
+    for (idx, land) in lands.iter().enumerate() {
+        super::work::yield_unit().await;
+        let shape = CopperShape::Linear(land.contour());
+        if indexed {
+            pair_bounds.push(shape.pair_bounds());
+        }
+        bounds.push(shape.bounds());
+        shapes.push(shape);
+        layers.push(Some(land.layers.clone()));
+        parent.push(idx);
+        if idx > 0 && lands[idx - 1].key == land.key {
+            join(&mut parent, idx - 1, idx);
+        }
+    }
+    for (offset, track) in tracks.iter().enumerate() {
+        super::work::yield_unit().await;
+        let shape = CopperShape::Linear(PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.));
+        if indexed {
+            pair_bounds.push(shape.pair_bounds());
+        }
+        bounds.push(shape.bounds());
+        shapes.push(shape);
+        layers.push(Some(vec![track.layer]));
+        parent.push(lands.len() + offset);
+    }
+    for (offset, via) in vias.iter().enumerate() {
+        super::work::yield_unit().await;
+        let shape = CopperShape::Linear(round_end(via.at, via.diameter_nm as f64 / 2.));
+        if indexed {
+            pair_bounds.push(shape.pair_bounds());
+        }
+        bounds.push(shape.bounds());
+        shapes.push(shape);
+        layers.push(via.span_layers());
+        parent.push(lands.len() + tracks.len() + offset);
+    }
+    for (offset, arc) in arcs.iter().enumerate() {
+        super::work::yield_unit().await;
+        let geom = match ArcGeometry::from_track(arc) {
+            Ok(geom) => geom,
+            Err(message) => return Some(Err(message)),
+        };
+        let shape = CopperShape::Arc(geom);
+        if indexed {
+            pair_bounds.push(shape.pair_bounds());
+        }
+        bounds.push(shape.bounds());
+        shapes.push(shape);
+        layers.push(Some(vec![arc.layer]));
+        parent.push(lands.len() + tracks.len() + vias.len() + offset);
+    }
+
+    let mut direct_pad_ties = Vec::new();
+    if has_placed_net_ties(&snapshot) {
+        let ties = DirectPadTies::capture_async(view).await;
+        if !ties.is_empty() {
+            direct_pad_ties.reserve(lands.len());
+            for land in &lands {
+                super::work::yield_unit().await;
+                direct_pad_ties.push(ties.member(&land.key));
+            }
+        }
+    }
+
+    let index = if indexed { Some(PairIndex::from_bounds_async(pair_bounds, 1).await) } else { None };
+    let mut builder = IslandBuilder::from_prepared(parent, shapes, bounds, layers, index, lands.len(), direct_pad_ties);
+
+    // Phase 2: routed copper contact walk (1 walk unit per cooperative yield).
+    while !builder.step(1) {
+        super::work::yield_unit().await;
+    }
+    super::work::yield_unit().await;
+
+    // Phase 3: direct pad contact walk (1 walk unit per cooperative yield).
+    builder.begin_pad_contacts();
+    while !builder.step_pads(lands.len(), 1) {
+        super::work::yield_unit().await;
+    }
+    super::work::yield_unit().await;
+
+    // Phase 4: root grouping, intrinsic net lookup and island membership finalization.
+    let mut roots = BTreeMap::new();
+    let mut members: Vec<Vec<usize>> = Vec::new();
+    for node in 0..builder.parent.len() {
+        super::work::yield_unit().await;
+        let root = find(&mut builder.parent, node);
+        let next = roots.len();
+        let island = *roots.entry(root).or_insert(next);
+        if island == members.len() {
+            members.push(Vec::new());
+        }
+        members[island].push(node);
+    }
+
+    super::work::yield_unit().await;
+    let intent = snapshot.board_intent_memberships();
+    let jumpers = super::pad_groups::accepted_jumpers_async(view, terminal_nets.as_deref()).await;
+    let graph = terminal_nets.is_none().then(|| snapshot.borrowed_electrical_connectivity());
+    let local = &snapshot.board.local_nets;
+
+    let mut intrinsic = Vec::with_capacity(total_nodes);
+    for land in &lands {
+        super::work::yield_unit().await;
+        let member = super::Pad::parse(&land.key.0, &land.key.1).and_then(|pad| {
+            if let Some((member, _)) = local.pad(pad) {
+                return Some(member);
+            }
+            let assigned = snapshot.board.component_pin_for(pad).and_then(|(component, terminal)| {
+                if let Some(accepted) = terminal_nets.as_deref() {
+                    accepted.get(component, terminal)
+                } else {
+                    graph.as_ref()?.net_index_for(snapshot.component_terminal(component, terminal)?)
+                }
+            });
+            assigned.or_else(|| jumpers.get(&pad.footprint)?.iter().find(|set| set.pads.contains(pad.number.as_str())).map(|set| set.net))
+        });
+        intrinsic.push(member);
+    }
+    for track in tracks {
+        super::work::yield_unit().await;
+        intrinsic.push(local.copper(track.id));
+    }
+    for via in vias {
+        super::work::yield_unit().await;
+        let member = if let Some(address) = via.net_assignment {
+            (snapshot.via_net_state(address) == "active").then(|| intent.ids.get(&address.net).copied()).flatten()
+        } else {
+            local.copper(via.id)
+        };
+        intrinsic.push(member);
+    }
+    for arc in arcs {
+        super::work::yield_unit().await;
+        intrinsic.push(local.copper(arc.id));
+    }
+
+    let items = CopperItems { lands: &lands, tracks, vias, arcs };
+    let mut routed = BTreeMap::new();
+    let mut pads = BTreeMap::new();
+    for nodes in &members {
+        let mut unresolved = false;
+        let mut ids = BTreeSet::new();
+        for &node in nodes {
+            super::work::yield_unit().await;
+            if let Some(via) = node.checked_sub(items.lands.len() + items.tracks.len()).and_then(|i| items.vias.get(i))
+                && via.net_assignment.is_some_and(|a| snapshot.via_net_state(a) != "active")
+            {
+                unresolved = true;
+            }
+            if let Some(member) = intrinsic[node] {
+                ids.insert(member);
+            }
+        }
+        let state = if ids.len() > 1 {
+            CopperMembership::Conflict
+        } else if unresolved {
+            CopperMembership::Unresolved
+        } else if let Some(&member) = ids.first() {
+            CopperMembership::Assigned(member)
+        } else {
+            CopperMembership::Unassigned
+        };
+        for &node in nodes {
+            super::work::yield_unit().await;
+            if let Some(land) = lands.get(node) {
+                pads.entry(land.key.clone())
+                    .and_modify(|existing| {
+                        if matches!(state, CopperMembership::Conflict)
+                            || (matches!(state, CopperMembership::Unresolved) && !matches!(existing, CopperMembership::Conflict))
+                        {
+                            *existing = state;
+                        }
+                    })
+                    .or_insert(state);
+            } else if let Some(id) = routed_id(node, items) {
+                routed.insert(id, state);
+            }
+        }
+    }
+
+    Some(Ok(Arc::new(AuthoredCopperMemberships { routed, pads })))
 }
 
 /// Resolve one intended membership and optional gap reason for each supplied group of contact
@@ -985,18 +1205,21 @@ fn island_memberships(
         .unzip()
 }
 
+/// Project one routed identity from a copper builder node index (lands return `None`).
+fn routed_id(node: usize, items: CopperItems<'_>) -> Option<Uuid> {
+    let index = node.checked_sub(items.lands.len())?;
+    items
+        .tracks
+        .get(index)
+        .map(|t| t.id)
+        .or_else(|| index.checked_sub(items.tracks.len()).and_then(|i| items.vias.get(i)).map(|v| v.id))
+        .or_else(|| index.checked_sub(items.tracks.len() + items.vias.len()).and_then(|i| items.arcs.get(i)).map(|a| a.id))
+}
+
 /// Project routed identities from the node order used by the copper builder: lands first,
 /// then straight tracks, vias, and arcs. Lands do not produce routed identities.
 fn routed_ids<'a>(nodes: &'a [usize], items: CopperItems<'a>) -> impl Iterator<Item = Uuid> + 'a {
-    nodes.iter().filter_map(move |node| {
-        let index = node.checked_sub(items.lands.len())?;
-        items
-            .tracks
-            .get(index)
-            .map(|t| t.id)
-            .or_else(|| index.checked_sub(items.tracks.len()).and_then(|i| items.vias.get(i)).map(|v| v.id))
-            .or_else(|| index.checked_sub(items.tracks.len() + items.vias.len()).and_then(|i| items.arcs.get(i)).map(|a| a.id))
-    })
+    nodes.iter().filter_map(move |&node| routed_id(node, items))
 }
 
 /// Resolve each physical pad's land, layers and net once per snapshot. Markers without
@@ -1504,8 +1727,21 @@ impl IslandBuilder {
     /// Build on the chosen path; tests compare both paths on the same board.
     fn with_path(lands: usize, shapes: Vec<CopperShape>, bounds: Vec<[f64; 4]>, layers: Vec<Option<Vec<Uuid>>>, pairwise: bool) -> Self {
         let index = (!pairwise).then(|| PairIndex::from_bounds(shapes.iter().map(CopperShape::pair_bounds).collect()));
+        Self::from_prepared((0..shapes.len()).collect(), shapes, bounds, layers, index, lands, Vec::new())
+    }
+
+    /// Construct from cooperatively prepared shapes, bounds, plated roots, ties and optional index.
+    fn from_prepared(
+        parent: Vec<usize>,
+        shapes: Vec<CopperShape>,
+        bounds: Vec<[f64; 4]>,
+        layers: Vec<Option<Vec<Uuid>>>,
+        index: Option<PairIndex>,
+        lands: usize,
+        direct_pad_ties: Vec<Option<(usize, usize)>>,
+    ) -> Self {
         Self {
-            parent: (0..shapes.len()).collect(),
+            parent,
             shapes,
             bounds,
             layers,
@@ -1513,7 +1749,7 @@ impl IslandBuilder {
             search: Search::default(),
             node: lands,
             nearby: Nearby::Lookup,
-            direct_pad_ties: Vec::new(),
+            direct_pad_ties,
             #[cfg(test)]
             walk_work: WalkWork::default(),
         }
