@@ -1185,6 +1185,35 @@ fn directive_merge_preserves_manual_takeovers_and_concurrent_manual_assignments(
         assert!(project.net_registry.record(net).unwrap().class_bindings.is_empty());
         assert_eq!(project.boards().next().unwrap().tracks().len(), 1);
     }
+    // Conversion from manual base class vs manual class removal on the opposite copy.
+    let class_removed_from_manual = edited(&manual_assign, |session| {
+        let project = session.project().unwrap();
+        let target = json!({"kind": "persistent", "project": project.id(), "scope": project.net_scope(), "net": net});
+        apply(session, crate::nets::SET_CLASSES, json!({"target": target, "classes": []}));
+    });
+    for (ours, theirs) in [(&converted_class, &class_removed_from_manual), (&class_removed_from_manual, &converted_class)] {
+        let merged = merge(&manual_assign, ours, theirs, None).unwrap();
+        let parsed = parse(&merged.documents).unwrap();
+        assert!(board(&parsed).unwrap().get("applied_directives").is_none());
+        let mut session = open(&merged.documents);
+        let project = session.project().unwrap();
+        assert_eq!(project.schematic_directives().len(), 1);
+        assert!(project.board.applied_directives.is_empty());
+        assert!(project.net_registry.record(net).unwrap().class_bindings.is_empty());
+        let inspected = session.inspect();
+        assert!(inspected["project"]["boards"][0].get("applied_directives").is_none());
+        assert_eq!(inspected["project"]["directives_needing_review"], json!([]));
+        let preview = session.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision": session.revision()})).unwrap();
+        assert_eq!(preview["board_update_preview"]["can_apply"], true, "{preview}");
+        assert_eq!(preview["board_update_preview"]["directives"]["changed"], true, "{preview}");
+        assert_eq!(preview["board_update_preview"]["directives"]["conflicts"], json!([]), "{preview}");
+        update_board(&mut session);
+        let project = session.project().unwrap();
+        assert_eq!(project.board.applied_directives.classes.len(), 1);
+        assert_eq!(project.net_registry.record(net).unwrap().class_bindings, expected_class);
+        let after_preview = session.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision": session.revision()})).unwrap();
+        assert_eq!(after_preview["board_update_preview"]["directives"]["changed"], false, "{after_preview}");
+    }
 
     // One-sided conversion from manual base rule to identical managed rule vs unrelated track edit.
     let converted_rule = edited(&manual_rule_from_seed, |session| {
@@ -1212,6 +1241,64 @@ fn directive_merge_preserves_manual_takeovers_and_concurrent_manual_assignments(
         assert!(project.design_rules().is_empty());
         assert_eq!(project.boards().next().unwrap().tracks().len(), 1);
     }
+    // F1: Conversion from manual base rule vs manual rule deletion must revoke the unbacked
+    // applied rule rather than resurrecting the deleted rule or leaving phantom ownership.
+    let rule_removed_from_manual = edited(&manual_rule_from_seed, |session| {
+        apply(session, crate::design_rules::REMOVE, json!({"rule": expected_rule.id}));
+    });
+    for (ours, theirs) in [(&converted_rule, &rule_removed_from_manual), (&rule_removed_from_manual, &converted_rule)] {
+        let merged = merge(&manual_rule_from_seed, ours, theirs, None).unwrap();
+        let parsed = parse(&merged.documents).unwrap();
+        assert!(board(&parsed).unwrap().get("applied_directives").is_none());
+        let mut session = open(&merged.documents);
+        let project = session.project().unwrap();
+        assert_eq!(project.schematic_directives().len(), 1);
+        assert!(project.design_rules().is_empty());
+        assert!(project.board.applied_directives.is_empty());
+        let inspected = session.inspect();
+        assert_eq!(inspected["project"]["design_rules"], json!([]));
+        assert!(inspected["project"]["boards"][0].get("applied_directives").is_none());
+        assert_eq!(inspected["project"]["directives_needing_review"], json!([]));
+        let preview = session.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision": session.revision()})).unwrap();
+        assert_eq!(preview["board_update_preview"]["can_apply"], true, "{preview}");
+        assert_eq!(preview["board_update_preview"]["directives"]["changed"], true, "{preview}");
+        assert_eq!(preview["board_update_preview"]["directives"]["conflicts"], json!([]), "{preview}");
+        update_board(&mut session);
+        let project = session.project().unwrap();
+        assert_eq!(project.design_rules(), std::slice::from_ref(&expected_rule));
+        assert_eq!(project.board.applied_directives.rules.len(), 1);
+        assert_eq!(project.board.applied_directives.rules[0].rule, expected_rule.id);
+        let after_preview = session.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision": session.revision()})).unwrap();
+        assert_eq!(after_preview["board_update_preview"]["directives"]["changed"], false, "{after_preview}");
+    }
+    // Conversion from manual base rule vs manual rule edit preserves the edited manual rule and
+    // revokes the stale applied rule so Update PCB flags the conflict instead of holding ownership.
+    let rule_edited_from_manual = edited(&manual_rule_from_seed, |session| {
+        let definition = json!({
+            "name": expected_rule.name,
+            "kind": expected_rule.kind,
+            "scope": expected_rule.scope,
+            "value_nm": 300_000,
+            "priority": expected_rule.priority,
+            "enabled": expected_rule.enabled
+        });
+        apply(session, crate::design_rules::UPDATE, json!({"rule": expected_rule.id, "definition": definition}));
+    });
+    for (ours, theirs) in [(&converted_rule, &rule_edited_from_manual), (&rule_edited_from_manual, &converted_rule)] {
+        let merged = merge(&manual_rule_from_seed, ours, theirs, None).unwrap();
+        let parsed = parse(&merged.documents).unwrap();
+        assert!(board(&parsed).unwrap().get("applied_directives").is_none());
+        let mut session = open(&merged.documents);
+        let project = session.project().unwrap();
+        assert_eq!(project.schematic_directives().len(), 1);
+        assert!(project.board.applied_directives.is_empty());
+        assert_eq!(project.design_rules().len(), 1);
+        assert_eq!(project.design_rules()[0].value_nm, 300_000);
+        assert_eq!(project.design_rules()[0].revision, 2);
+        let preview = session.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision": session.revision()})).unwrap();
+        assert_eq!(preview["board_update_preview"]["can_apply"], false, "{preview}");
+        assert!(!preview["board_update_preview"]["directives"]["conflicts"].as_array().unwrap().is_empty());
+    }
 
     // One-sided conversion from manual base pair to identical managed pair vs unrelated track edit.
     let converted_pair = edited(&manual_pair_from_seed, |session| {
@@ -1238,6 +1325,112 @@ fn directive_merge_preserves_manual_takeovers_and_concurrent_manual_assignments(
         assert!(project.board.applied_directives.is_empty());
         assert!(project.differential_pairs().is_empty());
         assert_eq!(project.boards().next().unwrap().tracks().len(), 1);
+    }
+    // F2: Conversion from manual base pair vs manual pair deletion must revoke the unbacked
+    // applied pair and pair gap target; recreating via reviewed Update PCB preserves historical
+    // matching-group member IDs.
+    let pair_removed_from_manual = edited(&manual_pair_from_seed, |session| {
+        apply(session, crate::nets::REMOVE_PAIR, json!({"pair": expected_pair.id}));
+    });
+    for (ours, theirs) in [(&converted_pair, &pair_removed_from_manual), (&pair_removed_from_manual, &converted_pair)] {
+        let merged = merge(&manual_pair_from_seed, ours, theirs, None).unwrap();
+        let parsed = parse(&merged.documents).unwrap();
+        assert!(board(&parsed).unwrap().get("applied_directives").is_none());
+        assert!(board(&parsed).unwrap().get("electrical_targets").is_none());
+        let mut session = open(&merged.documents);
+        let project = session.project().unwrap();
+        assert_eq!(project.schematic_directives().len(), 1);
+        assert!(project.differential_pairs().is_empty());
+        assert!(project.board.applied_directives.is_empty());
+        assert!(project.board.electrical_targets.is_empty());
+        let inspected = session.inspect();
+        assert!(inspected["project"]["boards"][0].get("applied_directives").is_none());
+        assert!(inspected["project"]["boards"][0].get("electrical_targets").is_none());
+        assert_eq!(inspected["project"]["directives_needing_review"], json!([]));
+        let preview = session.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision": session.revision()})).unwrap();
+        assert_eq!(preview["board_update_preview"]["can_apply"], true, "{preview}");
+        assert_eq!(preview["board_update_preview"]["directives"]["changed"], true, "{preview}");
+        assert_eq!(preview["board_update_preview"]["directives"]["conflicts"], json!([]), "{preview}");
+        update_board(&mut session);
+        let project = session.project().unwrap();
+        assert_eq!(project.differential_pairs(), std::slice::from_ref(&expected_pair));
+        assert_eq!(project.board.applied_directives.pairs.len(), 1);
+        assert_eq!(project.board.applied_directives.pairs[0].pair, expected_pair.id);
+        assert_eq!(project.board.electrical_targets.len(), 1);
+        let after_preview = session.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision": session.revision()})).unwrap();
+        assert_eq!(after_preview["board_update_preview"]["directives"]["changed"], false, "{after_preview}");
+    }
+    // Historical matching-group member preservation when the removing side also referenced the
+    // deleted manual pair in a matching group.
+    let pair_removed_with_history = edited(&manual_pair_from_seed, |session| {
+        apply(
+            session,
+            crate::board::matching_groups::CREATE,
+            json!({
+                "name": "Hist",
+                "members": [{"kind": "net", "net": nets[2]}, {"kind": "pair", "pair": expected_pair.id}],
+                "tolerance": {"kind": "absolute", "length_nm": 500_000}
+            }),
+        );
+        apply(session, crate::nets::REMOVE_PAIR, json!({"pair": expected_pair.id}));
+    });
+    let historical_member = json!({"kind": "pair", "pair": expected_pair.id});
+    for (ours, theirs) in [(&converted_pair, &pair_removed_with_history), (&pair_removed_with_history, &converted_pair)] {
+        let merged = merge(&manual_pair_from_seed, ours, theirs, None).unwrap();
+        let parsed = parse(&merged.documents).unwrap();
+        assert!(board(&parsed).unwrap().get("applied_directives").is_none());
+        assert!(board(&parsed).unwrap().get("electrical_targets").is_none());
+        let mut session = open(&merged.documents);
+        let project = session.project().unwrap();
+        assert!(project.differential_pairs().is_empty());
+        assert!(project.board.applied_directives.is_empty());
+        assert!(project.board.electrical_targets.is_empty());
+        let groups_before = project.inspect_matching_groups();
+        assert_eq!(groups_before.len(), 1);
+        assert_eq!(groups_before[0]["historical_members"], json!([historical_member]));
+        let preview = session.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision": session.revision()})).unwrap();
+        assert_eq!(preview["board_update_preview"]["can_apply"], true, "{preview}");
+        assert_eq!(preview["board_update_preview"]["directives"]["changed"], true, "{preview}");
+        update_board(&mut session);
+        let project = session.project().unwrap();
+        assert_eq!(project.differential_pairs().len(), 1);
+        let recreated = &project.differential_pairs()[0];
+        assert_ne!(recreated.id, expected_pair.id);
+        assert_eq!((recreated.positive, recreated.negative, recreated.name.as_str()), (net, neg, "Link"));
+        assert_eq!(project.board.applied_directives.pairs.len(), 1);
+        assert_eq!(project.board.applied_directives.pairs[0].pair, recreated.id);
+        let groups_after = project.inspect_matching_groups();
+        assert_eq!(groups_after[0]["historical_members"], json!([historical_member]));
+        let report = session.execute(crate::board::matching_groups::report::REPORT, &json!({})).unwrap();
+        let row = &report["matching_group_report"]["groups"][0]["members"][1];
+        assert_eq!(row["member"], historical_member);
+        assert_eq!(row["status"], "unavailable", "{row}");
+    }
+    // Conversion from manual base pair vs manual pair edit preserves the edited manual pair and
+    // revokes the stale applied pair so directive review flags the mismatch.
+    let pair_edited_from_manual = edited(&manual_pair_from_seed, |session| {
+        apply(
+            session,
+            crate::nets::UPDATE_PAIR,
+            json!({"pair": expected_pair.id, "positive": expected_pair.positive, "negative": expected_pair.negative, "name": "ManualLink"}),
+        );
+    });
+    for (ours, theirs) in [(&converted_pair, &pair_edited_from_manual), (&pair_edited_from_manual, &converted_pair)] {
+        let merged = merge(&manual_pair_from_seed, ours, theirs, None).unwrap();
+        let parsed = parse(&merged.documents).unwrap();
+        assert!(board(&parsed).unwrap().get("applied_directives").is_none());
+        assert!(board(&parsed).unwrap().get("electrical_targets").is_none());
+        let mut session = open(&merged.documents);
+        let project = session.project().unwrap();
+        assert_eq!(project.schematic_directives().len(), 1);
+        assert!(project.board.applied_directives.is_empty());
+        assert!(project.board.electrical_targets.is_empty());
+        assert_eq!(project.differential_pairs().len(), 1);
+        assert_eq!(project.differential_pairs()[0].name, "ManualLink");
+        assert_eq!(session.inspect()["project"]["directives_needing_review"], json!([uuid::Uuid::from_u128(11)]));
+        let preview = session.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision": session.revision()})).unwrap();
+        assert_eq!(preview["board_update_preview"]["can_apply"], false, "{preview}");
+        assert!(!preview["board_update_preview"]["directives"]["conflicts"].as_array().unwrap().is_empty());
     }
 }
 

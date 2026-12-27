@@ -184,12 +184,23 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
     }
     let accepted = accepted_state(&mut merged, [&base_json, &our_json, &their_json], [&our_project, &their_project])?;
 
+    let mut merged_applied: Option<AppliedDirectives> = None;
     for (path, document) in &mut merged {
         if path == "board.json" || path.ends_with("/board.json") {
             // Only newer headers allow the explicit history bit. Carry it outside the trial
             // documents so a downgrade can open under /60, which records it implicitly.
             if let Some(fields) = document.as_object_mut() {
                 fields.remove("pad_override_format");
+                // Carry merged directive ownership across trial decoding so
+                // `reconcile_directive_ownership` can reconcile it against the merged rules,
+                // classes and pairs before final validation and encoding.
+                if let Some(applied) = fields.remove("applied_directives") {
+                    let parsed: AppliedDirectives = serde_json::from_value(applied).map_err(|error| format!("{path}: {error}"))?;
+                    if parsed.is_empty() {
+                        return Err(Refusal::Invalid(format!("{path}: applied directives require a board and a nonempty record")));
+                    }
+                    merged_applied = Some(parsed);
+                }
             }
             // Disjoint resets can remove the last custom limits even though both inputs used rules/2.
             if let Some(rules) = document.get_mut("rules")
@@ -207,6 +218,9 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
         mixed.push(ENTRY_POINT.to_owned());
     }
     let mut project = open_merged(&mut documents, &restored, &mixed, owns_comments).map_err(fits)?;
+    if let Some(applied) = merged_applied {
+        Arc::make_mut(&mut Arc::make_mut(&mut project).board).applied_directives = Arc::new(applied);
+    }
     // Either copy's claim on the `comments` folder stays, also when no comment is left. A format
     // that was only tried to open the project, such as `/79`, adds no claim of its own.
     if project.owns_comments != owns_comments {
@@ -845,8 +859,9 @@ fn owns_rule(board: Option<Uuid>, applied: &BTreeMap<Uuid, &AppliedRule>, rule: 
 }
 
 /// Preserve directive-owned rules that one copy manually took over while the other deleted the
-/// directive, and detach directive ownership when either side contributed a new, changed or
-/// detached manual rule matching the merged rule.
+/// directive, and detach directive ownership when a merged applied rule has no matching board
+/// rule or either side contributed a new, changed or detached manual rule matching the merged
+/// rule.
 fn reconcile_directive_rules(base: &Project, ours: &Project, theirs: &Project, merged: &mut Arc<Project>) {
     if base.board.applied_directives.rules.is_empty() && merged.board.applied_directives.rules.is_empty() {
         return;
@@ -877,8 +892,12 @@ fn reconcile_directive_rules(base: &Project, ours: &Project, theirs: &Project, m
     }
 
     for item in &merged.board.applied_directives.rules {
-        let Some(merged_rule) = find_rule(merged, item.rule) else { continue };
+        let Some(merged_rule) = find_rule(merged, item.rule) else {
+            revoke.insert(item.rule);
+            continue;
+        };
         if !merged_board.is_some_and(|board| item.matches_rule(merged_rule, board)) {
+            revoke.insert(item.rule);
             continue;
         }
         let base_manual = find_rule(base, item.rule).is_some_and(|rule| rule == merged_rule && !owns_rule(base_board, &base_applied, rule));
@@ -918,8 +937,9 @@ fn owns_pair(applied: &BTreeMap<Uuid, &AppliedPair>, pair: &Pair) -> bool {
 }
 
 /// Preserve directive-owned pairs that one copy manually took over while the other deleted the
-/// directive, and detach directive ownership when either side contributed a new, changed or
-/// detached manual pair matching the merged pair.
+/// directive, and detach directive ownership (and its unbacked accepted pair target) when a
+/// merged applied pair has no matching registered pair or either side contributed a new, changed
+/// or detached manual pair matching the merged pair.
 fn reconcile_directive_pairs(base: &Project, ours: &Project, theirs: &Project, merged: &mut Arc<Project>) {
     if base.board.applied_directives.pairs.is_empty() && merged.board.applied_directives.pairs.is_empty() {
         return;
@@ -930,6 +950,7 @@ fn reconcile_directive_pairs(base: &Project, ours: &Project, theirs: &Project, m
 
     let mut restore: Vec<Arc<Pair>> = Vec::new();
     let mut revoke: BTreeSet<Uuid> = BTreeSet::new();
+    let mut revoke_pair_targets: BTreeSet<Uuid> = BTreeSet::new();
     for item in &base.board.applied_directives.pairs {
         let Some(base_pair) = find_pair(base, item.pair) else { continue };
         if !item.matches_pair_fields(base_pair) || find_pair(merged, item.pair).is_some() {
@@ -946,8 +967,14 @@ fn reconcile_directive_pairs(base: &Project, ours: &Project, theirs: &Project, m
     }
 
     for item in &merged.board.applied_directives.pairs {
-        let Some(merged_pair) = find_pair(merged, item.pair) else { continue };
+        let Some(merged_pair) = find_pair(merged, item.pair) else {
+            revoke.insert(item.pair);
+            revoke_pair_targets.insert(item.directive);
+            continue;
+        };
         if !item.matches_pair_fields(merged_pair) {
+            revoke.insert(item.pair);
+            revoke_pair_targets.insert(item.directive);
             continue;
         }
         let base_manual = find_pair(base, item.pair).is_some_and(|pair| pair == merged_pair && !owns_pair(&base_applied, pair));
@@ -961,7 +988,7 @@ fn reconcile_directive_pairs(base: &Project, ours: &Project, theirs: &Project, m
         }
     }
 
-    if restore.is_empty() && revoke.is_empty() {
+    if restore.is_empty() && revoke.is_empty() && revoke_pair_targets.is_empty() {
         return;
     }
     let project = Arc::make_mut(merged);
@@ -975,5 +1002,20 @@ fn reconcile_directive_pairs(base: &Project, ours: &Project, theirs: &Project, m
     }
     if !revoke.is_empty() && project.board.applied_directives.pairs.iter().any(|item| revoke.contains(&item.pair)) {
         Arc::make_mut(&mut Arc::make_mut(&mut project.board).applied_directives).pairs.retain(|item| !revoke.contains(&item.pair));
+    }
+    if !revoke_pair_targets.is_empty()
+        && project
+            .board
+            .electrical_targets
+            .iter()
+            .any(|target| revoke_pair_targets.contains(&target.id) && target.entries.iter().any(|entry| matches!(entry, Entry::Pair { .. })))
+    {
+        let targets = Arc::make_mut(&mut Arc::make_mut(&mut project.board).electrical_targets);
+        targets.retain_mut(|target| {
+            if revoke_pair_targets.contains(&target.id) {
+                target.entries.retain(|entry| !matches!(entry, Entry::Pair { .. }));
+            }
+            !target.entries.is_empty()
+        });
     }
 }
