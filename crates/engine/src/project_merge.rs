@@ -649,14 +649,13 @@ fn reconcile_directive_classes(base: &Project, ours: &Project, theirs: &Project,
         map.get(&(binding.origin, binding.class)).is_some_and(|entry| entry.owns(net, binding.origin))
     };
     let orphaned = |net: Uuid, binding: &ClassBinding| {
-        owns(&base_owned, net, binding)
-            && owns(&ours_owned, net, binding)
-            && owns(&theirs_owned, net, binding)
-            && !owns(&merged_owned, net, binding)
+        owns(&base_owned, net, binding) && owns(&ours_owned, net, binding) && owns(&theirs_owned, net, binding) && !owns(&merged_owned, net, binding)
     };
-    let needs_prune = merged.net_registry.records.iter().any(|record| {
-        matches!(record.state, State::Active {}) && record.class_bindings.iter().any(|binding| orphaned(record.id, binding))
-    });
+    let needs_prune = merged
+        .net_registry
+        .records
+        .iter()
+        .any(|record| matches!(record.state, State::Active {}) && record.class_bindings.iter().any(|binding| orphaned(record.id, binding)));
     if !needs_prune {
         return;
     }

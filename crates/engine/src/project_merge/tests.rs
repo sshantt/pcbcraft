@@ -814,10 +814,8 @@ fn directive_merge_reconciles_two_owner_opposite_class_deletions() {
     let manual_class = decode_documents(&base_extra).unwrap().net_classes().definitions.iter().find(|c| c.name == "ManualOnly").unwrap().id;
     let extra_keep_d2 = with_applied_directives(&base_extra, json!([d2]));
     let extra_keep_d1 = with_applied_directives(&base_extra, json!([d1]));
-    let mut expected_bindings = vec![
-        crate::nets::ClassBinding { class, origin: other_net },
-        crate::nets::ClassBinding { class: manual_class, origin: net },
-    ];
+    let mut expected_bindings =
+        vec![crate::nets::ClassBinding { class, origin: other_net }, crate::nets::ClassBinding { class: manual_class, origin: net }];
     expected_bindings.sort();
     for (ours, theirs) in [(&extra_keep_d2, &extra_keep_d1), (&extra_keep_d1, &extra_keep_d2)] {
         let merged = merge(&base_extra, ours, theirs, None).unwrap();
