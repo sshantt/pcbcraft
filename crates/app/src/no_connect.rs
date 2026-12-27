@@ -1583,9 +1583,6 @@ mod tests {
             truncated: true,
             tie_appearances_truncated: false,
         };
-        assert_eq!(
-            notices_for(&fallback),
-            vec!["Showing 1 of 1 net name findings and 0 of 0 accepted net ties; some details are omitted."]
-        );
+        assert_eq!(notices_for(&fallback), vec!["Showing 1 of 1 net name findings and 0 of 0 accepted net ties; some details are omitted."]);
     }
 }
