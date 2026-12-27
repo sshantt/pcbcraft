@@ -1294,11 +1294,10 @@ fn authored_copper_prep_and_pad_preflight_avoid_synchronous_terminal_index_rebui
         });
         let tie_key = (def.library.clone(), def.id.clone(), def.revision);
         physical.definitions.insert(tie_key, Arc::new(def));
-        let mut next_id = physical.footprints().iter().map(|f| f.id).max().unwrap_or(0) + 1;
-        for i in 0..6_i64 {
+        let base_id = physical.footprints().iter().map(|f| f.id).max().unwrap_or(0) + 1;
+        for (i, next_id) in (0..6_i64).zip(base_id..) {
             let mut fp = physical.footprints()[0].clone();
             fp.id = next_id;
-            next_id += 1;
             fp.component = 0;
             fp.board_reference = Some(format!("NT{}", i + 1));
             fp.definition = "net-tie-test".into();
