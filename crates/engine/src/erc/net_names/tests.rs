@@ -1046,7 +1046,7 @@ fn declared_net_tie_metering_discard_truncation_and_budget() {
         })
         .collect();
     let sym_doc = json!({
-        "format": "pcbcraft-symbol/1",
+        "format": "pcbcraft-symbol/8",
         "id": "wide-tie-sym",
         "revision": 1,
         "name": "Wide tie",
@@ -1061,7 +1061,7 @@ fn declared_net_tie_metering_discard_truncation_and_budget() {
         .map(|(i, n)| {
             json!({
                 "number": n,
-                "center": { "x_nm": i64::try_from(i).unwrap() * 2_000_000, "y_nm": 0 },
+                "center": { "x_nm": i64::try_from(i % 10).unwrap() * 2_000_000, "y_nm": i64::try_from(i / 10).unwrap() * 2_000_000 },
                 "width_nm": 1_000_000,
                 "height_nm": 1_000_000,
                 "rotation": 0,
@@ -1161,7 +1161,7 @@ fn declared_net_tie_metering_discard_truncation_and_budget() {
         .collect();
     let mterminals: Vec<_> = (1..=18).map(|i| json!({"id": i.to_string(), "electrical_type": "passive"})).collect();
     let msym = json!({
-        "format": "pcbcraft-symbol/4",
+        "format": "pcbcraft-symbol/8",
         "id": "multi-tie-sym",
         "revision": 1,
         "name": "Multi tie",
