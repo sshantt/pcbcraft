@@ -2260,7 +2260,8 @@ fn erc_dialog_mixed_complete_conflict_and_appearance_truncated_tie_attributes_om
     }
     let (p1, p2) = {
         let p = app.session.project().unwrap();
-        let syms = p.for_sheet(target).unwrap().symbols();
+        let view = p.for_sheet(target).unwrap();
+        let syms = view.symbols();
         (syms[0].pins()[0], syms[1].pins()[0])
     };
     for (name, at) in [("AGND", p1), ("GND", p2)] {
