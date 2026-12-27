@@ -706,12 +706,12 @@ fn erc_net_name_findings_are_visible_without_mcp_inspection() {
 /// zero conflict findings and without changing revision, snapshot or undo history.
 #[test]
 fn erc_declared_net_tie_is_reported_through_mcp_without_mutation() {
-    use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_RESISTOR, board::definition::USER_ARTWORK_FORMAT, erc, library::LIBRARY_FORMAT, net_labels};
+    use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_RESISTOR, erc, library::LIBRARY_FORMAT, net_labels};
     let mut s = Session::default();
     s.apply("project.new", &json!({})).unwrap();
     let manifest = json!({"format": LIBRARY_FORMAT, "id": "mcp-tie", "name": "MCP tie", "license": "MIT OR Apache-2.0"});
     let footprint = json!({
-        "format": USER_ARTWORK_FORMAT,
+        "format": "pcbcraft-footprint/14",
         "library": "mcp-tie",
         "id": "tie-2",
         "revision": 1,

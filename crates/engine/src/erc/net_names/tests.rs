@@ -707,7 +707,8 @@ fn declared_net_tie_accepts_agnd_and_gnd_while_plain_wire_and_bypass_short_warn(
     apply(&mut s, PLACE_RESISTOR, json!({"sheet": sheet.id(), "x_nm": 0, "y_nm": 0}));
     let (component, symbol_id, symbol_at, pins) = {
         let p = s.project().unwrap();
-        let sym = &p.for_sheet(sheet).unwrap().symbols()[0];
+        let view = p.for_sheet(sheet).unwrap();
+        let sym = &view.symbols()[0];
         (sym.component_id(), sym.id(), sym.position, sym.pins().to_vec())
     };
     let (agnd_end, _) = label(&mut s, sheet, "AGND", "local", pins[0]);
@@ -799,7 +800,8 @@ fn declared_net_tie_board_placement_legacy_and_few_authored_labels() {
     apply(&mut s, PLACE_RESISTOR, json!({"sheet": sheet.id(), "x_nm": 0, "y_nm": 0}));
     let (component, pins) = {
         let p = s.project().unwrap();
-        let sym = &p.for_sheet(sheet).unwrap().symbols()[0];
+        let view = p.for_sheet(sheet).unwrap();
+        let sym = &view.symbols()[0];
         (sym.component_id(), sym.pins().to_vec())
     };
     label(&mut s, sheet, "AGND", "local", pins[0]);
@@ -824,7 +826,7 @@ fn declared_net_tie_board_placement_legacy_and_few_authored_labels() {
     let mut legacy = s.project().unwrap().clone();
     Arc::make_mut(&mut legacy.board).assignments.clear();
     let mut legacy_session = Session::default();
-    legacy_session.open_snapshot(legacy);
+    legacy_session.open_snapshot(Arc::new(legacy));
     let legacy_report = assert_batched_parity(&legacy_session, 1);
     assert_eq!(legacy_report.net_names().unwrap().total_net_ties, 1);
     assert_eq!(legacy_report.net_names().unwrap().net_ties[0].group, "bridge");
@@ -839,7 +841,8 @@ fn declared_net_tie_board_placement_legacy_and_few_authored_labels() {
     apply(&mut unnamed, PLACE_RESISTOR, json!({"sheet": usheet.id(), "x_nm": 20 * G, "y_nm": 0}));
     let (tie_comp, t1, t2, left_pin, right_pin) = {
         let p = unnamed.project().unwrap();
-        let syms = p.for_sheet(usheet).unwrap().symbols();
+        let view = p.for_sheet(usheet).unwrap();
+        let syms = view.symbols();
         (
             syms[0].component_id(),
             syms[0].terminals()[0].inspect(),
@@ -885,7 +888,8 @@ fn declared_net_tie_leaves_unrelated_label_checks_unaffected() {
     apply(&mut s, PLACE_RESISTOR, json!({"sheet": sheet.id(), "x_nm": 0, "y_nm": 0}));
     let (component, pins) = {
         let p = s.project().unwrap();
-        let sym = &p.for_sheet(sheet).unwrap().symbols()[0];
+        let view = p.for_sheet(sheet).unwrap();
+        let sym = &view.symbols()[0];
         (sym.component_id(), sym.pins().to_vec())
     };
     label(&mut s, sheet, "AGND", "local", pins[0]);
@@ -943,7 +947,8 @@ fn declared_net_tie_metering_discard_truncation_and_budget() {
         apply(&mut many, PLACE_RESISTOR, json!({"sheet": sheet.id(), "x_nm": x, "y_nm": y}));
         let (component, pins) = {
             let p = many.project().unwrap();
-            let sym = p.for_sheet(sheet).unwrap().symbols().last().unwrap();
+            let view = p.for_sheet(sheet).unwrap();
+            let sym = view.symbols().last().unwrap();
             (sym.component_id(), sym.pins().to_vec())
         };
         label(&mut many, sheet, "AGND", "local", pins[0]);
@@ -1092,7 +1097,8 @@ fn declared_net_tie_metering_discard_truncation_and_budget() {
     );
     let (wcomp, wpins) = {
         let p = wide.project().unwrap();
-        let sym = &p.for_sheet(wsheet).unwrap().symbols()[0];
+        let view = p.for_sheet(wsheet).unwrap();
+        let sym = &view.symbols()[0];
         (sym.component_id(), sym.pins().to_vec())
     };
     let mapping: serde_json::Map<String, Value> = pin_nums.iter().map(|n| (n.clone(), json!(n))).collect();
@@ -1223,7 +1229,8 @@ fn declared_net_tie_metering_discard_truncation_and_budget() {
     }
     let (p1, p2) = {
         let p = multi.project().unwrap();
-        let syms = p.for_sheet(msheet).unwrap().symbols();
+        let view = p.for_sheet(msheet).unwrap();
+        let syms = view.symbols();
         (syms[0].pins()[0], syms[1].pins()[0])
     };
     label(&mut multi, msheet, "AGND", "local", p1);
@@ -1253,7 +1260,8 @@ fn declared_net_tie_metering_discard_truncation_and_budget() {
     apply(&mut budgeted, PLACE_RESISTOR, json!({"sheet": bsheet.id(), "x_nm": 0, "y_nm": 0}));
     let (bcomp, bpins) = {
         let p = budgeted.project().unwrap();
-        let sym = &p.for_sheet(bsheet).unwrap().symbols()[0];
+        let view = p.for_sheet(bsheet).unwrap();
+        let sym = &view.symbols()[0];
         (sym.component_id(), sym.pins().to_vec())
     };
     label(&mut budgeted, bsheet, "AGND", "local", bpins[0]);

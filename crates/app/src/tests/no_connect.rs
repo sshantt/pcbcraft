@@ -2057,14 +2057,14 @@ fn erc_dialog_shows_the_resolution_and_visits_both_conflicting_labels() {
 /// inflating finding counts, and Show navigates to the component symbol read-only.
 #[test]
 fn erc_dialog_shows_accepted_net_tie_and_navigates_to_symbol() {
-    use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_RESISTOR, board::definition::USER_ARTWORK_FORMAT, library::LIBRARY_FORMAT, net_labels};
+    use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_RESISTOR, library::LIBRARY_FORMAT, net_labels};
     let mut app = PcbApp::default();
     app.parts.open = false;
     app.properties_open = false;
     app.run("project.new", &json!({}));
     let manifest = json!({"format": LIBRARY_FORMAT, "id": "ui-tie", "name": "UI tie", "license": "MIT OR Apache-2.0"});
     let footprint = json!({
-        "format": USER_ARTWORK_FORMAT,
+        "format": "pcbcraft-footprint/14",
         "library": "ui-tie",
         "id": "tie-2",
         "revision": 1,
@@ -2089,7 +2089,8 @@ fn erc_dialog_shows_accepted_net_tie_and_navigates_to_symbol() {
     app.run(PLACE_RESISTOR, &json!({"sheet": sheet, "x_nm": 10 * pcbcraft_engine::schematic::GRID_NM, "y_nm": 0, "expected_revision": app.session.revision()}));
     let (component, symbol_id, symbol_at, pins) = {
         let p = app.session.project().unwrap();
-        let sym = &p.for_sheet(target).unwrap().symbols()[0];
+        let view = p.for_sheet(target).unwrap();
+        let sym = &view.symbols()[0];
         (sym.component_id(), sym.id(), sym.position, sym.pins().to_vec())
     };
     for (name, at) in [("AGND", pins[0]), ("GND", pins[1])] {
