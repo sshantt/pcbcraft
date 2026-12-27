@@ -10,7 +10,8 @@
 - Stable rule identity, effective values/provenance, diagnostic overrides that cannot weaken
   authored limits, DRC/query integration and undo/save/reopen.
 - Project-owned scoped [design rules](../pcb/design-rules.md), each with a stable id, a kind, a
-  project, board, net-class or persistent-net scope, a value, a priority and separate live/full enabling.
+  project, board, net-class, part-group or persistent-net scope (with optional layer, object-kind and
+  region selectors), a value or named rule-set reference, a priority and separate live/full enabling.
   Shared commands support edits with undo, save/reopen and inspection of the winning rule for one object.
 - [Rule sets](../formats/rule-sets.md): export a board's limits, the net classes and the scoped rules
   as one file through shared commands/MCP, then preview and import it into another project.
@@ -660,10 +661,14 @@ ID through shared headless/live MCP commands, with a project-wide catalog,
 explicit membership, protected removal, undo and save/reopen. Dense membership
 uses compact native storage without reducing the supported set of 4,096 part
 instances in 256 groups. Copy/Cut leave groups project-owned; pasted independent
-parts start ungrouped. Rules that consume groups are later work. Net-class and
-part-group removal commands expose referencing record identities, support
-read-only `dry_run` previews, and can explicitly rebind references in one undo
-step without cascade deletion. Bulk assignment commands accept 1–4096 complete
+parts start ungrouped. [Design rules](../pcb/design-rules.md) accept `part_groups`
+scopes and `rules.inspect` resolves them against current membership; routing, zone
+fill and DRC adoption remains later work. Net-class and part-group removal
+commands expose referencing record identities, support read-only `dry_run`
+previews, and can explicitly rebind net assignments (plus parallel run limits) or
+part memberships in one undo step without cascade deletion; `rebind` never
+rewrites referencing design rule scopes (or `clearance_to` entries), which still
+block removal. Bulk assignment commands accept 1–4096 complete
 target sets, subject to transport byte limits, with per-target dry-run previews.
 A changed, accepted request creates one Undo step; a no-op creates none and a bad
 target refuses all entries. The schematic Properties panel supports relative class
