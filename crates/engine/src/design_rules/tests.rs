@@ -439,6 +439,20 @@ fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
         }
     }
     assert!(owners.is_empty());
+    // Allowed-set rule kinds map to IntersectAllowedSet while keeping authoring_command reserved (null).
+    for kind in AllowedSetKind::ALL {
+        assert_eq!(kind.tie_policy(), TiePolicy::IntersectAllowedSet);
+        let row = reply["kinds"].as_array().unwrap().iter().find(|entry| entry["kind"] == kind.as_str()).unwrap();
+        assert_eq!(row["owner"], "routing_policy");
+        assert!(row["authoring_command"].is_null());
+    }
+    let via_a = AllowedSetContribution { id: Uuid::from_u128(10), revision: 1, allowed: ["through", "microvia"].into_iter().collect() };
+    let via_b = AllowedSetContribution { id: Uuid::from_u128(20), revision: 2, allowed: ["microvia", "blind"].into_iter().collect() };
+    let via_res = resolve_allowed_set([via_a, via_b]);
+    assert_eq!(via_res.policy, Some(TiePolicy::IntersectAllowedSet));
+    assert_eq!(via_res.allowed, Some(["microvia"].into_iter().collect()));
+    assert!(via_res.warning.is_some());
+    assert!(via_res.conflict.is_none());
     assert!(reader.execute(KINDS, &json!({"kind":"clearance_nm"})).is_err());
     assert_eq!(reader.execute(KINDS, &json!({})).unwrap(), reply);
     assert_eq!(reader.revision(), before);

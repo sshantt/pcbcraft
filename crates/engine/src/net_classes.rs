@@ -10,8 +10,9 @@ mod tests;
 use crate::{Project, board::track};
 pub(crate) use commands::{clearances_schema, parse_clearances, parse_set, parse_thermal, rules_schema, set_schema, thermal_schema};
 pub use resolve::{
-    ClassPairContribution, Conflict, Contribution, ContributionStatus, PairResolution, Resolution, Source, ThermalContribution, ThermalResolution,
-    ThermalSetting, TiePolicy,
+    AllowedSetConflict, AllowedSetContribution, AllowedSetContributor, AllowedSetResolution, AllowedSetWarning, ClassPairContribution, Conflict,
+    Contribution, ContributionStatus, PairResolution, Resolution, Source, ThermalContribution, ThermalResolution, ThermalSetting, TiePolicy,
+    resolve_allowed_set,
 };
 pub(crate) use resolve::{pair_clearance, relationships};
 use serde::{Deserialize, Serialize};

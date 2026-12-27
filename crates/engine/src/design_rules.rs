@@ -54,7 +54,7 @@ pub const INSPECT: &str = "rules.inspect";
 pub const KINDS: &str = "rules.kinds";
 
 mod kinds;
-pub use kinds::catalogue;
+pub use kinds::{AllowedSetKind, catalogue};
 
 /// The kinds a rule may set: the net-class properties of the `pcbcraft-design-rules/1` vocabulary,
 /// in [`Property::ALL`] order. Plated drill and slot limits stay board and net-class rules until
@@ -693,7 +693,9 @@ mod from_query;
 pub use from_query::{ScopeRefusal, ScopeRefusalKind};
 pub(crate) use from_query::{parse_scope_query, scope_query_schema};
 mod resolve;
-pub use crate::net_classes::TiePolicy;
+pub use crate::net_classes::{
+    AllowedSetConflict, AllowedSetContribution, AllowedSetContributor, AllowedSetResolution, AllowedSetWarning, TiePolicy, resolve_allowed_set,
+};
 pub use resolve::{Conflict, Contributor, Mode, Resolution, TieWarning, TiedContributor};
 pub(crate) use resolve::{parse_query, query_schema};
 

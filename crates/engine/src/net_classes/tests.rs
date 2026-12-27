@@ -638,6 +638,7 @@ fn tie_policy_covers_every_property_and_combines_values() {
     assert_eq!(StricterMaximum.combine([600_000, 450_000, 500_000]), Some(450_000));
     assert_eq!(MustAgree.combine([250_000, 250_000]), Some(250_000));
     assert_eq!(MustAgree.combine([250_000, 300_000]), None);
+    assert_eq!(IntersectAllowedSet.combine([250_000, 300_000]), None);
 
     assert_eq!(StricterMinimum.contribution_status(350_000, Some(350_000)), Active);
     assert_eq!(StricterMinimum.contribution_status(200_000, Some(350_000)), LessRestrictive);
@@ -648,6 +649,138 @@ fn tie_policy_covers_every_property_and_combines_values() {
 
     assert_eq!(json!(StricterMinimum), json!("stricter_minimum"));
     assert_eq!(json!(StricterMaximum), json!("stricter_maximum"));
+    assert_eq!(json!(IntersectAllowedSet), json!("intersect_allowed_set"));
     assert_eq!(json!(MustAgree), json!("must_agree"));
     assert_eq!(json!([Active, Overridden, LessRestrictive, Conflicting]), json!(["active", "overridden", "less_restrictive", "conflicting"]));
+}
+
+/// Equally ranked allowed-set inputs intersect independent of input or UUID order, emit a
+/// non-blocking warning when differing sets intersect non-emptily, and report an explicit
+/// conflict naming every contributor when the intersection is empty (including disjoint pairs
+/// and three-way pairwise-overlapping but jointly empty sets).
+#[test]
+fn allowed_set_resolution_intersects_or_reports_empty_conflict_independent_of_order() {
+    use ContributionStatus::*;
+    use TiePolicy::IntersectAllowedSet;
+
+    let id_a = Uuid::from_u128(1);
+    let id_b = Uuid::from_u128(2);
+    let id_c = Uuid::from_u128(3);
+    let l1 = Uuid::from_u128(101);
+    let l2 = Uuid::from_u128(102);
+    let l3 = Uuid::from_u128(103);
+    let l4 = Uuid::from_u128(104);
+    let item = |id: Uuid, revision: u32, layers: &[Uuid]| AllowedSetContribution { id, revision, allowed: layers.iter().copied().collect() };
+
+    // Empty input leaves policy, allowed, warning and conflict unset.
+    let empty: AllowedSetResolution<Uuid> = resolve_allowed_set([]);
+    assert_eq!(empty, AllowedSetResolution::default());
+    assert_eq!(json!(empty), json!({"allowed":null,"contributors":[]}));
+
+    // Single non-empty input resolves cleanly with no warning or conflict.
+    let single = resolve_allowed_set([item(id_a, 2, &[l1, l2])]);
+    assert_eq!(single.policy, Some(IntersectAllowedSet));
+    assert_eq!(single.allowed, Some(BTreeSet::from([l1, l2])));
+    assert!(single.warning.is_none());
+    assert!(single.conflict.is_none());
+    assert_eq!(single.contribution_statuses().map(|(c, st)| (c.id, c.revision, st)).collect::<Vec<_>>(), vec![(id_a, 2, Active)]);
+
+    // Single empty allowed set is an explicit conflict naming that rule.
+    let single_empty = resolve_allowed_set([item(id_a, 4, &[])]);
+    assert_eq!(single_empty.policy, Some(IntersectAllowedSet));
+    assert_eq!(single_empty.allowed, None);
+    assert!(single_empty.warning.is_none());
+    let single_conflict = single_empty.conflict.as_ref().unwrap();
+    assert_eq!(single_conflict.policy, IntersectAllowedSet);
+    assert_eq!(single_conflict.contributors.len(), 1);
+    let only = &single_conflict.contributors[0];
+    assert_eq!((only.id, only.revision, only.status), (id_a, 4, Conflicting));
+
+    // Equal sets resolve cleanly in both orders with no warning or conflict.
+    let agreed_fwd = resolve_allowed_set([item(id_a, 1, &[l1, l2]), item(id_b, 3, &[l1, l2])]);
+    let agreed_rev = resolve_allowed_set([item(id_b, 3, &[l1, l2]), item(id_a, 1, &[l1, l2])]);
+    assert_eq!(agreed_fwd, agreed_rev);
+    assert_eq!(agreed_fwd.allowed, Some(BTreeSet::from([l1, l2])));
+    assert!(agreed_fwd.warning.is_none());
+    assert!(agreed_fwd.conflict.is_none());
+    assert_eq!(
+        agreed_fwd.contribution_statuses().map(|(c, st)| (c.id, c.revision, st)).collect::<Vec<_>>(),
+        vec![(id_a, 1, Active), (id_b, 3, Active)]
+    );
+
+    // Overlapping sets tighten to their intersection in both input orders and emit one warning.
+    let overlap_fwd = resolve_allowed_set([item(id_a, 1, &[l1, l2]), item(id_b, 2, &[l2, l3])]);
+    let overlap_rev = resolve_allowed_set([item(id_b, 2, &[l2, l3]), item(id_a, 1, &[l1, l2])]);
+    assert_eq!(overlap_fwd, overlap_rev);
+    assert_eq!(overlap_fwd.policy, Some(IntersectAllowedSet));
+    assert_eq!(overlap_fwd.allowed, Some(BTreeSet::from([l2])));
+    assert!(overlap_fwd.conflict.is_none());
+    let warning = overlap_fwd.warning.as_ref().unwrap();
+    assert_eq!(warning.policy, IntersectAllowedSet);
+    assert_eq!(warning.effective, BTreeSet::from([l2]));
+    assert_eq!(warning.contributors.iter().map(|c| (c.id, c.revision, c.status)).collect::<Vec<_>>(), vec![(id_a, 1, Active), (id_b, 2, Active)]);
+
+    // A strict superset is LessRestrictive while strictly narrower sets remain Active, in both orders
+    // and regardless of which rule holds the lower UUID.
+    let superset_fwd = resolve_allowed_set([item(id_a, 1, &[l1, l2, l3]), item(id_b, 5, &[l1, l2])]);
+    let superset_rev = resolve_allowed_set([item(id_b, 5, &[l1, l2]), item(id_a, 1, &[l1, l2, l3])]);
+    assert_eq!(superset_fwd, superset_rev);
+    assert_eq!(superset_fwd.allowed, Some(BTreeSet::from([l1, l2])));
+    assert!(superset_fwd.conflict.is_none());
+    assert_eq!(
+        superset_fwd.contribution_statuses().map(|(c, st)| (c.id, c.revision, st)).collect::<Vec<_>>(),
+        vec![(id_a, 1, LessRestrictive), (id_b, 5, Active)]
+    );
+    assert!(superset_fwd.warning.is_some());
+    let swapped_ids = resolve_allowed_set([item(id_a, 5, &[l1, l2]), item(id_b, 1, &[l1, l2, l3])]);
+    assert_eq!(swapped_ids.allowed, Some(BTreeSet::from([l1, l2])));
+    assert_eq!(
+        swapped_ids.contribution_statuses().map(|(c, st)| (c.id, c.revision, st)).collect::<Vec<_>>(),
+        vec![(id_a, 5, Active), (id_b, 1, LessRestrictive)]
+    );
+
+    // Three-way overlapping sets with one redundant superset: two tightening rules stay Active.
+    let three_overlap_fwd = resolve_allowed_set([item(id_a, 1, &[l1, l2]), item(id_b, 2, &[l2, l3]), item(id_c, 3, &[l1, l2, l3, l4])]);
+    let three_overlap_rev = resolve_allowed_set([item(id_c, 3, &[l1, l2, l3, l4]), item(id_b, 2, &[l2, l3]), item(id_a, 1, &[l1, l2])]);
+    assert_eq!(three_overlap_fwd, three_overlap_rev);
+    assert_eq!(three_overlap_fwd.allowed, Some(BTreeSet::from([l2])));
+    assert!(three_overlap_fwd.conflict.is_none());
+    assert_eq!(
+        three_overlap_fwd.contribution_statuses().map(|(c, st)| (c.id, c.revision, st)).collect::<Vec<_>>(),
+        vec![(id_a, 1, Active), (id_b, 2, Active), (id_c, 3, LessRestrictive)]
+    );
+
+    // Disjoint pair produces no allowed set and an explicit conflict naming both rules in both orders.
+    let disjoint_fwd = resolve_allowed_set([item(id_a, 2, &[l1, l2]), item(id_b, 7, &[l3, l4])]);
+    let disjoint_rev = resolve_allowed_set([item(id_b, 7, &[l3, l4]), item(id_a, 2, &[l1, l2])]);
+    assert_eq!(disjoint_fwd, disjoint_rev);
+    assert_eq!(disjoint_fwd.policy, Some(IntersectAllowedSet));
+    assert_eq!(disjoint_fwd.allowed, None);
+    assert!(disjoint_fwd.warning.is_none());
+    let disjoint_conflict = disjoint_fwd.conflict.as_ref().unwrap();
+    assert_eq!(disjoint_conflict.policy, IntersectAllowedSet);
+    assert_eq!(
+        disjoint_conflict.contributors.iter().map(|c| (c.id, c.revision, c.status)).collect::<Vec<_>>(),
+        vec![(id_a, 2, Conflicting), (id_b, 7, Conflicting)]
+    );
+
+    // Three-way pairwise-overlapping but jointly empty sets produce a conflict naming all three in both orders.
+    let triad_fwd = resolve_allowed_set([item(id_a, 1, &[l1, l2]), item(id_b, 2, &[l2, l3]), item(id_c, 3, &[l1, l3])]);
+    let triad_rev = resolve_allowed_set([item(id_c, 3, &[l1, l3]), item(id_b, 2, &[l2, l3]), item(id_a, 1, &[l1, l2])]);
+    assert_eq!(triad_fwd, triad_rev);
+    assert_eq!(triad_fwd.policy, Some(IntersectAllowedSet));
+    assert_eq!(triad_fwd.allowed, None);
+    assert!(triad_fwd.warning.is_none());
+    let triad_conflict = triad_fwd.conflict.as_ref().unwrap();
+    assert_eq!(triad_conflict.policy, IntersectAllowedSet);
+    assert_eq!(
+        triad_conflict.contributors.iter().map(|c| (c.id, c.revision, c.status)).collect::<Vec<_>>(),
+        vec![(id_a, 1, Conflicting), (id_b, 2, Conflicting), (id_c, 3, Conflicting)]
+    );
+    let wire = json!(triad_fwd);
+    assert_eq!(wire["policy"], "intersect_allowed_set");
+    assert!(wire["allowed"].is_null());
+    assert!(wire.get("warning").is_none());
+    assert_eq!(wire["conflict"]["policy"], "intersect_allowed_set");
+    assert_eq!(wire["conflict"]["contributors"].as_array().unwrap().len(), 3);
 }

@@ -2,7 +2,38 @@
 //! storage location or an assertion that a particular design meets a target.
 use super::{CREATE, Property, RULE_KINDS, TiePolicy};
 use crate::{board::matching_groups, nets::intent};
+use serde::Serialize;
 use serde_json::{Value, json};
+
+/// Reserved set-valued rule kinds that combine by intersection under
+/// [`TiePolicy::IntersectAllowedSet`] once authored. Their `authoring_command` in `rules.kinds`
+/// remains `null` until set-valued rule storage and validation land.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllowedSetKind {
+    AllowedLayers,
+    AllowedVias,
+}
+
+impl AllowedSetKind {
+    /// Stable vocabulary order matching `rules.kinds`.
+    pub const ALL: [Self; 2] = [Self::AllowedLayers, Self::AllowedVias];
+
+    /// Exact kind name in `rules.kinds`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AllowedLayers => "allowed_layers",
+            Self::AllowedVias => "allowed_vias",
+        }
+    }
+
+    /// Equal-level combination policy for set-valued rule kinds.
+    pub fn tie_policy(self) -> TiePolicy {
+        match self {
+            Self::AllowedLayers | Self::AllowedVias => TiePolicy::IntersectAllowedSet,
+        }
+    }
+}
 
 /// Stable vocabulary in property order followed by specialist and reserved kinds.
 /// A null authoring command means there is no writer for that kind in this build.
@@ -20,9 +51,10 @@ pub fn catalogue() -> Value {
             "unit":"nm", "minimum":1, "maximum":maximum, "authoring_command":matching_groups::CREATE
         }));
     }
+    for kind in AllowedSetKind::ALL {
+        kinds.push(json!({"kind":kind.as_str(), "owner":"routing_policy", "targets":["net"], "unit":null, "authoring_command":null}));
+    }
     for (kind, owner, target, unit) in [
-        ("allowed_layers", "routing_policy", "net", None),
-        ("allowed_vias", "routing_policy", "net", None),
         ("reference_net", "routing_policy", "net", None),
         ("impedance_target", "electrical_intent", "net", Some("ohm")),
         ("impedance_tolerance", "electrical_intent", "net", Some("ohm")),
@@ -43,6 +75,7 @@ fn dimension(property: Property) -> Value {
     let role = match property.tie_policy() {
         TiePolicy::StricterMinimum => "minimum",
         TiePolicy::StricterMaximum => "maximum",
+        TiePolicy::IntersectAllowedSet => "allowed_set",
         TiePolicy::MustAgree => "preference",
     };
     let targets: &[&str] = if property == Property::ClearanceNm {
