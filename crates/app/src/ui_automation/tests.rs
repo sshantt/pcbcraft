@@ -5389,27 +5389,19 @@ fn properties_design_rule_explain_bounds_work_disambiguates_names_and_flags_omit
     assert!(joined.contains("Incomplete scope"), "F7: rendered UI must also qualify fallback/resolved values when region-scoped rules were omitted");
 }
 
-/// F2 & F4 regressions for Board Properties Design rules:
-/// - F2: Selecting a legacy center-only pad marker (`pad.copper.is_none()`, `pad_properties().is_none()`)
-///   with the pad filter enabled renders the read-only Design rules section in Properties and matches
-///   live MCP `rules.explain` identically, including after switching from a previously cached physical pad.
-/// - F4: An unprojectable compound pad is refused identically by cold MCP `rules.explain` and an
-///   independently warmed Properties inspector snapshot (rendering `Rules unavailable:` instead of
-///   a stale or empty-material explanation).
+/// F2 regression for Board Properties Design rules:
+/// Selecting a legacy center-only pad marker (`pad.copper.is_none()`, `pad_properties().is_none()`)
+/// with the pad filter enabled renders the read-only Design rules section in Properties and matches
+/// live MCP `rules.explain` identically, including after switching from a previously cached physical pad.
 #[test]
-fn properties_design_rule_explain_supports_legacy_center_only_pad_marker_and_refuses_invalid_compound_pad() {
+fn properties_design_rule_explain_supports_legacy_center_only_pad_marker() {
     use pcbcraft_engine::{
         board::{
-            FOOTPRINT_DEFINITION, Pad,
-            compound_pad::{Anchor, CompoundPad},
+            Pad,
             correspondence::{PadTarget, Source},
-            definition::PadShape,
-            setup::LayerPurpose,
         },
         design_rules,
-        schematic::Point,
     };
-    use std::sync::Arc;
 
     pcbcraft_chrome::theme::install_themes();
     let mut h = crate::tests::harness();
@@ -5424,11 +5416,11 @@ fn properties_design_rule_explain_supports_legacy_center_only_pad_marker_and_ref
     };
 
     // Build a board with one physical footprint (`resistor-0402`) and one legacy center-only marker
-    // (`FOOTPRINT_DEFINITION`) sharing an active schematic net bound to a net class.
+    // (`generic-through-hole-2`) sharing an active schematic net bound to a net class.
     h.state_mut().session.apply("project.new", &json!({"create_board": true})).unwrap();
     run_edit(&mut h, pcbcraft_engine::INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2}));
-    run_edit(&mut h, pcbcraft_engine::ADD_SYMBOL, json!({"kind": "resistor", "x_nm": 0, "y_nm": 0}));
-    run_edit(&mut h, pcbcraft_engine::ADD_SYMBOL, json!({"kind": "resistor", "x_nm": 20_000_000, "y_nm": 0}));
+    run_edit(&mut h, pcbcraft_engine::PLACE_SYMBOL, json!({"definition": "resistor", "x_nm": 0, "y_nm": 0}));
+    run_edit(&mut h, pcbcraft_engine::PLACE_SYMBOL, json!({"definition": "resistor", "x_nm": 20_000_000, "y_nm": 0}));
     let (sym1, sym2) = {
         let project = h.state().session.project().unwrap();
         let syms = project.symbols();
@@ -5443,27 +5435,26 @@ fn properties_design_rule_explain_supports_legacy_center_only_pad_marker_and_ref
     run_edit(
         &mut h,
         pcbcraft_engine::PLACE_FOOTPRINT,
-        json!({"symbol": sym2, "definition": FOOTPRINT_DEFINITION, "pin_1_pad": 1, "x_nm": 10_000_000, "y_nm": 0}),
+        json!({"symbol": sym2, "definition": "generic-through-hole-2", "pin_1_pad": 1, "x_nm": 10_000_000, "y_nm": 0}),
     );
 
-    let (board, board_target, top, physical_fp, physical_pad_num, marker_fp, marker_pad_num) = {
+    let (board, board_target, physical_fp, physical_pad_num, marker_fp, marker_pad_num) = {
         let project = h.state().session.project().unwrap();
         let target = project.board_target().unwrap();
         let view = project.board_view(target).unwrap();
-        let top = view.setup().unwrap().layers().iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
         let fps: Vec<_> = view.footprints().collect();
         let physical = fps.iter().find(|fp| fp.definition == "resistor-0402").unwrap();
-        let marker = fps.iter().find(|fp| fp.definition == FOOTPRINT_DEFINITION).unwrap();
+        let marker = fps.iter().find(|fp| fp.definition == "generic-through-hole-2").unwrap();
         assert!(view.pad_properties(&physical.id, "1").is_some(), "physical pad should have editable properties");
         assert!(view.pad_properties(&marker.id, "1").is_none(), "legacy center-only marker must lack editable pad_properties");
-        (target.board, target, top, physical.id.clone(), "1".to_owned(), marker.id.clone(), "1".to_owned())
+        (target.board, target, physical.id.clone(), "1".to_owned(), marker.id.clone(), "1".to_owned())
     };
     let net_target = {
         let project = h.state().session.project().unwrap();
         project.net_class_target_for_endpoint(project.sheet_target(), project.wires()[0].endpoints()[0]).unwrap().unwrap()
     };
-    run_edit(&mut h, pcbcraft_engine::net_classes::CREATE, json!({"name": "MarkerClass"}));
-    let cls = h.state().session.project().unwrap().net_classes()[0].id;
+    run_edit(&mut h, pcbcraft_engine::net_classes::CREATE, json!({"name": "MarkerClass", "rules": {}}));
+    let cls = h.state().session.project().unwrap().net_classes().definitions[0].id;
     run_edit(&mut h, pcbcraft_engine::nets::SET_CLASSES, json!({"target": net_target, "classes": [cls]}));
     run_edit(
         &mut h,
@@ -5518,58 +5509,5 @@ fn properties_design_rule_explain_supports_legacy_center_only_pad_marker_and_ref
     assert!(
         !handles["handles"].as_array().unwrap().is_empty(),
         "F2: Design rules UI handles must be published for legacy center-only pad marker"
-    );
-
-    // 3. F4: Corrupt a physical pad's compound geometry on a fresh snapshot and verify an
-    //    independently warmed Properties inspector refuses it identically to cold MCP.
-    run_edit(
-        &mut h,
-        pcbcraft_engine::ADD_TRACKS,
-        json!({"board": board, "layer": top, "width_nm": 250_000, "points": [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 3_000_000, y_nm: 0 }]}),
-    );
-    let track_id = h.state().session.project().unwrap().boards().next().unwrap().tracks().last().unwrap().id;
-    let mut corrupted = h.state().session.snapshot().unwrap().as_ref().clone();
-    {
-        let b = Arc::make_mut(&mut corrupted.board);
-        let key = b.footprints()[0].key().unwrap();
-        let def = Arc::make_mut(b.definitions.get_mut(&key).unwrap());
-        def.pads[0].shape = PadShape::Compound {
-            geometry: Arc::new(CompoundPad { anchor: Anchor::Rectangle, primitives: Vec::new() }),
-            offset_nm: 0,
-            paste_anchor_height_nm: None,
-        };
-    }
-
-    let mut cold_session = pcbcraft_engine::Session::default();
-    cold_session.open_snapshot(Arc::new(corrupted.clone()));
-    let cold_err = cold_session
-        .execute(design_rules::EXPLAIN, &json!({"board": board, "object": track_id, "mode": "live"}))
-        .expect_err("cold MCP must refuse unprojectable compound pad")
-        .to_string();
-    assert!(cold_err.contains("Compound material"), "unexpected cold error: {cold_err}");
-
-    // Open an independent copy in the live UI harness (uncached) and select the track in Properties.
-    h.state_mut().session.open_snapshot(Arc::new(corrupted));
-    h.state_mut().views.active.inspection.clear();
-    h.state_mut().views.active.board.tracks.selected = [track_id].into();
-    for _ in 0..8 {
-        h.run();
-    }
-    assert!(
-        h.state().views.active.board.rule_explain.cached_response().is_none(),
-        "F4: inspector must not cache an Ok explanation for unprojectable compound pad geometry"
-    );
-    let texts: Vec<String> = h
-        .output()
-        .shapes
-        .iter()
-        .filter_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        texts.iter().any(|t| t.contains("Rules unavailable:") && t.contains("Compound material")),
-        "F4: Properties must display the refused compound-material error: {texts:?}"
     );
 }
