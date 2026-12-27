@@ -246,7 +246,10 @@ than silently transferring or dropping project-owned intent.
 ## Not yet covered
 
 Membership is explicit only; a part-field filter only previews
-[candidates](#field-candidates). Pattern membership by sheet,
-bulk assignment and rule scopes that consume part groups are later work on the
-same catalog and commands. The shared checks for UUID and UUID-set parameters still
-word their refusals with "class"; wording them per catalog is a later change.
+[candidates](#field-candidates). Pattern membership by sheet and bulk
+assignment are later work on the same catalog and commands.
+[Design rules](../pcb/design-rules.md) accept `part_groups` scopes and resolve
+them through `rules.inspect`, while routing, zone fill and DRC adoption of
+those scoped rules remains later work. The shared checks for UUID and UUID-set
+parameters still word their refusals with "class"; wording them per catalog is
+a later change.

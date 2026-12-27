@@ -522,16 +522,22 @@ for target shapes and protected removal/rebind. Removal commands for net classes
 and [part groups](../formats/part-groups.md) accept `dry_run: true` to return references
 without editing, including with `inspect: false`; the current `expected_revision`
 is still required, and a supplied `rebind` must name a different existing destination.
-A preview without rebind succeeds. Real class/group removal with authored references
-and no rebind is an MCP tool error with readable text and
+A preview without rebind succeeds. Real class/group removal refused with
+structured references is an MCP tool error with readable text and
 `structuredContent.error = {code: "invalid_params", message, details: {references}}`;
 the code is unchanged from earlier builds and `details.references` is the added key.
-Net references are `net_assignment` records with `{project, scope, net}` addresses;
-group references are `part_membership` records with `part_instance` addresses.
-The preview and `details.references` list only authored net assignments and
-part memberships. Board parallel run limits also block net class removal unless
-`rebind` updates them. A `clearance_to` entry in another class that names the
-source blocks removal even with `rebind`.
+Net-class references are `net_assignment` records with `{project, scope, net}`
+addresses (blocking removal without `rebind`); board parallel run limits also
+block net-class removal unless `rebind` updates them, and a `clearance_to`
+entry or [design rule](../pcb/design-rules.md) scope naming the class blocks
+removal even with `rebind` (without `details.references`). Part-group
+references are `part_membership` records with `part_instance` addresses
+followed by `design_rule` records (`{"kind":"design_rule","rule":"<rule UUID>"}`)
+for referencing design rule scopes in rule ID order. A `part_groups.remove`
+preview or refusal without `rebind` lists both memberships and referencing
+rules; referencing design rules block removal even with `rebind` (since
+`rebind` never rewrites rule scopes), and a rebind refusal's `details.references`
+lists only the blocking `design_rule` records.
 Preview success/refusal preserves the snapshot and both history stacks;
 it queries references rather than simulating final edit validation. Both live and
 headless calls use the same coded failure contract. Only the engine's typed
