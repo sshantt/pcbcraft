@@ -17,7 +17,8 @@ use uuid::Uuid;
 
 #[cfg(test)]
 std::thread_local! {
-    pub(super) static TERMINAL_NET_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TERMINAL_NET_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static COOPERATIVE_TERMINAL_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REMOVAL_PLACEMENT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -311,6 +312,13 @@ impl TerminalNets {
     /// The accepted net index of one component terminal.
     pub(crate) fn get(&self, component: u64, terminal: &str) -> Option<usize> {
         self.nets.get(&component)?.get(terminal).copied()
+    }
+
+    /// Iterate all accepted `(component, terminal) -> net_index` entries without rebuilding the index.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = ((u64, &str), usize)> + '_ {
+        self.nets
+            .iter()
+            .flat_map(|(&component, terminals)| terminals.iter().map(move |(terminal, &net)| ((component, terminal.as_str()), net)))
     }
 }
 
@@ -614,12 +622,12 @@ impl Baseline {
     /// Cooperative version of [`Self::terminal_nets`] that yields one unit per accepted terminal,
     /// so incremental preparation never builds a large baseline lookup synchronously in one frame.
     pub(crate) async fn terminal_nets_async(self: &Arc<Self>) -> TerminalNets {
-        #[cfg(test)]
-        TERMINAL_NET_INDEX_BUILDS.with(|builds| builds.set(builds.get() + 1));
         let mut nets: BTreeMap<u64, BTreeMap<String, usize>> = BTreeMap::new();
         for (index, net) in self.nets.iter().enumerate() {
             for terminal in &net.terminals {
                 super::work::yield_unit().await;
+                #[cfg(test)]
+                COOPERATIVE_TERMINAL_VISITS.with(|visits| visits.set(visits.get() + 1));
                 nets.entry(terminal.component).or_default().insert(terminal.terminal.clone(), index);
             }
         }

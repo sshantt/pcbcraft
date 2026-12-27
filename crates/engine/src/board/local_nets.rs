@@ -86,7 +86,7 @@ impl LocalNets {
     }
 
     /// Resolve a placed pad's local net membership without constructing a `Pad`.
-    pub(super) fn pad_net(&self, footprint: u64, pad: &str) -> Option<usize> {
+    pub(crate) fn pad_net(&self, footprint: u64, pad: &str) -> Option<usize> {
         self.pads.get(&footprint)?.get(pad).copied().map(Self::membership)
     }
 

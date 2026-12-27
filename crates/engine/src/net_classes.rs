@@ -14,7 +14,7 @@ pub use resolve::{
     Contribution, ContributionStatus, PairResolution, Resolution, Source, ThermalContribution, ThermalResolution, ThermalSetting, TiePolicy,
     resolve_allowed_set,
 };
-pub(crate) use resolve::{pair_clearance, relationships};
+pub(crate) use resolve::{pair_clearance, relationship_operands, relationships};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;

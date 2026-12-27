@@ -605,6 +605,15 @@ impl Project {
     }
 }
 
+/// Lightweight metadata for one placed pad, resolved without building a terminal index or full graphics.
+pub(crate) struct PadTargetMeta {
+    pub(crate) center: Point,
+    pub(crate) copper_layers: Option<CopperLayers>,
+    pub(crate) has_projected_land: bool,
+    pub(crate) has_pad_copper: bool,
+    pub(crate) component: Option<u64>,
+}
+
 impl<'a> BoardView<'a> {
     /// Existing placements without accepted history need explicit adoption before
     /// reviewed updates. Fresh empty boards and already initialized boards do not.
@@ -675,6 +684,57 @@ impl<'a> BoardView<'a> {
     /// Unknown IDs, other object kinds and noncanonical numeric aliases return `None`.
     pub fn footprint(self, id: &str) -> Option<FootprintView<'a>> {
         self.resolve_footprints(self.placement(id).into_iter(), ProjectionArtwork::All).next()
+    }
+
+    /// Inspect one pad's center, copper layers, whether it projects a copper land or pad artwork,
+    /// and its schematic part owner without building an accepted terminal index or full graphics.
+    pub(crate) fn pad_target_meta(self, fp_id: &str, pad_number: &str) -> Option<PadTargetMeta> {
+        let footprint = self.placement(fp_id)?;
+        let _reference = footprint.reference_on(self.project)?;
+        let definition = self.project.board.definition_for(footprint);
+        let (_, center, physical) = footprint.projected_pads(definition).find(|(pin, _, _)| pin.as_str() == pad_number)?;
+        let copper_layers = physical.map(|pad| CopperLayers::resolve(self.setup(), pad.copper, footprint.bottom));
+        let has_base = physical.is_some() && matches!(&copper_layers, Some(CopperLayers::Resolved { layers, .. }) if !layers.is_empty());
+        let has_stack_land = physical
+            .zip(copper_layers.as_ref())
+            .and_then(|(pad, layers)| resolve_pad_stack_with_artwork(footprint, pad, layers, ProjectionArtwork::PadCopper))
+            .is_some_and(|stack| stack.copper.iter().any(|(_, land)| land.is_some()));
+        Some(PadTargetMeta {
+            center,
+            copper_layers,
+            has_projected_land: has_base || has_stack_land,
+            has_pad_copper: definition.is_some_and(super::pad_groups::has_pad_copper),
+            component: footprint.schematic_owner(),
+        })
+    }
+
+    /// Resolve one pad's own net membership (board-local, accepted, live schematic, or
+    /// single-footprint jumper) reusing prepared `authority.terminal_nets` with zero index builds.
+    pub(crate) fn pad_own_membership(self, authority: &crate::nets::BoardNetAuthority, fp_id: &str, pad_number: &str) -> Option<usize> {
+        let footprint = self.placement(fp_id)?;
+        let _reference = footprint.reference_on(self.project)?;
+        if let Some(member) = self.project.board.local_nets.pad_net(footprint.id, pad_number) {
+            return Some(member);
+        }
+        let pins = footprint.terminals_by_pad();
+        let assigned = pins.get(pad_number).and_then(|&pin| {
+            if let Some(accepted) = authority.terminal_nets.as_deref() {
+                accepted.get(footprint.component, pin)
+            } else {
+                let owner = footprint.schematic_owner()?;
+                let live = self.project.first_component_terminals(owner);
+                self.project.borrowed_electrical_connectivity().net_index_for(*live.get(pin)?)
+            }
+        });
+        assigned.or_else(|| {
+            let definition = self.project.board.definition_for(footprint)?;
+            if definition.jumper_groups.is_empty() || !self.has_accepted_connectivity() {
+                return None;
+            }
+            let accepted = authority.terminal_nets.as_deref()?;
+            let sets = super::pad_groups::jumper_sets(&definition.jumper_groups, |pad| accepted.get(footprint.component, pins.get(pad)?));
+            sets.iter().find(|set| set.pads.contains(pad_number)).map(|set| set.net)
+        })
     }
 
     /// Return the exact definition pinned by a canonical placement, independently of its schematic assignment.

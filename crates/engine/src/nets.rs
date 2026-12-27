@@ -15,6 +15,8 @@ pub(crate) use classes::target_schema as class_target_schema;
 pub use classes::{BoundResolution, ClassBinding, ClassTarget, INSPECT_CLASSES, NetAddress, SET_CLASSES, SET_CLASSES_BULK};
 pub mod display;
 mod graph;
+#[cfg(test)]
+pub(crate) use graph::{GRAPH_BUILDER_STEPS, SYNC_GRAPH_BUILDS};
 pub mod intent;
 mod numbering;
 mod overview;
@@ -32,6 +34,7 @@ mod reconcile;
 mod record_encoding;
 pub(crate) use record_encoding::RecordEncoding;
 mod selection;
+pub(crate) use selection::{BoardNetAuthority, ResolvedBoardMembership, prepare_board_net_authority};
 mod successors;
 pub(crate) use successors::NetNames;
 mod validation;

@@ -21,7 +21,7 @@ pub const INSPECT_VIA_CONTACTS: &str = "pcb.inspect_via_contacts";
 
 /// Snapshot-local memberships include synthetic indices for active intent with no accepted pads.
 /// These indices are never persisted and never join physically separate islands.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Memberships {
     pub ids: BTreeMap<Uuid, usize>,
     pub names: BTreeMap<usize, String>,

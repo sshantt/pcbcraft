@@ -393,29 +393,38 @@ fn scope_mismatches(context: &Context, scope: &Scope) -> Vec<MismatchTerm> {
     mismatches
 }
 
-fn resolve_board_membership(project: &Project, membership: usize) -> Result<(Option<Uuid>, NetState), CommandError> {
+/// Which cooperative snapshot cache preparation (if any) `rules.explain` needs before running
+/// without rebuilding graphs, terminal indices or copper islands on the render thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExplainPrepKind {
+    AuthorityOnly,
+    FullCopper,
+}
+
+fn resolve_board_membership(
+    project: &Project,
+    authority: &crate::nets::BoardNetAuthority,
+    membership: usize,
+) -> Result<(Option<Uuid>, NetState), CommandError> {
     if project.board.local_nets.name(membership).is_some() {
         return Ok((None, NetState::Local));
     }
-    match project.net_class_target_for_board_membership(membership)? {
-        Some(target) => match project.class_target(&target)? {
-            (Some(net), _) => {
-                let active = project.net_registry.record(net).is_some_and(|record| matches!(record.state, crate::nets::State::Active {}));
-                if active {
-                    Ok((Some(net), NetState::Persistent))
-                } else {
-                    Err(CommandError::Unavailable("The selected copper object belongs to a retired or ambiguous net identity.".into()))
-                }
-            }
-            (None, _) => Ok((None, NetState::Derived)),
-        },
-        None => Ok((None, NetState::Unassigned)),
+    match authority.resolve(membership) {
+        crate::nets::ResolvedBoardMembership::Persistent(net) => Ok((Some(net), NetState::Persistent)),
+        crate::nets::ResolvedBoardMembership::Derived => Ok((None, NetState::Derived)),
+        crate::nets::ResolvedBoardMembership::Unassigned => Ok((None, NetState::Unassigned)),
+        crate::nets::ResolvedBoardMembership::Unavailable(message) => Err(CommandError::Unavailable(message)),
+        crate::nets::ResolvedBoardMembership::InvalidParams(message) => Err(CommandError::InvalidParams(message)),
     }
 }
 
-fn resolve_copper_membership(project: &Project, membership: CopperMembership) -> Result<(Option<Uuid>, NetState), CommandError> {
+fn resolve_copper_membership(
+    project: &Project,
+    authority: &crate::nets::BoardNetAuthority,
+    membership: CopperMembership,
+) -> Result<(Option<Uuid>, NetState), CommandError> {
     match membership {
-        CopperMembership::Assigned(member) => resolve_board_membership(project, member),
+        CopperMembership::Assigned(member) => resolve_board_membership(project, authority, member),
         CopperMembership::Unassigned => Ok((None, NetState::Unassigned)),
         CopperMembership::Conflict => Err(CommandError::Unavailable(
             "Selected copper joins distinct intended nets. Resolve its connectivity before explaining net-scoped rules.".into(),
@@ -426,21 +435,18 @@ fn resolve_copper_membership(project: &Project, membership: CopperMembership) ->
     }
 }
 
-fn pad_has_projected_land(pad: &crate::board::view::PadView) -> bool {
-    let has_base =
-        pad.default_copper_land().is_some() && matches!(&pad.copper_layers, Some(CopperLayers::Resolved { layers, .. }) if !layers.is_empty());
-    let has_stack_land = pad.stack.as_ref().is_some_and(|stack| stack.copper.iter().any(|(_, land)| land.is_some()));
-    has_base || has_stack_land
-}
-
-fn collect_unevaluated_dimensions(rules: &[std::sync::Arc<Rule>], context: &Context, requested_kinds: &[Property]) -> Vec<UnevaluatedScopeDimension> {
+fn collect_unevaluated_dimensions(
+    rules: &[std::sync::Arc<Rule>],
+    context: &Context,
+    notice_kinds: &BTreeSet<Property>,
+) -> Vec<UnevaluatedScopeDimension> {
     let mut layer_count = 0usize;
     let mut layer_kinds = BTreeSet::new();
     let mut region_count = 0usize;
     let mut region_kinds = BTreeSet::new();
 
     for rule in rules {
-        if !requested_kinds.contains(&rule.kind) || !context.mode.enables(rule.enabled) {
+        if !notice_kinds.contains(&rule.kind) || !context.mode.enables(rule.enabled) {
             continue;
         }
         if !rule.scope.matches(context.board, context.net, &context.classes, &context.part_groups) || !context.terms.object_kind_matches(&rule.scope)
@@ -614,28 +620,25 @@ fn non_matching_reason(mismatches: &[MismatchTerm], disabled_in_mode: bool, mode
 }
 
 impl Project {
-    /// Whether `rules.explain` for `(board, object)` needs authored copper island preparation before
-    /// it can run in O(1). Returns `false` when the snapshot cache is already populated, for zones,
-    /// and for pads without projected copper lands.
-    pub fn explain_needs_copper_prep(&self, board: Uuid, object: &str) -> bool {
-        if self.has_cached_authored_copper() {
-            return false;
-        }
-        let Some(view) = self.boards().find(|view| view.target.board == board) else {
-            return false;
-        };
+    /// Which cooperative snapshot preparation (if any) `rules.explain` for `(board, object)` needs
+    /// before running without rebuilding identity graphs, terminal indices, or copper islands.
+    /// Returns `None` when the needed snapshot cache is already populated, for zones, or for
+    /// unknown objects; never builds a terminal index.
+    pub fn explain_prep_needed(&self, board: Uuid, object: &str) -> Option<ExplainPrepKind> {
+        let view = self.boards().find(|view| view.target.board == board)?;
         if let Ok(id) = Uuid::parse_str(object) {
-            return view.tracks().iter().any(|t| t.id == id)
+            let needs_copper = view.tracks().iter().any(|t| t.id == id)
                 || view.arc_tracks().iter().any(|a| a.id == id)
                 || view.vias().iter().any(|v| v.id == id);
+            return (needs_copper && !self.has_cached_authored_copper()).then_some(ExplainPrepKind::FullCopper);
         }
-        let Some((fp_id, pad_number)) = object.split_once(':') else {
-            return false;
-        };
-        let Some(fp) = view.footprint(fp_id) else {
-            return false;
-        };
-        fp.pads.iter().find(|pad| pad.number == pad_number).is_some_and(pad_has_projected_land)
+        let (fp_id, pad_number) = object.split_once(':')?;
+        let meta = view.pad_target_meta(fp_id, pad_number)?;
+        if meta.has_projected_land || meta.has_pad_copper {
+            (!self.has_cached_authored_copper()).then_some(ExplainPrepKind::FullCopper)
+        } else {
+            (!self.has_cached_board_net_authority()).then_some(ExplainPrepKind::AuthorityOnly)
+        }
     }
 
     /// Explain which scoped design rules apply, combine, conflict or are rejected for one
@@ -679,7 +682,7 @@ impl Project {
                         .get(&id)
                         .copied()
                         .ok_or_else(|| CommandError::NotFound(format!("Unknown board copper object {canonical}.")))?;
-                    let (net, net_state) = resolve_copper_membership(self, membership)?;
+                    let (net, net_state) = resolve_copper_membership(self, &memberships.authority, membership)?;
                     (canonical, ObjectKind::Track, Some(track.layer), request.at, None, net, net_state)
                 } else if let Some(arc) = view.arc_tracks().iter().find(|arc| arc.id == id) {
                     if let Some(explicit) = request.layer
@@ -693,7 +696,7 @@ impl Project {
                         .get(&id)
                         .copied()
                         .ok_or_else(|| CommandError::NotFound(format!("Unknown board copper object {canonical}.")))?;
-                    let (net, net_state) = resolve_copper_membership(self, membership)?;
+                    let (net, net_state) = resolve_copper_membership(self, &memberships.authority, membership)?;
                     (canonical, ObjectKind::Arc, Some(arc.layer), request.at, None, net, net_state)
                 } else if let Some(via) = view.vias().iter().find(|via| via.id == id) {
                     if let Some(explicit) = request.layer {
@@ -709,7 +712,7 @@ impl Project {
                         .get(&id)
                         .copied()
                         .ok_or_else(|| CommandError::NotFound(format!("Unknown board copper object {canonical}.")))?;
-                    let (net, net_state) = resolve_copper_membership(self, membership)?;
+                    let (net, net_state) = resolve_copper_membership(self, &memberships.authority, membership)?;
                     (canonical, ObjectKind::Via, request.layer, request.at.or(Some(via.at)), None, net, net_state)
                 } else if let Some(zone) = view.zones().iter().find(|zone| zone.id == id) {
                     if let Some(explicit) = request.layer
@@ -726,13 +729,10 @@ impl Project {
                 let (fp_id, pad_number) = object
                     .split_once(':')
                     .ok_or_else(|| CommandError::InvalidParams("Expected a non-nil copper object UUID or footprint:pad address.".into()))?;
-                let fp = view.footprint(fp_id).ok_or_else(|| CommandError::NotFound(format!("Unknown board copper object {object}.")))?;
-                let pad = fp
-                    .pads
-                    .iter()
-                    .find(|pad| pad.number == pad_number)
+                let meta = view
+                    .pad_target_meta(fp_id, pad_number)
                     .ok_or_else(|| CommandError::NotFound(format!("Unknown board copper object {object}.")))?;
-                let layer = match &pad.copper_layers {
+                let layer = match &meta.copper_layers {
                     Some(CopperLayers::Resolved { layers, .. }) => {
                         if let Some(explicit) = request.layer
                             && !layers.contains(&explicit)
@@ -743,23 +743,25 @@ impl Project {
                     }
                     Some(CopperLayers::Unconfigured { .. }) | None => request.layer,
                 };
-                let part_instance = crate::part_groups::part_instance_key(&fp.component).filter(|key| self.has_part_instance(*key));
-                let (net, net_state) = if pad_has_projected_land(pad) {
+                let part_instance = meta.component.filter(|key| self.has_part_instance(*key));
+                let (net, net_state) = if meta.has_projected_land || meta.has_pad_copper {
                     let memberships = self.authored_copper_memberships(view)?;
+                    let authority = &memberships.authority;
                     match memberships.pads.get(&(fp_id.to_owned(), pad_number.to_owned())).copied() {
-                        Some(membership) => resolve_copper_membership(self, membership)?,
-                        None => match pad.net_membership {
-                            Some(membership) => resolve_board_membership(self, membership)?,
+                        Some(membership) => resolve_copper_membership(self, authority, membership)?,
+                        None => match view.pad_own_membership(authority, fp_id, pad_number) {
+                            Some(membership) => resolve_board_membership(self, authority, membership)?,
                             None => (None, NetState::Unassigned),
                         },
                     }
                 } else {
-                    match pad.net_membership {
-                        Some(membership) => resolve_board_membership(self, membership)?,
+                    let authority = self.board_net_authority();
+                    match view.pad_own_membership(&authority, fp_id, pad_number) {
+                        Some(membership) => resolve_board_membership(self, &authority, membership)?,
                         None => (None, NetState::Unassigned),
                     }
                 };
-                (object.to_owned(), ObjectKind::Pad, layer, request.at.or(Some(pad.center)), part_instance, net, net_state)
+                (object.to_owned(), ObjectKind::Pad, layer, request.at.or(Some(meta.center)), part_instance, net, net_state)
             };
             let context = self.build_rule_context(request.board, net, part_instance, layer, Some(object_kind), at, request.mode)?;
             (context, net_state, Some(canonical_object))
@@ -780,7 +782,8 @@ impl Project {
         let top_groups = self.collect_top_groups(&context)?;
         let class_pair_rules_excluded = self.design_rules().iter().filter(|rule| rule.scope.class_pair.is_some()).count();
         let requested_kinds: Vec<Property> = request.kind.map_or_else(|| RULE_KINDS.to_vec(), |kind| vec![kind]);
-        let unevaluated_scope_dimensions = collect_unevaluated_dimensions(self.design_rules(), &context, &requested_kinds);
+        let notice_kinds: BTreeSet<Property> = requested_kinds.iter().copied().flat_map(crate::net_classes::relationship_operands).collect();
+        let unevaluated_scope_dimensions = collect_unevaluated_dimensions(self.design_rules(), &context, &notice_kinds);
 
         let mut kinds = Vec::with_capacity(requested_kinds.len());
         for kind in requested_kinds {

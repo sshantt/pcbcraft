@@ -366,6 +366,35 @@ pub struct ClassPairContribution {
     pub value_nm: i64,
 }
 
+/// Cross-property conflict groups checked by [`relationships`]. Kept next to [`relationships`]
+/// so any filtered explanation flags unevaluated scope dimensions on every property that could
+/// introduce or change a conflict involving the requested property.
+const RELATIONSHIP_GROUPS: &[&[Property]] = &[
+    &[Property::MinViaDiameterNm, Property::MaxViaDiameterNm],
+    &[Property::MinViaDrillNm, Property::MaxViaDrillNm],
+    &[Property::MinPlatedDrillNm, Property::MaxPlatedDrillNm],
+    &[Property::MinPlatedSlotWidthNm, Property::MaxPlatedSlotWidthNm],
+    &[Property::MinViaDrillNm, Property::MinAnnularRingNm, Property::MaxViaDiameterNm],
+    &[Property::PreferredTrackWidthNm, Property::MinTrackWidthNm],
+    &[Property::PreferredViaDiameterNm, Property::MinViaDiameterNm],
+    &[Property::PreferredViaDiameterNm, Property::MaxViaDiameterNm],
+    &[Property::PreferredViaDrillNm, Property::MinViaDrillNm],
+    &[Property::PreferredViaDrillNm, Property::MaxViaDrillNm],
+    &[Property::PreferredViaDiameterNm, Property::PreferredViaDrillNm, Property::MinViaDrillNm, Property::MaxViaDiameterNm, Property::MinAnnularRingNm],
+];
+
+/// Every property that can affect `kind` directly or through a cross-property conflict in
+/// [`relationships`], always including `kind` itself.
+pub(crate) fn relationship_operands(kind: Property) -> BTreeSet<Property> {
+    let mut operands = BTreeSet::from([kind]);
+    for group in RELATIONSHIP_GROUPS {
+        if group.contains(&kind) {
+            operands.extend(group.iter().copied());
+        }
+    }
+    operands
+}
+
 /// Evaluate relationships only where authored operands exist, except supported geometry bounds.
 /// Missing preferences remain unspecified; this never inserts board/built-in policy into a class.
 pub(crate) fn relationships(values: &Rules) -> Vec<(Vec<Property>, &'static str)> {

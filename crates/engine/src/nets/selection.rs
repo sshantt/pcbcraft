@@ -1,7 +1,288 @@
 //! Selection resolves current logical identity without promoting nets or caching a second graph.
-use super::{Anchor, AnchorKind, ClassTarget, graph::Graph};
+use super::{
+    Anchor, AnchorKind, ClassTarget,
+    graph::{Graph, GraphBuilder},
+};
 use crate::{CommandError, Project, SheetTarget, WireEndpoint};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use uuid::Uuid;
+
+/// Snapshot-bound resolution of one board membership index to its current net authority.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ResolvedBoardMembership {
+    Persistent(Uuid),
+    Derived,
+    Unassigned,
+    Unavailable(String),
+    InvalidParams(String),
+}
+
+/// Snapshot-bound cooperative authority for resolving authored copper and pad net memberships
+/// without synchronously rebuilding the identity graph or accepted terminal index.
+#[derive(Debug)]
+pub(crate) struct BoardNetAuthority {
+    pub(crate) terminal_nets: Option<Arc<crate::board::update::TerminalNets>>,
+    pub(crate) intent: crate::board::via_nets::Memberships,
+    targets: BTreeMap<usize, ResolvedBoardMembership>,
+    graph_error: Option<String>,
+}
+
+impl BoardNetAuthority {
+    /// Resolve one non-local board membership index in O(log M) using the prepared snapshot data.
+    pub(crate) fn resolve(&self, membership: usize) -> ResolvedBoardMembership {
+        if let Some(resolved) = self.targets.get(&membership) {
+            return resolved.clone();
+        }
+        if let Some(error) = &self.graph_error {
+            return ResolvedBoardMembership::InvalidParams(error.clone());
+        }
+        ResolvedBoardMembership::Unassigned
+    }
+}
+
+/// Cooperatively build [`BoardNetAuthority`] for one immutable snapshot, yielding one unit per
+/// baseline terminal, `GraphBuilder` step, registry record, anchor, membership and via.
+pub(crate) async fn prepare_board_net_authority(project: &Project) -> Arc<BoardNetAuthority> {
+    let terminal_nets = if let Some(baseline) = &project.board.baseline {
+        Some(Arc::new(baseline.terminal_nets_async().await))
+    } else {
+        None
+    };
+
+    let need_intent = project.board_intent_is_accepted();
+    let mut intent = crate::board::via_nets::Memberships::default();
+    if need_intent {
+        for (member, name) in project.board.local_nets.names() {
+            crate::board::work::yield_unit().await;
+            intent.names.insert(member, name);
+        }
+    }
+
+    let mut builder = GraphBuilder::default();
+    let graph = loop {
+        crate::board::work::yield_unit().await;
+        match builder.step(project) {
+            Ok(Some(graph)) => break Ok(graph),
+            Ok(None) => {}
+            Err(error) => break Err(error),
+        }
+    };
+
+    let graph = match graph {
+        Ok(graph) => graph,
+        Err(error) => {
+            return Arc::new(BoardNetAuthority { terminal_nets, intent, targets: BTreeMap::new(), graph_error: Some(error) });
+        }
+    };
+
+    let electrical = project.borrowed_electrical_connectivity();
+    let base = project.board.baseline.as_ref().map_or(electrical.nets.len(), |b| b.nets.len());
+
+    // Map each graph network to its active registry record (matching both `selection.rs` and
+    // `bulk_classes.rs`) in one cooperative pass over `net_registry.records`.
+    let mut active_by_network = BTreeMap::<usize, Uuid>::new();
+    let mut first_active_by_network = BTreeMap::<usize, Uuid>::new();
+    for record in &project.net_registry.records {
+        crate::board::work::yield_unit().await;
+        if matches!(record.state, super::State::Active {})
+            && let Some(network) = graph.network(&record.primary)
+        {
+            active_by_network.insert(network, record.id);
+            first_active_by_network.entry(network).or_insert(record.id);
+        }
+    }
+
+    // Collect terminal anchors once for both intent aliasing and board membership authority.
+    let mut terminals_active = BTreeMap::<(u64, &str), Option<Uuid>>::new();
+    let mut current_terminals = BTreeMap::<(u64, &str), BTreeSet<usize>>::new();
+    let mut live_members = BTreeMap::<usize, BTreeSet<usize>>::new();
+    let has_baseline = terminal_nets.is_some();
+    for (anchor, &net_idx) in &graph.by_anchor {
+        crate::board::work::yield_unit().await;
+        if anchor.kind != AnchorKind::Terminal {
+            continue;
+        }
+        if has_baseline {
+            if need_intent && !project.net_registry.records.is_empty() {
+                terminals_active.insert((anchor.object, anchor.terminal.as_str()), active_by_network.get(&net_idx).copied());
+            }
+            current_terminals.entry((anchor.object, anchor.terminal.as_str())).or_default().insert(net_idx);
+        } else if let Some(member) = endpoint(project, anchor).and_then(|pin| electrical.overview_net_index(pin)) {
+            live_members.entry(member).or_default().insert(net_idx);
+        }
+    }
+
+    // Single cooperative pass over accepted terminals (reusing `terminal_nets`) for both
+    // `accepted_ids` (intent aliasing) and `accepted_members` (split/bare-branch detection).
+    let mut accepted_ids = BTreeMap::<usize, BTreeSet<Option<Uuid>>>::new();
+    let mut accepted_members = BTreeMap::<usize, (BTreeSet<usize>, bool)>::new();
+    if let Some(accepted) = terminal_nets.as_deref() {
+        let track_intent = need_intent && !project.net_registry.records.is_empty();
+        for (key, member) in accepted.iter() {
+            crate::board::work::yield_unit().await;
+            if track_intent {
+                accepted_ids.entry(member).or_default().insert(terminals_active.get(&key).copied().flatten());
+            }
+            let (indices, unsupported) = accepted_members.entry(member).or_default();
+            match current_terminals.get(&key) {
+                Some(found) => indices.extend(found),
+                None => *unsupported = true,
+            }
+        }
+    }
+
+    // Build `intent` cooperatively when local nets or explicit via assignments exist.
+    if need_intent && !project.net_registry.records.is_empty() {
+        for (offset, record) in project.net_registry.records.iter().enumerate() {
+            crate::board::work::yield_unit().await;
+            if !matches!(record.state, super::State::Active {}) {
+                continue;
+            }
+            let Some(network) = graph.network(&record.primary).and_then(|index| graph.networks.get(index)) else {
+                continue;
+            };
+            let mut raw = BTreeSet::new();
+            let mut electrical_net = None;
+            for a in &network.anchors {
+                crate::board::work::yield_unit().await;
+                let live_net = endpoint(project, a).and_then(|ep| electrical.overview_net_index(ep));
+                if electrical_net.is_none() {
+                    electrical_net = live_net;
+                }
+                let mapped = match terminal_nets.as_deref() {
+                    Some(accepted) if a.kind == AnchorKind::Terminal => accepted.get(a.object, &a.terminal),
+                    Some(_) => None,
+                    None => live_net,
+                };
+                if let Some(m) = mapped {
+                    raw.insert(m);
+                }
+            }
+            let alias = raw.first().copied().filter(|member| {
+                raw.len() == 1
+                    && terminal_nets
+                        .as_ref()
+                        .is_none_or(|_| accepted_ids.get(member).is_some_and(|set| set.len() == 1 && set.contains(&Some(record.id))))
+            });
+            let member = alias.unwrap_or(base + offset);
+            let display_name = electrical_net
+                .map(|n| electrical.net_name(n))
+                .unwrap_or_else(|| record.generated_number.map(super::numbering::name).unwrap_or_else(|| "Unresolved net".into()));
+            let name = alias.and_then(|n| project.board.baseline.as_ref()?.net_name(n)).unwrap_or(display_name);
+            intent.ids.insert(record.id, member);
+            intent.names.insert(member, name);
+        }
+    }
+
+    // Pre-resolve every board membership to its exact `resolve_board_membership` outcome.
+    let mut targets = BTreeMap::new();
+    let resolve_indices = |indices: BTreeSet<usize>| -> ResolvedBoardMembership {
+        if indices.len() > 1 {
+            return ResolvedBoardMembership::Unavailable(
+                "Selection spans distinct intended nets or a pending connectivity split. Update the board or select one current net.".into(),
+            );
+        }
+        let Some(&net_idx) = indices.first() else {
+            return ResolvedBoardMembership::Unassigned;
+        };
+        let meaningful = graph.networks.get(net_idx).is_some_and(|net| net.meaningful() && net.anchors.first().is_some());
+        if !meaningful {
+            return ResolvedBoardMembership::Unassigned;
+        }
+        match first_active_by_network.get(&net_idx) {
+            Some(&net_id) => {
+                let active = project.net_registry.record(net_id).is_some_and(|record| matches!(record.state, super::State::Active {}));
+                if active {
+                    ResolvedBoardMembership::Persistent(net_id)
+                } else {
+                    ResolvedBoardMembership::Unavailable("The selected copper object belongs to a retired or ambiguous net identity.".into())
+                }
+            }
+            None => ResolvedBoardMembership::Derived,
+        }
+    };
+
+    // Synthetic intent memberships (`member >= base`) take precedence in `net_class_target_for_board_membership`.
+    // In `intent.ids.iter().find(...)`, `BTreeMap` iteration is ascending by `Uuid`, so `or_insert` matches `.find()`.
+    for (&net, &member) in &intent.ids {
+        crate::board::work::yield_unit().await;
+        if member >= base {
+            targets.entry(member).or_insert_with(|| {
+                let active = project.net_registry.record(net).is_some_and(|record| matches!(record.state, super::State::Active {}));
+                if active {
+                    ResolvedBoardMembership::Persistent(net)
+                } else {
+                    ResolvedBoardMembership::Unavailable("The selected copper object belongs to a retired or ambiguous net identity.".into())
+                }
+            });
+        }
+    }
+
+    if has_baseline {
+        for (member, (indices, unsupported)) in accepted_members {
+            crate::board::work::yield_unit().await;
+            if targets.contains_key(&member) {
+                continue;
+            }
+            let resolved = if unsupported && !indices.is_empty() {
+                ResolvedBoardMembership::Unavailable(
+                    "Accepted copper includes terminals outside its current supported net. Update the board before assigning classes.".into(),
+                )
+            } else {
+                resolve_indices(indices)
+            };
+            if !matches!(resolved, ResolvedBoardMembership::Unassigned) {
+                targets.insert(member, resolved);
+            }
+        }
+    } else {
+        for (member, indices) in live_members {
+            crate::board::work::yield_unit().await;
+            if targets.contains_key(&member) {
+                continue;
+            }
+            let resolved = resolve_indices(indices);
+            if !matches!(resolved, ResolvedBoardMembership::Unassigned) {
+                targets.insert(member, resolved);
+            }
+        }
+        // Baseline-free fallback for label/port-only active via targets (`baseline_free_via_class_target`).
+        let mut via_targets = BTreeMap::<usize, BTreeSet<Uuid>>::new();
+        for via in &project.board.vias {
+            crate::board::work::yield_unit().await;
+            if let Some(address) = via.net_assignment
+                && project.via_net_state(address) == "active"
+                && let Some(&member) = intent.ids.get(&address.net)
+            {
+                via_targets.entry(member).or_default().insert(address.net);
+            }
+        }
+        for (member, nets) in via_targets {
+            crate::board::work::yield_unit().await;
+            if targets.contains_key(&member) {
+                continue;
+            }
+            let resolved = if nets.len() > 1 {
+                ResolvedBoardMembership::Unavailable("Selected copper has distinct active via net targets.".into())
+            } else if let Some(&net) = nets.first() {
+                let active = project.net_registry.record(net).is_some_and(|record| matches!(record.state, super::State::Active {}));
+                if active {
+                    ResolvedBoardMembership::Persistent(net)
+                } else {
+                    ResolvedBoardMembership::Unavailable("The selected copper object belongs to a retired or ambiguous net identity.".into())
+                }
+            } else {
+                ResolvedBoardMembership::Unassigned
+            };
+            if !matches!(resolved, ResolvedBoardMembership::Unassigned) {
+                targets.insert(member, resolved);
+            }
+        }
+    }
+
+    Arc::new(BoardNetAuthority { terminal_nets, intent, targets, graph_error: None })
+}
 
 /// Current physical component terminals, labels and interfaces retain their exact endpoint
 /// identities; codec-only junction anchors never become editable class targets.

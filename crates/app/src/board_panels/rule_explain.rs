@@ -1,26 +1,27 @@
 //! Read-only "Design rules" explanation section inside the Board Properties inspector.
 //!
 //! Executes the exact same `rules.explain` engine command exposed over MCP, cached per
-//! `(revision, board, object, mode)`, so Properties and MCP never diverge. Authored copper
-//! connectivity is prepared incrementally within a bounded per-frame budget into the snapshot's
-//! revision-keyed cache, so selection and mode changes never trigger a synchronous full-board
-//! island build on the render thread.
+//! `(revision, board, object, mode)`, so Properties and MCP never diverge. Snapshot-bound board
+//! net authority and authored copper memberships are prepared cooperatively under a shared
+//! per-frame unit budget into the snapshot's revision-keyed cache, so selection and mode changes
+//! reuse prepared authority without synchronous full-board island, graph, or terminal-index rebuilds.
 use crate::editor_view::ViewId;
 use egui::Ui;
 use pcbcraft_chrome::{automation, shell, units};
 use pcbcraft_engine::{
     Session,
     board::track::AuthoredCopperPrep,
-    design_rules::{self, Mode},
+    design_rules::{self, ExplainPrepKind, Mode},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-/// Maximum cooperative preparation units advanced per render frame while warming authored copper
-/// memberships for a revision. Every phase (terminal indexing, footprint projection, material
-/// validation, contour/arc/index setup, contact walks, root grouping and membership mapping)
-/// debits from this single shared budget.
+/// Maximum cooperative preparation units advanced per render frame while warming snapshot-bound
+/// board net authority and authored copper memberships. Every phase (cooperative baseline terminal
+/// indexing, `GraphBuilder` identity-graph/intent/target authority, footprint projection and
+/// pad-artwork/material validation, contour/arc/index setup, net-tie projection, contact walks,
+/// root grouping and membership mapping) debits from this single shared budget.
 const COPPER_PREP_BUDGET: usize = 2048;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,7 +50,7 @@ pub(crate) struct State {
     pub(crate) mode: Mode,
     expanded_kinds: BTreeSet<String>,
     cache: Option<CacheEntry>,
-    prep: Option<(u64, Uuid, AuthoredCopperPrep)>,
+    prep: Option<(u64, Uuid, ExplainPrepKind, AuthoredCopperPrep)>,
     #[cfg(test)]
     pub(crate) lookups: usize,
 }
@@ -84,15 +85,19 @@ impl State {
             return LoadState::Ready;
         }
         if let Some(snapshot) = session.snapshot()
-            && snapshot.explain_needs_copper_prep(board, object)
+            && let Some(needed) = snapshot.explain_prep_needed(board, object)
         {
             let target = snapshot.boards().find(|view| view.target.board == board).map(|view| view.target);
             if let Some(target) = target {
-                let stale = self.prep.as_ref().is_none_or(|(rev, b, _)| *rev != revision || *b != board);
+                let stale = self.prep.as_ref().is_none_or(|(rev, b, kind, _)| *rev != revision || *b != board || *kind != needed);
                 if stale {
-                    self.prep = Some((revision, board, AuthoredCopperPrep::new(snapshot, target)));
+                    let prep = match needed {
+                        ExplainPrepKind::AuthorityOnly => AuthoredCopperPrep::new_authority_only(snapshot, target),
+                        ExplainPrepKind::FullCopper => AuthoredCopperPrep::new(snapshot, target),
+                    };
+                    self.prep = Some((revision, board, needed, prep));
                 }
-                if let Some((_, _, prep)) = self.prep.as_mut()
+                if let Some((_, _, _, prep)) = self.prep.as_mut()
                     && !prep.step(COPPER_PREP_BUDGET)
                 {
                     // Drop any response from a prior selection or revision so stale data is never shown.
@@ -102,7 +107,7 @@ impl State {
                 }
                 self.prep = None;
             }
-        } else if self.prep.as_ref().is_some_and(|(rev, b, _)| *rev != revision || *b != board) {
+        } else if self.prep.as_ref().is_some_and(|(rev, b, _, _)| *rev != revision || *b != board) {
             self.prep = None;
         }
 

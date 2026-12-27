@@ -183,6 +183,25 @@ pub(super) fn accepted_jumpers(view: BoardView<'_>) -> BTreeMap<u64, Vec<JumperS
         .collect()
 }
 
+/// Synchronous version of [`accepted_jumpers`] that reuses a prepared [`TerminalNets`] table.
+pub(super) fn accepted_jumpers_with_nets<'a>(view: BoardView<'a>, nets: Option<&super::update::TerminalNets>) -> BTreeMap<u64, Vec<JumperSet<'a>>> {
+    let board = &view.project().board;
+    if !board.definitions.values().any(|definition| !definition.jumper_groups.is_empty()) || !view.has_accepted_connectivity() {
+        return BTreeMap::new();
+    }
+    let Some(nets) = nets else { return BTreeMap::new() };
+    let mut result = BTreeMap::new();
+    for footprint in board.footprints() {
+        let Some(groups) = board.definition_for(footprint).map(|def| &def.jumper_groups).filter(|g| !g.is_empty()) else {
+            continue;
+        };
+        let terminals = footprint.terminals_by_pad();
+        let sets = jumper_sets(groups, |pad| nets.get(footprint.component, terminals.get(pad)?));
+        result.insert(footprint.id, sets);
+    }
+    result
+}
+
 /// Cooperative version of [`accepted_jumpers`] that reuses a prepared [`TerminalNets`] table
 /// and yields one unit per footprint when jumper groups are present.
 pub(super) async fn accepted_jumpers_async<'a>(view: BoardView<'a>, nets: Option<&super::update::TerminalNets>) -> BTreeMap<u64, Vec<JumperSet<'a>>> {
@@ -343,29 +362,82 @@ impl DirectPadTies {
         ties
     }
 
-    /// Cooperative version of [`Self::capture`] that yields per footprint when net ties exist.
-    pub(super) async fn capture_async(view: BoardView<'_>) -> Self {
+    /// Synchronous version of [`Self::capture`] reusing a prepared [`ProjectionIndex`] so callers
+    /// that already indexed accepted terminals never rebuild `terminal_net_index` for net ties.
+    pub(super) fn capture_with_index(view: BoardView<'_>, projection: &mut super::view::ProjectionIndex) -> Self {
         let board = &view.project().board;
         if !board.definitions.values().any(|definition| !definition.net_ties.is_empty()) {
             return Self::default();
         }
-        let mut definitions = BTreeMap::new();
-        for footprint in board.footprints() {
-            super::work::yield_unit().await;
-            if let Some(definition) = board.definition_for(footprint).filter(|definition| !definition.net_ties.is_empty()) {
-                definitions.insert(format!("footprint-{}", footprint.id), definition);
-            }
-        }
-        if definitions.is_empty() {
+        let tied_placements: Vec<_> = board
+            .footprints()
+            .iter()
+            .enumerate()
+            .filter_map(|(fp_idx, footprint)| {
+                let definition = board.definition_for(footprint).filter(|definition| !definition.net_ties.is_empty())?;
+                Some((fp_idx, definition))
+            })
+            .collect();
+        if tied_placements.is_empty() {
             return Self::default();
         }
         let layers: Vec<_> =
             view.layers().into_iter().filter(|layer| layer.purpose == super::setup::LayerPurpose::Copper).map(|layer| layer.id).collect();
         let mut ties = Self::default();
         let mut next_group = 0;
-        for (id, definition) in &definitions {
+        for (fp_idx, definition) in tied_placements {
+            let Some(placed) = view.footprints_batch(projection, fp_idx, 1).next() else { continue };
+            for group in &definition.net_ties {
+                if connectivity::check_tie(&placed, group, &layers).is_err() {
+                    continue;
+                }
+                let pads = ties.pads.entry(placed.id.clone()).or_default();
+                let mut member_nets = BTreeSet::new();
+                for pad in placed.pads.iter().filter(|pad| group.pads.contains(&pad.number)) {
+                    pads.insert(pad.number.clone(), (next_group, pad.net_membership));
+                    member_nets.extend(pad.net_membership);
+                }
+                let member_nets: Vec<_> = member_nets.into_iter().collect();
+                ties.bridges.extend(placed.user_graphics.iter().enumerate().filter_map(|(index, path)| {
+                    let is_bridge = matches!(&path.copper_owner, Some(super::user_artwork::CopperOwner::NetTie { id }) if *id == group.id);
+                    is_bridge.then(|| PlacedBridge {
+                        name: format!("{}:net-tie:{}:{}", placed.id, group.id, index + 1),
+                        group: next_group,
+                        member_nets: member_nets.clone(),
+                        layer: path.layer,
+                        points: path.points.clone(),
+                    })
+                }));
+                next_group += 1;
+            }
+        }
+        ties
+    }
+
+    /// Cooperative version of [`Self::capture`] that reuses a prepared [`ProjectionIndex`]
+    /// (with full bridge artwork via `footprints_batch`) and yields per footprint when net ties exist.
+    pub(super) async fn capture_async(view: BoardView<'_>, projection: &mut super::view::ProjectionIndex) -> Self {
+        let board = &view.project().board;
+        if !board.definitions.values().any(|definition| !definition.net_ties.is_empty()) {
+            return Self::default();
+        }
+        let mut tied_placements = Vec::new();
+        for (fp_idx, footprint) in board.footprints().iter().enumerate() {
             super::work::yield_unit().await;
-            let Some(placed) = view.footprint(id) else { continue };
+            if let Some(definition) = board.definition_for(footprint).filter(|definition| !definition.net_ties.is_empty()) {
+                tied_placements.push((fp_idx, definition));
+            }
+        }
+        if tied_placements.is_empty() {
+            return Self::default();
+        }
+        let layers: Vec<_> =
+            view.layers().into_iter().filter(|layer| layer.purpose == super::setup::LayerPurpose::Copper).map(|layer| layer.id).collect();
+        let mut ties = Self::default();
+        let mut next_group = 0;
+        for (fp_idx, definition) in tied_placements {
+            super::work::yield_unit().await;
+            let Some(placed) = view.footprints_batch(projection, fp_idx, 1).next() else { continue };
             for group in &definition.net_ties {
                 if connectivity::check_tie(&placed, group, &layers).is_err() {
                     continue;

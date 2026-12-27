@@ -1056,3 +1056,509 @@ fn authored_copper_prep_strictly_bounds_step_units_across_transitions_and_large_
     let inc_large_mem = inc_large.authored_copper_memberships(inc_large.board_view(target_large).unwrap()).unwrap();
     assert_eq!(*inc_large_mem, *sync_large_mem, "indexed incremental prep must match synchronous memberships identically");
 }
+
+/// F1: Filtering `rules.explain` by `kind` still surfaces omitted `at` (region) and `layer`
+/// scope dimensions for cross-kind conflict partners so callers are never misled into thinking
+/// a preference or bound is conflict-free when an unevaluated partner rule can invalidate it.
+#[test]
+fn explain_kind_filter_surfaces_cross_kind_unevaluated_scope_dimensions() {
+    let mut s = routed_fixture();
+    let board = board_id(&s);
+    let top = copper_layers(&s)[0];
+
+    let p1 = Point { x_nm: 1_000_000, y_nm: 1_000_000 };
+    let p2 = Point { x_nm: 4_000_000, y_nm: 1_000_000 };
+    edit(&mut s, crate::ADD_TRACKS, json!({"board":board,"layer":top,"width_nm":250_000,"points":[p1, p2]})).unwrap();
+    let track_id = view(&s).tracks().last().unwrap().id;
+
+    let via_at = Point { x_nm: 10_000_000, y_nm: 10_000_000 };
+    edit(&mut s, crate::ADD_VIA, json!({"board":board,"at":via_at})).unwrap();
+    let via_id = view(&s).vias().last().unwrap().id;
+
+    // 1. Track: board preferred_track_width_nm (200k) + region-only min_track_width_nm (350k).
+    create(&mut s, definition("Board Pref Width", "preferred_track_width_nm", json!({"boards":[board]}), 200_000));
+    create(
+        &mut s,
+        definition(
+            "Region Min Width",
+            "min_track_width_nm",
+            json!({"boards":[board],"object_kinds":["track"],"regions":[{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":5_000_000,"y_nm":5_000_000}}]}),
+            350_000,
+        ),
+    );
+
+    // Filtered query for preferred_track_width_nm WITHOUT `at` must still flag the unevaluated region min_track_width_nm.
+    let without_at = explain(&mut s, json!({"board":board,"object":track_id,"mode":"live","kind":"preferred_track_width_nm"}));
+    assert_eq!(kind_row(&without_at, "preferred_track_width_nm")["effective_value_nm"], 200_000);
+    let uneval = without_at["unevaluated_scope_dimensions"].as_array().expect("region notice must appear on filtered preferred_track_width_nm");
+    assert_eq!(uneval.len(), 1);
+    assert_eq!(uneval[0]["dimension"], "region");
+    assert_eq!(uneval[0]["rule_count"], 1);
+    assert_eq!(uneval[0]["kinds"], json!(["min_track_width_nm"]));
+
+    // Supplying `at` inside the region clears the notice and turns preferred_track_width_nm into an explicit conflict.
+    let with_at = explain(&mut s, json!({"board":board,"object":track_id,"at":p1,"mode":"live","kind":"preferred_track_width_nm"}));
+    assert!(with_at.get("unevaluated_scope_dimensions").is_none());
+    let pref_row = kind_row(&with_at, "preferred_track_width_nm");
+    assert_eq!(pref_row["status"], "conflict");
+    assert_eq!(pref_row["effective_value_nm"], Value::Null);
+    assert!(!pref_row["conflicts"].as_array().unwrap().is_empty());
+    assert!(
+        pref_row["related_rules"].as_array().unwrap().iter().any(|r| r["kind"] == "min_track_width_nm" && r["value_nm"] == 350_000),
+        "related_rules must include the region min_track_width_nm counterpart: {pref_row:#}"
+    );
+
+    // Unrelated kind (`clearance_nm`) has no cross-kind relationship with `min_track_width_nm`, so no spurious notice.
+    let unrelated = explain(&mut s, json!({"board":board,"object":track_id,"mode":"live","kind":"clearance_nm"}));
+    assert!(unrelated.get("unevaluated_scope_dimensions").is_none(), "unrelated clearance_nm should not flag min_track_width_nm: {unrelated:#}");
+
+    // 2. Via: board preferred_via_diameter_nm (500k) and max_via_diameter_nm (600k) + layer-only min_via_diameter_nm (750k) on top.
+    create(&mut s, definition("Board Pref Via", "preferred_via_diameter_nm", json!({"boards":[board]}), 500_000));
+    create(&mut s, definition("Board Max Via", "max_via_diameter_nm", json!({"boards":[board]}), 600_000));
+    create(&mut s, definition("Top Min Via", "min_via_diameter_nm", json!({"boards":[board],"layer":top}), 750_000));
+
+    for filtered_kind in ["preferred_via_diameter_nm", "max_via_diameter_nm"] {
+        let without_layer = explain(&mut s, json!({"board":board,"object":via_id,"mode":"live","kind":filtered_kind}));
+        let layer_uneval = without_layer["unevaluated_scope_dimensions"]
+            .as_array()
+            .unwrap_or_else(|| panic!("layer notice must appear on filtered {filtered_kind}: {without_layer:#}"));
+        assert_eq!(layer_uneval.len(), 1);
+        assert_eq!(layer_uneval[0]["dimension"], "layer");
+        assert_eq!(layer_uneval[0]["rule_count"], 1);
+        assert_eq!(layer_uneval[0]["kinds"], json!(["min_via_diameter_nm"]));
+
+        let with_layer = explain(&mut s, json!({"board":board,"object":via_id,"layer":top,"mode":"live","kind":filtered_kind}));
+        assert!(with_layer.get("unevaluated_scope_dimensions").is_none());
+        let row = kind_row(&with_layer, filtered_kind);
+        assert_eq!(row["status"], "conflict", "{filtered_kind} must conflict once top layer is supplied: {row:#}");
+        assert_eq!(row["effective_value_nm"], Value::Null);
+        assert!(
+            row["related_rules"].as_array().unwrap().iter().any(|r| r["kind"] == "min_via_diameter_nm" && r["value_nm"] == 750_000),
+            "related_rules must include the layer min_via_diameter_nm counterpart: {row:#}"
+        );
+    }
+}
+
+/// F2: Both synchronous `authored_copper_memberships` and cooperative `AuthoredCopperPrep` must
+/// propagate `FootprintView::pad_copper_error` instead of falling back to partial base-pad geometry.
+/// Verified with disconnected pad-owned copper artwork and a trace meeting only that failed artwork,
+/// checking both the pad and the trace on independent cold and incrementally warmed snapshots.
+#[test]
+fn explain_and_incremental_prep_refuse_failed_pad_copper_artwork() {
+    use crate::{
+        board::{
+            definition::USER_ARTWORK_FORMAT,
+            track::AuthoredCopperPrep,
+            user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    use std::sync::Arc;
+
+    let mut s = routed_fixture();
+    let board = board_id(&s);
+    let top = copper_layers(&s)[0];
+    let target = view(&s).target;
+
+    // Pick the first placed footprint and route a trace that meets ONLY the disconnected artwork
+    // rectangle ([0, 5mm]..[500um, 5.5mm] in footprint-local coordinates), not the base pad land.
+    let (fp_id, pad_addr, art_world_start, art_world_end) = {
+        let project = s.project().unwrap();
+        let fp = &project.board.footprints()[0];
+        let id = format!("footprint-{}", fp.id);
+        let start = fp.point(Point { x_nm: 250_000, y_nm: 5_250_000 });
+        let end = fp.point(Point { x_nm: 250_000, y_nm: 8_000_000 });
+        (id.clone(), format!("{id}:1"), start, end)
+    };
+    edit(
+        &mut s,
+        crate::ADD_TRACKS,
+        json!({"board":board,"layer":top,"width_nm":250_000,"points":[art_world_start, art_world_end]}),
+    )
+    .unwrap();
+    let trace_id = view(&s).tracks().last().unwrap().id;
+
+    let mut broken = s.snapshot().unwrap().as_ref().clone();
+    {
+        let physical = Arc::make_mut(&mut broken.board);
+        let key = physical.footprints()[0].key().unwrap();
+        let definition = Arc::make_mut(physical.definitions.get_mut(&key).unwrap());
+        definition.format = USER_ARTWORK_FORMAT.into();
+        definition.layer_artwork.push(Artwork::Shape {
+            layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: "1".into() } },
+            shape: Graphic {
+                geometry: Geometry::Rectangle { min: Point { x_nm: 0, y_nm: 5_000_000 }, max: Point { x_nm: 500_000, y_nm: 5_500_000 } },
+                stroke_nm: 0,
+                fill: Fill::Solid,
+            },
+        });
+    }
+    let expected = broken
+        .board_view(target)
+        .unwrap()
+        .footprint(&fp_id)
+        .unwrap()
+        .pad_copper_error
+        .expect("disconnected pad artwork must produce pad_copper_error");
+    assert!(expected.contains("pad 1: the artwork and pad land must form one connected copper region"), "{expected}");
+
+    let fresh_snapshot = |project: &crate::Project| -> Arc<crate::Project> {
+        let mut copy = project.clone();
+        copy.authored_copper = Default::default();
+        let snap = Arc::new(copy);
+        assert!(!snap.has_cached_authored_copper());
+        snap
+    };
+
+    // 1. Cold synchronous MCP path on an independent snapshot: both trace and pad must refuse identically.
+    let mut cold = Session::default();
+    cold.open_snapshot(fresh_snapshot(&broken));
+    for obj in [trace_id.to_string(), pad_addr.clone()] {
+        let err = cold
+            .execute(EXPLAIN, &json!({"board":board,"object":obj,"mode":"live","kind":"clearance_nm"}))
+            .expect_err("cold rules.explain must refuse failed pad copper artwork");
+        assert!(matches!(err, CommandError::Unavailable(ref msg) if msg == &expected), "object {obj}: {err:?}");
+    }
+    assert!(cold.snapshot().unwrap().has_cached_authored_copper(), "cold path must cache the pad_copper_error");
+
+    // 2. Independently warmed incremental AuthoredCopperPrep path: both pad and trace must refuse identically.
+    let mut warm = Session::default();
+    warm.open_snapshot(fresh_snapshot(&broken));
+    let snap = warm.snapshot().unwrap();
+    let mut prep = AuthoredCopperPrep::new(Arc::clone(&snap), target);
+    let mut steps = 0usize;
+    while !prep.step(16) {
+        assert!(prep.last_step_units() <= 16);
+        steps += 1;
+        assert!(steps < 10_000, "incremental prep did not converge");
+    }
+    assert!(snap.has_cached_authored_copper(), "warm path must cache the pad_copper_error");
+    for obj in [pad_addr, trace_id.to_string()] {
+        let err = warm
+            .execute(EXPLAIN, &json!({"board":board,"object":obj,"mode":"live","kind":"clearance_nm"}))
+            .expect_err("warmed rules.explain must refuse failed pad copper artwork");
+        assert!(matches!(err, CommandError::Unavailable(ref msg) if msg == &expected), "object {obj}: {err:?}");
+    }
+}
+
+/// F3: `DirectPadTies::capture_async`, pad preflight (`explain_prep_needed`), and warm pad
+/// `rules.explain` never rebuild `terminal_net_index` synchronously on an accepted board with
+/// multiple placed net ties.
+#[test]
+fn authored_copper_prep_and_pad_preflight_avoid_synchronous_terminal_index_rebuilds() {
+    use crate::{
+        board::{
+            definition::USER_ARTWORK_FORMAT,
+            pad_groups::Group,
+            track::AuthoredCopperPrep,
+            update::{COOPERATIVE_TERMINAL_VISITS, INITIALIZE_BASELINE, TERMINAL_NET_INDEX_BUILDS},
+            user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    use std::sync::Arc;
+
+    let mut s = routed_fixture();
+    let board = board_id(&s);
+    // Add extra schematic components and accepted baseline terminals so any hidden terminal index
+    // rebuild would be large and unmistakably counted.
+    for i in 0..8_i64 {
+        edit(&mut s, crate::PLACE_RESISTOR, json!({"x_nm": 100_000_000 + i * 25_400_000, "y_nm": 50_000_000})).unwrap();
+    }
+    edit(&mut s, INITIALIZE_BASELINE, json!({"board":board})).unwrap();
+    assert!(s.project().unwrap().board.baseline.is_some(), "fixture must carry an accepted baseline");
+
+    let target = view(&s).target;
+    let projected_pad_addr = {
+        let v = view(&s);
+        let fp = v.footprints().next().unwrap();
+        format!("{}:{}", fp.id, fp.pads[0].number)
+    };
+
+    // Clone the snapshot and add 6 placed net-tie footprints backed by a net-tie definition.
+    let mut tied_project = s.snapshot().unwrap().as_ref().clone();
+    {
+        let physical = Arc::make_mut(&mut tied_project.board);
+        let src_key = physical.footprints()[0].key().unwrap();
+        let mut def = (*physical.definitions.get(&src_key).unwrap()).as_ref().clone();
+        def.id = "net-tie-test".into();
+        def.format = USER_ARTWORK_FORMAT.into();
+        let p0 = def.pads[0].center;
+        let p1 = def.pads[1].center;
+        let min = Point { x_nm: p0.x_nm.min(p1.x_nm), y_nm: p0.y_nm.min(p1.y_nm) - 100_000 };
+        let max = Point { x_nm: p0.x_nm.max(p1.x_nm), y_nm: p0.y_nm.max(p1.y_nm) + 100_000 };
+        def.net_ties = vec![Group { id: "tie".into(), pads: vec![def.pads[0].number.clone(), def.pads[1].number.clone()] }];
+        def.layer_artwork.push(Artwork::Shape {
+            layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::NetTie { id: "tie".into() } },
+            shape: Graphic { geometry: Geometry::Rectangle { min, max }, stroke_nm: 0, fill: Fill::Solid },
+        });
+        let tie_key = (def.library.clone(), def.id.clone(), def.revision);
+        physical.definitions.insert(tie_key, Arc::new(def));
+        let mut next_id = physical.footprints().iter().map(|f| f.id).max().unwrap_or(0) + 1;
+        for i in 0..6_i64 {
+            let mut fp = physical.footprints()[0].clone();
+            fp.id = next_id;
+            next_id += 1;
+            fp.component = 0;
+            fp.board_reference = Some(format!("NT{}", i + 1));
+            fp.definition = "net-tie-test".into();
+            fp.mapping = Some(std::collections::BTreeMap::new());
+            fp.unconnected_pads = vec!["1".into(), "2".into()];
+            fp.x_nm = -40_000_000 + i * 10_000_000;
+            fp.y_nm = -40_000_000;
+            physical.append(fp).unwrap();
+        }
+    }
+
+    let fresh_snapshot = |project: &crate::Project| -> Arc<crate::Project> {
+        let mut copy = project.clone();
+        copy.authored_copper = Default::default();
+        Arc::new(copy)
+    };
+
+    // 1. Cooperative prep + repeated pending pad preflight frames must trigger ZERO synchronous
+    //    terminal index builds and strictly bound per-step cooperative terminal visits.
+    let inc_snap = fresh_snapshot(&tied_project);
+    let mut warm_session = Session::default();
+    warm_session.open_snapshot(Arc::clone(&inc_snap));
+
+    TERMINAL_NET_INDEX_BUILDS.with(|c| c.set(0));
+    COOPERATIVE_TERMINAL_VISITS.with(|c| c.set(0));
+    let mut prep = AuthoredCopperPrep::new(Arc::clone(&inc_snap), target);
+    let mut steps = 0usize;
+    loop {
+        // Simulate Properties checking explain_prep_needed on every pending frame for a projected pad.
+        let needed = inc_snap.explain_prep_needed(board, &projected_pad_addr);
+        assert_eq!(needed, Some(ExplainPrepKind::FullCopper));
+        assert_eq!(
+            TERMINAL_NET_INDEX_BUILDS.with(|c| c.get()),
+            0,
+            "pad preflight must never synchronously rebuild terminal_net_index on pending frame {steps}"
+        );
+
+        let visits_before = COOPERATIVE_TERMINAL_VISITS.with(|c| c.get());
+        let done = prep.step(8);
+        let visits_after = COOPERATIVE_TERMINAL_VISITS.with(|c| c.get());
+        assert_eq!(
+            TERMINAL_NET_INDEX_BUILDS.with(|c| c.get()),
+            0,
+            "cooperative prep with 6 net-tie placements must never synchronously rebuild terminal_net_index (step {steps})"
+        );
+        assert!(visits_after - visits_before <= 8, "cooperative terminal visits exceeded 8-unit budget on step {steps}");
+        steps += 1;
+        if done {
+            break;
+        }
+        assert!(steps < 50_000, "tied-board prep did not converge");
+    }
+    assert!(COOPERATIVE_TERMINAL_VISITS.with(|c| c.get()) > 0, "expected cooperative baseline terminal visits");
+    assert_eq!(inc_snap.explain_prep_needed(board, &projected_pad_addr), None);
+
+    // Warm pad lookups across Live and Full modes must do ZERO terminal index builds and ZERO terminal visits.
+    let visits_after_prep = COOPERATIVE_TERMINAL_VISITS.with(|c| c.get());
+    for mode in ["live", "full"] {
+        let reply = warm_session.execute(EXPLAIN, &json!({"board":board,"object":projected_pad_addr,"mode":mode})).unwrap();
+        assert_eq!(reply["target"]["object"], projected_pad_addr);
+    }
+    assert_eq!(TERMINAL_NET_INDEX_BUILDS.with(|c| c.get()), 0);
+    assert_eq!(COOPERATIVE_TERMINAL_VISITS.with(|c| c.get()), visits_after_prep);
+
+    // 2. Compare memberships against an independently evaluated synchronous snapshot (also zero sync rebuilds).
+    let sync_snap = fresh_snapshot(&tied_project);
+    TERMINAL_NET_INDEX_BUILDS.with(|c| c.set(0));
+    let sync_mem = sync_snap.authored_copper_memberships(sync_snap.board_view(target).unwrap()).unwrap();
+    assert_eq!(TERMINAL_NET_INDEX_BUILDS.with(|c| c.get()), 0, "synchronous authored_copper_memberships must reuse prepared terminal_nets");
+    let inc_mem = inc_snap.authored_copper_memberships(inc_snap.board_view(target).unwrap()).unwrap();
+    assert_eq!(*inc_mem, *sync_mem);
+}
+
+/// F4: On a board with a populated accepted net registry, an explicit via assignment and an
+/// attached track, `AuthoredCopperPrep` builds the identity graph, intent and membership authority
+/// cooperatively (bounding actual `GRAPH_BUILDER_STEPS` and `COOPERATIVE_TERMINAL_VISITS` per step,
+/// with zero `SYNC_GRAPH_BUILDS` or `TERMINAL_NET_INDEX_BUILDS`), and subsequent warm `rules.explain`
+/// queries — including Live/Full mode changes and fallback pads — perform zero graph or terminal rebuilds.
+#[test]
+fn authored_copper_prep_and_warm_explain_bound_graph_and_terminal_work_with_assigned_via_and_registry() {
+    use crate::{
+        board::{
+            track::AuthoredCopperPrep,
+            update::{COOPERATIVE_TERMINAL_VISITS, INITIALIZE_BASELINE, TERMINAL_NET_INDEX_BUILDS},
+        },
+        nets::{GRAPH_BUILDER_STEPS, SYNC_GRAPH_BUILDS},
+    };
+    use std::sync::Arc;
+
+    let mut s = routed_fixture();
+    let board = board_id(&s);
+    let top = copper_layers(&s)[0];
+    let target = view(&s).target;
+
+    // Populate a sizeable accepted schematic & persistent net registry (24 distinct named nets).
+    let mut created_net_ids = Vec::new();
+    for i in 0..24_i64 {
+        let x = 100_000_000 + (i % 6) * 35_000_000;
+        let y = 50_000_000 + (i / 6) * 35_000_000;
+        edit(&mut s, crate::PLACE_RESISTOR, json!({"x_nm": x, "y_nm": y})).unwrap();
+        let sym = s.project().unwrap().symbols().last().unwrap();
+        let pin_pos = s.project().unwrap().terminal_position(sym.terminals()[0]).unwrap();
+        let label_name = format!("REG_NET_{i}");
+        edit(&mut s, crate::net_labels::ADD, json!({"name": label_name, "style": "local", "x_nm": pin_pos.x_nm, "y_nm": pin_pos.y_nm})).unwrap();
+    }
+    let registry = s.project().unwrap().inspect_net_registry().unwrap();
+    let rows = registry["nets"].as_array().unwrap().clone();
+    for row in &rows {
+        if row["name"].as_str().is_some_and(|name| name.starts_with("REG_NET_")) {
+            let derived_target = json!({"kind":"derived","anchor":row["anchor"]});
+            edit(&mut s, crate::nets::PROMOTE, json!({"target": derived_target})).unwrap();
+        }
+    }
+    let promoted = s.project().unwrap().inspect_net_registry().unwrap();
+    for row in promoted["nets"].as_array().unwrap() {
+        if let Some(id_str) = row["id"].as_str()
+            && row["name"].as_str().is_some_and(|name| name.starts_with("REG_NET_"))
+        {
+            created_net_ids.push(Uuid::parse_str(id_str).unwrap());
+        }
+    }
+    assert!(created_net_ids.len() >= 24, "expected >=24 persistent registry nets, got {}", created_net_ids.len());
+
+    // Initialize an accepted board baseline.
+    edit(&mut s, INITIALIZE_BASELINE, json!({"board":board})).unwrap();
+    assert!(s.project().unwrap().board.baseline.is_some());
+
+    // Place an explicitly assigned via for one of the active registry nets and attach a track to it.
+    let via_net = created_net_ids[0];
+    let scope = s.project().unwrap().net_scope();
+    let project_id = s.project().unwrap().id();
+    let via_target = json!({"kind":"persistent","project":project_id,"scope":scope,"net":via_net});
+    let via_at = Point { x_nm: -20_000_000, y_nm: -20_000_000 };
+    edit(&mut s, crate::ADD_VIA, json!({"board":board,"at":via_at,"target":via_target})).unwrap();
+    let via_id = view(&s).vias().last().unwrap().id;
+
+    let track_end = Point { x_nm: -15_000_000, y_nm: -20_000_000 };
+    edit(&mut s, crate::ADD_TRACKS, json!({"board":board,"layer":top,"width_nm":250_000,"points":[via_at, track_end]})).unwrap();
+    let track_id = view(&s).tracks().last().unwrap().id;
+
+    // Add a rule scoped to the via's persistent net in both live and full modes so mode changes are exercised.
+    create(
+        &mut s,
+        json!({"name":"Via Net Live","kind":"clearance_nm","scope":{"nets":[via_net]},"value_nm":310_000,"priority":1,"enabled":{"live":true,"full":false}}),
+    );
+    create(
+        &mut s,
+        json!({"name":"Via Net Full","kind":"clearance_nm","scope":{"nets":[via_net]},"value_nm":420_000,"priority":1,"enabled":{"live":false,"full":true}}),
+    );
+
+    // 1. Cold cooperative prep with a small 16-unit budget: instrument actual graph steps and
+    //    terminal visits on every single step.
+    let mut cold_project = s.snapshot().unwrap().as_ref().clone();
+    cold_project.authored_copper = Default::default();
+    let snap = Arc::new(cold_project);
+    let mut warm_session = Session::default();
+    warm_session.open_snapshot(Arc::clone(&snap));
+
+    SYNC_GRAPH_BUILDS.with(|c| c.set(0));
+    GRAPH_BUILDER_STEPS.with(|c| c.set(0));
+    TERMINAL_NET_INDEX_BUILDS.with(|c| c.set(0));
+    COOPERATIVE_TERMINAL_VISITS.with(|c| c.set(0));
+
+    let mut prep = AuthoredCopperPrep::new(Arc::clone(&snap), target);
+    let mut steps = 0usize;
+    loop {
+        let g_before = GRAPH_BUILDER_STEPS.with(|c| c.get());
+        let t_before = COOPERATIVE_TERMINAL_VISITS.with(|c| c.get());
+        let done = prep.step(16);
+        let g_delta = GRAPH_BUILDER_STEPS.with(|c| c.get()) - g_before;
+        let t_delta = COOPERATIVE_TERMINAL_VISITS.with(|c| c.get()) - t_before;
+
+        assert_eq!(SYNC_GRAPH_BUILDS.with(|c| c.get()), 0, "AuthoredCopperPrep must never call synchronous Graph::build (step {steps})");
+        assert_eq!(TERMINAL_NET_INDEX_BUILDS.with(|c| c.get()), 0, "AuthoredCopperPrep must never call synchronous terminal_net_index (step {steps})");
+        assert!(prep.last_step_units() <= 16, "step {steps} exceeded 16-unit poll budget: {}", prep.last_step_units());
+        assert!(g_delta <= 16, "step {steps} exceeded 16 graph builder steps: {g_delta}");
+        assert!(t_delta <= 16, "step {steps} exceeded 16 cooperative terminal visits: {t_delta}");
+        steps += 1;
+        if done {
+            break;
+        }
+        assert!(steps < 50_000, "registry prep did not converge");
+    }
+    let total_graph_steps = GRAPH_BUILDER_STEPS.with(|c| c.get());
+    let total_terminal_visits = COOPERATIVE_TERMINAL_VISITS.with(|c| c.get());
+    assert!(total_graph_steps > 24, "expected cooperative GraphBuilder to run across the populated registry, got {total_graph_steps}");
+    assert!(total_terminal_visits > 0, "expected cooperative baseline terminal visits, got {total_terminal_visits}");
+
+    // 2. Warm queries on the assigned via and attached track, including a Live <-> Full mode change,
+    //    must perform ZERO graph steps, ZERO sync graph builds, and ZERO terminal index builds/visits.
+    let via_live = warm_session.execute(EXPLAIN, &json!({"board":board,"object":via_id,"mode":"live","kind":"clearance_nm"})).unwrap();
+    let track_live = warm_session.execute(EXPLAIN, &json!({"board":board,"object":track_id,"mode":"live","kind":"clearance_nm"})).unwrap();
+    let track_full = warm_session.execute(EXPLAIN, &json!({"board":board,"object":track_id,"mode":"full","kind":"clearance_nm"})).unwrap();
+    let via_full = warm_session.execute(EXPLAIN, &json!({"board":board,"object":via_id,"mode":"full","kind":"clearance_nm"})).unwrap();
+
+    assert_eq!(via_live["target"]["net_state"], "persistent");
+    assert_eq!(via_live["target"]["net"], json!(via_net));
+    assert_eq!(track_live["target"]["net_state"], "persistent");
+    assert_eq!(track_live["target"]["net"], json!(via_net));
+    assert_eq!(kind_row(&track_live, "clearance_nm")["effective_value_nm"], 310_000);
+    assert_eq!(kind_row(&track_full, "clearance_nm")["effective_value_nm"], 420_000);
+    assert_eq!(kind_row(&via_full, "clearance_nm")["effective_value_nm"], 420_000);
+
+    assert_eq!(SYNC_GRAPH_BUILDS.with(|c| c.get()), 0, "warm queries must trigger zero sync Graph::build calls");
+    assert_eq!(TERMINAL_NET_INDEX_BUILDS.with(|c| c.get()), 0, "warm queries must trigger zero sync terminal_net_index builds");
+    assert_eq!(GRAPH_BUILDER_STEPS.with(|c| c.get()), total_graph_steps, "warm queries + mode changes must trigger zero extra graph steps");
+    assert_eq!(
+        COOPERATIVE_TERMINAL_VISITS.with(|c| c.get()),
+        total_terminal_visits,
+        "warm queries + mode changes must trigger zero extra terminal visits"
+    );
+
+    // 3. Fallback pad (legacy center-only marker): uses AuthorityOnly cooperative prep without an
+    //    island pass, and subsequent Live/Full mode switches do zero graph or terminal work.
+    let mut legacy_project = s.snapshot().unwrap().as_ref().clone();
+    legacy_project.authored_copper = Default::default();
+    let legacy_pad_addr = {
+        let physical = Arc::make_mut(&mut legacy_project.board);
+        let fp = &mut physical.footprints[0];
+        fp.library = None;
+        format!("footprint-{}:1", fp.id)
+    };
+    let legacy_snap = Arc::new(legacy_project);
+    let mut legacy_session = Session::default();
+    legacy_session.open_snapshot(Arc::clone(&legacy_snap));
+    assert_eq!(legacy_snap.explain_prep_needed(board, &legacy_pad_addr), Some(ExplainPrepKind::AuthorityOnly));
+
+    SYNC_GRAPH_BUILDS.with(|c| c.set(0));
+    GRAPH_BUILDER_STEPS.with(|c| c.set(0));
+    TERMINAL_NET_INDEX_BUILDS.with(|c| c.set(0));
+    COOPERATIVE_TERMINAL_VISITS.with(|c| c.set(0));
+
+    let mut auth_prep = AuthoredCopperPrep::new_authority_only(Arc::clone(&legacy_snap), target);
+    let mut auth_steps = 0usize;
+    loop {
+        let g_before = GRAPH_BUILDER_STEPS.with(|c| c.get());
+        let t_before = COOPERATIVE_TERMINAL_VISITS.with(|c| c.get());
+        let done = auth_prep.step(16);
+        assert_eq!(SYNC_GRAPH_BUILDS.with(|c| c.get()), 0);
+        assert_eq!(TERMINAL_NET_INDEX_BUILDS.with(|c| c.get()), 0);
+        assert!(GRAPH_BUILDER_STEPS.with(|c| c.get()) - g_before <= 16);
+        assert!(COOPERATIVE_TERMINAL_VISITS.with(|c| c.get()) - t_before <= 16);
+        auth_steps += 1;
+        if done {
+            break;
+        }
+        assert!(auth_steps < 50_000, "authority-only prep did not converge");
+    }
+    assert!(legacy_snap.has_cached_board_net_authority(), "authority cache must be populated");
+    assert!(!legacy_snap.has_cached_authored_copper(), "authority-only prep must NOT run an island pass");
+    assert_eq!(legacy_snap.explain_prep_needed(board, &legacy_pad_addr), None);
+
+    let g_warm = GRAPH_BUILDER_STEPS.with(|c| c.get());
+    let t_warm = COOPERATIVE_TERMINAL_VISITS.with(|c| c.get());
+    for mode in ["live", "full"] {
+        let reply = legacy_session.execute(EXPLAIN, &json!({"board":board,"object":legacy_pad_addr,"mode":mode})).unwrap();
+        assert_eq!(reply["target"]["object"], legacy_pad_addr);
+    }
+    assert_eq!(SYNC_GRAPH_BUILDS.with(|c| c.get()), 0);
+    assert_eq!(TERMINAL_NET_INDEX_BUILDS.with(|c| c.get()), 0);
+    assert_eq!(GRAPH_BUILDER_STEPS.with(|c| c.get()), g_warm);
+    assert_eq!(COOPERATIVE_TERMINAL_VISITS.with(|c| c.get()), t_warm);
+}

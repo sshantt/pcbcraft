@@ -299,7 +299,8 @@ Single-object resolution counts excluded pairwise `class_pair` rules in
 `class_pair_rules_excluded`; with `"include_non_matching":true`, returned
 clearance entries for pairs include `"class_pair"` among their `mismatches`.
 When the query omits `layer` or `at` while enabled rules in scope constrain
-that dimension, `unevaluated_scope_dimensions` lists each omitted dimension
+that dimension (including cross-kind conflict partners when filtering by `kind`),
+`unevaluated_scope_dimensions` lists each omitted dimension
 (`layer` or `region`), rule count, affected kinds, and reason instead of hiding
 incomplete evaluation. In PCB Layout, selecting one track, arc, via, pad, or
 zone shows a collapsible read-only **Design rules** section in **Properties**

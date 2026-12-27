@@ -720,15 +720,27 @@ pub(crate) enum CopperMembership {
     Unresolved,
 }
 
-/// Snapshot-local authored net memberships keyed by routed object UUID and projected pad address.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Snapshot-local authored net memberships keyed by routed object UUID and projected pad address,
+/// paired with the prepared snapshot net authority so warm lookups run in O(log N) without
+/// rebuilding the identity graph or accepted terminal index.
+#[derive(Clone, Debug)]
 pub(crate) struct AuthoredCopperMemberships {
     pub(crate) routed: BTreeMap<Uuid, CopperMembership>,
     pub(crate) pads: BTreeMap<(String, String), CopperMembership>,
+    pub(crate) authority: Arc<crate::nets::BoardNetAuthority>,
 }
 
-/// Snapshot-keyed cache for [`AuthoredCopperMemberships`]. Reused across selection and mode changes
-/// on an unchanged snapshot; automatically invalidated whenever any underlying input allocation moves.
+impl PartialEq for AuthoredCopperMemberships {
+    fn eq(&self, other: &Self) -> bool {
+        self.routed == other.routed && self.pads == other.pads && self.authority.intent.ids == other.authority.intent.ids
+    }
+}
+
+impl Eq for AuthoredCopperMemberships {}
+
+/// Snapshot-keyed cache for [`BoardNetAuthority`] and [`AuthoredCopperMemberships`]. Reused
+/// across selection and mode changes on an unchanged snapshot; automatically invalidated whenever
+/// any underlying input allocation moves.
 #[derive(Debug)]
 pub(crate) struct AuthoredCopperCache {
     board: Weak<crate::Board>,
@@ -736,7 +748,8 @@ pub(crate) struct AuthoredCopperCache {
     sheets: Weak<Vec<crate::sheets::SchematicSheet>>,
     pin_functions: Weak<crate::pin_functions::Selections>,
     net_registry: Weak<crate::nets::Registry>,
-    result: Result<Arc<AuthoredCopperMemberships>, String>,
+    authority: Option<Arc<crate::nets::BoardNetAuthority>>,
+    copper: Option<Result<Arc<AuthoredCopperMemberships>, String>>,
 }
 
 impl AuthoredCopperCache {
@@ -748,34 +761,87 @@ impl AuthoredCopperCache {
             && self.net_registry.ptr_eq(&Arc::downgrade(&project.net_registry))
     }
 
-    fn new(project: &Project, result: Result<Arc<AuthoredCopperMemberships>, String>) -> Self {
+    fn empty_for(project: &Project) -> Self {
         Self {
             board: Arc::downgrade(&project.board),
             components: Arc::downgrade(&project.components),
             sheets: Arc::downgrade(&project.sheets),
             pin_functions: Arc::downgrade(&project.pin_functions),
             net_registry: Arc::downgrade(&project.net_registry),
-            result,
+            authority: None,
+            copper: None,
         }
     }
 }
 
 fn authored_memberships_from_contacts(
     project: &Project,
+    view: BoardView<'_>,
+    authority: Arc<crate::nets::BoardNetAuthority>,
     lands: &[Land],
     items: CopperItems<'_>,
     members: &[Vec<usize>],
 ) -> AuthoredCopperMemberships {
-    let intent = project.board_intent_memberships();
-    let (island_net, gaps) = island_memberships(project, items, members, &intent);
+    let terminal_nets = authority.terminal_nets.as_deref();
+    let jumpers = super::pad_groups::accepted_jumpers_with_nets(view, terminal_nets);
+    let graph = terminal_nets.is_none().then(|| project.borrowed_electrical_connectivity());
+    let local = &project.board.local_nets;
+    let total_nodes = items.lands.len() + items.tracks.len() + items.vias.len() + items.arcs.len();
+    let mut intrinsic = Vec::with_capacity(total_nodes);
+    for land in items.lands {
+        let member = super::Pad::parse(&land.key.0, &land.key.1).and_then(|pad| {
+            if let Some((member, _)) = local.pad(pad) {
+                return Some(member);
+            }
+            let assigned = project.board.component_pin_for(pad).and_then(|(component, terminal)| {
+                if let Some(accepted) = terminal_nets {
+                    accepted.get(component, terminal)
+                } else {
+                    graph.as_ref()?.net_index_for(project.component_terminal(component, terminal)?)
+                }
+            });
+            assigned.or_else(|| jumpers.get(&pad.footprint)?.iter().find(|set| set.pads.contains(pad.number.as_str())).map(|set| set.net))
+        });
+        intrinsic.push(member);
+    }
+    for track in items.tracks {
+        intrinsic.push(local.copper(track.id));
+    }
+    for via in items.vias {
+        let member = if let Some(address) = via.net_assignment {
+            (project.via_net_state(address) == "active").then(|| authority.intent.ids.get(&address.net).copied()).flatten()
+        } else {
+            local.copper(via.id)
+        };
+        intrinsic.push(member);
+    }
+    for arc in items.arcs {
+        intrinsic.push(local.copper(arc.id));
+    }
+
     let mut routed = BTreeMap::new();
     let mut pads = BTreeMap::new();
-    for ((nodes, &member), &gap) in members.iter().zip(&island_net).zip(&gaps) {
-        let state = match (gap, member) {
-            (Some(NetGap::Conflict), _) => CopperMembership::Conflict,
-            (Some(NetGap::Unresolved), _) => CopperMembership::Unresolved,
-            (None, Some(member)) => CopperMembership::Assigned(member),
-            (None, None) => CopperMembership::Unassigned,
+    for nodes in members {
+        let mut unresolved = false;
+        let mut ids = BTreeSet::new();
+        for &node in nodes {
+            if let Some(via) = node.checked_sub(items.lands.len() + items.tracks.len()).and_then(|i| items.vias.get(i))
+                && via.net_assignment.is_some_and(|a| project.via_net_state(a) != "active")
+            {
+                unresolved = true;
+            }
+            if let Some(member) = intrinsic[node] {
+                ids.insert(member);
+            }
+        }
+        let state = if ids.len() > 1 {
+            CopperMembership::Conflict
+        } else if unresolved {
+            CopperMembership::Unresolved
+        } else if let Some(&member) = ids.first() {
+            CopperMembership::Assigned(member)
+        } else {
+            CopperMembership::Unassigned
         };
         for id in routed_ids(nodes, items) {
             routed.insert(id, state);
@@ -794,56 +860,127 @@ fn authored_memberships_from_contacts(
             }
         }
     }
-    AuthoredCopperMemberships { routed, pads }
+    AuthoredCopperMemberships { routed, pads, authority }
+}
+
+fn poll_to_completion<F: std::future::Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+    }
 }
 
 impl Project {
     /// Whether this snapshot already holds cached authored copper memberships (so `rules.explain`
-    /// can resolve copper net membership in O(1) without running an island pass).
+    /// can resolve copper net membership in O(log N) without running an island pass).
     pub fn has_cached_authored_copper(&self) -> bool {
         let cache = self.authored_copper.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.as_ref().is_some_and(|entry| entry.matches(self))
+        cache.as_ref().is_some_and(|entry| entry.matches(self) && entry.copper.is_some())
+    }
+
+    /// Whether this snapshot already holds cached board net authority (terminal table, intent
+    /// memberships and membership-to-target resolution).
+    pub fn has_cached_board_net_authority(&self) -> bool {
+        let cache = self.authored_copper.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.as_ref().is_some_and(|entry| entry.matches(self) && entry.authority.is_some())
+    }
+
+    pub(crate) fn cached_board_net_authority(&self) -> Option<Arc<crate::nets::BoardNetAuthority>> {
+        let cache = self.authored_copper.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.as_ref().filter(|entry| entry.matches(self)).and_then(|entry| entry.authority.clone())
+    }
+
+    pub(crate) fn store_board_net_authority(&self, authority: Arc<crate::nets::BoardNetAuthority>) {
+        let mut cache = self.authored_copper.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = match cache.as_mut().filter(|entry| entry.matches(self)) {
+            Some(entry) => entry,
+            None => cache.insert(AuthoredCopperCache::empty_for(self)),
+        };
+        entry.authority = Some(authority);
     }
 
     fn store_authored_copper(&self, result: Result<Arc<AuthoredCopperMemberships>, String>) {
         let mut cache = self.authored_copper.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *cache = Some(AuthoredCopperCache::new(self, result));
+        let entry = match cache.as_mut().filter(|entry| entry.matches(self)) {
+            Some(entry) => entry,
+            None => cache.insert(AuthoredCopperCache::empty_for(self)),
+        };
+        if let Ok(memberships) = &result {
+            entry.authority = Some(Arc::clone(&memberships.authority));
+        }
+        entry.copper = Some(result);
+    }
+
+    /// Resolve and cache snapshot-local board net authority (using the exact same cooperative
+    /// builder as incremental UI preparation, with zero duplicate graph/terminal builds).
+    pub(crate) fn board_net_authority(&self) -> Arc<crate::nets::BoardNetAuthority> {
+        if let Some(authority) = self.cached_board_net_authority() {
+            return authority;
+        }
+        let authority = poll_to_completion(crate::nets::prepare_board_net_authority(self));
+        self.store_board_net_authority(Arc::clone(&authority));
+        authority
     }
 
     /// Resolve and cache authored copper memberships (without zone fill) for this exact snapshot.
     pub(crate) fn authored_copper_memberships(&self, view: BoardView<'_>) -> Result<Arc<AuthoredCopperMemberships>, CommandError> {
         {
             let cache = self.authored_copper.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = cache.as_ref().filter(|entry| entry.matches(self)) {
-                return entry.result.clone().map_err(CommandError::Unavailable);
+            if let Some(result) = cache.as_ref().filter(|entry| entry.matches(self)).and_then(|entry| entry.copper.as_ref()) {
+                return result.clone().map_err(CommandError::Unavailable);
             }
         }
         let computed = (|| -> Result<Arc<AuthoredCopperMemberships>, String> {
             view.require_no_teardrops()?;
-            let lands = lands(view);
-            lands.iter().try_for_each(Land::validate_material)?;
+            let authority = self.board_net_authority();
+            let mut projection = authority
+                .terminal_nets
+                .as_ref()
+                .map_or_else(super::view::ProjectionIndex::default, |nets| super::view::ProjectionIndex::from_terminal_nets(Arc::clone(nets)));
+            let mut lands = Vec::new();
+            for footprint in view.footprints_copper_batch(&mut projection, 0, self.board.footprints.len()) {
+                if let Some(error) = footprint.pad_copper_error {
+                    return Err(error);
+                }
+                let id = footprint.id;
+                for land in footprint.pads.into_iter().flat_map(|pad| split_lands(&id, pad)) {
+                    land.validate_material()?;
+                    lands.push(land);
+                }
+            }
             let items = CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
             let (copper, members) = islands_with_arcs(items)?;
-            let members = with_logical_pad_contacts(&lands, &copper, members, &DirectPadTies::capture(view));
-            Ok(Arc::new(authored_memberships_from_contacts(self, &lands, items, &members)))
+            let ties = DirectPadTies::capture_with_index(view, &mut projection);
+            let members = with_logical_pad_contacts(&lands, &copper, members, &ties);
+            Ok(Arc::new(authored_memberships_from_contacts(self, view, authority, &lands, items, &members)))
         })();
         self.store_authored_copper(computed.clone());
         computed.map_err(CommandError::Unavailable)
     }
 }
 
-type AuthoredCopperFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Option<Result<Arc<AuthoredCopperMemberships>, String>>> + Send>>;
+enum PrepOutcome {
+    Authority(Arc<crate::nets::BoardNetAuthority>),
+    Copper(Option<Result<Arc<AuthoredCopperMemberships>, String>>),
+}
 
-/// Incremental, budgeted preparation of snapshot-local authored copper memberships.
+type AuthoredCopperFuture = std::pin::Pin<Box<dyn std::future::Future<Output = PrepOutcome> + Send>>;
+
+/// Incremental, budgeted preparation of snapshot-local board net authority and authored copper memberships.
 ///
-/// Advances baseline terminal indexing, footprint land projection and material validation,
-/// copper contour/arc/index construction, routed and direct-pad contact walks, root grouping,
-/// and membership finalization under a single shared per-step work budget. Upon completion,
-/// installs the result (or geometry error) into the snapshot's revision-keyed cache so
-/// `rules.explain` resolves any object on that revision in O(1).
+/// Advances baseline terminal indexing, cooperative identity-graph/intent/authority construction,
+/// footprint land projection (including pad artwork error checks) and material validation,
+/// copper contour/arc/index construction, net-tie projection, routed and direct-pad contact walks,
+/// root grouping, and membership finalization under a single shared per-step work budget.
+/// Upon completion, installs the result (or geometry error) into the snapshot's revision-keyed cache
+/// so `rules.explain` resolves any object on that revision without rebuilding graphs or indices.
 pub struct AuthoredCopperPrep {
     snapshot: Arc<Project>,
     target: super::view::BoardTarget,
+    authority_only: bool,
     work: Option<AuthoredCopperFuture>,
     done: bool,
     #[cfg(test)]
@@ -854,21 +991,47 @@ pub struct AuthoredCopperPrep {
 
 impl std::fmt::Debug for AuthoredCopperPrep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AuthoredCopperPrep").field("target", &self.target).field("done", &self.done).finish()
+        f.debug_struct("AuthoredCopperPrep")
+            .field("target", &self.target)
+            .field("authority_only", &self.authority_only)
+            .field("done", &self.done)
+            .finish()
     }
 }
 
 impl AuthoredCopperPrep {
-    /// Start budgeted authored copper membership preparation for one captured board snapshot.
+    /// Start budgeted full authored copper membership (plus board net authority) preparation for one captured board snapshot.
     pub fn new(snapshot: Arc<Project>, target: super::view::BoardTarget) -> Self {
         let done = snapshot.has_cached_authored_copper();
         let work: Option<AuthoredCopperFuture> = (!done).then(|| {
             let snap = Arc::clone(&snapshot);
-            Box::pin(prepare_authored_copper(snap, target)) as AuthoredCopperFuture
+            Box::pin(async move { PrepOutcome::Copper(prepare_authored_copper(snap, target).await) }) as AuthoredCopperFuture
         });
         Self {
             snapshot,
             target,
+            authority_only: false,
+            work,
+            done,
+            #[cfg(test)]
+            last_step_units: 0,
+            #[cfg(test)]
+            total_units: 0,
+        }
+    }
+
+    /// Start budgeted board net authority preparation alone (no physical copper island pass),
+    /// used for pads without projected copper lands or pad-owned copper artwork.
+    pub fn new_authority_only(snapshot: Arc<Project>, target: super::view::BoardTarget) -> Self {
+        let done = snapshot.has_cached_board_net_authority();
+        let work: Option<AuthoredCopperFuture> = (!done).then(|| {
+            let snap = Arc::clone(&snapshot);
+            Box::pin(async move { PrepOutcome::Authority(crate::nets::prepare_board_net_authority(&snap).await) }) as AuthoredCopperFuture
+        });
+        Self {
+            snapshot,
+            target,
+            authority_only: true,
             work,
             done,
             #[cfg(test)]
@@ -896,14 +1059,15 @@ impl AuthoredCopperPrep {
     }
 
     /// Advance preparation by at most `budget` cooperative work units across all phases combined.
-    /// Returns `true` once the snapshot's authored copper cache is populated (with either
-    /// memberships or a geometry error).
+    /// Returns `true` once the snapshot's cache is populated (with either authority/memberships or a geometry error).
     pub fn step(&mut self, budget: usize) -> bool {
         #[cfg(test)]
         {
             self.last_step_units = 0;
         }
-        if self.done || self.snapshot.has_cached_authored_copper() {
+        let cached =
+            if self.authority_only { self.snapshot.has_cached_board_net_authority() } else { self.snapshot.has_cached_authored_copper() };
+        if self.done || cached {
             self.done = true;
             self.work = None;
             return true;
@@ -923,9 +1087,11 @@ impl AuthoredCopperPrep {
                 self.total_units += 1;
             }
             match work.as_mut().poll(&mut context) {
-                std::task::Poll::Ready(result) => {
-                    if let Some(result) = result {
-                        self.snapshot.store_authored_copper(result);
+                std::task::Poll::Ready(outcome) => {
+                    match outcome {
+                        PrepOutcome::Authority(authority) => self.snapshot.store_board_net_authority(authority),
+                        PrepOutcome::Copper(Some(result)) => self.snapshot.store_authored_copper(result),
+                        PrepOutcome::Copper(None) => {}
                     }
                     self.work = None;
                     self.done = true;
@@ -946,22 +1112,31 @@ async fn prepare_authored_copper(snapshot: Arc<Project>, target: super::view::Bo
         return Some(Err(message));
     }
 
-    // Phase 0: baseline terminal index (if present), footprint land projection and material validation.
-    let terminal_nets = if let Some(baseline) = &snapshot.board.baseline { Some(Arc::new(baseline.terminal_nets_async().await)) } else { None };
+    // Phase 0: cooperative board net authority (terminal table, identity graph, intent & targets),
+    // footprint land projection (propagating pad_copper_error) and compound-pad material validation.
+    let authority = match snapshot.cached_board_net_authority() {
+        Some(authority) => authority,
+        None => {
+            let authority = crate::nets::prepare_board_net_authority(&snapshot).await;
+            snapshot.store_board_net_authority(Arc::clone(&authority));
+            authority
+        }
+    };
+    let terminal_nets = authority.terminal_nets.as_ref();
     let mut projection = terminal_nets
-        .as_ref()
         .map_or_else(super::view::ProjectionIndex::default, |nets| super::view::ProjectionIndex::from_terminal_nets(Arc::clone(nets)));
     let total_footprints = snapshot.board.footprints.len();
     let mut lands = Vec::new();
     for fp_idx in 0..total_footprints {
         super::work::yield_unit().await;
-        let fp_lands: Vec<Land> = view
-            .footprints_copper_batch(&mut projection, fp_idx, 1)
-            .flat_map(|footprint| {
-                let id = footprint.id;
-                footprint.pads.into_iter().flat_map(move |pad| split_lands(&id, pad))
-            })
-            .collect();
+        let mut fp_lands = Vec::new();
+        for footprint in view.footprints_copper_batch(&mut projection, fp_idx, 1) {
+            if let Some(error) = footprint.pad_copper_error {
+                return Some(Err(error));
+            }
+            let id = footprint.id;
+            fp_lands.extend(footprint.pads.into_iter().flat_map(|pad| split_lands(&id, pad)));
+        }
         for land in fp_lands {
             super::work::yield_unit().await;
             if let Err(message) = land.validate_material() {
@@ -1037,7 +1212,7 @@ async fn prepare_authored_copper(snapshot: Arc<Project>, target: super::view::Bo
 
     let mut direct_pad_ties = Vec::new();
     if has_placed_net_ties(&snapshot) {
-        let ties = DirectPadTies::capture_async(view).await;
+        let ties = DirectPadTies::capture_async(view, &mut projection).await;
         if !ties.is_empty() {
             direct_pad_ties.reserve(lands.len());
             for land in &lands {
@@ -1079,9 +1254,8 @@ async fn prepare_authored_copper(snapshot: Arc<Project>, target: super::view::Bo
         members[island].push(node);
     }
 
-    super::work::yield_unit().await;
-    let intent = snapshot.board_intent_memberships();
-    let jumpers = super::pad_groups::accepted_jumpers_async(view, terminal_nets.as_deref()).await;
+    let intent = &authority.intent;
+    let jumpers = super::pad_groups::accepted_jumpers_async(view, terminal_nets.map(Arc::as_ref)).await;
     let graph = terminal_nets.is_none().then(|| snapshot.borrowed_electrical_connectivity());
     let local = &snapshot.board.local_nets;
 
@@ -1093,7 +1267,7 @@ async fn prepare_authored_copper(snapshot: Arc<Project>, target: super::view::Bo
                 return Some(member);
             }
             let assigned = snapshot.board.component_pin_for(pad).and_then(|(component, terminal)| {
-                if let Some(accepted) = terminal_nets.as_deref() {
+                if let Some(accepted) = terminal_nets {
                     accepted.get(component, terminal)
                 } else {
                     graph.as_ref()?.net_index_for(snapshot.component_terminal(component, terminal)?)
@@ -1165,7 +1339,7 @@ async fn prepare_authored_copper(snapshot: Arc<Project>, target: super::view::Bo
         }
     }
 
-    Some(Ok(Arc::new(AuthoredCopperMemberships { routed, pads })))
+    Some(Ok(Arc::new(AuthoredCopperMemberships { routed, pads, authority })))
 }
 
 /// Resolve one intended membership and optional gap reason for each supplied group of contact

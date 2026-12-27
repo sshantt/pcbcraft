@@ -4,6 +4,12 @@ use super::{Anchor, AnchorKind, Record, Scope, ScopeKind, State};
 use crate::{CommandError, Project, SheetTarget, WireEndpoint, schematic::Connectivity};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static GRAPH_BUILDER_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static SYNC_GRAPH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A derived network's supported anchors and names; anonymous wire geometry is intentionally absent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Network {
@@ -169,6 +175,8 @@ impl GraphBuilder {
     /// Advance one step over `connectivity`, which must be this project's topology. Only its
     /// groups and authored names are read, so display names may still be missing.
     fn step_over(&mut self, project: &Project, connectivity: &Connectivity) -> Result<Option<Graph>, String> {
+        #[cfg(test)]
+        GRAPH_BUILDER_STEPS.with(|steps| steps.set(steps.get() + 1));
         if let Some(&(index, next)) = self.pending_names.front() {
             let names = connectivity.net_names(index);
             if let (Some(name), Some(network)) = (names.get(next), self.groups.get_mut(&Group::Connected(index))) {
@@ -337,6 +345,8 @@ impl Graph {
 
     /// Build from `connectivity`, this project's topology, without touching its cached graph.
     pub fn build_over(project: &Project, connectivity: &Connectivity) -> Result<Self, String> {
+        #[cfg(test)]
+        SYNC_GRAPH_BUILDS.with(|builds| builds.set(builds.get() + 1));
         let mut builder = GraphBuilder::default();
         loop {
             if let Some(graph) = builder.step_over(project, connectivity)? {
