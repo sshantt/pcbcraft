@@ -803,13 +803,14 @@ fn explain_distinguishes_board_local_nets_from_unassigned_and_persistent_copper(
 
     // Place three isolated tracks far from existing footprints: local-assigned, colliding-name local, and unassigned.
     let add_track = |s: &mut Session, y_nm: i64| -> Uuid {
+        let before: std::collections::BTreeSet<Uuid> = view(s).tracks().iter().map(|t| t.id).collect();
         edit(
             s,
             crate::ADD_TRACKS,
             json!({"board":board,"layer":top,"width_nm":250_000,"points":[{"x_nm":-45_000_000,"y_nm":y_nm},{"x_nm":-42_000_000,"y_nm":y_nm}]}),
         )
         .unwrap();
-        view(s).tracks().last().unwrap().id
+        view(s).tracks().iter().map(|t| t.id).find(|id| !before.contains(id)).unwrap()
     };
     let local_track = add_track(&mut s, -40_000_000);
     let colliding_local_track = add_track(&mut s, -45_000_000);
@@ -892,9 +893,17 @@ fn explain_and_incremental_prep_refuse_invalid_compound_pad_geometry() {
         };
     }
 
-    // 1. Cold synchronous path (MCP).
+    let fresh_snapshot = |project: &crate::Project| -> Arc<crate::Project> {
+        let mut copy = project.clone();
+        copy.authored_copper = Default::default();
+        let snap = Arc::new(copy);
+        assert!(!snap.has_cached_authored_copper(), "fresh snapshot must start with an empty authored copper cache");
+        snap
+    };
+
+    // 1. Cold synchronous path (MCP) on its own independent snapshot cache.
     let mut cold_session = Session::default();
-    cold_session.open_snapshot(Arc::new(corrupted.clone()));
+    cold_session.open_snapshot(fresh_snapshot(&corrupted));
     let cold_err = cold_session
         .execute(EXPLAIN, &json!({"board":board,"object":track_id,"mode":"live","kind":"clearance_nm"}))
         .expect_err("cold MCP rules.explain must refuse unprojectable compound pad");
@@ -905,7 +914,7 @@ fn explain_and_incremental_prep_refuse_invalid_compound_pad_geometry() {
 
     // 2. Independently warmed incremental path (Properties inspector `AuthoredCopperPrep`).
     let mut warm_session = Session::default();
-    warm_session.open_snapshot(Arc::new(corrupted));
+    warm_session.open_snapshot(fresh_snapshot(&corrupted));
     let snapshot = warm_session.snapshot().unwrap();
     let mut prep = AuthoredCopperPrep::new(Arc::clone(&snapshot), target);
     let mut steps = 0usize;
@@ -914,6 +923,7 @@ fn explain_and_incremental_prep_refuse_invalid_compound_pad_geometry() {
         steps += 1;
         assert!(steps < 10_000, "incremental prep did not converge");
     }
+    assert!(prep.total_units() > 0, "independently warmed snapshot must run incremental prep rather than sharing cold cache");
     assert!(snapshot.has_cached_authored_copper(), "error must be cached on snapshot");
     let warm_err = warm_session
         .execute(EXPLAIN, &json!({"board":board,"object":track_id,"mode":"live","kind":"clearance_nm"}))
@@ -977,10 +987,18 @@ fn authored_copper_prep_strictly_bounds_step_units_across_transitions_and_large_
         b.append(fp).unwrap();
     }
 
-    let sync_snap = Arc::new(sixty_project.clone());
+    let fresh_snapshot = |project: &crate::Project| -> Arc<crate::Project> {
+        let mut copy = project.clone();
+        copy.authored_copper = Default::default();
+        let snap = Arc::new(copy);
+        assert!(!snap.has_cached_authored_copper(), "fresh snapshot must start cold");
+        snap
+    };
+
+    let sync_snap = fresh_snapshot(&sixty_project);
     let sync_memberships = sync_snap.authored_copper_memberships(sync_snap.board_view(target).unwrap()).unwrap();
 
-    let inc_snap = Arc::new(sixty_project);
+    let inc_snap = fresh_snapshot(&sixty_project);
     let mut prep = AuthoredCopperPrep::new(Arc::clone(&inc_snap), target);
     assert!(!prep.step(0), "zero budget must do no work and not complete");
     assert_eq!(prep.last_step_units(), 0);
@@ -1019,10 +1037,10 @@ fn authored_copper_prep_strictly_bounds_step_units_across_transitions_and_large_
         edit(&mut s_large, crate::ADD_VIA, json!({"board":board_large,"at":at})).unwrap();
     }
     let large_project = s_large.snapshot().unwrap().as_ref().clone();
-    let sync_large = Arc::new(large_project.clone());
+    let sync_large = fresh_snapshot(&large_project);
     let sync_large_mem = sync_large.authored_copper_memberships(sync_large.board_view(target_large).unwrap()).unwrap();
 
-    let inc_large = Arc::new(large_project);
+    let inc_large = fresh_snapshot(&large_project);
     let mut prep_large = AuthoredCopperPrep::new(Arc::clone(&inc_large), target_large);
     let mut large_steps = 0usize;
     loop {
