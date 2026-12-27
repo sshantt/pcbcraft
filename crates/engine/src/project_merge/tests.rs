@@ -845,9 +845,9 @@ fn directive_merge_preserves_shared_class_for_new_applied_owner() {
         let address = crate::nets::NetAddress { project: project.id(), scope: project.net_scope(), net };
         project.resolve_net_assignment(address).unwrap().resolution.values[&crate::net_classes::Property::ClearanceNm]
     };
-    let effective_min_width = |project: &Project| {
+    let effective_edge_clearance = |project: &Project| {
         let address = crate::nets::NetAddress { project: project.id(), scope: project.net_scope(), net };
-        project.resolve_net_assignment(address).unwrap().resolution.values[&crate::net_classes::Property::MinTrackWidthNm]
+        project.resolve_net_assignment(address).unwrap().resolution.values[&crate::net_classes::Property::EdgeClearanceNm]
     };
     let base_clearance = effective_clearance(&decode_documents(&seed).unwrap());
     assert_ne!(base_clearance, Some(350_000));
@@ -885,7 +885,7 @@ fn directive_merge_preserves_shared_class_for_new_applied_owner() {
 
     // Case 2: Base [D1] with unrelated manual class M added via SET_CLASSES [C, M].
     let base_with_manual = edited(&base_one, |session| {
-        apply(session, crate::net_classes::CREATE, json!({"name": "ManualOnly", "rules": {"min_track_width_nm": 400_000}}));
+        apply(session, crate::net_classes::CREATE, json!({"name": "ManualOnly", "rules": {"edge_clearance_nm": 900_000}}));
         let manual_class = session.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "ManualOnly").unwrap().id;
         let project = session.project().unwrap();
         let target = json!({"kind": "persistent", "project": project.id(), "scope": project.net_scope(), "net": net});
@@ -909,7 +909,7 @@ fn directive_merge_preserves_shared_class_for_new_applied_owner() {
         assert!(!project.board.applied_directives.classes[0].origin_detached);
         assert_eq!(project.net_registry.record(net).unwrap().class_bindings, both_bindings);
         assert_eq!(effective_clearance(&project), Some(350_000));
-        assert_eq!(effective_min_width(&project), Some(400_000));
+        assert_eq!(effective_edge_clearance(&project), Some(900_000));
 
         let mut session = open(&merged.documents);
         let preview = session.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision": session.revision()})).unwrap();
@@ -924,7 +924,7 @@ fn directive_merge_preserves_shared_class_for_new_applied_owner() {
         assert!(after.board.applied_directives.is_empty());
         assert_eq!(after.net_registry.record(net).unwrap().class_bindings, manual_only);
         assert_eq!(effective_clearance(after), base_clearance);
-        assert_eq!(effective_min_width(after), Some(400_000));
+        assert_eq!(effective_edge_clearance(after), Some(900_000));
     }
 
     // Negative control: Manual removal of C while keeping D1 vs adding D2 must not resurrect C
@@ -955,7 +955,7 @@ fn directive_merge_preserves_shared_class_for_new_applied_owner() {
         assert!(project.board.applied_directives.classes.is_empty());
         assert_eq!(project.net_registry.record(net).unwrap().class_bindings, manual_only);
         assert_eq!(effective_clearance(&project), base_clearance);
-        assert_eq!(effective_min_width(&project), Some(400_000));
+        assert_eq!(effective_edge_clearance(&project), Some(900_000));
     }
 }
 
