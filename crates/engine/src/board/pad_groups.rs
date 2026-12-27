@@ -185,10 +185,7 @@ pub(super) fn accepted_jumpers(view: BoardView<'_>) -> BTreeMap<u64, Vec<JumperS
 
 /// Cooperative version of [`accepted_jumpers`] that reuses a prepared [`TerminalNets`] table
 /// and yields one unit per footprint when jumper groups are present.
-pub(super) async fn accepted_jumpers_async<'a>(
-    view: BoardView<'a>,
-    nets: Option<&super::update::TerminalNets>,
-) -> BTreeMap<u64, Vec<JumperSet<'a>>> {
+pub(super) async fn accepted_jumpers_async<'a>(view: BoardView<'a>, nets: Option<&super::update::TerminalNets>) -> BTreeMap<u64, Vec<JumperSet<'a>>> {
     let board = &view.project().board;
     if !board.definitions.values().any(|definition| !definition.jumper_groups.is_empty()) || !view.has_accepted_connectivity() {
         return BTreeMap::new();

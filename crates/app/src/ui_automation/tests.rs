@@ -5396,7 +5396,10 @@ fn properties_design_rule_explain_bounds_work_disambiguates_names_and_flags_omit
 #[test]
 fn properties_design_rule_explain_supports_legacy_center_only_pad_marker() {
     use pcbcraft_engine::{
-        board::{Pad, correspondence::{PadTarget, Source}},
+        board::{
+            Pad,
+            correspondence::{PadTarget, Source},
+        },
         design_rules,
     };
 
@@ -5489,10 +5492,7 @@ fn properties_design_rule_explain_supports_legacy_center_only_pad_marker() {
     h.run();
     let mcp_marker = command(&mut h, design_rules::EXPLAIN, json!({"board": board, "object": marker_address, "mode": "live"})).unwrap();
     assert_eq!(mcp_marker["target"]["object"], marker_address);
-    assert_eq!(
-        mcp_marker["kinds"].as_array().unwrap().iter().find(|k| k["kind"] == "clearance_nm").unwrap()["effective_value_nm"],
-        330_000
-    );
+    assert_eq!(mcp_marker["kinds"].as_array().unwrap().iter().find(|k| k["kind"] == "clearance_nm").unwrap()["effective_value_nm"], 330_000);
     let inspector_marker = h
         .state()
         .views
@@ -5503,8 +5503,5 @@ fn properties_design_rule_explain_supports_legacy_center_only_pad_marker() {
         .expect("F2: legacy center-only pad marker must render and cache rules.explain in Properties");
     assert_eq!(inspector_marker, &mcp_marker, "F2: Properties and live MCP must match identically for a legacy center-only pad marker");
     let handles = command(&mut h, "ui.handles", json!({"window": 0, "prefix": scope})).unwrap();
-    assert!(
-        !handles["handles"].as_array().unwrap().is_empty(),
-        "F2: Design rules UI handles must be published for legacy center-only pad marker"
-    );
+    assert!(!handles["handles"].as_array().unwrap().is_empty(), "F2: Design rules UI handles must be published for legacy center-only pad marker");
 }

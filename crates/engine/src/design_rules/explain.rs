@@ -855,16 +855,8 @@ impl Project {
                         ContributionStatus::Conflicting => (Outcome::Rejected, EntryStatus::Conflicting),
                         ContributionStatus::Overridden => (Outcome::Rejected, EntryStatus::Outranked),
                     };
-                    let reason = top_rank_reason(
-                        rule,
-                        value_nm,
-                        policy,
-                        contrib,
-                        effective_value_nm,
-                        combined_value_nm,
-                        combining,
-                        &resolution.conflicts,
-                    );
+                    let reason =
+                        top_rank_reason(rule, value_nm, policy, contrib, effective_value_nm, combined_value_nm, combining, &resolution.conflicts);
                     (outcome, entry_status, reason, None, None)
                 };
 

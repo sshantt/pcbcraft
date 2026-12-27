@@ -832,8 +832,7 @@ impl Project {
     }
 }
 
-type AuthoredCopperFuture =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Option<Result<Arc<AuthoredCopperMemberships>, String>>> + Send>>;
+type AuthoredCopperFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Option<Result<Arc<AuthoredCopperMemberships>, String>>> + Send>>;
 
 /// Incremental, budgeted preparation of snapshot-local authored copper memberships.
 ///
@@ -941,21 +940,14 @@ impl AuthoredCopperPrep {
 
 /// Cooperatively build [`AuthoredCopperMemberships`] yielding once per constant-time unit across
 /// every phase so no single `AuthoredCopperPrep::step(budget)` call can exceed `budget` units.
-async fn prepare_authored_copper(
-    snapshot: Arc<Project>,
-    target: super::view::BoardTarget,
-) -> Option<Result<Arc<AuthoredCopperMemberships>, String>> {
+async fn prepare_authored_copper(snapshot: Arc<Project>, target: super::view::BoardTarget) -> Option<Result<Arc<AuthoredCopperMemberships>, String>> {
     let view = snapshot.board_view(target)?;
     if let Err(message) = view.require_no_teardrops() {
         return Some(Err(message));
     }
 
     // Phase 0: baseline terminal index (if present), footprint land projection and material validation.
-    let terminal_nets = if let Some(baseline) = &snapshot.board.baseline {
-        Some(Arc::new(baseline.terminal_nets_async().await))
-    } else {
-        None
-    };
+    let terminal_nets = if let Some(baseline) = &snapshot.board.baseline { Some(Arc::new(baseline.terminal_nets_async().await)) } else { None };
     let mut projection = terminal_nets
         .as_ref()
         .map_or_else(super::view::ProjectionIndex::default, |nets| super::view::ProjectionIndex::from_terminal_nets(Arc::clone(nets)));
