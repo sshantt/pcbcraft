@@ -2173,7 +2173,9 @@ fn erc_dialog_mixed_complete_conflict_and_appearance_truncated_tie_attributes_om
             })
         })
         .collect();
-    let terminals: Vec<_> = (1..=18).map(|i| json!({"id": i.to_string(), "electrical_type": "passive"})).collect();
+    let terminals: Vec<_> = (1..=18)
+        .map(|i| json!({"id": i.to_string(), "electrical_type": if i <= 2 { "passive" } else { "no_connect" }}))
+        .collect();
     let sym = json!({
         "format": "pcbcraft-symbol/8",
         "id": "ui-multi-tie-sym",
