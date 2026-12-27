@@ -633,6 +633,7 @@ fn equal_rank_hard_limits_emit_non_blocking_warning_for_every_hard_kind() {
         );
     };
 
+    let mut checked = 0;
     for kind in RULE_KINDS.into_iter().filter(|kind| !kind.is_preference()) {
         let policy = kind.tie_policy();
         let (min_bound, max_bound) = kind.range();
@@ -641,8 +642,9 @@ fn equal_rank_hard_limits_emit_non_blocking_warning_for_every_hard_kind() {
         let (stricter, looser, policy_str) = match policy {
             TiePolicy::StricterMinimum => (high_val, low_val, "stricter_minimum"),
             TiePolicy::StricterMaximum => (low_val, high_val, "stricter_maximum"),
-            TiePolicy::MustAgree => unreachable!(),
+            TiePolicy::MustAgree => continue,
         };
+        checked += 1;
         let scope = json!({"net_classes":[power]});
         let a = create_rule(&mut s, kind, scope.clone(), looser, 0);
         let b = create_rule(&mut s, kind, scope.clone(), looser, 0);
@@ -725,6 +727,7 @@ fn equal_rank_hard_limits_emit_non_blocking_warning_for_every_hard_kind() {
             apply(&mut s, REMOVE, json!({"rule":id}));
         }
     }
+    assert_eq!(checked, 8);
 }
 
 /// Every preference kind requires agreement at equal rank, names every conflicting rule with

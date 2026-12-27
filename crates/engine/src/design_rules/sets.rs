@@ -168,7 +168,13 @@ impl Project {
     /// [`TieWarning`] when values differ, and use lowest rule identity only to stabilize display
     /// order among equal clearances.
     pub(crate) fn matrix_cells(&self, left: &[Uuid], right: &[Uuid], board: Option<Uuid>) -> Result<Vec<Cell>, CommandError> {
-        let mut groups: BTreeMap<[Uuid; 2], Vec<(&Arc<Rule>, i64, Option<&Arc<RuleSet>>)>> = BTreeMap::new();
+        #[derive(Clone, Copy)]
+        struct Candidate<'a> {
+            rule: &'a Arc<Rule>,
+            value_nm: i64,
+            source: Option<&'a Arc<RuleSet>>,
+        }
+        let mut groups: BTreeMap<[Uuid; 2], Vec<Candidate<'_>>> = BTreeMap::new();
         let rank = |rule: &Rule| (rule.scope.boards.is_some(), rule.priority);
         for rule in self.design_rules() {
             let Some(pair @ [a, b]) = rule.scope.class_pair else { continue };
@@ -177,29 +183,29 @@ impl Project {
             }
             if (left.contains(&a) && right.contains(&b)) || (left.contains(&b) && right.contains(&a)) {
                 let group = groups.entry(pair).or_default();
-                if let Some((first, _, _)) = group.first() {
-                    match rank(rule).cmp(&rank(first)) {
+                if let Some(first) = group.first() {
+                    match rank(rule).cmp(&rank(first.rule)) {
                         std::cmp::Ordering::Less => continue,
                         std::cmp::Ordering::Greater => group.clear(),
                         std::cmp::Ordering::Equal => {}
                     }
                 }
                 let (value_nm, source) = self.design_rules.dimension(rule)?;
-                group.push((rule, value_nm, source));
+                group.push(Candidate { rule, value_nm, source });
             }
         }
         let policy = Property::ClearanceNm.tie_policy();
         Ok(groups
             .into_values()
             .filter_map(|group| {
-                let effective = policy.combine(group.iter().map(|(_, value_nm, _)| *value_nm))?;
-                let (rule, value_nm, source) = group.iter().copied().find(|(_, value_nm, _)| *value_nm == effective)?;
+                let effective = policy.combine(group.iter().map(|candidate| candidate.value_nm))?;
+                let selected = group.iter().copied().find(|candidate| candidate.value_nm == effective)?;
                 let warning = super::resolve::hard_tie_warning(
                     Property::ClearanceNm,
-                    group.iter().map(|(rule, value_nm, _)| (rule.as_ref(), *value_nm)),
+                    group.iter().map(|candidate| (candidate.rule.as_ref(), candidate.value_nm)),
                     effective,
                 );
-                Some(Cell { rule: Arc::clone(rule), value_nm, rule_set: source.cloned(), warning })
+                Some(Cell { rule: Arc::clone(selected.rule), value_nm: selected.value_nm, rule_set: selected.source.cloned(), warning })
             })
             .collect())
     }
