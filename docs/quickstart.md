@@ -729,7 +729,19 @@ through MCP, call `net_classes.remove` with its `class`, the inspected
 `expected_revision` and `dry_run: true` to list referencing records. To preserve
 those assignments, remove it with `rebind` naming a different existing class.
 The removal and all rebindings are one Undo step. Part groups use the same flow
-with `part_groups.remove` and `group`.
+with `part_groups.remove` and `group`. Referencing design rule scopes (and
+`clearance_to` entries on net classes) are not rewritten by `rebind` and must be
+edited or removed first.
+
+For bulk changes through MCP, pass `targets: [{target, classes}, …]` to
+`nets.set_classes_bulk`, or `part_instances: [{part_instance, groups}, …]` to
+`part_instances.set_groups_bulk`, with a fresh `expected_revision`. Each entry is a
+complete set, including `[]` to clear it. The engine accepts up to 4096 targets,
+but MCP requests also have [transport byte limits](automation/board-commands.md#explicit-net-class-rules).
+A changed, accepted command adds one Undo step; an invalid target refuses all
+changes. Use `dry_run: true` first to inspect each before/after set. To add or
+remove classes without replacing the rest of each set, use `nets.set_properties`
+or the schematic Properties panel.
 
 **Board Setup → Design rules** embeds **Board defaults** and **Net classes** as
 pages using the same editors as **Analyze → Rules**. Navigation retains pending
