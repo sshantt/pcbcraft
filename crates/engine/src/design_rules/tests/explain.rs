@@ -865,11 +865,7 @@ fn explain_distinguishes_board_local_nets_from_unassigned_and_persistent_copper(
 /// error rather than silently returning an empty-material contact result).
 #[test]
 fn explain_and_incremental_prep_refuse_invalid_compound_pad_geometry() {
-    use crate::board::{
-        compound_pad::{Anchor, CompoundPad},
-        definition::PadShape,
-        track::AuthoredCopperPrep,
-    };
+    use crate::board::{compound_pad::{Anchor, CompoundPad}, definition::PadShape, track::AuthoredCopperPrep};
     use std::sync::Arc;
 
     let mut s = routed_fixture();

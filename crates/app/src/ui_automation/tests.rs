@@ -5396,10 +5396,7 @@ fn properties_design_rule_explain_bounds_work_disambiguates_names_and_flags_omit
 #[test]
 fn properties_design_rule_explain_supports_legacy_center_only_pad_marker() {
     use pcbcraft_engine::{
-        board::{
-            Pad,
-            correspondence::{PadTarget, Source},
-        },
+        board::{Pad, correspondence::{PadTarget, Source}},
         design_rules,
     };
 
