@@ -784,6 +784,8 @@ mod tests {
         let second_id = registry.records[1].id;
         assert!(first_id < second_id);
         Arc::make_mut(&mut registry.records).swap(0, 1);
+        assert_eq!(registry.record(first_id).map(|record| record.id), Some(first_id));
+        assert_eq!(registry.record(second_id).map(|record| record.id), Some(second_id));
 
         let mut pair_id = Uuid::from_u128(1);
         while pair_id == first_id || pair_id == second_id {

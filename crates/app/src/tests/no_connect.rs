@@ -955,7 +955,7 @@ fn open_erc(h: &mut Harness<'_, PcbApp>) {
 
 fn erc_header(revision: u64) -> String {
     format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Differential pairs"
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Nets with several names · Missing pull resistors · Differential pairs"
     )
 }
 
@@ -1093,6 +1093,13 @@ fn erc_dialog_navigates_to_conflicting_outputs() {
     check_driver_row("output", "2 conflicting drivers (error)");
 }
 
+#[test]
+fn erc_dialog_navigates_to_open_collectors_without_a_pull() {
+    check_driver_row("open_collector", "2 open-collector/emitter pin(s) without a pull resistor (warning)");
+}
+
+/// Check Show navigation for a pair of `input` pins (undriven input), `output` pins (multiple
+/// drivers) or `open_collector` pins (missing pull), using the corresponding report's net name.
 fn check_driver_row(kind: &str, summary: &str) {
     use pcbcraft_engine::{CONNECT_PINS, library::sources};
 
@@ -1126,12 +1133,12 @@ fn check_driver_row(kind: &str, summary: &str) {
     let (report, status) = h.state().session.erc_report().unwrap();
     assert_eq!(status, pcbcraft_engine::erc::Status::Current);
     assert_eq!(report.no_connect().unwrap().total_findings, 0);
-    let expected = if kind == "input" { 1 } else { 2 };
+    let expected = if kind == "output" { 2 } else { 1 };
     assert_eq!(report.total_findings, expected);
-    let name = if kind == "input" {
-        &report.undriven_input().unwrap().findings[0].net_name
-    } else {
-        &report.multiply_driven().unwrap().findings[0].net_name
+    let name = match kind {
+        "input" => &report.undriven_input().unwrap().findings[0].net_name,
+        "open_collector" => &report.missing_pull().unwrap().findings[0].net_name,
+        _ => &report.multiply_driven().unwrap().findings[0].net_name,
     };
     h.get_by_label(&format!("No-connect markers: 0 · Findings: {expected}"));
     h.get_by_label(&format!("{name} · {summary}"));

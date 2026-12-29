@@ -18,9 +18,13 @@ again. Each is one Undo step.
 
 ## When a waiver stops applying
 
-A waiver accepts the finding together with what the table below lists for it. When any of that
-changes, the finding counts again and the waiver is listed as stale. **Waive…** then offers the old
-reason. Other changes keep the waiver: a part rewired to another net with the same declared voltage,
+A waiver accepts a finding together with the details in the table below. If the same finding
+still exists but those details change, the waiver is marked `changed` and the finding counts
+again. **Waive…** then offers the old reason. If the finding disappears, the waiver is marked
+`not_found` and there is nothing to count. For example, changing a net's only open-collector
+pin to an input removes its missing-pull warning if it has no open-emitter pins.
+
+Other changes keep the waiver: a part rewired to another net with the same declared voltage,
 for example, keeps its voltage rating waiver.
 
 | Finding | What the waiver depends on |
@@ -31,10 +35,11 @@ for example, keeps its voltage rating waiver.
 | Bus without a name, or with labels that disagree | Its joined bus lines and label texts |
 | Bus entry | The names on its wire and the members of its bus |
 | Hierarchical label without a parent | The label's name and direction |
-| Net with inputs but no driver, or with conflicting drivers | The names of the net, and every pin on it with its electrical type |
+| Net with undriven inputs, conflicting drivers, or open-collector/emitter pins without a pull resistor (`missing_pull`) | The names of the net, and every pin on it with its electrical type |
 | Pin types or interfaces that conflict | The names of the net, and every pin and interface on it with its electrical type. A conflict with an interface covers its sheet only |
 | Voltage rating | The rating field and percentage, the rating, the limit and the applied voltage |
 | Capacitor polarity | The positive and negative terminal IDs, their net IDs and their DC potentials |
+| Net with more than one name | Every power, global and local name on the net, and which conflicting names come from power symbols |
 | Missing differential-pair net | The pair's ID, the missing side and member ID, its state, and the present side's net ID and name |
 | Net in more than one differential pair | The shared net's ID and name, and each pair's ID, name, polarity and original member ID |
 
@@ -81,7 +86,7 @@ large for one reply, `waived` is shortened last, and `waived_truncated` is then 
 the same report, so a waived finding does not fail it. `schematic.check_no_connects` runs only the
 no-connect rule and ignores waivers, so it still reports a waived no-connect finding. Use it when a
 decision about open pins, markers and wire ends must ignore waivers. It does not run the bus,
-hierarchy, driver, pin conflict, voltage rating, capacitor polarity or differential pair rules.
+hierarchy, driver, pin conflict, voltage rating, capacitor polarity, net name, missing pull resistor or differential pair rules.
 For a count of every rule that ignores waivers, use
 `schematic.run_erc` and add the entries in `waived` to `total_findings`, unless `waived_truncated` is true.
 
