@@ -1568,3 +1568,151 @@ fn authored_copper_prep_and_warm_explain_bound_graph_and_terminal_work_with_assi
     assert_eq!(GRAPH_BUILDER_STEPS.with(|c| c.get()), g_warm);
     assert_eq!(COOPERATIVE_TERMINAL_VISITS.with(|c| c.get()), t_warm);
 }
+
+/// `rules.explain` shares current-based minimum track width sizing (`width_sizing_for` / `derived` /
+/// derived `floor`) with `rules.inspect`: floor-only resolution, floor tightening an authored minimum,
+/// authored minimum exceeding the floor, cross-kind conflict with `preferred_track_width_nm`, and
+/// inconclusive sizing (`layer_required`, `unknown_thickness`, `incomplete_intent`, `conflicting_classes`).
+#[test]
+fn explain_matches_inspect_for_current_based_minimum_width_sizing() {
+    let mut s = routed_fixture();
+    let board = board_id(&s);
+    let project_id = s.project().unwrap().id();
+    let layers = copper_layers(&s);
+    let top = layers[0];
+    let pad_address = {
+        let v = view(&s);
+        let fp = v.footprints().find(|fp| !fp.component.is_empty()).unwrap();
+        let pad = fp.pads.iter().find(|p| p.net.is_some()).unwrap();
+        format!("{}:{}", fp.id, pad.number)
+    };
+    let power = class(&mut s, "Power");
+    let other = class(&mut s, "Other");
+    let net = assign_pad_to_classes(&mut s, &pad_address, &[power, other]);
+    let scope = s.project().unwrap().net_scope();
+    let net_target = json!({"kind":"net","address":{"project":project_id,"scope":scope,"net":net}});
+    let class_target = |c: Uuid| json!({"kind":"net_class","project":project_id,"class":c});
+    let set_intent = |s: &mut Session, target: Value, intent: Value| {
+        edit(s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":intent})).unwrap();
+    };
+    let assert_parity = |s: &mut Session, layer: Option<Uuid>, kind: &str| -> Value {
+        let mut ex_params = json!({"board":board,"net":net,"kind":kind,"mode":"full"});
+        let mut in_resolve = json!({"board":board,"net":net,"kind":kind,"mode":"full"});
+        if let Some(layer_id) = layer {
+            ex_params["layer"] = json!(layer_id);
+            in_resolve["layer"] = json!(layer_id);
+        }
+        let ex = explain(s, ex_params);
+        let ins = s.execute(INSPECT, &json!({"resolve": in_resolve})).unwrap();
+        let row = kind_row(&ex, kind).clone();
+        assert_eq!(row["level"], ins["level"], "level parity for {kind}");
+        assert_eq!(row["conflicts"], ins["conflicts"], "conflicts parity for {kind}");
+        if kind == "min_track_width_nm" {
+            assert_eq!(row["effective_value_nm"], ins["value_nm"], "value_nm parity for {kind}");
+            assert_eq!(row.get("derived").cloned().unwrap_or(Value::Null), ins["derived"], "derived parity for {kind}");
+        } else {
+            let ins_eff = ins["winner"].as_object().and_then(|w| w.get("value_nm")).cloned().unwrap_or(Value::Null);
+            assert_eq!(row["effective_value_nm"], ins_eff, "effective_value_nm parity for {kind}");
+            assert!(row.get("derived").is_none());
+        }
+        row
+    };
+
+    // 1. Set 3 A / 10 K on class Power; without a layer, sizing is inconclusive (`layer_required`).
+    let intent_3a = json!({"maximum_continuous_current":{"value":"3","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    set_intent(&mut s, class_target(power), intent_3a.clone());
+    let no_layer = assert_parity(&mut s, None, "min_track_width_nm");
+    assert_eq!(no_layer["status"], "unresolved");
+    assert_eq!(no_layer["effective_value_nm"], Value::Null);
+    assert_eq!(no_layer["derived"]["status"], "layer_required");
+
+    // 2. With a layer but no copper thickness configured on the stackup -> `unknown_thickness`.
+    let mut setup = serde_json::to_value(s.project().unwrap().board_setup().unwrap()).unwrap();
+    setup["stackup"]["layer_groups"] = json!([]);
+    for stratum in setup["stackup"]["strata"].as_array_mut().unwrap() {
+        if stratum.get("layer") == Some(&json!(top)) {
+            stratum.as_object_mut().unwrap().remove("thickness_nm");
+            stratum.as_object_mut().unwrap().remove("thickness_basis");
+            stratum.as_object_mut().unwrap().remove("base_copper");
+        }
+    }
+    edit(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup})).unwrap();
+    let unknown = assert_parity(&mut s, Some(top), "min_track_width_nm");
+    assert_eq!(unknown["status"], "unresolved");
+    assert_eq!(unknown["effective_value_nm"], Value::Null);
+    assert_eq!(unknown["derived"]["status"], "unknown_thickness");
+
+    // 3. Configure 35 µm stated base foil -> derived floor ~1.367 mm resolves with no authored rule.
+    for stratum in setup["stackup"]["strata"].as_array_mut().unwrap() {
+        if stratum.get("layer") == Some(&json!(top)) {
+            stratum["base_copper"] = json!({"thickness_nm":35_000});
+        }
+    }
+    edit(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup})).unwrap();
+    let floor_only = assert_parity(&mut s, Some(top), "min_track_width_nm");
+    let floor_nm = floor_only["effective_value_nm"].as_i64().unwrap();
+    assert_eq!(floor_only["status"], "resolved");
+    assert_eq!(floor_only["derived"]["status"], "unverified");
+    assert_eq!(floor_only["derived"]["value_nm"], floor_nm);
+    assert!(floor_only["active_rules"].as_array().unwrap().is_empty());
+
+    // 4. Add a preference below the derived floor (1.200 mm) -> min stays resolved with conflict +
+    //    related_rules naming the preference; preferred_track_width_nm becomes conflict with null value.
+    let pref_id = create(&mut s, definition("Preferred", "preferred_track_width_nm", json!({"net_classes":[power],"layer":top}), 1_200_000));
+    let min_with_pref = assert_parity(&mut s, Some(top), "min_track_width_nm");
+    assert_eq!(min_with_pref["status"], "resolved");
+    assert_eq!(min_with_pref["effective_value_nm"], floor_nm);
+    assert_eq!(min_with_pref["conflicts"][0]["properties"], json!(["preferred_track_width_nm", "min_track_width_nm"]));
+    assert_eq!(min_with_pref["related_rules"][0]["id"], pref_id.to_string());
+
+    let pref_conflict = assert_parity(&mut s, Some(top), "preferred_track_width_nm");
+    assert_eq!(pref_conflict["status"], "conflict");
+    assert_eq!(pref_conflict["effective_value_nm"], Value::Null);
+    assert_eq!(pref_conflict["conflicts"][0]["properties"], json!(["preferred_track_width_nm", "min_track_width_nm"]));
+
+    // 5. Add an authored minimum below the derived floor (300 µm) -> floor still wins, authored entry is
+    //    less_restrictive with reason naming current-based width sizing, active_rules remains empty.
+    let low_min = create(&mut s, definition("Low Min", "min_track_width_nm", json!({"nets":[net]}), 300_000));
+    let floor_beats_rule = assert_parity(&mut s, Some(top), "min_track_width_nm");
+    assert_eq!(floor_beats_rule["status"], "resolved");
+    assert_eq!(floor_beats_rule["effective_value_nm"], floor_nm);
+    assert!(floor_beats_rule["active_rules"].as_array().unwrap().is_empty());
+    let low_entry = floor_beats_rule["entries"].as_array().unwrap().iter().find(|e| e["id"] == low_min.to_string()).unwrap();
+    assert_eq!(low_entry["status"], "less_restrictive");
+    assert!(low_entry["reason"].as_str().unwrap().contains("current-based width sizing"), "{low_entry:#}");
+
+    // 6. Add a stricter authored minimum above the derived floor (1.500 mm) -> authored rule wins and is active.
+    let high_min = create(&mut s, definition("High Min", "min_track_width_nm", json!({"nets":[net]}), 1_500_000));
+    let rule_beats_floor = assert_parity(&mut s, Some(top), "min_track_width_nm");
+    assert_eq!(rule_beats_floor["status"], "resolved");
+    assert_eq!(rule_beats_floor["effective_value_nm"], 1_500_000);
+    assert_eq!(rule_beats_floor["active_rules"].as_array().unwrap().len(), 1);
+    assert_eq!(rule_beats_floor["active_rules"][0]["id"], high_min.to_string());
+
+    // 7. Conflicting class intent makes sizing inconclusive even with authored winners -> status unresolved,
+    //    high_min entry unresolved, low_min entry less_restrictive, effective_value_nm null.
+    let partial = json!({"maximum_continuous_current":{"value":"2","unit":"A"}});
+    set_intent(&mut s, class_target(other), partial.clone());
+    let conflicting = assert_parity(&mut s, Some(top), "min_track_width_nm");
+    assert_eq!(conflicting["status"], "unresolved");
+    assert_eq!(conflicting["effective_value_nm"], Value::Null);
+    assert_eq!(conflicting["derived"]["status"], "conflicting_classes");
+    assert!(conflicting["active_rules"].as_array().unwrap().is_empty());
+    let high_entry = conflicting["entries"].as_array().unwrap().iter().find(|e| e["id"] == high_min.to_string()).unwrap();
+    let low_entry = conflicting["entries"].as_array().unwrap().iter().find(|e| e["id"] == low_min.to_string()).unwrap();
+    assert_eq!(high_entry["status"], "unresolved");
+    assert_eq!(low_entry["status"], "less_restrictive");
+
+    // 8. Incomplete net intent overrides classes and also reports unresolved / incomplete_intent;
+    //    completing net intent resolves again.
+    set_intent(&mut s, net_target.clone(), partial);
+    let incomplete = assert_parity(&mut s, Some(top), "min_track_width_nm");
+    assert_eq!(incomplete["status"], "unresolved");
+    assert_eq!(incomplete["derived"]["status"], "incomplete_intent");
+
+    set_intent(&mut s, net_target, intent_3a);
+    let resolved = assert_parity(&mut s, Some(top), "min_track_width_nm");
+    assert_eq!(resolved["status"], "resolved");
+    assert_eq!(resolved["effective_value_nm"], 1_500_000);
+    assert_eq!(resolved["derived"]["source"]["net"], json!(net));
+}
