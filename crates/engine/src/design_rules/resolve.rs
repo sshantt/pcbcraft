@@ -50,6 +50,12 @@ pub struct Resolution<'a> {
     pub rule_set: Option<&'a super::RuleSet>,
     pub contributors: Vec<Contributor>,
     pub conflicts: Vec<Conflict>,
+    /// Effective value after current sizing; unknown if requested sizing was inconclusive.
+    #[serde(skip)]
+    pub value_nm: Option<i64>,
+    /// Calculation inputs and provenance, or the reason sizing was inconclusive.
+    #[serde(skip)]
+    pub derived: Option<Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -84,17 +90,18 @@ impl Project {
     /// combining ties and checking related dimensions. A kind outside [`super::RULE_KINDS`]
     /// returns `InvalidParams`; a supported kind with no matching rule gives an empty result.
     pub fn resolve_design_rule(&self, board: Uuid, net: Option<Uuid>, kind: Property, mode: Mode) -> Result<Resolution<'_>, CommandError> {
-        self.resolve_design_rule_on_layer(board, net, None, kind, mode)
+        self.resolve_design_rule_on_layer(board, net, kind, mode, None)
     }
 
-    /// Match an optional layer against the addressed board. Without a layer, skip all layer selectors.
+    /// Match an optional layer against the addressed board and combine any layer-specific
+    /// minimum width floor. Without a layer, skip all layer selectors.
     pub fn resolve_design_rule_on_layer(
         &self,
         board: Uuid,
         net: Option<Uuid>,
-        layer: Option<Uuid>,
         kind: Property,
         mode: Mode,
+        layer: Option<Uuid>,
     ) -> Result<Resolution<'_>, CommandError> {
         self.resolve_design_rule_for(board, net, None, layer, None, None, kind, mode)
     }
@@ -119,6 +126,8 @@ impl Project {
         let terms = super::terms::TermContext::new(object_kind, at)?;
         let view = self.boards().find(|view| view.target.board == board).ok_or_else(|| CommandError::NotFound(format!("Unknown board {board}.")))?;
         let context = super::layers::LayerContext::new(view.setup(), layer)?;
+        let mut sizing = None;
+        let mut floor = None;
         let mut classes = BTreeSet::new();
         if let Some(id) = net {
             let record = self.net_registry.canonical_record(id).ok_or_else(|| CommandError::NotFound(format!("Unknown net {id}.")))?;
@@ -126,6 +135,12 @@ impl Project {
                 return Err(CommandError::Unavailable("Design rule resolution needs an active net.".into()));
             }
             classes.extend(record.class_bindings.iter().map(|binding| binding.class));
+            if kind == Property::MinTrackWidthNm {
+                sizing = self.width_target(record, &classes, view.setup(), layer);
+                floor = sizing.as_ref().and_then(|(width, _)| *width);
+            } else if kind == Property::PreferredTrackWidthNm && layer.is_some() {
+                floor = self.width_target(record, &classes, view.setup(), layer).and_then(|(width, _)| width);
+            }
         }
         let mut part_groups = BTreeSet::new();
         if let Some(key) = part_instance {
@@ -155,23 +170,69 @@ impl Project {
             let (value_nm, source) = self.design_rules.dimension(rule)?;
             group.push(Input { rule, value_nm, source: source.map(AsRef::as_ref) });
         }
-        Ok(resolve_groups(&groups, kind))
+        let mut result = resolve_groups(&groups, kind, floor);
+        if let Some((width, report)) = sizing {
+            let authored = result.value_nm;
+            result.value_nm = width.map(|w| authored.map_or(w, |a| a.max(w)));
+            result.derived = Some(report);
+        }
+        Ok(result)
+    }
+
+    /// Select one coherent owner's inputs. Equal class targets agree; conflicting
+    /// targets need an explicit net declaration, not an arbitrary class tie-break.
+    fn width_target(
+        &self,
+        record: &crate::nets::Record,
+        classes: &BTreeSet<Uuid>,
+        setup: Option<&crate::board::setup::BoardSetup>,
+        layer: Option<Uuid>,
+    ) -> Option<(Option<i64>, Value)> {
+        let (source, inputs) = if let Some(inputs) = record.authored_intent.width_inputs() {
+            let source = json!({"net":record.id});
+            if record.authored_intent.needs_width_review(self, record.id) {
+                return Some((None, json!({"source":source,"status":"needs_review"})));
+            }
+            (source, inputs)
+        } else {
+            let targets: Vec<_> = classes.iter().filter_map(|id| Some((*id, self.net_classes().get(*id)?.authored_intent.width_inputs()?))).collect();
+            let inputs = targets.first()?.1;
+            let source = json!({"net_classes":targets.iter().map(|t| t.0).collect::<Vec<_>>()});
+            if targets.iter().any(|t| t.1 != inputs) {
+                return Some((None, json!({"source":source,"status":"conflicting_classes"})));
+            }
+            (source, inputs)
+        };
+        let (Some(current), Some(rise)) = inputs else {
+            return Some((None, json!({"source":source,"status":"incomplete_intent","current_a":inputs.0,"rise_k":inputs.1})));
+        };
+        let Some(layer) = layer else {
+            return Some((None, json!({"source":source,"status":"layer_required","current_a":current,"rise_k":rise})));
+        };
+        let (width, mut report) = crate::board::power::width_estimate(setup, layer, current, rise);
+        report["source"] = source;
+        Some((width, report))
     }
 }
 
 /// Check the same dimensional relationships as net classes, but only report conflicts
 /// involving the requested property. A bad preference cannot invalidate a hard limit.
-fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<Input<'a>>>, kind: Property) -> Resolution<'a> {
-    let Some(requested) = groups.get(&kind) else {
+fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<Input<'a>>>, kind: Property, floor: Option<i64>) -> Resolution<'a> {
+    let requested = groups.get(&kind).map_or(&[][..], Vec::as_slice);
+    if requested.is_empty() && floor.is_none() {
         return Resolution::default();
-    };
+    }
     let mut winner = combine(requested);
     let mut conflicts = Vec::new();
     let mut sources = BTreeSet::from([kind]);
-    if winner.is_none() {
+    if winner.is_none() && !requested.is_empty() {
         conflicts.push(Conflict { properties: vec![kind], message: "Equally ranked preferences disagree." });
     } else {
-        let values = groups.iter().filter_map(|(&property, rules)| combine(rules).map(|rule| (property, rule.value_nm))).collect();
+        let mut values: BTreeMap<_, _> =
+            groups.iter().filter_map(|(&property, rules)| combine(rules).map(|input| (property, input.value_nm))).collect();
+        if let Some(width) = floor {
+            values.entry(Property::MinTrackWidthNm).and_modify(|min| *min = (*min).max(width)).or_insert(width);
+        }
         for (properties, message) in crate::net_classes::relationships(&values) {
             if properties.contains(&kind) {
                 if kind.is_preference() || !properties.iter().any(|property| property.is_preference()) {
@@ -189,11 +250,13 @@ fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<Input<'a>>>, kind: Propert
         .map(|input| Contributor { id: input.rule.id, revision: input.rule.revision, kind: input.rule.kind, value_nm: input.value_nm })
         .collect();
     Resolution {
-        level: Some(requested[0].rule.scope.level()),
+        level: requested.first().map(|input| input.rule.scope.level()),
         winner: winner.map(|input| input.rule),
         rule_set: winner.and_then(|input| input.source),
         contributors,
         conflicts,
+        value_nm: winner.map(|input| input.value_nm),
+        derived: None,
     }
 }
 
