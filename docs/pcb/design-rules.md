@@ -29,7 +29,8 @@ cannot be authored through the catalogue or passed to `rules.create`.
   `maximum` input bounds and a `role` of minimum, maximum or preference.
   It describes scoped rules, not the source of a resolved value. Existing net
   classes and board defaults still have their own commands.
-- `electrical_intent` includes working voltage on a net or net class.
+- `electrical_intent` includes working voltage, maximum continuous current and
+  allowed temperature rise on a net or net class.
   Impedance, length and delay targets are reserved.
 - `matching_group` points to [board matching groups](../formats/matching-groups.md)
   for length tolerance and intra-pair skew. These limits are not pair-class defaults.
@@ -110,8 +111,8 @@ to consider only rules without layer selectors. Supply `object_kind` or `at`
 to evaluate rules with `object_kinds` or `regions` terms; omitting either
 skips rules that constrain that term. `object_kinds` and `regions` filter
 matches without changing specificity level or layer rank; to make a kind- or
-region-scoped rule beat an unrestricted rule at the same level, give it a
-higher priority. Within each level, an exact layer beats a matching group,
+region-scoped rule beat one without those filters at the same level and
+layer specificity, give it a higher priority. Within each level, an exact layer beats a matching group,
 which beats an unrestricted rule. Ties (including overlapping groups) go to
 the highest priority. For each kind, combine the rules tied at that level,
 layer specificity and priority using the shared per-property policy:
@@ -247,6 +248,46 @@ see the change together, in one undo step. The set's revision changes, not
 the references' revisions. Remove references first before deleting the set
 or dropping a dimension they use. Set and rule identities are not interchangeable.
 
+## Current-based minimum width
+
+```json
+{"command":"rules.inspect","params":{"resolve":{"board":"<board UUID>",
+ "net":"<active net UUID>","layer":"<copper layer UUID>","kind":"min_track_width_nm","mode":"full"}}}
+```
+
+`winner` and `level` still describe the saved rule. Use `value_nm` for the
+resolved minimum: the larger of that winner and the calculated floor, or the
+only available bound. If a saved preference falls below this floor, the
+minimum-width query reports the conflict and lists the preference as a
+contributor even when there is no saved minimum. The floor stays in force.
+The `derived` report is null without a current or rise
+target. A [net declaration](../formats/electrical-intent.md) of either input
+takes precedence over class targets. Otherwise, classes that declare either
+input must agree on both. Values from different owners are never combined.
+
+For example, `derived.current_a` and `derived.rise_k` are exact decimal strings.
+`source` names the net or classes. `layer`, `copper_class`, `thickness_nm`,
+`thickness_basis` and `thickness_source` identify the stack inputs. Prefer
+finished copper (including plating); if absent, use only explicitly stated
+base foil thickness (`stated_base`), not weight or assumed plating. Nominal
+values are estimates, not guaranteed minima. `method` and `constants` identify
+IPC-2221A Figure 6-4: solve `A = (I / (k × ΔT^0.44))^(1/0.725)` in square
+mils with `k` = 0.048 for outer or 0.024 for inner copper. Divide by thickness
+in mils and round up to whole nanometres for `derived.value_nm`.
+
+For 3 A and a 10 K rise on outer copper, the required area is about 74.2
+square mils. With 35 µm stated base foil the estimate is 1.367 mm. For a
+fictional stack with 46 µm minimum finished copper, the estimate is
+1.040 mm (40.95 mil).
+
+A computed estimate has `status: unverified`; it does not prove ampacity,
+thermal performance, IPC-2152 compliance or isolation. `needs_review` (a split),
+`conflicting_classes`, `incomplete_intent`, `layer_required`, `unknown_thickness`
+or `out_of_range` leaves the resolved value null even with a saved winner.
+Current-based sizing applies to `min_track_width_nm` on an active net and needs
+a copper layer on this board with known thickness (non-copper layers report
+`unknown_thickness`). The calculation does not edit the saved rules.
+
 ## Commands
 
 Edits name boards only in a scope. Each edit
@@ -276,9 +317,10 @@ To turn off live checking only, update the rule with `"enabled":{"live":false,"f
 ### Reusing rules on another project
 
 `rules.export_set` packages inline unary rules with board rules and net classes for
-`rules.import_set`. The portable formats cannot represent part-group, layer,
-object-kind or region selectors, named sets or class-pair cells, so export
-refuses projects containing any of them. See [Rule sets](../formats/rule-sets.md).
+`rules.import_set`, and `rules.diff` compares two rule set files. The portable
+formats cannot represent part-group, layer, object-kind or region selectors,
+named sets or class-pair cells, so export refuses projects containing any of
+those. See [Rule sets](../formats/rule-sets.md).
 
 ### Removing a class or part group that a rule names
 

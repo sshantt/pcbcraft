@@ -78,6 +78,52 @@ fn layer_specificity_precedes_priority_inside_each_level_but_never_beats_the_nex
 }
 
 #[test]
+fn combined_scope_intersects_live_classes_and_net_sets_without_relaxing_a_minimum() {
+    let (mut s, pins) = circuit(6, true);
+    for [left, right] in pins.as_chunks::<2>().0 {
+        connect(&mut s, left, right);
+    }
+    let power = class(&mut s, "Power", json!({}));
+    let signal = class(&mut s, "Signal", json!({}));
+    let other = class(&mut s, "Other", json!({}));
+    let a = assign(&mut s, &pins[0], &[power]);
+    let b = assign(&mut s, &pins[2], &[signal]);
+    let c = assign(&mut s, &pins[4], &[power]);
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let layer = project.board_setup().unwrap().copper_stack().next().unwrap().layer;
+    let scope = json!({
+        "boards":[board],"nets":[a,b],"net_classes":[signal,power],"layer":layer,"object_kinds":["track","arc"],
+        "regions":[{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":100,"y_nm":100}}]
+    });
+    let minimum = "min_track_width_nm";
+    let preferred = "preferred_track_width_nm";
+    for (kind, value_nm, selector) in [(minimum, 300_000, scope), (preferred, 200_000, json!({}))] {
+        let definition = json!({"name":kind,"kind":kind,"scope":selector,"value_nm":value_nm,"priority":0,"enabled":{"live":true,"full":true}});
+        apply(&mut s, CREATE, json!({"definition":definition}));
+    }
+    let query = |net: Uuid, kind: &str| json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"arc","at":{"x_nm":50,"y_nm":100},"kind":kind,"mode":"live"}});
+    for net in [a, b] {
+        let bound = s.execute(INSPECT, &query(net, minimum)).unwrap();
+        assert_eq!(bound["level"], "net");
+        assert_eq!(bound["value_nm"], 300_000);
+        let conflict = s.execute(INSPECT, &query(net, preferred)).unwrap();
+        assert!(conflict["winner"].is_null());
+        assert_eq!(conflict["conflicts"][0]["properties"], json!([preferred, minimum]));
+    }
+    // Class alone cannot admit c; net identity alone cannot keep a after rebinding.
+    assert_eq!(assign(&mut s, &pins[0], &[other]), a);
+    for net in [a, c] {
+        assert!(s.execute(INSPECT, &query(net, minimum)).unwrap()["winner"].is_null());
+        let allowed = s.execute(INSPECT, &query(net, preferred)).unwrap();
+        assert_eq!(allowed["winner"]["value_nm"], 200_000);
+        assert_eq!(allowed["conflicts"], json!([]));
+    }
+    round_trip(&s);
+}
+
+#[test]
 fn track_width_explains_each_fallback_when_the_winning_rule_is_removed() {
     let (mut s, pins) = circuit(2, true);
     connect(&mut s, &pins[0], &pins[1]);
@@ -906,4 +952,268 @@ fn equal_rank_policy_applies_across_layer_region_kind_set_and_part_group_scopes(
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().any(|r| r["value_nm"] == 500_000 && r["status"] == "active"));
     assert!(rows.iter().any(|r| r["value_nm"] == 300_000 && r["status"] == "less_restrictive"));
+}
+
+#[test]
+fn current_width_uses_one_owner_and_prefers_finished_copper() {
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let power = class(&mut s, "Power", json!({}));
+    let other = class(&mut s, "Other", json!({}));
+    let net = assign(&mut s, &pins[0], &[power, other]);
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let id = project.id();
+    let target = json!({"kind":"net","address":{"project":id,"scope":project.net_scope(),"net":net}});
+    let mut setup = serde_json::to_value(project.board_setup().unwrap()).unwrap();
+    let layer = setup["stackup"]["strata"][0]["layer"].clone();
+    let query = json!({"resolve":{"board":board,"net":net,"layer":layer,"kind":"min_track_width_nm","mode":"full"}});
+    let set =
+        |s: &mut Session, target: Value, intent: Value| apply(s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":intent}));
+    let class_target = |class: Uuid| json!({"kind":"net_class","project":id,"class":class});
+    let inputs = json!({"maximum_continuous_current":{"value":"1","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    set(&mut s, class_target(power), inputs.clone());
+    let mut no_layer = query.clone();
+    no_layer["resolve"].as_object_mut().unwrap().remove("layer");
+    assert_eq!(s.execute(INSPECT, &no_layer).unwrap()["derived"]["status"], "layer_required");
+    let unknown = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(unknown["derived"]["status"], "unknown_thickness");
+    assert!(unknown["value_nm"].is_null());
+    setup["stackup"]["layer_groups"] = json!([]);
+    setup["stackup"]["strata"][0]["base_copper"] = json!({"thickness_nm":20_000});
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+    let base = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(base["derived"]["thickness_source"], "stated_base");
+    assert_eq!(base["derived"]["method"], "IPC-2221A Figure 6-4");
+    assert_eq!(base["derived"]["status"], "unverified");
+    assert_eq!(base["derived"]["copper_class"], "outer");
+    assert_eq!(base["derived"]["thickness_nm"], 20_000);
+    assert_eq!(base["derived"]["source"]["net_classes"], json!([power]));
+    setup["stackup"]["strata"][0]["thickness_nm"] = json!(40_000);
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+    let finished = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(finished["derived"]["thickness_source"], "finished");
+    assert_eq!(finished["derived"]["rise_k"], "10");
+    assert!(finished["value_nm"].as_i64().unwrap() < base["value_nm"].as_i64().unwrap());
+    let partial = json!({"maximum_continuous_current":{"value":"2","unit":"A"}});
+    set(&mut s, class_target(other), partial.clone());
+    assert_eq!(s.execute(INSPECT, &query).unwrap()["derived"]["status"], "conflicting_classes");
+    set(&mut s, target.clone(), partial);
+    assert_eq!(s.execute(INSPECT, &query).unwrap()["derived"]["status"], "incomplete_intent");
+    set(&mut s, target, inputs);
+    apply(
+        &mut s,
+        CREATE,
+        json!({"definition":{"name":"Floor","kind":"min_track_width_nm","value_nm":900000,"scope":{},"priority":0,"enabled":{"live":true,"full":true}}}),
+    );
+    let resolved = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(resolved["derived"]["source"]["net"], json!(net));
+    assert_eq!(resolved["value_nm"], 900_000);
+    assert_eq!(resolved["derived"]["value_nm"], finished["value_nm"]);
+}
+
+/// The worked example: 3 A at a 10 K rise on outer copper resolves to about 1.367 mm over
+/// 35 µm of stated base foil and about 1.040 mm over a fictional 46 µm minimum finished thickness,
+/// and the report names the method, constants, copper basis and both intent inputs.
+#[test]
+fn three_amp_class_target_resolves_the_worked_example_widths() {
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let power = class(&mut s, "Power", json!({}));
+    let net = assign(&mut s, &pins[0], &[power]);
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let target = json!({"kind":"net_class","project":project.id(),"class":power});
+    let mut setup = serde_json::to_value(project.board_setup().unwrap()).unwrap();
+    let layer = setup["stackup"]["strata"][0]["layer"].clone();
+    let query = json!({"resolve":{"board":board,"net":net,"layer":layer,"kind":"min_track_width_nm","mode":"full"}});
+    let intent = json!({"maximum_continuous_current":{"value":"3","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":intent}));
+    let within_one_percent = |value: &Value, expected: f64| (value.as_i64().unwrap() as f64 - expected).abs() <= expected * 0.01;
+
+    setup["stackup"]["layer_groups"] = json!([]);
+    setup["stackup"]["strata"][0]["base_copper"] = json!({"thickness_nm":35_000});
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+    let stated = s.execute(INSPECT, &query).unwrap();
+    assert!(stated["winner"].is_null());
+    assert!(within_one_percent(&stated["value_nm"], 1_367_000.), "{stated}");
+    assert_eq!(stated["value_nm"], stated["derived"]["value_nm"]);
+    let derived = &stated["derived"];
+    assert_eq!(derived["method"], "IPC-2221A Figure 6-4");
+    assert_eq!(derived["status"], "unverified");
+    assert_eq!(derived["constants"], json!({"outer_k":0.048,"inner_k":0.024,"rise_exponent":0.44,"area_exponent":0.725}));
+    assert_eq!(derived["current_a"], "3");
+    assert_eq!(derived["rise_k"], "10");
+    assert_eq!(derived["layer"], query["resolve"]["layer"]);
+    assert_eq!(derived["copper_class"], "outer");
+    assert_eq!(derived["thickness_nm"], 35_000);
+    assert_eq!(derived["thickness_source"], "stated_base");
+    assert!(derived["thickness_basis"].is_null());
+    assert_eq!(derived["source"]["net_classes"], json!([power]));
+
+    // A layer-specific floor can conflict with a preference even without an authored minimum,
+    // both when inspecting the minimum and when inspecting the preference directly.
+    apply(
+        &mut s,
+        CREATE,
+        json!({"definition":{
+            "name":"Preferred",
+            "kind":"preferred_track_width_nm",
+            "value_nm":1200000,
+            "scope":{
+                "boards":[board],
+                "net_classes":[power],
+                "layer":layer,
+                "object_kinds":["track"],
+                "regions":[{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":5000000,"y_nm":5000000}}]
+            },
+            "priority":0,
+            "enabled":{"live":true,"full":true}
+        }}),
+    );
+    let min_query = json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"track","at":{"x_nm":1000000,"y_nm":1000000},"kind":"min_track_width_nm","mode":"full"}});
+    let pref_query = json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"track","at":{"x_nm":1000000,"y_nm":1000000},"kind":"preferred_track_width_nm","mode":"full"}});
+    let pref_miss = json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"via","at":{"x_nm":1000000,"y_nm":1000000},"kind":"preferred_track_width_nm","mode":"full"}});
+    let conflict = s.execute(INSPECT, &min_query).unwrap();
+    assert_eq!(conflict["value_nm"], stated["value_nm"]);
+    assert_eq!(conflict["conflicts"][0]["properties"], json!(["preferred_track_width_nm", "min_track_width_nm"]));
+    assert_eq!(conflict["contributors"][0]["value_nm"], 1_200_000);
+    let pref_conflict = s.execute(INSPECT, &pref_query).unwrap();
+    assert!(pref_conflict["winner"].is_null());
+    assert!(pref_conflict["value_nm"].is_null());
+    assert!(pref_conflict["derived"].is_null());
+    assert_eq!(pref_conflict["conflicts"][0]["properties"], json!(["preferred_track_width_nm", "min_track_width_nm"]));
+    let miss = s.execute(INSPECT, &pref_miss).unwrap();
+    assert!(miss["winner"].is_null());
+    assert!(miss["value_nm"].is_null());
+    assert!(miss["derived"].is_null());
+    assert_eq!(miss["conflicts"], json!([]));
+
+    setup["stackup"]["strata"][0]["thickness_nm"] = json!(46_000);
+    setup["stackup"]["strata"][0]["thickness_basis"] = json!("minimum");
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+    let finished = s.execute(INSPECT, &min_query).unwrap();
+    assert_eq!(finished["conflicts"], json!([]));
+    assert_eq!(finished["value_nm"], 1_040_134, "{finished}");
+    assert_eq!(finished["derived"]["thickness_nm"], 46_000);
+    assert_eq!(finished["derived"]["thickness_source"], "finished");
+    assert_eq!(finished["derived"]["thickness_basis"], "minimum");
+    let pref_ok = s.execute(INSPECT, &pref_query).unwrap();
+    assert_eq!(pref_ok["conflicts"], json!([]));
+    assert_eq!(pref_ok["winner"]["name"], "Preferred");
+    assert_eq!(pref_ok["winner"]["value_nm"], 1_200_000);
+    assert!(pref_ok["derived"].is_null());
+    let miss_ok = s.execute(INSPECT, &pref_miss).unwrap();
+    assert!(miss_ok["winner"].is_null());
+    assert!(miss_ok["value_nm"].is_null());
+    assert_eq!(miss_ok["conflicts"], json!([]));
+}
+
+/// A minimum-width rule borrowing its value from a named rule set participates in the resolved
+/// `value_nm` both with and without current-based width sizing.
+#[test]
+fn named_set_min_track_width_combines_with_current_based_floor() {
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let power = class(&mut s, "Power", json!({}));
+    let net = assign(&mut s, &pins[0], &[power]);
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let mut setup = serde_json::to_value(project.board_setup().unwrap()).unwrap();
+    let layer = setup["stackup"]["strata"][0]["layer"].clone();
+    setup["stackup"]["layer_groups"] = json!([]);
+    setup["stackup"]["strata"][0]["thickness_nm"] = json!(46_000);
+    setup["stackup"]["strata"][0]["thickness_basis"] = json!("minimum");
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+
+    let query = json!({"resolve":{"board":board,"net":net,"layer":layer,"kind":"min_track_width_nm","mode":"full"}});
+    apply(&mut s, CREATE, json!({"definition":{"name":"PowerWidth","values":{"min_track_width_nm":300_000}}}));
+    let set = s.project().unwrap().rule_sets()[0].id;
+    let enabled = json!({"live":true,"full":true});
+    let rule = json!({"name":"BorrowedMin","kind":"min_track_width_nm","scope":{"nets":[net]},"rule_set":set,"priority":0,"enabled":enabled});
+    apply(&mut s, CREATE, json!({"definition":rule}));
+
+    // Without a sizing target, `value_nm` uses the effective width borrowed from the named set.
+    let without_sizing = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(without_sizing["winner"]["value_nm"], 300_000);
+    assert_eq!(without_sizing["rule_set"]["id"], json!(set));
+    assert_eq!(without_sizing["value_nm"], 300_000);
+    assert!(without_sizing["derived"].is_null());
+
+    // With a 3 A / 10 K sizing target (floor 1_040_134 nm), the larger calculated floor wins `value_nm`.
+    let target = json!({"kind":"net_class","project":s.project().unwrap().id(),"class":power});
+    let intent = json!({"maximum_continuous_current":{"value":"3","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":intent}));
+    let floor_wins = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(floor_wins["winner"]["value_nm"], 300_000);
+    assert_eq!(floor_wins["rule_set"]["id"], json!(set));
+    assert_eq!(floor_wins["value_nm"], 1_040_134);
+    assert_eq!(floor_wins["derived"]["value_nm"], 1_040_134);
+
+    // Raising the named set above the calculated floor updates `value_nm` in one undo step.
+    apply(&mut s, UPDATE, json!({"rule":set,"definition":{"name":"PowerWidth","values":{"min_track_width_nm":1_500_000}}}));
+    let set_wins = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(set_wins["winner"]["value_nm"], 1_500_000);
+    assert_eq!(set_wins["rule_set"]["id"], json!(set));
+    assert_eq!(set_wins["value_nm"], 1_500_000);
+    assert_eq!(set_wins["derived"]["value_nm"], 1_040_134);
+}
+
+/// Layer and layer-group minimum-width rules rank exact > group > unrestricted while still
+/// combining with the current-based width floor on copper layers.
+#[test]
+fn layer_scoped_min_track_width_combines_with_current_based_floor() {
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let power = class(&mut s, "Power", json!({}));
+    let net = assign(&mut s, &pins[0], &[power]);
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let board_setup = project.board_setup().unwrap();
+    let copper: Vec<_> = board_setup.copper_stack().map(|c| c.layer).collect();
+    let non_copper = board_setup.layers().iter().find(|layer| board_setup.copper(layer.id).is_none()).unwrap().id;
+    let mut setup = serde_json::to_value(board_setup).unwrap();
+    setup["stackup"]["layer_groups"] = json!([]);
+    for stratum in setup["stackup"]["strata"].as_array_mut().unwrap() {
+        if stratum.get("layer").is_some_and(|layer| copper.iter().any(|id| json!(id) == *layer)) {
+            stratum["thickness_nm"] = json!(46_000);
+            stratum["thickness_basis"] = json!("minimum");
+        }
+    }
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+
+    let target = json!({"kind":"net_class","project":s.project().unwrap().id(),"class":power});
+    let intent = json!({"maximum_continuous_current":{"value":"3","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":intent}));
+    let enabled = json!({"live":true,"full":true});
+    for (name, scope, value_nm, priority) in [
+        ("Base", json!({"nets":[net]}), 200_000, 10),
+        ("Outer", json!({"nets":[net],"layer_group":"outer"}), 1_200_000, 1),
+        ("Top", json!({"nets":[net],"layer":copper[0]}), 1_500_000, 0),
+    ] {
+        let def = json!({"name":name,"kind":"min_track_width_nm","scope":scope,"value_nm":value_nm,"priority":priority,"enabled":enabled});
+        apply(&mut s, CREATE, json!({"definition":def}));
+    }
+
+    let query = |layer: Uuid| json!({"resolve":{"board":board,"net":net,"layer":layer,"kind":"min_track_width_nm","mode":"full"}});
+    let top = s.execute(INSPECT, &query(copper[0])).unwrap();
+    assert_eq!(top["winner"]["value_nm"], 1_500_000);
+    assert_eq!(top["value_nm"], 1_500_000);
+    assert_eq!(top["derived"]["value_nm"], 1_040_134);
+    let bottom = s.execute(INSPECT, &query(copper[3])).unwrap();
+    assert_eq!(bottom["winner"]["value_nm"], 1_200_000);
+    assert_eq!(bottom["value_nm"], 1_200_000);
+    assert_eq!(bottom["derived"]["value_nm"], 1_040_134);
+    let inner = s.execute(INSPECT, &query(copper[1])).unwrap();
+    assert_eq!(inner["winner"]["value_nm"], 200_000);
+    assert_eq!(inner["value_nm"], inner["derived"]["value_nm"]);
+    assert!(inner["value_nm"].as_i64().unwrap() > 1_040_134);
+    let mask = s.execute(INSPECT, &query(non_copper)).unwrap();
+    assert_eq!(mask["winner"]["value_nm"], 200_000);
+    assert_eq!(mask["derived"]["status"], "unknown_thickness");
+    assert!(mask["value_nm"].is_null());
 }
