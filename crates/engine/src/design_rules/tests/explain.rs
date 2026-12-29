@@ -1407,8 +1407,7 @@ fn authored_copper_prep_and_warm_explain_bound_graph_and_terminal_work_with_assi
     let rows = registry["nets"].as_array().unwrap().clone();
     for row in &rows {
         if row["name"].as_str().is_some_and(|name| name.starts_with("REG_NET_")) {
-            let derived_target = json!({"kind":"derived","anchor":row["anchor"]});
-            edit(&mut s, crate::nets::PROMOTE, json!({"target": derived_target})).unwrap();
+            edit(&mut s, crate::nets::PROMOTE, json!({"anchor": row["anchor"]})).unwrap();
         }
     }
     let promoted = s.project().unwrap().inspect_net_registry().unwrap();
