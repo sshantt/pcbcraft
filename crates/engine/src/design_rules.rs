@@ -2,8 +2,9 @@
 //! separate enabling for live and full checks. Each rule keeps a stable UUID across edits. Rules
 //! live beside the net-class catalog, so class rules can be authored before a board exists.
 //!
-//! Unary resolution ranks enabled matches by scope, layer specificity and priority, then combines
-//! equal-rank rules per property policy before using stable identity only to stabilize display.
+//! Unary resolution ranks enabled matches by level, layer specificity and priority, then combines
+//! equal-rank rules per property policy (tied bounds tighten, tied preferences must agree);
+//! stable identity only stabilizes display among equivalent results.
 //! Applying the result to routing and checks is separate from inspecting the winner.
 use crate::{CommandError, Project, Session, net_classes::Property};
 use serde::{Deserialize, Serialize};
@@ -772,9 +773,11 @@ impl Session {
     /// Read the project's rules without changing history.
     ///
     /// Without a parameter, return `{revision, rules, sets}` with each list in ascending id order.
-    /// With `resolve` (`board`, optional `net`, `part_instance`, `layer`, `object_kind` and `at`,
-    /// `kind` and `mode`), return `{revision, winner, level, policy, contributors, warnings?, conflicts}`
-    /// from [`Project::resolve_design_rule_for`].
+    /// With `resolve` (`board`, `kind`, `mode`, optional `net`, `part_instance`, `layer`,
+    /// `object_kind` and `at`), return `{revision, winner, level, policy?, contributors, warnings?, conflicts}`
+    /// from [`Project::resolve_design_rule_for`]. Net minimum-width queries also include
+    /// `value_nm` (null if unresolved) and `derived` (sizing inputs and status, or null
+    /// without sizing targets).
     /// No match gives null winner and level; an unresolved match retains its level and conflicts.
     /// Equally ranked hard-limit rules that disagree preserve the stricter bound and emit a
     /// non-blocking entry in `warnings` (omitted when empty).
@@ -815,6 +818,11 @@ impl Session {
             result["revision"] = json!(self.revision());
             if let Some(set) = resolution.rule_set {
                 result["winner"]["value_nm"] = json!(set.values.get(&query.kind));
+            }
+            // Preserve the existing response for objects without a net or for unrelated dimensions.
+            if query.kind == Property::MinTrackWidthNm && query.net.is_some() {
+                result["value_nm"] = json!(resolution.value_nm);
+                result["derived"] = json!(resolution.derived);
             }
             return Ok(result);
         }

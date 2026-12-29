@@ -133,6 +133,12 @@ pub struct Resolution<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<TieWarning>,
     pub conflicts: Vec<Conflict>,
+    /// Effective value after current sizing; unknown if requested sizing was inconclusive.
+    #[serde(skip)]
+    pub value_nm: Option<i64>,
+    /// Calculation inputs and provenance, or the reason sizing was inconclusive.
+    #[serde(skip)]
+    pub derived: Option<Value>,
 }
 
 impl Resolution<'_> {
@@ -200,17 +206,18 @@ impl Project {
     /// combining ties and checking related dimensions. A kind outside [`super::RULE_KINDS`]
     /// returns `InvalidParams`; a supported kind with no matching rule gives an empty result.
     pub fn resolve_design_rule(&self, board: Uuid, net: Option<Uuid>, kind: Property, mode: Mode) -> Result<Resolution<'_>, CommandError> {
-        self.resolve_design_rule_on_layer(board, net, None, kind, mode)
+        self.resolve_design_rule_on_layer(board, net, kind, mode, None)
     }
 
-    /// Match an optional layer against the addressed board. Without a layer, skip all layer selectors.
+    /// Match an optional layer against the addressed board and combine any layer-specific
+    /// minimum width floor. Without a layer, skip all layer selectors.
     pub fn resolve_design_rule_on_layer(
         &self,
         board: Uuid,
         net: Option<Uuid>,
-        layer: Option<Uuid>,
         kind: Property,
         mode: Mode,
+        layer: Option<Uuid>,
     ) -> Result<Resolution<'_>, CommandError> {
         self.resolve_design_rule_for(board, net, None, layer, None, None, kind, mode)
     }
@@ -288,17 +295,83 @@ impl Project {
     ) -> Result<Resolution<'_>, CommandError> {
         super::validate_kind(kind).map_err(CommandError::InvalidParams)?;
         let context = self.build_rule_context(board, net, part_instance, layer, object_kind, at, mode)?;
+        let (sizing, floor) = self.width_sizing_for(&context, kind);
         let groups = self.collect_top_groups(&context)?;
-        Ok(resolve_groups(&groups, kind))
+        let mut result = resolve_groups(&groups, kind, floor);
+        if let Some((width, report)) = sizing {
+            let authored = result.value_nm;
+            result.value_nm = width.map(|w| authored.map_or(w, |a| a.max(w)));
+            result.derived = Some(report);
+        }
+        Ok(result)
+    }
+
+    /// Compute the current-based minimum track width estimate for a validated query context.
+    /// Shared by [`Self::resolve_design_rule_for`] and [`Self::explain_design_rules`].
+    pub(super) fn width_target_for(&self, context: &Context) -> Option<(Option<i64>, Value)> {
+        let id = context.net?;
+        let record = self.net_registry.canonical_record(id)?;
+        let setup = self.boards().find(|view| view.target.board == context.board).and_then(|view| view.setup());
+        self.width_target(record, &context.classes, setup, context.layer.layer())
+    }
+
+    /// Compute the `(sizing, floor)` inputs for one property kind using the shared sizing path.
+    pub(super) fn width_sizing_for(&self, context: &Context, kind: Property) -> (Option<(Option<i64>, Value)>, Option<i64>) {
+        if kind == Property::MinTrackWidthNm {
+            let sizing = self.width_target_for(context);
+            let floor = sizing.as_ref().and_then(|(width, _)| *width);
+            (sizing, floor)
+        } else if kind == Property::PreferredTrackWidthNm && context.layer.layer().is_some() {
+            let floor = self.width_target_for(context).and_then(|(width, _)| width);
+            (None, floor)
+        } else {
+            (None, None)
+        }
+    }
+
+    /// Select one coherent owner's inputs. Equal class targets agree; conflicting
+    /// targets need an explicit net declaration, not an arbitrary class tie-break.
+    fn width_target(
+        &self,
+        record: &crate::nets::Record,
+        classes: &BTreeSet<Uuid>,
+        setup: Option<&crate::board::setup::BoardSetup>,
+        layer: Option<Uuid>,
+    ) -> Option<(Option<i64>, Value)> {
+        let (source, inputs) = if let Some(inputs) = record.authored_intent.width_inputs() {
+            let source = json!({"net":record.id});
+            if record.authored_intent.needs_width_review(self, record.id) {
+                return Some((None, json!({"source":source,"status":"needs_review"})));
+            }
+            (source, inputs)
+        } else {
+            let targets: Vec<_> = classes.iter().filter_map(|id| Some((*id, self.net_classes().get(*id)?.authored_intent.width_inputs()?))).collect();
+            let inputs = targets.first()?.1;
+            let source = json!({"net_classes":targets.iter().map(|t| t.0).collect::<Vec<_>>()});
+            if targets.iter().any(|t| t.1 != inputs) {
+                return Some((None, json!({"source":source,"status":"conflicting_classes"})));
+            }
+            (source, inputs)
+        };
+        let (Some(current), Some(rise)) = inputs else {
+            return Some((None, json!({"source":source,"status":"incomplete_intent","current_a":inputs.0,"rise_k":inputs.1})));
+        };
+        let Some(layer) = layer else {
+            return Some((None, json!({"source":source,"status":"layer_required","current_a":current,"rise_k":rise})));
+        };
+        let (width, mut report) = crate::board::power::width_estimate(setup, layer, current, rise);
+        report["source"] = source;
+        Some((width, report))
     }
 }
 
 /// Check the same dimensional relationships as net classes, but only report conflicts
 /// involving the requested property. A bad preference cannot invalidate a hard limit.
-pub(super) fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<Input<'a>>>, kind: Property) -> Resolution<'a> {
-    let Some(requested) = groups.get(&kind) else {
+pub(super) fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<Input<'a>>>, kind: Property, floor: Option<i64>) -> Resolution<'a> {
+    let requested = groups.get(&kind).map_or(&[][..], Vec::as_slice);
+    if requested.is_empty() && floor.is_none() {
         return Resolution::default();
-    };
+    }
     let policy = kind.tie_policy();
     let mut winner = combine(kind, requested);
     let mut warnings = Vec::new();
@@ -319,11 +392,24 @@ pub(super) fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<Input<'a>>>, ki
             })
             .collect()
     };
-    if let Some(selected) = winner {
-        if let Some(warning) = hard_tie_warning(kind, requested.iter().map(|input| (input.rule, input.value_nm)), selected.value_nm) {
+    if winner.is_none() && !requested.is_empty() {
+        conflicts.push(Conflict {
+            properties: vec![kind],
+            policy: Some(policy),
+            message: "Equally ranked preferences disagree; raise one rule's priority to choose.",
+            contributors: status_rows(kind, None),
+        });
+    } else {
+        if let Some(selected) = winner
+            && let Some(warning) = hard_tie_warning(kind, requested.iter().map(|input| (input.rule, input.value_nm)), selected.value_nm)
+        {
             warnings.push(warning);
         }
-        let values = groups.iter().filter_map(|(&property, rules)| combine(property, rules).map(|rule| (property, rule.value_nm))).collect();
+        let mut values: BTreeMap<_, _> =
+            groups.iter().filter_map(|(&property, rules)| combine(property, rules).map(|input| (property, input.value_nm))).collect();
+        if let Some(width) = floor {
+            values.entry(Property::MinTrackWidthNm).and_modify(|min| *min = (*min).max(width)).or_insert(width);
+        }
         for (properties, message) in crate::net_classes::relationships(&values) {
             if properties.contains(&kind) {
                 if kind.is_preference() || !properties.iter().any(|property| property.is_preference()) {
@@ -340,13 +426,6 @@ pub(super) fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<Input<'a>>>, ki
                 conflicts.push(Conflict { properties, policy: None, message, contributors: conflict_contributors });
             }
         }
-    } else {
-        conflicts.push(Conflict {
-            properties: vec![kind],
-            policy: Some(policy),
-            message: "Equally ranked preferences disagree; raise one rule's priority to choose.",
-            contributors: status_rows(kind, None),
-        });
     }
     let contributors = sources
         .iter()
@@ -355,13 +434,15 @@ pub(super) fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<Input<'a>>>, ki
         .map(|input| Contributor { id: input.rule.id, revision: input.rule.revision, kind: input.rule.kind, value_nm: input.value_nm })
         .collect();
     Resolution {
-        level: Some(requested[0].rule.scope.level()),
-        policy: Some(policy),
+        level: requested.first().map(|input| input.rule.scope.level()),
+        policy: (!requested.is_empty()).then_some(policy),
         winner: winner.map(|input| input.rule),
         rule_set: winner.and_then(|input| input.source),
         contributors,
         warnings,
         conflicts,
+        value_nm: winner.map(|input| input.value_nm),
+        derived: None,
     }
 }
 

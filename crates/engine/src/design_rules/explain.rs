@@ -118,6 +118,8 @@ pub enum EntryStatus {
     LessRestrictive,
     /// Top-ranked rule participating in an unresolved conflict.
     Conflicting,
+    /// Top-ranked authored rule whose effective bound is unresolved because derived sizing is inconclusive.
+    Unresolved,
     /// Matches scope and mode, but loses to a strictly higher-ranked rule.
     Outranked,
     /// Matches scope, but disabled in the requested check mode.
@@ -131,10 +133,11 @@ impl EntryStatus {
         match self {
             Self::Active => 0,
             Self::Conflicting => 1,
-            Self::LessRestrictive => 2,
-            Self::Outranked => 3,
-            Self::Disabled => 4,
-            Self::NotMatching => 5,
+            Self::Unresolved => 2,
+            Self::LessRestrictive => 3,
+            Self::Outranked => 4,
+            Self::Disabled => 5,
+            Self::NotMatching => 6,
         }
     }
 }
@@ -205,6 +208,7 @@ pub struct ExplainEntry {
 pub enum KindStatus {
     Resolved,
     Conflict,
+    Unresolved,
     NoRule,
 }
 
@@ -245,7 +249,7 @@ pub struct UnevaluatedScopeDimension {
 }
 
 /// Complete explanation for one design-rule kind.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct KindExplanation {
     pub kind: Property,
     pub policy: TiePolicy,
@@ -264,10 +268,13 @@ pub struct KindExplanation {
     /// Deduplicated provenance and reasons for rules of other kinds cited in `conflicts`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub related_rules: Vec<RelatedRule>,
+    /// Current-based minimum width calculation inputs and status when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub derived: Option<Value>,
 }
 
 /// Complete read-only rule explanation returned by `rules.explain`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Explanation {
     pub board: Uuid,
     pub mode: Mode,
@@ -580,6 +587,14 @@ fn top_rank_reason(
             }
         }
         ContributionStatus::LessRestrictive => {
+            if let (Some(eff), Some(comb)) = (effective, combined)
+                && eff > comb
+                && policy == TiePolicy::StricterMinimum
+            {
+                return format!(
+                    "Authored minimum ({value_nm} nm) at {level} level ({layer}, priority {priority}) is less restrictive than the effective {eff} nm minimum from current-based width sizing."
+                );
+            }
             let target = effective.or(combined).unwrap_or(value_nm);
             let qualifier = if effective.is_some() { "effective" } else { "combined conflicting" };
             match policy {
@@ -787,16 +802,26 @@ impl Project {
 
         let mut kinds = Vec::with_capacity(requested_kinds.len());
         for kind in requested_kinds {
-            let resolution = resolve_groups(&top_groups, kind);
+            let (sizing, floor) = self.width_sizing_for(&context, kind);
+            let resolution = resolve_groups(&top_groups, kind, floor);
             let policy = kind.tie_policy();
             let top = top_groups.get(&kind);
             let combined_value_nm = top.and_then(|group| combine(kind, group)).map(|input| input.value_nm);
-            let effective_value_nm = resolution.winner.and(combined_value_nm);
+            let authored_value_nm = resolution.value_nm;
+            let (effective_value_nm, derived) = match sizing {
+                Some((width, report)) => (width.map(|w| authored_value_nm.map_or(w, |a| a.max(w))), Some(report)),
+                None => (authored_value_nm, None),
+            };
+            let derived_inconclusive = derived.is_some() && effective_value_nm.is_none();
             let combining = top.is_some_and(|group| group.len() > 1);
-            let status = match (top, effective_value_nm) {
-                (None, _) => KindStatus::NoRule,
-                (Some(_), None) => KindStatus::Conflict,
-                (Some(_), Some(_)) => KindStatus::Resolved,
+            let status = if effective_value_nm.is_some() {
+                KindStatus::Resolved
+            } else if top.is_some() && resolution.winner.is_none() {
+                KindStatus::Conflict
+            } else if derived.is_some() {
+                KindStatus::Unresolved
+            } else {
+                KindStatus::NoRule
             };
             let active_rules: Vec<ActiveRule> = match (top, effective_value_nm) {
                 (Some(group), Some(eff)) => group
@@ -843,6 +868,33 @@ impl Project {
                 {
                     let (axis, reason) = outranked_reason(rule, best_rule);
                     (Outcome::Rejected, EntryStatus::Outranked, reason, Some(axis), None)
+                } else if derived_inconclusive && resolution.winner.is_some() {
+                    let derived_status = derived.as_ref().and_then(|report| report["status"].as_str()).unwrap_or("unresolved");
+                    let level = level_label(rule.scope.level());
+                    let layer = LayerScopeKind::of(&rule.scope).label();
+                    let priority = rule.priority;
+                    if policy.contribution_status(value_nm, combined_value_nm) == ContributionStatus::LessRestrictive {
+                        let authored = combined_value_nm.unwrap_or(value_nm);
+                        (
+                            Outcome::Rejected,
+                            EntryStatus::LessRestrictive,
+                            format!(
+                                "Equally ranked at {level} level ({layer}, priority {priority}), but {value_nm} nm is less restrictive than the authored {authored} nm minimum (effective width is unresolved due to current-based sizing: {derived_status})."
+                            ),
+                            None,
+                            None,
+                        )
+                    } else {
+                        (
+                            Outcome::Rejected,
+                            EntryStatus::Unresolved,
+                            format!(
+                                "Highest-ranked authored minimum ({value_nm} nm) at {level} level ({layer}, priority {priority}), but effective width is unresolved because current-based sizing reported {derived_status}."
+                            ),
+                            None,
+                            None,
+                        )
+                    }
                 } else {
                     let contrib = match (effective_value_nm, combined_value_nm) {
                         (Some(eff), _) => policy.contribution_status(value_nm, Some(eff)),
@@ -934,6 +986,7 @@ impl Project {
                 warnings: resolution.warnings,
                 conflicts: resolution.conflicts,
                 related_rules,
+                derived,
             });
         }
 

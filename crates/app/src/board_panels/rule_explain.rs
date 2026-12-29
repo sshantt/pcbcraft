@@ -168,6 +168,7 @@ impl State {
                 kind["status"].as_str() != Some("no_rule")
                     || kind["entries"].as_array().is_some_and(|entries| !entries.is_empty())
                     || kind["conflicts"].as_array().is_some_and(|conflicts| !conflicts.is_empty())
+                    || kind.get("derived").is_some_and(|derived| !derived.is_null())
             })
             .collect();
         let excluded_pairs = value["class_pair_rules_excluded"].as_u64().unwrap_or(0);
@@ -211,21 +212,32 @@ impl State {
                 let warnings = kind["warnings"].as_array().map(Vec::as_slice).unwrap_or_default();
                 let conflicts = kind["conflicts"].as_array().map(Vec::as_slice).unwrap_or_default();
                 let related_rules = kind["related_rules"].as_array().map(Vec::as_slice).unwrap_or_default();
+                let derived = kind.get("derived").filter(|value| !value.is_null());
 
-                let expanded = status == "conflict" || self.expanded_kinds.contains(kind_id);
+                let expanded = status == "conflict" || status == "unresolved" || self.expanded_kinds.contains(kind_id);
                 let value_summary = match (status, effective) {
                     ("resolved", Some(nm)) => {
                         let formatted = units::label(nm, unit);
-                        if combining { format!("{formatted} (combined)") } else { formatted }
+                        if active_rules.is_empty() && derived.is_some() {
+                            format!("{formatted} (current sizing)")
+                        } else if combining {
+                            format!("{formatted} (combined)")
+                        } else {
+                            formatted
+                        }
                     }
                     ("conflict", _) => "Conflict".to_owned(),
+                    ("unresolved", _) => {
+                        let why = derived.and_then(|d| d["status"].as_str()).unwrap_or("unresolved");
+                        format!("Unresolved ({why})")
+                    }
                     _ => "No active rule".to_owned(),
                 };
                 let marker = if expanded { "▾" } else { "▸" };
                 let row_text = format!("{marker} {}: {value_summary}", kind_label(kind_id));
                 let row_response = ui.selectable_label(expanded, row_text);
                 automation::publish(ui, &row_response, format!("{scope}:kind:{kind_id}"));
-                if row_response.clicked() && status != "conflict" {
+                if row_response.clicked() && status != "conflict" && status != "unresolved" {
                     toggled_kind = Some(kind_id.to_owned());
                 }
 
@@ -243,6 +255,23 @@ impl State {
                         .collect::<Vec<_>>()
                         .join(", ");
                     ui.add(egui::Label::new(shell::dim(format!("Active: {summary}"))).wrap());
+                }
+                if let Some(derived) = derived {
+                    let derived_status = derived["status"].as_str().unwrap_or("unresolved");
+                    if let Some(nm) = derived["value_nm"].as_i64() {
+                        let method = derived["method"].as_str().unwrap_or("current sizing");
+                        let current_a = derived["current_a"].as_str().unwrap_or("?");
+                        let rise_k = derived["rise_k"].as_str().unwrap_or("?");
+                        ui.add(
+                            egui::Label::new(shell::dim(format!(
+                                "Derived floor: {} ({method}, {current_a} A, {rise_k} K, {derived_status})",
+                                units::label(nm, unit)
+                            )))
+                            .wrap(),
+                        );
+                    } else {
+                        ui.add(egui::Label::new(shell::error(format!("Derived width unresolved: {derived_status}"))).wrap());
+                    }
                 }
                 for warning in warnings {
                     if let Some(message) = warning["message"].as_str() {
