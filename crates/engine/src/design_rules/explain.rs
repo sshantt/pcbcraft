@@ -1006,7 +1006,10 @@ impl Project {
                 self.width_target_for(&context).map(|(width, report)| {
                     let owner = format_derived_source(&report["source"]);
                     let min_conflict = resolution.conflicts.iter().any(|c| c.properties.contains(&Property::MinTrackWidthNm));
-                    let authored_min = top_groups.get(&Property::MinTrackWidthNm).and_then(|g| combine(Property::MinTrackWidthNm, g)).map(|i| i.value_nm);
+                    let authored_min = top_groups
+                        .get(&Property::MinTrackWidthNm)
+                        .and_then(|g| combine(Property::MinTrackWidthNm, g))
+                        .map(|i| i.value_nm);
                     let (binding, reason) = match width {
                         Some(floor_nm) if min_conflict => {
                             let binding = authored_min.is_none_or(|m| floor_nm >= m);

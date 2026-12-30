@@ -1,11 +1,11 @@
 //! Read-only "Design rules" explanation section inside the Board Properties inspector.
 //!
 //! Executes the exact same `rules.explain` engine command exposed over MCP, cached per
-//! `(revision, board, object, mode)`, so Properties and MCP never diverge. On native targets,
-//! cold snapshot preparation and explanation run off the UI thread on an immutable `Arc<Project>`
-//! snapshot with cancellation and strict `(revision, board, object, mode)` stale-result checks so
-//! no bulk connectivity graph, accepted terminal index, or copper island work ever runs on the
-//! render thread. Browser builds fall back to bounded cooperative preparation.
+//! `(history_root, revision, board, object, mode)`, so Properties and MCP never diverge. On native
+//! targets, cold snapshot preparation and explanation run off the UI thread on an immutable
+//! `Arc<Project>` snapshot with cancellation and strict `(history_root, revision, board, object, mode)`
+//! stale-result checks so no bulk connectivity graph, accepted terminal index, or copper island
+//! work ever runs on the render thread. Browser builds fall back to bounded cooperative preparation.
 use crate::editor_view::ViewId;
 use egui::Ui;
 use pcbcraft_chrome::{automation, shell, units};
@@ -103,7 +103,7 @@ impl State {
         self.cache.as_ref().and_then(|entry| entry.response.as_ref().ok())
     }
 
-    /// Ensure the cache holds the current `rules.explain` response for `(revision, board, object, mode)`.
+    /// Ensure the cache holds the current `rules.explain` response for `(history_root, revision, board, object, mode)`.
     /// On native targets, cold preparation runs off the UI thread on an immutable `Arc<Project>`
     /// snapshot so no bulk graph, terminal-index, or island build runs on the render thread.
     fn ensure_loaded(&mut self, ctx: &egui::Context, session: &mut Session, board: Uuid, object: &str, revision: u64) -> LoadState {

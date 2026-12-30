@@ -5619,7 +5619,11 @@ fn properties_design_rule_explain_keeps_pad_redraws_and_cold_graph_off_ui_thread
         let sym_a = h.state().session.project().unwrap().symbols().last().unwrap().id();
         run_edit(&mut h, pcbcraft_engine::PLACE_SYMBOL, json!({"definition": "resistor", "x_nm": 20_000_000, "y_nm": y}));
         let sym_b = h.state().session.project().unwrap().symbols().last().unwrap().id();
-        run_edit(&mut h, pcbcraft_engine::CONNECT_PINS, json!({"from": {"symbol": sym_a, "terminal": "1"}, "to": {"symbol": sym_b, "terminal": "1"}}));
+        run_edit(
+            &mut h,
+            pcbcraft_engine::CONNECT_PINS,
+            json!({"from": {"symbol": sym_a, "terminal": "1"}, "to": {"symbol": sym_b, "terminal": "1"}}),
+        );
         run_edit(
             &mut h,
             pcbcraft_engine::PLACE_FOOTPRINT,
