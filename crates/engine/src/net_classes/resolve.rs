@@ -380,7 +380,13 @@ const RELATIONSHIP_GROUPS: &[&[Property]] = &[
     &[Property::PreferredViaDiameterNm, Property::MaxViaDiameterNm],
     &[Property::PreferredViaDrillNm, Property::MinViaDrillNm],
     &[Property::PreferredViaDrillNm, Property::MaxViaDrillNm],
-    &[Property::PreferredViaDiameterNm, Property::PreferredViaDrillNm, Property::MinViaDrillNm, Property::MaxViaDiameterNm, Property::MinAnnularRingNm],
+    &[
+        Property::PreferredViaDiameterNm,
+        Property::PreferredViaDrillNm,
+        Property::MinViaDrillNm,
+        Property::MaxViaDiameterNm,
+        Property::MinAnnularRingNm,
+    ],
 ];
 
 /// Every property that can affect `kind` directly or through a cross-property conflict in

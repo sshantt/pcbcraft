@@ -44,11 +44,7 @@ impl BoardNetAuthority {
 /// Cooperatively build [`BoardNetAuthority`] for one immutable snapshot, yielding one unit per
 /// baseline terminal, `GraphBuilder` step, registry record, anchor, membership and via.
 pub(crate) async fn prepare_board_net_authority(project: &Project) -> Arc<BoardNetAuthority> {
-    let terminal_nets = if let Some(baseline) = &project.board.baseline {
-        Some(Arc::new(baseline.terminal_nets_async().await))
-    } else {
-        None
-    };
+    let terminal_nets = if let Some(baseline) = &project.board.baseline { Some(Arc::new(baseline.terminal_nets_async().await)) } else { None };
 
     let need_intent = project.board_intent_is_accepted();
     let mut intent = crate::board::via_nets::Memberships::default();

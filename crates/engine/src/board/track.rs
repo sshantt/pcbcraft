@@ -1067,8 +1067,7 @@ impl AuthoredCopperPrep {
         {
             self.last_step_units = 0;
         }
-        let cached =
-            if self.authority_only { self.snapshot.has_cached_board_net_authority() } else { self.snapshot.has_cached_authored_copper() };
+        let cached = if self.authority_only { self.snapshot.has_cached_board_net_authority() } else { self.snapshot.has_cached_authored_copper() };
         if self.done || cached {
             self.done = true;
             self.work = None;
@@ -1125,8 +1124,8 @@ async fn prepare_authored_copper(snapshot: Arc<Project>, target: super::view::Bo
         }
     };
     let terminal_nets = authority.terminal_nets.as_ref();
-    let mut projection = terminal_nets
-        .map_or_else(super::view::ProjectionIndex::default, |nets| super::view::ProjectionIndex::from_terminal_nets(Arc::clone(nets)));
+    let mut projection =
+        terminal_nets.map_or_else(super::view::ProjectionIndex::default, |nets| super::view::ProjectionIndex::from_terminal_nets(Arc::clone(nets)));
     let total_footprints = snapshot.board.footprints.len();
     let mut lands = Vec::new();
     for fp_idx in 0..total_footprints {

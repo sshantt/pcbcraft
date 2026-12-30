@@ -642,9 +642,8 @@ impl Project {
     pub fn explain_prep_needed(&self, board: Uuid, object: &str) -> Option<ExplainPrepKind> {
         let view = self.boards().find(|view| view.target.board == board)?;
         if let Ok(id) = Uuid::parse_str(object) {
-            let needs_copper = view.tracks().iter().any(|t| t.id == id)
-                || view.arc_tracks().iter().any(|a| a.id == id)
-                || view.vias().iter().any(|v| v.id == id);
+            let needs_copper =
+                view.tracks().iter().any(|t| t.id == id) || view.arc_tracks().iter().any(|a| a.id == id) || view.vias().iter().any(|v| v.id == id);
             return (needs_copper && !self.has_cached_authored_copper()).then_some(ExplainPrepKind::FullCopper);
         }
         let (fp_id, pad_number) = object.split_once(':')?;

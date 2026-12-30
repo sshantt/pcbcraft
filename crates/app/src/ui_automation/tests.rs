@@ -5071,7 +5071,6 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before);
 }
 
-
 /// The Properties inspector and live MCP `rules.explain` return identical output for the same
 /// selection across track, arc, via, pad and zone, show combining/source/conflict/disabled states,
 /// cache across frames, fit card width in both themes and never dirty or mutate the project.
@@ -5551,7 +5550,6 @@ fn properties_design_rule_explain_supports_legacy_center_only_pad_marker() {
     let handles = command(&mut h, "ui.handles", json!({"window": 0, "prefix": scope})).unwrap();
     assert!(!handles["handles"].as_array().unwrap().is_empty(), "F2: Design rules UI handles must be published for legacy center-only pad marker");
 }
-
 
 /// The 3D workspace's Models panel starts hidden. **Check models** in the ribbon opens it and
 /// checks the board on the background queue; the panel lists each footprint without a usable

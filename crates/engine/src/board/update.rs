@@ -316,9 +316,7 @@ impl TerminalNets {
 
     /// Iterate all accepted `(component, terminal) -> net_index` entries without rebuilding the index.
     pub(crate) fn iter(&self) -> impl Iterator<Item = ((u64, &str), usize)> + '_ {
-        self.nets
-            .iter()
-            .flat_map(|(&component, terminals)| terminals.iter().map(move |(terminal, &net)| ((component, terminal.as_str()), net)))
+        self.nets.iter().flat_map(|(&component, terminals)| terminals.iter().map(move |(terminal, &net)| ((component, terminal.as_str()), net)))
     }
 }
 

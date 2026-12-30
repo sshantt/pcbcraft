@@ -1170,12 +1170,7 @@ fn explain_and_incremental_prep_refuse_failed_pad_copper_artwork() {
         let end = fp.point(Point { x_nm: 250_000, y_nm: 8_000_000 });
         (id.clone(), format!("{id}:1"), start, end)
     };
-    edit(
-        &mut s,
-        crate::ADD_TRACKS,
-        json!({"board":board,"layer":top,"width_nm":250_000,"points":[art_world_start, art_world_end]}),
-    )
-    .unwrap();
+    edit(&mut s, crate::ADD_TRACKS, json!({"board":board,"layer":top,"width_nm":250_000,"points":[art_world_start, art_world_end]})).unwrap();
     let trace_id = view(&s).tracks().last().unwrap().id;
 
     let mut broken = s.snapshot().unwrap().as_ref().clone();
@@ -1387,21 +1382,52 @@ fn authored_copper_prep_and_warm_explain_bound_graph_and_terminal_work_with_assi
     };
     use std::sync::Arc;
 
-    let mut s = routed_fixture();
+    let mut s = crate::board::ratsnest::tests::fixture();
+    let symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    edit(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[1],"terminal":"2"},"to":{"symbol":symbols[2],"terminal":"2"}})).unwrap();
+    edit(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true})).unwrap();
     let board = board_id(&s);
     let top = copper_layers(&s)[0];
     let target = view(&s).target;
 
     // Populate a sizeable accepted schematic & persistent net registry (24 distinct named nets).
+    let def_0402 = crate::board::definition::basic_components("resistor-0402").unwrap();
     let mut created_net_ids = Vec::new();
     for i in 0..24_i64 {
         let x = 100_000_000 + (i % 6) * 35_000_000;
         let y = 50_000_000 + (i / 6) * 35_000_000;
         edit(&mut s, crate::PLACE_RESISTOR, json!({"x_nm": x, "y_nm": y})).unwrap();
-        let sym = s.project().unwrap().symbols().last().unwrap();
-        let pin_pos = s.project().unwrap().terminal_position(sym.terminals()[0]).unwrap();
+        let (sym_id, component, pin_pos) = {
+            let project = s.project().unwrap();
+            let sym = project.symbols().last().unwrap();
+            (sym.id(), sym.component, project.terminal_position(sym.terminals()[0]).unwrap())
+        };
         let label_name = format!("REG_NET_{i}");
         edit(&mut s, crate::net_labels::ADD, json!({"name": label_name, "style": "local", "x_nm": pin_pos.x_nm, "y_nm": pin_pos.y_nm})).unwrap();
+        if i < 23 {
+            edit(
+                &mut s,
+                crate::board::assignment::ASSIGN_FOOTPRINT,
+                json!({
+                    "component": format!("component-{component}"),
+                    "library": def_0402.library,
+                    "definition": def_0402.id,
+                    "definition_revision": def_0402.revision,
+                    "mapping": {"1": "1", "2": "2"}
+                }),
+            )
+            .unwrap();
+        } else {
+            // Place a legacy center-only marker for the last extra schematic resistor BEFORE
+            // initializing the accepted board baseline so its pad carries an accepted persistent
+            // net without projected copper lands.
+            edit(
+                &mut s,
+                crate::PLACE_FOOTPRINT,
+                json!({"symbol":sym_id,"definition":crate::board::FOOTPRINT_DEFINITION,"pin_1_pad":1,"x_nm":-35_000_000,"y_nm":-35_000_000}),
+            )
+            .unwrap();
+        }
     }
     let registry = s.project().unwrap().inspect_net_registry().unwrap();
     let rows = registry["nets"].as_array().unwrap().clone();
@@ -1426,15 +1452,6 @@ fn authored_copper_prep_and_warm_explain_bound_graph_and_terminal_work_with_assi
     assert!(created_net_ids.len() >= 24, "expected >=24 persistent registry nets, got {}", created_net_ids.len());
     let legacy_net = legacy_net.expect("expected promoted REG_NET_23 for legacy marker");
 
-    // Place a legacy center-only marker for the last extra schematic resistor BEFORE initializing
-    // the accepted board baseline so its pad carries an accepted persistent net without copper lands.
-    let legacy_sym = s.project().unwrap().symbols().last().unwrap().id();
-    edit(
-        &mut s,
-        crate::PLACE_FOOTPRINT,
-        json!({"symbol":legacy_sym,"definition":crate::board::FOOTPRINT_DEFINITION,"pin_1_pad":1,"x_nm":-35_000_000,"y_nm":-35_000_000}),
-    )
-    .unwrap();
     let legacy_pad_addr = {
         let v = view(&s);
         let marker = v.footprints().find(|fp| fp.definition == crate::board::FOOTPRINT_DEFINITION).unwrap();
@@ -1491,7 +1508,11 @@ fn authored_copper_prep_and_warm_explain_bound_graph_and_terminal_work_with_assi
         let t_delta = COOPERATIVE_TERMINAL_VISITS.with(|c| c.get()) - t_before;
 
         assert_eq!(SYNC_GRAPH_BUILDS.with(|c| c.get()), 0, "AuthoredCopperPrep must never call synchronous Graph::build (step {steps})");
-        assert_eq!(TERMINAL_NET_INDEX_BUILDS.with(|c| c.get()), 0, "AuthoredCopperPrep must never call synchronous terminal_net_index (step {steps})");
+        assert_eq!(
+            TERMINAL_NET_INDEX_BUILDS.with(|c| c.get()),
+            0,
+            "AuthoredCopperPrep must never call synchronous terminal_net_index (step {steps})"
+        );
         assert!(prep.last_step_units() <= 16, "step {steps} exceeded 16-unit poll budget: {}", prep.last_step_units());
         assert!(g_delta <= 16, "step {steps} exceeded 16 graph builder steps: {g_delta}");
         assert!(t_delta <= 16, "step {steps} exceeded 16 cooperative terminal visits: {t_delta}");
