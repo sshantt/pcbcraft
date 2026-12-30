@@ -754,9 +754,7 @@ impl<'a> BoardView<'a> {
                         analytic,
                         corner_radius_nm: physical.map_or(0, |p| p.corner_radius_nm),
                         drill_nm: physical.and_then(|p| p.drill_nm),
-                        plated_slot: physical
-                            .and_then(|p| p.plated_slot)
-                            .and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
+                        plated_slot: physical.and_then(|p| p.plated_slot).and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
                         finished_hole: physical.and_then(|p| footprint.library_pad(definition, p).finished_hole),
                         through_hole: physical.is_some_and(|p| p.copper == super::definition::CopperBinding::AllCopper),
                         castellated: physical.is_some_and(|p| p.castellated),

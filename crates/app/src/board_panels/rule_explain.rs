@@ -9,12 +9,12 @@
 use crate::editor_view::ViewId;
 use egui::Ui;
 use pcbcraft_chrome::{automation, shell, units};
-#[cfg(target_arch = "wasm32")]
-use pcbcraft_engine::{board::track::AuthoredCopperPrep, design_rules::ExplainPrepKind};
 use pcbcraft_engine::{
     Session,
     design_rules::{self, Mode},
 };
+#[cfg(target_arch = "wasm32")]
+use pcbcraft_engine::{board::track::AuthoredCopperPrep, design_rules::ExplainPrepKind};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 #[cfg(not(target_arch = "wasm32"))]

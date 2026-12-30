@@ -1840,13 +1840,7 @@ fn pad_probe_faces_for_matches_full_footprint_with_multi_pad_copper_artwork() {
         p1.pad_stack = Some(Box::new(PadStack {
             mounting_mask: Some(LayerFeature::Shape {
                 land: OffsetLand {
-                    geometry: LandGeometry {
-                        width_nm: 100_000,
-                        height_nm: 100_000,
-                        rotation: 0,
-                        shape: PadShape::Rectangle,
-                        corner_radius_nm: 0,
-                    },
+                    geometry: LandGeometry { width_nm: 100_000, height_nm: 100_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
                     offset: Point { x_nm: p1.width_nm / 2 + 150_000, y_nm: 0 },
                 },
             }),

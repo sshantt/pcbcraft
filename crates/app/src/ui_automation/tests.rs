@@ -5547,14 +5547,7 @@ fn properties_design_rule_explain_supports_legacy_center_only_pad_marker() {
     h.state_mut().select_inspection(view, vec![marker_source], "replace").unwrap();
     for _ in 0..200 {
         tick(&mut h);
-        if h.state()
-            .views
-            .active
-            .board
-            .rule_explain
-            .cached_response()
-            .is_some_and(|v| v["target"]["object"] == marker_address)
-        {
+        if h.state().views.active.board.rule_explain.cached_response().is_some_and(|v| v["target"]["object"] == marker_address) {
             break;
         }
     }
