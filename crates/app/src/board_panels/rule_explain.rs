@@ -645,8 +645,8 @@ mod tests {
         let mut saw_pending = false;
         for _ in 0..400 {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                egui::CentralPanel::default().show_inside(ui, |ui| {
-                    state.show(ui, &mut session, board, &pad_addr, units::Unit::Millimeters, ViewId(1), revision);
+                egui::CentralPanel::default().show(ui, |ui| {
+                    state.show(ui, &mut session, board, &pad_addr, units::Unit::Mm, ViewId(1), revision);
                 });
             });
             output.textures_delta.clear();
@@ -678,8 +678,8 @@ mod tests {
         take_named_graph_builds();
         for _ in 0..400 {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                egui::CentralPanel::default().show_inside(ui, |ui| {
-                    state.show(ui, &mut session, board, &pad_addr, units::Unit::Millimeters, ViewId(1), reopened_rev);
+                egui::CentralPanel::default().show(ui, |ui| {
+                    state.show(ui, &mut session, board, &pad_addr, units::Unit::Mm, ViewId(1), reopened_rev);
                 });
             });
             output.textures_delta.clear();
