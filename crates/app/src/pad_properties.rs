@@ -50,17 +50,17 @@ pub(super) fn placed(
             .filter(|staged| staged.base == *auth.effective)
             .map_or_else(|| auth.effective.clone(), |staged| staged.draft)
     };
-    let placement = board.footprint(footprint)?;
-    let layers = layer_choices(board, placement.bottom);
+    let reference = board.footprint_reference(footprint)?;
+    let bottom = board.footprint_bottom(footprint)?;
+    let layers = layer_choices(board, bottom);
     let mut action = None;
-    properties::identity(ui, "Pad Properties", &format!("{} · Pad {number}", placement.reference));
+    properties::identity(ui, "Pad Properties", &format!("{reference} · Pad {number}"));
     ui.label(if auth.overridden { "Board override" } else { "Footprint default" });
     if castellated {
         ui.label(shell::dim(CASTELLATED_OVERRIDE_NOTICE));
     }
     let object = crate::board_test_points::marks::Object::Pad { footprint: footprint.to_owned(), pad: number.to_owned() };
-    let mark =
-        ui.add_enabled_ui(enabled, |ui| crate::board_test_points::marks::field(ui, view, &object, board, std::slice::from_ref(&placement))).inner;
+    let mark = ui.add_enabled_ui(enabled, |ui| crate::board_test_points::marks::field(ui, view, &object, board, &[])).inner;
     ui.add_enabled_ui(enabled && !auth.locked && !castellated, |ui| {
         egui::ScrollArea::vertical().id_salt(id).max_height(440.).show(ui, |ui| {
             default_fields(ui, id, &mut draft, unit, &handle);

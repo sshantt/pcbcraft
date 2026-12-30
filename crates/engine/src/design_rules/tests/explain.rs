@@ -1686,9 +1686,22 @@ fn explain_matches_inspect_for_current_based_minimum_width_sizing() {
     assert_eq!(floor_only["derived"]["value_nm"], floor_nm);
     assert!(floor_only["active_rules"].as_array().unwrap().is_empty());
 
-    // 4. Add a preference below the derived floor (1.200 mm) -> min stays resolved with conflict +
-    //    related_rules naming the preference; preferred_track_width_nm becomes conflict with null value.
-    let pref_id = create(&mut s, definition("Preferred", "preferred_track_width_nm", json!({"net_classes":[power],"layer":top}), 1_200_000));
+    // 4. Add an all-layer preference below the derived floor (1.200 mm):
+    //    - Without a query layer (and with no authored layer-scoped rules), `preferred_track_width_nm`
+    //      still exposes `related_derived` with `status == "layer_required"` and the class owner.
+    //    - With a query layer, min stays resolved with conflict + `related_rules` naming the preference;
+    //      filtered `preferred_track_width_nm` becomes conflict with null value AND exposes
+    //      `related_derived` carrying the binding floor, source, and reason.
+    let pref_id = create(&mut s, definition("Preferred", "preferred_track_width_nm", json!({"net_classes":[power]}), 1_200_000));
+    let pref_no_layer = assert_parity(&mut s, None, "preferred_track_width_nm");
+    assert_eq!(pref_no_layer["status"], "resolved");
+    assert_eq!(pref_no_layer["effective_value_nm"], 1_200_000);
+    assert_eq!(pref_no_layer["related_derived"]["kind"], "min_track_width_nm");
+    assert_eq!(pref_no_layer["related_derived"]["binding"], false);
+    assert_eq!(pref_no_layer["related_derived"]["derived"]["status"], "layer_required");
+    assert_eq!(pref_no_layer["related_derived"]["derived"]["source"]["net_classes"], json!([power]));
+    assert!(pref_no_layer["related_derived"]["reason"].as_str().unwrap().contains("layer_required"), "{pref_no_layer:#}");
+
     let min_with_pref = assert_parity(&mut s, Some(top), "min_track_width_nm");
     assert_eq!(min_with_pref["status"], "resolved");
     assert_eq!(min_with_pref["effective_value_nm"], floor_nm);
@@ -1699,9 +1712,16 @@ fn explain_matches_inspect_for_current_based_minimum_width_sizing() {
     assert_eq!(pref_conflict["status"], "conflict");
     assert_eq!(pref_conflict["effective_value_nm"], Value::Null);
     assert_eq!(pref_conflict["conflicts"][0]["properties"], json!(["preferred_track_width_nm", "min_track_width_nm"]));
+    assert_eq!(pref_conflict["related_derived"]["kind"], "min_track_width_nm");
+    assert_eq!(pref_conflict["related_derived"]["binding"], true);
+    assert_eq!(pref_conflict["related_derived"]["derived"]["value_nm"], floor_nm);
+    assert_eq!(pref_conflict["related_derived"]["derived"]["source"]["net_classes"], json!([power]));
+    assert!(pref_conflict["related_derived"]["reason"].as_str().unwrap().contains(&floor_nm.to_string()), "{pref_conflict:#}");
 
     // 5. Add an authored minimum below the derived floor (300 µm) -> floor still wins, authored entry is
     //    less_restrictive with reason naming current-based width sizing, active_rules remains empty.
+    //    Filtered `preferred_track_width_nm` keeps the weaker authored rule in `related_rules` AND
+    //    reports the binding derived floor in `related_derived`.
     let low_min = create(&mut s, definition("Low Min", "min_track_width_nm", json!({"nets":[net]}), 300_000));
     let floor_beats_rule = assert_parity(&mut s, Some(top), "min_track_width_nm");
     assert_eq!(floor_beats_rule["status"], "resolved");
@@ -1710,6 +1730,14 @@ fn explain_matches_inspect_for_current_based_minimum_width_sizing() {
     let low_entry = floor_beats_rule["entries"].as_array().unwrap().iter().find(|e| e["id"] == low_min.to_string()).unwrap();
     assert_eq!(low_entry["status"], "less_restrictive");
     assert!(low_entry["reason"].as_str().unwrap().contains("current-based width sizing"), "{low_entry:#}");
+
+    let pref_with_low_min = assert_parity(&mut s, Some(top), "preferred_track_width_nm");
+    assert_eq!(pref_with_low_min["status"], "conflict");
+    assert_eq!(pref_with_low_min["related_rules"][0]["id"], low_min.to_string());
+    assert_eq!(pref_with_low_min["related_rules"][0]["value_nm"], 300_000);
+    assert_eq!(pref_with_low_min["related_derived"]["binding"], true);
+    assert_eq!(pref_with_low_min["related_derived"]["derived"]["value_nm"], floor_nm);
+    assert!(pref_with_low_min["related_derived"]["reason"].as_str().unwrap().contains("300000 nm"), "{pref_with_low_min:#}");
 
     // 6. Add a stricter authored minimum above the derived floor (1.500 mm) -> authored rule wins and is active.
     let high_min = create(&mut s, definition("High Min", "min_track_width_nm", json!({"nets":[net]}), 1_500_000));

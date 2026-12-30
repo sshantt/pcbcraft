@@ -294,13 +294,17 @@ Each entry in `kinds` reports:
   `conflicting`, `unresolved`, `outranked`, `disabled`, or `not_matching`),
   `outranked_by` (`level`, `layer`, or `priority` — never `id`), `mismatches`,
   and plain-text `reason`.
-- `warnings`, `conflicts`, `related_rules`, and `derived`: equal-rank combining
-  warnings, preference disagreements, cross-property hard-limit/preference
-  contradictions, deduplicated provenance and reasons (`related_rules`, omitted
-  when empty) for rules of other kinds cited in `conflicts` even when filtered
-  to one `kind`, and the `derived` current-based width report on
-  `min_track_width_nm` when current/temperature-rise intent applies (omitted
-  otherwise).
+- `warnings`, `conflicts`, `related_rules`, `derived`, and `related_derived`:
+  equal-rank combining warnings, preference disagreements, cross-property
+  hard-limit/preference contradictions, deduplicated provenance and reasons
+  (`related_rules`, omitted when empty) for rules of other kinds cited in
+  `conflicts` even when filtered to one `kind`, the `derived` current-based
+  width report on `min_track_width_nm` when current/temperature-rise intent
+  applies (omitted otherwise), and `related_derived` on
+  `preferred_track_width_nm` (omitted when no current/rise target applies)
+  carrying the shared `min_track_width_nm` `derived` report, `binding` flag,
+  and plain-text `reason` so filtered preference queries still expose the
+  derived floor, owner (`source`), or `layer_required`/inconclusive status.
 
 Single-object resolution counts excluded pairwise `class_pair` rules in
 `class_pair_rules_excluded`; with `"include_non_matching":true`, returned

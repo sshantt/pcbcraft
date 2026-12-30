@@ -47,9 +47,13 @@ impl Object {
     fn marks(&self, board: BoardView<'_>, footprints: &[FootprintView<'_>]) -> Option<(Flags, ProbeFaces)> {
         match self {
             Self::Pad { footprint, pad } => {
-                let placed = footprints.iter().find(|placed| placed.id == *footprint)?;
+                let faces = footprints
+                    .iter()
+                    .find(|placed| placed.id == *footprint)
+                    .map(|placed| board.pad_probe_faces(placed, pad))
+                    .or_else(|| board.pad_probe_faces_for(footprint, pad))?;
                 let flags = board.pad_test_points(footprint).and_then(|marks| marks.get(pad)).copied().unwrap_or_default();
-                Some((flags, board.pad_probe_faces(placed, pad)))
+                Some((flags, faces))
             }
             Self::Via(id) => {
                 let via = board.vias().iter().find(|via| via.id == *id)?;

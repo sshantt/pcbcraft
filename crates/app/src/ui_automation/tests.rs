@@ -5178,6 +5178,12 @@ fn properties_design_rule_explain_matches_mcp_identically_for_same_selection() {
 
     // Helper asserting that Properties inspector's cached explanation equals live MCP `rules.explain` byte-for-byte.
     let assert_parity = |h: &mut Harness<'_, PcbApp>, object: &str, mode: &str| {
+        for _ in 0..200 {
+            if h.state().views.active.board.rule_explain.cached_response().is_some() {
+                break;
+            }
+            tick(h);
+        }
         let mcp = command(h, design_rules::EXPLAIN, json!({"board":board,"object":object,"mode":mode})).unwrap();
         let inspector = h
             .state()
@@ -5349,10 +5355,10 @@ fn properties_design_rule_explain_bounds_work_disambiguates_names_and_flags_omit
     h.state_mut().net_inspector.open = false;
     take_synchronous_contact_builds();
 
-    // Select track 0: budgeted preparation + cached explanation must NEVER trigger a synchronous full build.
+    // Select track 0: off-UI-thread preparation + cached explanation must NEVER trigger a synchronous full build.
     h.state_mut().views.active.board.tracks.selected = [track_ids[0]].into();
-    for _ in 0..16 {
-        h.run();
+    for _ in 0..200 {
+        tick(&mut h);
         if h.state().views.active.board.rule_explain.cached_response().is_some() {
             break;
         }
@@ -5416,8 +5422,8 @@ fn properties_design_rule_explain_bounds_work_disambiguates_names_and_flags_omit
     assert_ne!(rule_a, rule_b);
 
     h.state_mut().views.active.board.tracks.selected = [track_ids[0]].into();
-    for _ in 0..16 {
-        h.run();
+    for _ in 0..200 {
+        tick(&mut h);
         if h.state().views.active.board.rule_explain.cached_response().is_some() {
             break;
         }
@@ -5523,7 +5529,12 @@ fn properties_design_rule_explain_supports_legacy_center_only_pad_marker() {
     // 1. Select the physical pad first so Properties caches its explanation.
     let physical_source = Source::Pad(PadTarget { board: board_target, pad: Pad::parse(&physical_fp, &physical_pad_num).unwrap().on_board(board) });
     h.state_mut().select_inspection(view, vec![physical_source], "replace").unwrap();
-    h.run();
+    for _ in 0..200 {
+        tick(&mut h);
+        if h.state().views.active.board.rule_explain.cached_response().is_some() {
+            break;
+        }
+    }
     let mcp_physical = command(&mut h, design_rules::EXPLAIN, json!({"board": board, "object": physical_address, "mode": "live"})).unwrap();
     assert_eq!(
         h.state().views.active.board.rule_explain.cached_response().expect("cached physical pad explanation"),
@@ -5534,7 +5545,19 @@ fn properties_design_rule_explain_supports_legacy_center_only_pad_marker() {
     // 2. Switch directly from the cached physical pad to the legacy center-only pad marker.
     let marker_source = Source::Pad(PadTarget { board: board_target, pad: Pad::parse(&marker_fp, &marker_pad_num).unwrap().on_board(board) });
     h.state_mut().select_inspection(view, vec![marker_source], "replace").unwrap();
-    h.run();
+    for _ in 0..200 {
+        tick(&mut h);
+        if h.state()
+            .views
+            .active
+            .board
+            .rule_explain
+            .cached_response()
+            .is_some_and(|v| v["target"]["object"] == marker_address)
+        {
+            break;
+        }
+    }
     let mcp_marker = command(&mut h, design_rules::EXPLAIN, json!({"board": board, "object": marker_address, "mode": "live"})).unwrap();
     assert_eq!(mcp_marker["target"]["object"], marker_address);
     assert_eq!(mcp_marker["kinds"].as_array().unwrap().iter().find(|k| k["kind"] == "clearance_nm").unwrap()["effective_value_nm"], 330_000);
@@ -5549,6 +5572,132 @@ fn properties_design_rule_explain_supports_legacy_center_only_pad_marker() {
     assert_eq!(inspector_marker, &mcp_marker, "F2: Properties and live MCP must match identically for a legacy center-only pad marker");
     let handles = command(&mut h, "ui.handles", json!({"window": 0, "prefix": scope})).unwrap();
     assert!(!handles["handles"].as_array().unwrap().is_empty(), "F2: Design rules UI handles must be published for legacy center-only pad marker");
+}
+
+/// F2 + F3 regression for Board Properties Design rules:
+/// On a board with an accepted baseline and many independent networks (cold named connectivity),
+/// selecting a pad and redrawing Properties before, during, and after preparation (including
+/// collapsed/expanded states and Live/Full mode switches) triggers ZERO synchronous
+/// `terminal_net_index` builds, ZERO `GraphBuilder` steps, ZERO synchronous `Graph::build` calls,
+/// and ZERO synchronous copper island builds on the UI thread.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn properties_design_rule_explain_keeps_pad_redraws_and_cold_graph_off_ui_thread() {
+    use pcbcraft_engine::{
+        board::{
+            Pad,
+            correspondence::{PadTarget, Source},
+            track::take_synchronous_contact_builds,
+            update::{INITIALIZE_BASELINE, take_terminal_net_index_builds},
+        },
+        design_rules,
+        nets::{take_graph_builder_steps, take_sync_graph_builds},
+    };
+
+    pcbcraft_chrome::theme::install_themes();
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600.0, 1000.0));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+
+    let run_edit = |h: &mut Harness<'_, PcbApp>, cmd: &str, mut params: Value| {
+        params["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().session.apply(cmd, &params).unwrap();
+    };
+
+    h.state_mut().session.apply("project.new", &json!({"create_board": true})).unwrap();
+    run_edit(&mut h, pcbcraft_engine::INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2}));
+
+    // Build 16 independent networks (32 resistors + 16 wires + footprints) and adopt an accepted baseline.
+    let mut placed_fps = Vec::new();
+    for pair in 0..16_i64 {
+        let y = pair * 15_000_000;
+        run_edit(&mut h, pcbcraft_engine::PLACE_SYMBOL, json!({"definition": "resistor", "x_nm": 0, "y_nm": y}));
+        let sym_a = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        run_edit(&mut h, pcbcraft_engine::PLACE_SYMBOL, json!({"definition": "resistor", "x_nm": 20_000_000, "y_nm": y}));
+        let sym_b = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        run_edit(&mut h, pcbcraft_engine::CONNECT_PINS, json!({"from": {"symbol": sym_a, "terminal": "1"}, "to": {"symbol": sym_b, "terminal": "1"}}));
+        run_edit(
+            &mut h,
+            pcbcraft_engine::PLACE_FOOTPRINT,
+            json!({"symbol": sym_a, "definition": "resistor-0402", "mapping": {"1": "1", "2": "2"}, "x_nm": pair * 4_000_000, "y_nm": 0}),
+        );
+        let fp_a = h.state().session.project().unwrap().boards().next().unwrap().footprint_ids().last().unwrap();
+        placed_fps.push(fp_a);
+    }
+    run_edit(&mut h, INITIALIZE_BASELINE, json!({}));
+
+    let (board, board_target) = {
+        let project = h.state().session.project().unwrap();
+        let target = project.board_target().unwrap();
+        (target.board, target)
+    };
+    run_edit(
+        &mut h,
+        design_rules::CREATE,
+        json!({"definition": {"name": "Pad Clearance", "kind": "clearance_nm", "scope": {"boards": [board], "object_kinds": ["pad"]}, "value_nm": 275_000, "priority": 0, "enabled": {"live": true, "full": true}}}),
+    );
+
+    h.state_mut().views.active.workspace = crate::editor_view::Workspace::Board;
+    h.state_mut().views.active.board.target = Some(board_target);
+    h.state_mut().views.active.board.properties_collapsed = false;
+    h.state_mut().views.active.board.properties_panel_hidden = false;
+    h.state_mut().views.active.filters.pads = true;
+
+    // Warm canvas once so board rendering caches its copper presentation, then reset all UI-thread counters.
+    h.state_mut().net_inspector.open = true;
+    h.run();
+    h.state_mut().net_inspector.open = false;
+    h.run();
+
+    let view = h.state().views.active.id();
+    let scope = format!("properties:{}:design_rules", view.0);
+    let pad0_addr = format!("{}:1", placed_fps[0]);
+    let pad0 = Source::Pad(PadTarget { board: board_target, pad: Pad::parse(&placed_fps[0], "1").unwrap().on_board(board) });
+    h.state_mut().select_inspection(view, vec![pad0], "replace").unwrap();
+
+    // Reset all UI-thread counters right before selected-pad Properties redraws.
+    take_terminal_net_index_builds();
+    take_graph_builder_steps();
+    take_sync_graph_builds();
+    take_synchronous_contact_builds();
+
+    // Collapsed Design rules redraws: zero synchronous index/graph/island work on UI thread.
+    h.state_mut().views.active.board.rule_explain.open = false;
+    h.run();
+    assert_eq!(take_terminal_net_index_builds(), 0, "F2: collapsed selected-pad Properties must not rebuild terminal_net_index");
+    assert_eq!(take_graph_builder_steps(), 0, "F3: collapsed selected-pad Properties must not run GraphBuilder on UI thread");
+    assert_eq!(take_sync_graph_builds(), 0, "F3: collapsed selected-pad Properties must not run Graph::build on UI thread");
+    assert_eq!(take_synchronous_contact_builds(), 0, "F3: collapsed selected-pad Properties must not build copper islands on UI thread");
+
+    // Expand Design rules and wait for off-UI-thread worker to complete; every frame must do zero bulk work on UI thread.
+    h.state_mut().views.active.board.rule_explain.open = true;
+    for _ in 0..200 {
+        tick(&mut h);
+        assert_eq!(take_terminal_net_index_builds(), 0, "F2: selected-pad Properties frame must not rebuild terminal_net_index");
+        assert_eq!(take_graph_builder_steps(), 0, "F3: selected-pad Properties frame must not run GraphBuilder on UI thread");
+        assert_eq!(take_sync_graph_builds(), 0, "F3: selected-pad Properties frame must not run Graph::build on UI thread");
+        assert_eq!(take_synchronous_contact_builds(), 0, "F3: selected-pad Properties frame must not build copper islands on UI thread");
+        if h.state().views.active.board.rule_explain.cached_response().is_some() {
+            break;
+        }
+    }
+    let mcp = command(&mut h, design_rules::EXPLAIN, json!({"board": board, "object": pad0_addr, "mode": "live"})).unwrap();
+    assert_eq!(h.state().views.active.board.rule_explain.cached_response().expect("cached pad explanation"), &mcp);
+
+    // Warm redraws and Live/Full mode toggles must also keep all UI-thread counters at 0.
+    take_terminal_net_index_builds();
+    take_graph_builder_steps();
+    take_sync_graph_builds();
+    take_synchronous_contact_builds();
+    h.run();
+    click_handle(&mut h, &format!("{scope}:mode:full"));
+    click_handle(&mut h, &format!("{scope}:mode:live"));
+    assert_eq!(take_terminal_net_index_builds(), 0, "F2: warm redraws and mode switches must not rebuild terminal_net_index");
+    assert_eq!(take_graph_builder_steps(), 0, "F3: warm redraws and mode switches must not run GraphBuilder on UI thread");
+    assert_eq!(take_sync_graph_builds(), 0, "F3: warm redraws and mode switches must not run Graph::build on UI thread");
+    assert_eq!(take_synchronous_contact_builds(), 0, "F3: warm redraws and mode switches must not build copper islands on UI thread");
 }
 
 /// The 3D workspace's Models panel starts hidden. **Check models** in the ribbon opens it and

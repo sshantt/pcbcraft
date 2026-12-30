@@ -4,10 +4,22 @@ use super::{Anchor, AnchorKind, Record, Scope, ScopeKind, State};
 use crate::{CommandError, Project, SheetTarget, WireEndpoint, schematic::Connectivity};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "copper-test-diagnostics"))]
 std::thread_local! {
     pub(crate) static GRAPH_BUILDER_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static SYNC_GRAPH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Return and reset the current thread's `GraphBuilder::step` count for editor tests.
+#[cfg(feature = "copper-test-diagnostics")]
+pub fn take_graph_builder_steps() -> usize {
+    GRAPH_BUILDER_STEPS.with(|steps| steps.replace(0))
+}
+
+/// Return and reset the current thread's synchronous `Graph::build` count for editor tests.
+#[cfg(feature = "copper-test-diagnostics")]
+pub fn take_sync_graph_builds() -> usize {
+    SYNC_GRAPH_BUILDS.with(|builds| builds.replace(0))
 }
 
 /// A derived network's supported anchors and names; anonymous wire geometry is intentionally absent.
@@ -112,14 +124,17 @@ impl Project {
 /// Incremental builder for [`Graph`] used by native Save validation. Phase 0 warms the
 /// borrowed electrical connectivity without cloning it. The shared interface index is
 /// initialized lazily on the first label or port lookup in phase 1 if not already cached.
-/// Phase 3 sorts the derived networks in one step; other phases advance one sheet item
-/// or network anchor entry per step. After creating a connected group, the builder copies
-/// its connectivity names one per step before resuming the current phase.
+/// Phase 3 moves one derived network per step into canonical first-anchor order; other
+/// phases advance one sheet item or network anchor entry per step. After creating a
+/// connected group, the builder copies its connectivity names one per step before
+/// resuming the current phase.
 #[derive(Default)]
 pub(super) struct GraphBuilder {
     phase: u8,
     substep: u8,
     groups: BTreeMap<Group, Network>,
+    /// Networks ordered by `(first_anchor, insertion_order)` while phase 3 drains `groups`.
+    sorted_groups: BTreeMap<(Option<Anchor>, usize), Network>,
     /// Connected groups whose connectivity names are still being copied: (net index, next name).
     pending_names: std::collections::VecDeque<(usize, usize)>,
     endpoints: BTreeMap<(uuid::Uuid, WireEndpoint), Anchor>,
@@ -175,7 +190,7 @@ impl GraphBuilder {
     /// Advance one step over `connectivity`, which must be this project's topology. Only its
     /// groups and authored names are read, so display names may still be missing.
     fn step_over(&mut self, project: &Project, connectivity: &Connectivity) -> Result<Option<Graph>, String> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "copper-test-diagnostics"))]
         GRAPH_BUILDER_STEPS.with(|steps| steps.set(steps.get() + 1));
         if let Some(&(index, next)) = self.pending_names.front() {
             let names = connectivity.net_names(index);
@@ -293,12 +308,17 @@ impl GraphBuilder {
                 }
             }
             3 => {
-                let mut networks: Vec<_> = std::mem::take(&mut self.groups).into_values().collect();
-                networks.sort_by(|a, b| a.anchors.first().cmp(&b.anchors.first()));
-                self.networks = networks;
-                self.item_index = 0;
-                self.current_anchor = None;
-                self.phase = 4;
+                if let Some((_, network)) = self.groups.pop_first() {
+                    let key = (network.anchors.first().cloned(), self.item_index);
+                    self.item_index += 1;
+                    self.sorted_groups.insert(key, network);
+                } else if let Some((_, network)) = self.sorted_groups.pop_first() {
+                    self.networks.push(network);
+                } else {
+                    self.item_index = 0;
+                    self.current_anchor = None;
+                    self.phase = 4;
+                }
             }
             4 => {
                 if let Some(network) = self.networks.get(self.item_index) {
@@ -345,7 +365,7 @@ impl Graph {
 
     /// Build from `connectivity`, this project's topology, without touching its cached graph.
     pub fn build_over(project: &Project, connectivity: &Connectivity) -> Result<Self, String> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "copper-test-diagnostics"))]
         SYNC_GRAPH_BUILDS.with(|builds| builds.set(builds.get() + 1));
         let mut builder = GraphBuilder::default();
         loop {
@@ -640,5 +660,40 @@ mod tests {
         assert!(builder.endpoints.remove(&(child.id(), WireEndpoint::Label(label_id))).is_some());
         let error = builder.step(project).unwrap_err();
         assert_eq!(error, "Missing port anchor.");
+    }
+
+    /// Phase 3 drains `groups` into canonical first-anchor order one network per step rather
+    /// than collecting and sorting all networks in a single step.
+    #[test]
+    fn graph_builder_phase3_sorts_networks_one_per_step() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board": false})).unwrap();
+        for index in 0..20_i64 {
+            apply(
+                &mut session,
+                crate::net_labels::ADD,
+                json!({"name": format!("NET_{index:02}"), "style": "local", "x_nm": index * 25_400_000, "y_nm": 0}),
+            );
+        }
+        let project = session.project().unwrap();
+        let mut builder = GraphBuilder::default();
+        let mut phase3_steps = 0usize;
+        let graph = loop {
+            let in_phase3 = builder.phase == 3;
+            let groups_before = builder.groups.len();
+            let networks_before = builder.networks.len();
+            let done = builder.step(project).unwrap();
+            if in_phase3 {
+                phase3_steps += 1;
+                assert!(groups_before.saturating_sub(builder.groups.len()) <= 1, "phase 3 moved more than one group in a single step");
+                assert!(builder.networks.len().saturating_sub(networks_before) <= 1, "phase 3 pushed more than one network in a single step");
+            }
+            if let Some(graph) = done {
+                break graph;
+            }
+        };
+        assert_eq!(graph.networks.len(), 20);
+        assert_eq!(phase3_steps, 2 * graph.networks.len() + 1);
+        assert_eq!(graph.networks, Graph::build(project).unwrap().networks);
     }
 }

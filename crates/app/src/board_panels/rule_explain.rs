@@ -1,27 +1,32 @@
 //! Read-only "Design rules" explanation section inside the Board Properties inspector.
 //!
 //! Executes the exact same `rules.explain` engine command exposed over MCP, cached per
-//! `(revision, board, object, mode)`, so Properties and MCP never diverge. Snapshot-bound board
-//! net authority and authored copper memberships are prepared cooperatively under a shared
-//! per-frame unit budget into the snapshot's revision-keyed cache, so selection and mode changes
-//! reuse prepared authority without synchronous full-board island, graph, or terminal-index rebuilds.
+//! `(revision, board, object, mode)`, so Properties and MCP never diverge. On native targets,
+//! cold snapshot preparation and explanation run off the UI thread on an immutable `Arc<Project>`
+//! snapshot with cancellation and strict `(revision, board, object, mode)` stale-result checks so
+//! no bulk connectivity graph, accepted terminal index, or copper island work ever runs on the
+//! render thread. Browser builds fall back to bounded cooperative preparation.
 use crate::editor_view::ViewId;
 use egui::Ui;
 use pcbcraft_chrome::{automation, shell, units};
+#[cfg(target_arch = "wasm32")]
+use pcbcraft_engine::{board::track::AuthoredCopperPrep, design_rules::ExplainPrepKind};
 use pcbcraft_engine::{
     Session,
-    board::track::AuthoredCopperPrep,
-    design_rules::{self, ExplainPrepKind, Mode},
+    design_rules::{self, Mode},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, TryRecvError},
+};
 use uuid::Uuid;
 
-/// Maximum cooperative preparation units advanced per render frame while warming snapshot-bound
-/// board net authority and authored copper memberships. Every phase (cooperative baseline terminal
-/// indexing, `GraphBuilder` identity-graph/intent/target authority, footprint projection and
-/// pad-artwork/material validation, contour/arc/index setup, net-tie projection, contact walks,
-/// root grouping and membership mapping) debits from this single shared budget.
+/// Maximum cooperative preparation units advanced per render frame on browser builds.
+#[cfg(target_arch = "wasm32")]
 const COPPER_PREP_BUDGET: usize = 2048;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +43,21 @@ struct CacheEntry {
     response: Result<Value, String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct PendingExplain {
+    key: CacheKey,
+    cancel: Arc<AtomicBool>,
+    receiver: Receiver<Result<Value, String>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for PendingExplain {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
 enum LoadState {
     Ready,
     Pending,
@@ -50,6 +70,9 @@ pub(crate) struct State {
     pub(crate) mode: Mode,
     expanded_kinds: BTreeSet<String>,
     cache: Option<CacheEntry>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending: Option<PendingExplain>,
+    #[cfg(target_arch = "wasm32")]
     prep: Option<(u64, Uuid, ExplainPrepKind, AuthoredCopperPrep)>,
     #[cfg(test)]
     pub(crate) lookups: usize,
@@ -62,6 +85,9 @@ impl Default for State {
             mode: Mode::Live,
             expanded_kinds: BTreeSet::new(),
             cache: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending: None,
+            #[cfg(target_arch = "wasm32")]
             prep: None,
             #[cfg(test)]
             lookups: 0,
@@ -76,39 +102,130 @@ impl State {
         self.cache.as_ref().and_then(|entry| entry.response.as_ref().ok())
     }
 
-    /// Ensure the cache holds the current `rules.explain` response for `(revision, board, object, mode)`,
-    /// warming the snapshot's revision-keyed authored copper cache within a bounded per-frame budget
-    /// when needed so render never runs an unbounded synchronous full-board island build.
+    /// Ensure the cache holds the current `rules.explain` response for `(revision, board, object, mode)`.
+    /// On native targets, cold preparation runs off the UI thread on an immutable `Arc<Project>`
+    /// snapshot so no bulk graph, terminal-index, or island build runs on the render thread.
     fn ensure_loaded(&mut self, ctx: &egui::Context, session: &mut Session, board: Uuid, object: &str, revision: u64) -> LoadState {
         let key = CacheKey { revision, board, object: object.to_owned(), mode: self.mode };
         if self.cache.as_ref().is_some_and(|entry| entry.key == key) {
             return LoadState::Ready;
         }
-        if let Some(snapshot) = session.snapshot()
-            && let Some(needed) = snapshot.explain_prep_needed(board, object)
+
+        #[cfg(not(target_arch = "wasm32"))]
         {
-            let target = snapshot.boards().find(|view| view.target.board == board).map(|view| view.target);
-            if let Some(target) = target {
-                let stale = self.prep.as_ref().is_none_or(|(rev, b, kind, _)| *rev != revision || *b != board || *kind != needed);
-                if stale {
-                    let prep = match needed {
-                        ExplainPrepKind::AuthorityOnly => AuthoredCopperPrep::new_authority_only(snapshot, target),
-                        ExplainPrepKind::FullCopper => AuthoredCopperPrep::new(snapshot, target),
+            if let Some(pending) = &self.pending {
+                if pending.key == key {
+                    match pending.receiver.try_recv() {
+                        Ok(response) => {
+                            self.pending = None;
+                            self.cache = Some(CacheEntry { key, response });
+                            #[cfg(test)]
+                            {
+                                self.lookups += 1;
+                            }
+                            return LoadState::Ready;
+                        }
+                        Err(TryRecvError::Empty) => {
+                            self.cache = None;
+                            #[cfg(test)]
+                            ctx.request_repaint();
+                            #[cfg(not(test))]
+                            ctx.request_repaint_after(std::time::Duration::from_millis(8));
+                            return LoadState::Pending;
+                        }
+                        Err(TryRecvError::Disconnected) => {
+                            self.pending = None;
+                            self.cache = Some(CacheEntry { key, response: Err("Rule explanation worker stopped unexpectedly.".to_owned()) });
+                            return LoadState::Ready;
+                        }
+                    }
+                }
+                // Drop stale in-flight request so its reply can never be installed for a newer key.
+                self.pending = None;
+            }
+
+            if let Some(snapshot) = session.snapshot()
+                && snapshot.explain_prep_needed(board, object).is_some()
+            {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let worker_cancel = Arc::clone(&cancel);
+                let (tx, rx) = mpsc::sync_channel(1);
+                let worker_ctx = ctx.clone();
+                let worker_key = key.clone();
+                let spawned = std::thread::Builder::new().name("pcbcraft-rule-explain".into()).spawn(move || {
+                    if worker_cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let request = design_rules::ExplainRequest {
+                        board: worker_key.board,
+                        mode: worker_key.mode,
+                        object: Some(worker_key.object),
+                        net: None,
+                        part_instance: None,
+                        object_kind: None,
+                        layer: None,
+                        at: None,
+                        kind: None,
+                        include_non_matching: false,
                     };
-                    self.prep = Some((revision, board, needed, prep));
+                    let response = snapshot
+                        .explain_design_rules(&request)
+                        .map(|explanation| {
+                            let mut result = json!(explanation);
+                            result["revision"] = json!(worker_key.revision);
+                            result
+                        })
+                        .map_err(|error| error.to_string());
+                    if !worker_cancel.load(Ordering::Acquire) {
+                        let _ = tx.try_send(response);
+                        worker_ctx.request_repaint();
+                    }
+                });
+                match spawned {
+                    Ok(_) => {
+                        self.cache = None;
+                        self.pending = Some(PendingExplain { key, cancel, receiver: rx });
+                        #[cfg(test)]
+                        ctx.request_repaint();
+                        #[cfg(not(test))]
+                        ctx.request_repaint_after(std::time::Duration::from_millis(8));
+                        return LoadState::Pending;
+                    }
+                    Err(error) => {
+                        self.cache = Some(CacheEntry { key, response: Err(format!("Could not start rule explanation worker: {error}")) });
+                        return LoadState::Ready;
+                    }
                 }
-                if let Some((_, _, _, prep)) = self.prep.as_mut()
-                    && !prep.step(COPPER_PREP_BUDGET)
-                {
-                    // Drop any response from a prior selection or revision so stale data is never shown.
-                    self.cache = None;
-                    ctx.request_repaint();
-                    return LoadState::Pending;
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(snapshot) = session.snapshot()
+                && let Some(needed) = snapshot.explain_prep_needed(board, object)
+            {
+                let target = snapshot.boards().find(|view| view.target.board == board).map(|view| view.target);
+                if let Some(target) = target {
+                    let stale = self.prep.as_ref().is_none_or(|(rev, b, kind, _)| *rev != revision || *b != board || *kind != needed);
+                    if stale {
+                        let prep = match needed {
+                            ExplainPrepKind::AuthorityOnly => AuthoredCopperPrep::new_authority_only(snapshot, target),
+                            ExplainPrepKind::FullCopper => AuthoredCopperPrep::new(snapshot, target),
+                        };
+                        self.prep = Some((revision, board, needed, prep));
+                    }
+                    if let Some((_, _, _, prep)) = self.prep.as_mut()
+                        && !prep.step(COPPER_PREP_BUDGET)
+                    {
+                        self.cache = None;
+                        ctx.request_repaint();
+                        return LoadState::Pending;
+                    }
+                    self.prep = None;
                 }
+            } else if self.prep.as_ref().is_some_and(|(rev, b, _, _)| *rev != revision || *b != board) {
                 self.prep = None;
             }
-        } else if self.prep.as_ref().is_some_and(|(rev, b, _, _)| *rev != revision || *b != board) {
-            self.prep = None;
         }
 
         let params = json!({"board": board, "object": object, "mode": self.mode.as_str()});
@@ -213,6 +330,7 @@ impl State {
                 let conflicts = kind["conflicts"].as_array().map(Vec::as_slice).unwrap_or_default();
                 let related_rules = kind["related_rules"].as_array().map(Vec::as_slice).unwrap_or_default();
                 let derived = kind.get("derived").filter(|value| !value.is_null());
+                let related_derived = kind.get("related_derived").filter(|value| !value.is_null());
 
                 let expanded = status == "conflict" || status == "unresolved" || self.expanded_kinds.contains(kind_id);
                 let value_summary = match (status, effective) {
@@ -258,19 +376,38 @@ impl State {
                 }
                 if let Some(derived) = derived {
                     let derived_status = derived["status"].as_str().unwrap_or("unresolved");
+                    let owner = format_derived_source(&derived["source"]);
                     if let Some(nm) = derived["value_nm"].as_i64() {
                         let method = derived["method"].as_str().unwrap_or("current sizing");
                         let current_a = derived["current_a"].as_str().unwrap_or("?");
                         let rise_k = derived["rise_k"].as_str().unwrap_or("?");
                         ui.add(
                             egui::Label::new(shell::dim(format!(
-                                "Derived floor: {} ({method}, {current_a} A, {rise_k} K, {derived_status})",
+                                "Derived floor: {} from {owner} ({method}, {current_a} A, {rise_k} K, {derived_status})",
                                 units::label(nm, unit)
                             )))
                             .wrap(),
                         );
                     } else {
-                        ui.add(egui::Label::new(shell::error(format!("Derived width unresolved: {derived_status}"))).wrap());
+                        ui.add(egui::Label::new(shell::error(format!("Derived width unresolved ({owner}): {derived_status}"))).wrap());
+                    }
+                }
+                if let Some(rel) = related_derived {
+                    let rel_derived = &rel["derived"];
+                    let owner = format_derived_source(&rel_derived["source"]);
+                    let binding = rel["binding"].as_bool().unwrap_or(false);
+                    if let Some(nm) = rel_derived["value_nm"].as_i64() {
+                        let text = format!("Derived min width: {} from {owner}", units::label(nm, unit));
+                        if binding {
+                            ui.add(egui::Label::new(shell::error(text)).wrap());
+                        } else {
+                            ui.add(egui::Label::new(shell::dim(text)).wrap());
+                        }
+                    } else if let Some(rel_status) = rel_derived["status"].as_str() {
+                        ui.add(egui::Label::new(shell::dim(format!("Derived min width ({owner}): {rel_status}"))).wrap());
+                    }
+                    if expanded && let Some(reason) = rel["reason"].as_str() {
+                        ui.add(egui::Label::new(shell::dim(reason)).wrap());
                     }
                 }
                 for warning in warnings {
@@ -378,6 +515,21 @@ fn format_source(source: &Value) -> String {
         }
         _ => "inline".to_owned(),
     }
+}
+
+fn format_derived_source(source: &Value) -> String {
+    if let Some(net) = source.get("net").and_then(Value::as_str) {
+        return format!("net {net}");
+    }
+    if let Some(classes) = source.get("net_classes").and_then(Value::as_array) {
+        let ids: Vec<&str> = classes.iter().filter_map(Value::as_str).collect();
+        return match ids.as_slice() {
+            [only] => format!("net class {only}"),
+            many if !many.is_empty() => format!("net classes {}", many.join(", ")),
+            _ => "net class".to_owned(),
+        };
+    }
+    "current sizing".to_owned()
 }
 
 fn kind_label(kind: &str) -> &str {

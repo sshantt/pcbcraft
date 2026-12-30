@@ -680,6 +680,107 @@ impl<'a> BoardView<'a> {
         self.placement(id).map(|footprint| footprint.locked)
     }
 
+    /// Read the display reference of a canonical placement without building an accepted terminal
+    /// index or projecting footprint graphics.
+    pub fn footprint_reference(self, id: &str) -> Option<&'a str> {
+        self.placement(id)?.reference_on(self.project)
+    }
+
+    /// Read whether a canonical placement is mounted on the bottom side without projecting
+    /// geometry or net membership.
+    pub fn footprint_bottom(self, id: &str) -> Option<bool> {
+        self.placement(id).map(|footprint| footprint.bottom)
+    }
+
+    /// Whether `(fp_id, pad_number)` exists on this board (including legacy center-only pad
+    /// markers), without building an accepted terminal index, connectivity graph, or graphics.
+    pub fn has_pad(self, fp_id: &str, pad_number: &str) -> bool {
+        let Some(footprint) = self.placement(fp_id) else {
+            return false;
+        };
+        if footprint.reference_on(self.project).is_none() {
+            return false;
+        }
+        let definition = self.project.board.definition_for(footprint);
+        footprint.projected_pads(definition).any(|(pin, _, _)| pin.as_str() == pad_number)
+    }
+
+    /// The outer board faces on which a probe can reach pad `number` of `fp_id`, without
+    /// building an accepted terminal index, connectivity graph, or full footprint graphics.
+    pub fn pad_probe_faces_for(self, fp_id: &str, number: &str) -> Option<super::test_points::ProbeFaces> {
+        let footprint = self.placement(fp_id)?;
+        let reference = footprint.reference_on(self.project)?;
+        let definition = self.project.board.definition_for(footprint);
+        let value = footprint.display_value(self.project);
+        let user = user_graphics(self.project, footprint, definition, reference, &value, ProjectionArtwork::PadCopper);
+        let mut placed = FootprintView {
+            board: self.target,
+            id: format!("footprint-{}", footprint.id),
+            component: footprint.schematic_owner().map(|owner| format!("component-{owner}")).unwrap_or_default(),
+            reference: reference.into(),
+            value,
+            definition: footprint.definition.as_str().into(),
+            position: Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm },
+            rotation: footprint.rotation,
+            pads: footprint
+                .projected_pads(definition)
+                .filter(|(pad, _, _)| pad.as_str() == number)
+                .map(|(pad, center, physical)| {
+                    let copper = physical.map(|p| rectangle_points(footprint, p.center, p.width_nm, p.height_nm, p.rotation));
+                    let analytic = physical.and_then(|p| p.land().analytic_at(center, footprint.rotation, footprint.bottom));
+                    let copper_layers = physical.map(|pad| CopperLayers::resolve(self.setup(), pad.copper, footprint.bottom));
+                    let stack = physical
+                        .and_then(|physical| {
+                            let membership = copper_layers.as_ref()?;
+                            let stack = resolve_pad_stack_with_artwork(footprint, physical, membership, ProjectionArtwork::All);
+                            let definition = definition?;
+                            let authored = footprint.library_pad(Some(definition), physical).process;
+                            let process = authored.unwrap_or_default().inherit(definition.process.unwrap_or_default());
+                            with_derived_apertures(stack, footprint, physical, membership, process)
+                        })
+                        .map(Box::new);
+                    PadView {
+                        number: pad.as_str().to_owned(),
+                        center,
+                        copper,
+                        size_nm: physical.map_or((0, 0), |p| (p.width_nm, p.height_nm)),
+                        copper_layers,
+                        stack,
+                        cardinal: physical.is_some_and(|pad| pad.rotation.is_multiple_of(90)),
+                        shape: physical.map_or(super::definition::PadShape::Rectangle, |p| {
+                            if p.shape.is_polygon() { p.land().place(p.center, &|point| footprint.point(point)).shape } else { p.shape.clone() }
+                        }),
+                        analytic,
+                        corner_radius_nm: physical.map_or(0, |p| p.corner_radius_nm),
+                        drill_nm: physical.and_then(|p| p.drill_nm),
+                        plated_slot: physical
+                            .and_then(|p| p.plated_slot)
+                            .and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
+                        finished_hole: physical.and_then(|p| footprint.library_pad(definition, p).finished_hole),
+                        through_hole: physical.is_some_and(|p| p.copper == super::definition::CopperBinding::AllCopper),
+                        castellated: physical.is_some_and(|p| p.castellated),
+                        net: None,
+                        net_membership: None,
+                    }
+                })
+                .collect(),
+            non_plated_holes: Vec::new(),
+            mechanical_slots: Vec::new(),
+            graphics: Vec::new(),
+            user_graphics: user,
+            physical_reference: false,
+            reference_offset: footprint.reference_offset.unwrap_or(super::DEFAULT_REFERENCE_OFFSET),
+            reference_text: None,
+            reference_appearance: super::reference::Resolved::new(definition, reference, self.silkscreen(), None),
+            pending_removal: false,
+            bottom: footprint.bottom,
+            locked: footprint.locked,
+            pad_copper_error: None,
+        };
+        let _ = attach_pad_copper(&mut placed);
+        Some(self.pad_probe_faces(&placed, number))
+    }
+
     /// Resolve one canonical placement ID, generating geometry only for that placement.
     /// Unknown IDs, other object kinds and noncanonical numeric aliases return `None`.
     pub fn footprint(self, id: &str) -> Option<FootprintView<'a>> {

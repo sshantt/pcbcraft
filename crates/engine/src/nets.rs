@@ -17,6 +17,8 @@ pub mod display;
 mod graph;
 #[cfg(test)]
 pub(crate) use graph::{GRAPH_BUILDER_STEPS, SYNC_GRAPH_BUILDS};
+#[cfg(feature = "copper-test-diagnostics")]
+pub use graph::{take_graph_builder_steps, take_sync_graph_builds};
 pub mod intent;
 mod numbering;
 mod overview;

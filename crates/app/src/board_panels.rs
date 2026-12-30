@@ -369,7 +369,7 @@ impl PcbApp {
                     if let Some(pad) = pad {
                         let address = pad.inspect();
                         if let (Some(footprint), Some(number)) = (address["footprint"].as_str(), address["pad"].as_str())
-                            && crate::inspection_selection::pad(target, pad).is_some()
+                            && target.has_pad(footprint, number)
                         {
                             if target.pad_properties(footprint, number).is_some() {
                                 copper_edit = crate::pad_properties::placed(ui, target, (footprint, number), unit, view_id, settings_enabled);

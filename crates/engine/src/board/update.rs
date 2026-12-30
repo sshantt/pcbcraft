@@ -15,9 +15,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "copper-test-diagnostics"))]
 std::thread_local! {
     pub(crate) static TERMINAL_NET_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Return and reset the current thread's synchronous accepted terminal-index builds for tests.
+#[cfg(feature = "copper-test-diagnostics")]
+pub fn take_terminal_net_index_builds() -> usize {
+    TERMINAL_NET_INDEX_BUILDS.with(|builds| builds.replace(0))
+}
+
+#[cfg(test)]
+std::thread_local! {
     pub(crate) static COOPERATIVE_TERMINAL_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REMOVAL_PLACEMENT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -615,7 +625,7 @@ impl Baseline {
     /// Borrowed terminal keys stay local to the immutable baseline; public edits
     /// to net records cannot leave a persistent derived cache stale.
     pub(crate) fn terminal_net_index(&self) -> BTreeMap<(u64, &str), usize> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "copper-test-diagnostics"))]
         TERMINAL_NET_INDEX_BUILDS.with(|builds| builds.set(builds.get() + 1));
         self.nets
             .iter()

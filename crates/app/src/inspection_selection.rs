@@ -294,8 +294,8 @@ pub(super) fn labels(session: &Session, targets: &[Source]) -> Vec<String> {
             Source::Pad(target) => {
                 let board = session.project()?.board_view(target.board)?;
                 let address = target.pad.inspect();
-                let footprint = board.footprint(address["footprint"].as_str()?)?;
-                Some(format!("Pad {}.{}", footprint.reference, address["pad"].as_str()?))
+                let reference = board.footprint_reference(address["footprint"].as_str()?)?;
+                Some(format!("Pad {reference}.{}", address["pad"].as_str()?))
             }
         })
         .collect()

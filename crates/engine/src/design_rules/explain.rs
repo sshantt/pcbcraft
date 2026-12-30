@@ -248,6 +248,17 @@ pub struct UnevaluatedScopeDimension {
     pub reason: String,
 }
 
+/// Current-based minimum track width constraint relevant to `preferred_track_width_nm`.
+/// Retains the shared `derived` report (including its `source`, `status`, and sizing inputs)
+/// without fabricating a rule ID or mutating the preferred value.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RelatedDerivedConstraint {
+    pub kind: Property,
+    pub binding: bool,
+    pub reason: String,
+    pub derived: Value,
+}
+
 /// Complete explanation for one design-rule kind.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct KindExplanation {
@@ -271,6 +282,10 @@ pub struct KindExplanation {
     /// Current-based minimum width calculation inputs and status when applicable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub derived: Option<Value>,
+    /// Current-based minimum width constraint relevant to `preferred_track_width_nm` (for example
+    /// when a derived floor rejects a preference or requires a query layer to evaluate).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub related_derived: Option<RelatedDerivedConstraint>,
 }
 
 /// Complete read-only rule explanation returned by `rules.explain`.
@@ -366,6 +381,21 @@ fn rule_source(source: Option<&super::RuleSet>) -> RuleSource {
         Some(set) => RuleSource::RuleSet { id: set.id, revision: set.revision, name: set.name.clone() },
         None => RuleSource::Inline,
     }
+}
+
+fn format_derived_source(source: &Value) -> String {
+    if let Some(net) = source.get("net").and_then(Value::as_str) {
+        return format!("net {net}");
+    }
+    if let Some(classes) = source.get("net_classes").and_then(Value::as_array) {
+        let ids: Vec<&str> = classes.iter().filter_map(Value::as_str).collect();
+        return match ids.as_slice() {
+            [only] => format!("net class {only}"),
+            many if !many.is_empty() => format!("net classes {}", many.join(", ")),
+            _ => "net class".to_owned(),
+        };
+    }
+    "current sizing".to_owned()
 }
 
 fn scope_mismatches(context: &Context, scope: &Scope) -> Vec<MismatchTerm> {
@@ -972,6 +1002,53 @@ impl Project {
                 }
             }
             let related_rules: Vec<RelatedRule> = related_map.into_values().collect();
+            let related_derived = if kind == Property::PreferredTrackWidthNm && top.is_some() {
+                self.width_target_for(&context).map(|(width, report)| {
+                    let owner = format_derived_source(&report["source"]);
+                    let min_conflict = resolution.conflicts.iter().any(|c| c.properties.contains(&Property::MinTrackWidthNm));
+                    let authored_min = top_groups.get(&Property::MinTrackWidthNm).and_then(|g| combine(Property::MinTrackWidthNm, g)).map(|i| i.value_nm);
+                    let (binding, reason) = match width {
+                        Some(floor_nm) if min_conflict => {
+                            let binding = authored_min.is_none_or(|m| floor_nm >= m);
+                            let reason = match authored_min {
+                                Some(authored) if floor_nm > authored => format!(
+                                    "Current-based minimum track width ({floor_nm} nm from {owner}) exceeds both the authored minimum ({authored} nm) and this preference, rejecting the preferred width."
+                                ),
+                                Some(authored) if floor_nm == authored => format!(
+                                    "Current-based minimum track width ({floor_nm} nm from {owner}) matches the authored minimum ({authored} nm) and exceeds this preference, rejecting the preferred width."
+                                ),
+                                Some(authored) => format!(
+                                    "Current-based minimum track width ({floor_nm} nm from {owner}) is present, while a stricter authored minimum ({authored} nm) defines the binding floor."
+                                ),
+                                None => format!(
+                                    "Current-based minimum track width ({floor_nm} nm from {owner}) exceeds this preference, rejecting the preferred width."
+                                ),
+                            };
+                            (binding, reason)
+                        }
+                        Some(floor_nm) => (
+                            false,
+                            format!("Current-based minimum track width ({floor_nm} nm from {owner}) is satisfied by this preference."),
+                        ),
+                        None => {
+                            let derived_status = report["status"].as_str().unwrap_or("unresolved");
+                            let reason = if derived_status == "layer_required" {
+                                format!(
+                                    "Current-based minimum track width from {owner} requires a query layer to evaluate (layer_required) and could conflict with this preferred width."
+                                )
+                            } else {
+                                format!(
+                                    "Current-based minimum track width from {owner} could not be evaluated ({derived_status}) and could conflict with this preferred width."
+                                )
+                            };
+                            (false, reason)
+                        }
+                    };
+                    RelatedDerivedConstraint { kind: Property::MinTrackWidthNm, binding, reason, derived: report }
+                })
+            } else {
+                None
+            };
 
             kinds.push(KindExplanation {
                 kind,
@@ -986,6 +1063,7 @@ impl Project {
                 conflicts: resolution.conflicts,
                 related_rules,
                 derived,
+                related_derived,
             });
         }
 
