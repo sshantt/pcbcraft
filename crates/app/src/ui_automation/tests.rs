@@ -5625,6 +5625,11 @@ fn properties_design_rule_explain_keeps_pad_redraws_and_cold_graph_off_ui_thread
         );
         let fp_a = h.state().session.project().unwrap().boards().next().unwrap().footprint_ids().last().unwrap();
         placed_fps.push(fp_a);
+        run_edit(
+            &mut h,
+            pcbcraft_engine::PLACE_FOOTPRINT,
+            json!({"symbol": sym_b, "definition": "resistor-0402", "mapping": {"1": "1", "2": "2"}, "x_nm": pair * 4_000_000, "y_nm": 6_000_000}),
+        );
     }
     run_edit(&mut h, INITIALIZE_BASELINE, json!({}));
 
