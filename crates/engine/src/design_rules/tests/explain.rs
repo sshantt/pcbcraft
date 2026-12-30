@@ -1411,16 +1411,37 @@ fn authored_copper_prep_and_warm_explain_bound_graph_and_terminal_work_with_assi
         }
     }
     let promoted = s.project().unwrap().inspect_net_registry().unwrap();
+    let mut legacy_net = None;
     for row in promoted["nets"].as_array().unwrap() {
         if let Some(id_str) = row["id"].as_str()
             && row["name"].as_str().is_some_and(|name| name.starts_with("REG_NET_"))
         {
-            created_net_ids.push(Uuid::parse_str(id_str).unwrap());
+            let id = Uuid::parse_str(id_str).unwrap();
+            if row["name"] == "REG_NET_23" {
+                legacy_net = Some(id);
+            }
+            created_net_ids.push(id);
         }
     }
     assert!(created_net_ids.len() >= 24, "expected >=24 persistent registry nets, got {}", created_net_ids.len());
+    let legacy_net = legacy_net.expect("expected promoted REG_NET_23 for legacy marker");
 
-    // Initialize an accepted board baseline.
+    // Place a legacy center-only marker for the last extra schematic resistor BEFORE initializing
+    // the accepted board baseline so its pad carries an accepted persistent net without copper lands.
+    let legacy_sym = s.project().unwrap().symbols().last().unwrap().id();
+    edit(
+        &mut s,
+        crate::PLACE_FOOTPRINT,
+        json!({"symbol":legacy_sym,"definition":crate::board::FOOTPRINT_DEFINITION,"pin_1_pad":1,"x_nm":-35_000_000,"y_nm":-35_000_000}),
+    )
+    .unwrap();
+    let legacy_pad_addr = {
+        let v = view(&s);
+        let marker = v.footprints().find(|fp| fp.definition == crate::board::FOOTPRINT_DEFINITION).unwrap();
+        format!("{}:1", marker.id)
+    };
+
+    // Initialize an accepted board baseline (adopting the legacy marker alongside physical footprints).
     edit(&mut s, INITIALIZE_BASELINE, json!({"board":board})).unwrap();
     assert!(s.project().unwrap().board.baseline.is_some());
 
@@ -1511,19 +1532,6 @@ fn authored_copper_prep_and_warm_explain_bound_graph_and_terminal_work_with_assi
 
     // 3. Fallback pad (legacy center-only marker): uses AuthorityOnly cooperative prep without an
     //    island pass, and subsequent Live/Full mode switches do zero graph or terminal work.
-    //    Place a legacy center-only marker for one of the extra schematic resistors.
-    let legacy_sym = s.project().unwrap().symbols().last().unwrap().id();
-    edit(
-        &mut s,
-        crate::PLACE_FOOTPRINT,
-        json!({"symbol":legacy_sym,"definition":crate::board::FOOTPRINT_DEFINITION,"pin_1_pad":1,"x_nm":-35_000_000,"y_nm":-35_000_000}),
-    )
-    .unwrap();
-    let legacy_pad_addr = {
-        let v = view(&s);
-        let marker = v.footprints().find(|fp| fp.definition == crate::board::FOOTPRINT_DEFINITION).unwrap();
-        format!("{}:1", marker.id)
-    };
     let mut legacy_project = s.snapshot().unwrap().as_ref().clone();
     legacy_project.authored_copper = Default::default();
     let legacy_snap = Arc::new(legacy_project);
@@ -1561,6 +1569,8 @@ fn authored_copper_prep_and_warm_explain_bound_graph_and_terminal_work_with_assi
     for mode in ["live", "full"] {
         let reply = legacy_session.execute(EXPLAIN, &json!({"board":board,"object":legacy_pad_addr,"mode":mode})).unwrap();
         assert_eq!(reply["target"]["object"], legacy_pad_addr);
+        assert_eq!(reply["target"]["net_state"], "persistent");
+        assert_eq!(reply["target"]["net"], json!(legacy_net));
     }
     assert_eq!(SYNC_GRAPH_BUILDS.with(|c| c.get()), 0);
     assert_eq!(TERMINAL_NET_INDEX_BUILDS.with(|c| c.get()), 0);
