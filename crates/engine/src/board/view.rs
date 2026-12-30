@@ -712,7 +712,8 @@ impl<'a> BoardView<'a> {
         let reference = footprint.reference_on(self.project)?;
         let definition = self.project.board.definition_for(footprint);
         let value = footprint.display_value(self.project);
-        let user = user_graphics(self.project, footprint, definition, reference, &value, ProjectionArtwork::PadCopper);
+        let mut user = user_graphics(self.project, footprint, definition, reference, &value, ProjectionArtwork::PadCopper);
+        user.retain(|graphic| matches!(&graphic.copper_owner, Some(super::user_artwork::CopperOwner::Pad { number: pad }) if pad == number));
         let mut placed = FootprintView {
             board: self.target,
             id: format!("footprint-{}", footprint.id),

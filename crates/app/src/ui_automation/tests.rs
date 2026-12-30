@@ -5575,10 +5575,11 @@ fn properties_design_rule_explain_supports_legacy_center_only_pad_marker() {
 }
 
 /// F2 + F3 regression for Board Properties Design rules:
-/// On a board with an accepted baseline and many independent networks (cold named connectivity),
-/// selecting a pad and redrawing Properties before, during, and after preparation (including
-/// collapsed/expanded states and Live/Full mode switches) triggers ZERO synchronous
-/// `terminal_net_index` builds, ZERO `GraphBuilder` steps, ZERO synchronous `Graph::build` calls,
+/// On a board with an accepted baseline and 16 independent networks (with board presentation
+/// cached once, leaving `BoardNetAuthority` and `authored_copper` cold), selecting a pad and
+/// redrawing Properties before, during, and after preparation (including collapsed/expanded states
+/// and Live/Full mode switches) triggers ZERO synchronous `terminal_net_index` builds, ZERO
+/// `build_named_graph` calls, ZERO `GraphBuilder` steps, ZERO synchronous `Graph::build` calls,
 /// and ZERO synchronous copper island builds on the UI thread.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -5591,6 +5592,7 @@ fn properties_design_rule_explain_keeps_pad_redraws_and_cold_graph_off_ui_thread
             update::{INITIALIZE_BASELINE, take_terminal_net_index_builds},
         },
         design_rules,
+        net_labels::take_named_graph_builds,
         nets::{take_graph_builder_steps, take_sync_graph_builds},
     };
 
@@ -5662,8 +5664,14 @@ fn properties_design_rule_explain_keeps_pad_redraws_and_cold_graph_off_ui_thread
     let pad0 = Source::Pad(PadTarget { board: board_target, pad: Pad::parse(&placed_fps[0], "1").unwrap().on_board(board) });
     h.state_mut().select_inspection(view, vec![pad0], "replace").unwrap();
 
+    assert!(
+        h.state().session.snapshot().unwrap().explain_prep_needed(board, &pad0_addr).is_some(),
+        "authored copper / BoardNetAuthority must still be cold before Design rules opens"
+    );
+
     // Reset all UI-thread counters right before selected-pad Properties redraws.
     take_terminal_net_index_builds();
+    take_named_graph_builds();
     take_graph_builder_steps();
     take_sync_graph_builds();
     take_synchronous_contact_builds();
@@ -5672,6 +5680,7 @@ fn properties_design_rule_explain_keeps_pad_redraws_and_cold_graph_off_ui_thread
     h.state_mut().views.active.board.rule_explain.open = false;
     h.run();
     assert_eq!(take_terminal_net_index_builds(), 0, "F2: collapsed selected-pad Properties must not rebuild terminal_net_index");
+    assert_eq!(take_named_graph_builds(), 0, "F3: collapsed selected-pad Properties must not build named_graph on UI thread");
     assert_eq!(take_graph_builder_steps(), 0, "F3: collapsed selected-pad Properties must not run GraphBuilder on UI thread");
     assert_eq!(take_sync_graph_builds(), 0, "F3: collapsed selected-pad Properties must not run Graph::build on UI thread");
     assert_eq!(take_synchronous_contact_builds(), 0, "F3: collapsed selected-pad Properties must not build copper islands on UI thread");
@@ -5681,6 +5690,7 @@ fn properties_design_rule_explain_keeps_pad_redraws_and_cold_graph_off_ui_thread
     for _ in 0..200 {
         tick(&mut h);
         assert_eq!(take_terminal_net_index_builds(), 0, "F2: selected-pad Properties frame must not rebuild terminal_net_index");
+        assert_eq!(take_named_graph_builds(), 0, "F3: selected-pad Properties frame must not build named_graph on UI thread");
         assert_eq!(take_graph_builder_steps(), 0, "F3: selected-pad Properties frame must not run GraphBuilder on UI thread");
         assert_eq!(take_sync_graph_builds(), 0, "F3: selected-pad Properties frame must not run Graph::build on UI thread");
         assert_eq!(take_synchronous_contact_builds(), 0, "F3: selected-pad Properties frame must not build copper islands on UI thread");
@@ -5688,11 +5698,17 @@ fn properties_design_rule_explain_keeps_pad_redraws_and_cold_graph_off_ui_thread
             break;
         }
     }
+    assert_eq!(
+        h.state().session.snapshot().unwrap().explain_prep_needed(board, &pad0_addr),
+        None,
+        "worker thread must warm snapshot caches for selected pad"
+    );
     let mcp = command(&mut h, design_rules::EXPLAIN, json!({"board": board, "object": pad0_addr, "mode": "live"})).unwrap();
     assert_eq!(h.state().views.active.board.rule_explain.cached_response().expect("cached pad explanation"), &mcp);
 
     // Warm redraws and Live/Full mode toggles must also keep all UI-thread counters at 0.
     take_terminal_net_index_builds();
+    take_named_graph_builds();
     take_graph_builder_steps();
     take_sync_graph_builds();
     take_synchronous_contact_builds();
@@ -5700,6 +5716,7 @@ fn properties_design_rule_explain_keeps_pad_redraws_and_cold_graph_off_ui_thread
     click_handle(&mut h, &format!("{scope}:mode:full"));
     click_handle(&mut h, &format!("{scope}:mode:live"));
     assert_eq!(take_terminal_net_index_builds(), 0, "F2: warm redraws and mode switches must not rebuild terminal_net_index");
+    assert_eq!(take_named_graph_builds(), 0, "F3: warm redraws and mode switches must not build named_graph on UI thread");
     assert_eq!(take_graph_builder_steps(), 0, "F3: warm redraws and mode switches must not run GraphBuilder on UI thread");
     assert_eq!(take_sync_graph_builds(), 0, "F3: warm redraws and mode switches must not run Graph::build on UI thread");
     assert_eq!(take_synchronous_contact_builds(), 0, "F3: warm redraws and mode switches must not build copper islands on UI thread");

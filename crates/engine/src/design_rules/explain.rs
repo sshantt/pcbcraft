@@ -1026,6 +1026,12 @@ impl Project {
                             };
                             (binding, reason)
                         }
+                        Some(floor_nm) if effective_value_nm.is_none() => (
+                            false,
+                            format!(
+                                "Current-based minimum track width ({floor_nm} nm from {owner}) applies as a hard floor; no single preferred width resolved."
+                            ),
+                        ),
                         Some(floor_nm) => (
                             false,
                             format!("Current-based minimum track width ({floor_nm} nm from {owner}) is satisfied by this preference."),
@@ -1034,11 +1040,11 @@ impl Project {
                             let derived_status = report["status"].as_str().unwrap_or("unresolved");
                             let reason = if derived_status == "layer_required" {
                                 format!(
-                                    "Current-based minimum track width from {owner} requires a query layer to evaluate (layer_required) and could conflict with this preferred width."
+                                    "Current-based minimum track width from {owner} requires a query layer to evaluate (layer_required) and could conflict with preferred track width."
                                 )
                             } else {
                                 format!(
-                                    "Current-based minimum track width from {owner} could not be evaluated ({derived_status}) and could conflict with this preferred width."
+                                    "Current-based minimum track width from {owner} could not be evaluated ({derived_status}) and could conflict with preferred track width."
                                 )
                             };
                             (false, reason)

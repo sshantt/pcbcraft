@@ -31,6 +31,7 @@ const COPPER_PREP_BUDGET: usize = 2048;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CacheKey {
+    history_root: u64,
     revision: u64,
     board: Uuid,
     object: String,
@@ -73,7 +74,7 @@ pub(crate) struct State {
     #[cfg(not(target_arch = "wasm32"))]
     pending: Option<PendingExplain>,
     #[cfg(target_arch = "wasm32")]
-    prep: Option<(u64, Uuid, ExplainPrepKind, AuthoredCopperPrep)>,
+    prep: Option<(u64, u64, Uuid, ExplainPrepKind, AuthoredCopperPrep)>,
     #[cfg(test)]
     pub(crate) lookups: usize,
 }
@@ -106,7 +107,8 @@ impl State {
     /// On native targets, cold preparation runs off the UI thread on an immutable `Arc<Project>`
     /// snapshot so no bulk graph, terminal-index, or island build runs on the render thread.
     fn ensure_loaded(&mut self, ctx: &egui::Context, session: &mut Session, board: Uuid, object: &str, revision: u64) -> LoadState {
-        let key = CacheKey { revision, board, object: object.to_owned(), mode: self.mode };
+        let history_root = session.history_root_revision();
+        let key = CacheKey { history_root, revision, board, object: object.to_owned(), mode: self.mode };
         if self.cache.as_ref().is_some_and(|entry| entry.key == key) {
             return LoadState::Ready;
         }
@@ -206,15 +208,18 @@ impl State {
             {
                 let target = snapshot.boards().find(|view| view.target.board == board).map(|view| view.target);
                 if let Some(target) = target {
-                    let stale = self.prep.as_ref().is_none_or(|(rev, b, kind, _)| *rev != revision || *b != board || *kind != needed);
+                    let stale = self
+                        .prep
+                        .as_ref()
+                        .is_none_or(|(root, rev, b, kind, _)| *root != history_root || *rev != revision || *b != board || *kind != needed);
                     if stale {
                         let prep = match needed {
                             ExplainPrepKind::AuthorityOnly => AuthoredCopperPrep::new_authority_only(snapshot, target),
                             ExplainPrepKind::FullCopper => AuthoredCopperPrep::new(snapshot, target),
                         };
-                        self.prep = Some((revision, board, needed, prep));
+                        self.prep = Some((history_root, revision, board, needed, prep));
                     }
-                    if let Some((_, _, _, prep)) = self.prep.as_mut()
+                    if let Some((_, _, _, _, prep)) = self.prep.as_mut()
                         && !prep.step(COPPER_PREP_BUDGET)
                     {
                         self.cache = None;
@@ -223,7 +228,7 @@ impl State {
                     }
                     self.prep = None;
                 }
-            } else if self.prep.as_ref().is_some_and(|(rev, b, _, _)| *rev != revision || *b != board) {
+            } else if self.prep.as_ref().is_some_and(|(root, rev, b, _, _)| *root != history_root || *rev != revision || *b != board) {
                 self.prep = None;
             }
         }
@@ -546,5 +551,145 @@ fn kind_label(kind: &str) -> &str {
         "preferred_via_diameter_nm" => "Preferred via diameter",
         "preferred_via_drill_nm" => "Preferred via drill",
         other => other,
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use pcbcraft_engine::{
+        board::{
+            track::take_synchronous_contact_builds,
+            update::{INITIALIZE_BASELINE, take_terminal_net_index_builds},
+        },
+        design_rules::ExplainPrepKind,
+        net_labels::take_named_graph_builds,
+        nets::{take_graph_builder_steps, take_sync_graph_builds},
+        persistence::{decode_documents, encode_documents},
+    };
+
+    /// F3 regression: with genuinely cold `named_graph`, cold `BoardNetAuthority`, and cold
+    /// `authored_copper` on a freshly decoded accepted-baseline project (16 independent networks),
+    /// driving `rule_explain::State::show` on the UI thread performs ZERO `build_named_graph`,
+    /// ZERO `GraphBuilder::step`, ZERO `Graph::build`, ZERO `terminal_net_index`, and ZERO
+    /// synchronous copper-island builds on the UI thread across every frame, warms the shared
+    /// snapshot caches on the background worker thread, and matches `rules.explain` identically.
+    #[test]
+    fn cold_named_graph_and_accepted_baseline_prepare_off_ui_thread() {
+        let mut session = Session::default();
+        let run_edit = |session: &mut Session, cmd: &str, mut params: Value| {
+            params["expected_revision"] = json!(session.revision());
+            session.apply(cmd, &params).unwrap();
+        };
+        session.apply("project.new", &json!({"create_board": true})).unwrap();
+        run_edit(&mut session, pcbcraft_engine::INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2}));
+
+        let mut placed_fps = Vec::new();
+        for pair in 0..16_i64 {
+            let y = pair * 15_000_000;
+            run_edit(&mut session, pcbcraft_engine::PLACE_SYMBOL, json!({"definition": "resistor", "x_nm": 0, "y_nm": y}));
+            let sym_a = session.project().unwrap().symbols().last().unwrap().id();
+            run_edit(&mut session, pcbcraft_engine::PLACE_SYMBOL, json!({"definition": "resistor", "x_nm": 20_000_000, "y_nm": y}));
+            let sym_b = session.project().unwrap().symbols().last().unwrap().id();
+            run_edit(
+                &mut session,
+                pcbcraft_engine::CONNECT_PINS,
+                json!({"from": {"symbol": sym_a, "terminal": "1"}, "to": {"symbol": sym_b, "terminal": "1"}}),
+            );
+            run_edit(
+                &mut session,
+                pcbcraft_engine::PLACE_FOOTPRINT,
+                json!({"symbol": sym_a, "definition": "resistor-0402", "mapping": {"1": "1", "2": "2"}, "x_nm": pair * 4_000_000, "y_nm": 0}),
+            );
+            placed_fps.push(session.project().unwrap().boards().next().unwrap().footprint_ids().last().unwrap());
+            run_edit(
+                &mut session,
+                pcbcraft_engine::PLACE_FOOTPRINT,
+                json!({"symbol": sym_b, "definition": "resistor-0402", "mapping": {"1": "1", "2": "2"}, "x_nm": pair * 4_000_000, "y_nm": 6_000_000}),
+            );
+        }
+        run_edit(&mut session, INITIALIZE_BASELINE, json!({}));
+
+        let board = session.project().unwrap().board_target().unwrap().board;
+        run_edit(
+            &mut session,
+            design_rules::CREATE,
+            json!({"definition": {"name": "Pad Clearance", "kind": "clearance_nm", "scope": {"boards": [board], "object_kinds": ["pad"]}, "value_nm": 275_000, "priority": 0, "enabled": {"live": true, "full": true}}}),
+        );
+
+        // Round-trip through split documents so the opened snapshot has genuinely cold caches.
+        let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+        let cold = decode_documents(&docs).unwrap();
+        let pad_addr = format!("{}:1", placed_fps[0]);
+        assert!(!cold.has_cached_named_graph(), "decoded snapshot must start with cold named_graph");
+        assert!(!cold.has_cached_board_net_authority(), "decoded snapshot must start with cold BoardNetAuthority");
+        assert!(!cold.has_cached_authored_copper(), "decoded snapshot must start with cold authored_copper");
+        assert_eq!(cold.explain_prep_needed(board, &pad_addr), Some(ExplainPrepKind::FullCopper));
+
+        session.open_snapshot(cold);
+        let snap = session.snapshot().unwrap();
+        assert!(!snap.has_cached_named_graph(), "open_snapshot must preserve cold named_graph");
+
+        let ctx = egui::Context::default();
+        pcbcraft_chrome::install(&ctx);
+        let mut state = State::default();
+        let revision = session.revision();
+
+        // Reset all UI-thread counters before the first frame.
+        take_named_graph_builds();
+        take_graph_builder_steps();
+        take_sync_graph_builds();
+        take_terminal_net_index_builds();
+        take_synchronous_contact_builds();
+
+        let mut saw_pending = false;
+        for _ in 0..400 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    state.show(ui, &mut session, board, &pad_addr, units::Unit::Millimeters, ViewId(1), revision);
+                });
+            });
+            output.textures_delta.clear();
+            assert_eq!(take_named_graph_builds(), 0, "F3: cold named_graph must never build on the UI thread");
+            assert_eq!(take_graph_builder_steps(), 0, "F3: GraphBuilder must never step on the UI thread");
+            assert_eq!(take_sync_graph_builds(), 0, "F3: Graph::build must never run on the UI thread");
+            assert_eq!(take_terminal_net_index_builds(), 0, "F2: terminal_net_index must never build on the UI thread");
+            assert_eq!(take_synchronous_contact_builds(), 0, "F3: copper islands must never build on the UI thread");
+            if state.cached_response().is_some() {
+                break;
+            }
+            saw_pending = true;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        assert!(saw_pending, "cold snapshot must yield at least one pending frame before worker completes");
+        assert!(snap.has_cached_named_graph(), "worker thread must have warmed named_graph on the shared snapshot");
+        assert!(snap.has_cached_authored_copper(), "worker thread must have warmed authored_copper on the shared snapshot");
+        assert_eq!(snap.explain_prep_needed(board, &pad_addr), None);
+        let mcp = session.execute(design_rules::EXPLAIN, &json!({"board": board, "object": pad_addr, "mode": "live"})).unwrap();
+        assert_eq!(state.cached_response().expect("cached explanation after worker finishes"), &mcp);
+
+        // Reopening a fresh cold snapshot advances history_root_revision and invalidates the cache.
+        let reopened = decode_documents(&docs).unwrap();
+        assert!(!reopened.has_cached_named_graph());
+        session.open_snapshot(reopened);
+        let reopened_rev = session.revision();
+        let lookups_before = state.lookups;
+        take_named_graph_builds();
+        for _ in 0..400 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    state.show(ui, &mut session, board, &pad_addr, units::Unit::Millimeters, ViewId(1), reopened_rev);
+                });
+            });
+            output.textures_delta.clear();
+            assert_eq!(take_named_graph_builds(), 0, "F3: reopened cold named_graph must stay off UI thread");
+            if state.lookups > lookups_before && state.cached_response().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(state.lookups > lookups_before, "reopening a snapshot must re-evaluate under the new history root");
+        assert_eq!(state.cached_response().unwrap()["revision"], json!(reopened_rev));
     }
 }

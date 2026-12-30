@@ -3,6 +3,17 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(any(test, feature = "copper-test-diagnostics"))]
+std::thread_local! {
+    pub(crate) static NAMED_GRAPH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Return and reset the current thread's `Project::build_named_graph` count for editor tests.
+#[cfg(feature = "copper-test-diagnostics")]
+pub fn take_named_graph_builds() -> usize {
+    NAMED_GRAPH_BUILDS.with(|builds| builds.replace(0))
+}
+
 /// Place a local, global or bus text label.
 pub const ADD: &str = "schematic.place_net_label";
 /// Change a named anchor's properties, orientation or position.
@@ -256,6 +267,12 @@ impl Project {
         graph
     }
 
+    /// Whether this snapshot already holds a cached whole-project connectivity graph.
+    #[cfg(any(test, feature = "copper-test-diagnostics"))]
+    pub fn has_cached_named_graph(&self) -> bool {
+        self.named_graph.get().is_some()
+    }
+
     /// Borrow the authoritative whole-project graph for bounded read-only report preparation.
     /// The cache remains attached to this immutable project; no second graph store is created.
     pub fn borrowed_electrical_connectivity(&self) -> &Connectivity {
@@ -289,6 +306,8 @@ impl Project {
     /// per sheet rather than resolving each wire's geometry again for every label. A flat
     /// clipboard may supply its source page instead of using the fragment's page order.
     pub(crate) fn build_named_graph(&self, source_page: Option<(usize, usize)>) -> Connectivity {
+        #[cfg(any(test, feature = "copper-test-diagnostics"))]
+        NAMED_GRAPH_BUILDS.with(|builds| builds.set(builds.get() + 1));
         crate::phase_timing::timed("named_graph", || {
             let mut graph = self.build_net_topology(source_page);
             crate::phase_timing::timed("display", || crate::nets::display::assign(self, &mut graph));

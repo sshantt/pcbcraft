@@ -1773,4 +1773,96 @@ fn explain_matches_inspect_for_current_based_minimum_width_sizing() {
     assert_eq!(resolved["status"], "resolved");
     assert_eq!(resolved["effective_value_nm"], 1_500_000);
     assert_eq!(resolved["derived"]["source"]["net"], json!(net));
+
+    // 9. Equal-rank conflicting preferences (MustAgree conflict, no resolved preferred width)
+    //    must not claim the derived minimum is "satisfied by this preference".
+    let _pref_tie = create(&mut s, definition("Preferred B", "preferred_track_width_nm", json!({"net_classes":[power]}), 2_000_000));
+    let pref_tie_conflict = assert_parity(&mut s, Some(top), "preferred_track_width_nm");
+    assert_eq!(pref_tie_conflict["status"], "conflict");
+    assert_eq!(pref_tie_conflict["effective_value_nm"], Value::Null);
+    assert_eq!(pref_tie_conflict["related_derived"]["kind"], "min_track_width_nm");
+    assert_eq!(pref_tie_conflict["related_derived"]["binding"], false);
+    assert_eq!(pref_tie_conflict["related_derived"]["derived"]["value_nm"], floor_nm);
+    let tie_reason = pref_tie_conflict["related_derived"]["reason"].as_str().unwrap();
+    assert!(tie_reason.contains("no single preferred width resolved"), "{pref_tie_conflict:#}");
+    assert!(!tie_reason.contains("satisfied by this preference"), "{pref_tie_conflict:#}");
+}
+
+/// F2 regression: `BoardView::pad_probe_faces_for` retains pad-owned copper artwork for the
+/// requested pad even when another pad on the same footprint also carries pad-owned copper
+/// artwork (and never triggers `terminal_net_index` builds).
+#[test]
+fn pad_probe_faces_for_matches_full_footprint_with_multi_pad_copper_artwork() {
+    use crate::{
+        board::{
+            definition::{PadShape, RectPad, USER_ARTWORK_FORMAT},
+            padstack::{LandGeometry, LayerFeature, OffsetLand, PadStack},
+            update::{INITIALIZE_BASELINE, TERMINAL_NET_INDEX_BUILDS},
+            user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    use std::sync::Arc;
+
+    let mut s = routed_fixture();
+    edit(&mut s, INITIALIZE_BASELINE, json!({})).unwrap();
+    let target = view(&s).target;
+    let fp_id = format!("footprint-{}", s.project().unwrap().board.footprints()[0].id);
+
+    let mut project = (*s.snapshot().unwrap()).clone();
+    {
+        let physical = Arc::make_mut(&mut project.board);
+        let key = physical.footprints()[0].key().unwrap();
+        let def = Arc::make_mut(physical.definitions.get_mut(&key).unwrap());
+        def.format = USER_ARTWORK_FORMAT.into();
+        let pad1 = def.pads.iter().find(|p| p.number == "1").unwrap().clone();
+        let pad2 = def.pads.iter().find(|p| p.number == "2").unwrap().clone();
+        let overlay_for = |pad: &RectPad| {
+            let hw = pad.width_nm / 2;
+            let hh = pad.height_nm / 2;
+            Artwork::Shape {
+                layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: pad.number.clone() } },
+                shape: Graphic {
+                    geometry: Geometry::Rectangle {
+                        min: Point { x_nm: pad.center.x_nm - hw, y_nm: pad.center.y_nm - hh },
+                        max: Point { x_nm: pad.center.x_nm + hw + 300_000, y_nm: pad.center.y_nm + hh },
+                    },
+                    stroke_nm: 0,
+                    fill: Fill::Solid,
+                },
+            }
+        };
+        def.layer_artwork.push(overlay_for(&pad1));
+        def.layer_artwork.push(overlay_for(&pad2));
+        // Shift pad 1's mounting solder-mask opening onto the artwork extension only, so it
+        // reads as open iff `attach_pad_copper` succeeded for pad 1 despite pad 2's artwork.
+        let p1 = def.pads.iter_mut().find(|p| p.number == "1").unwrap();
+        p1.pad_stack = Some(Box::new(PadStack {
+            mounting_mask: Some(LayerFeature::Shape {
+                land: OffsetLand {
+                    geometry: LandGeometry {
+                        width_nm: 100_000,
+                        height_nm: 100_000,
+                        rotation: 0,
+                        shape: PadShape::Rectangle,
+                        corner_radius_nm: 0,
+                    },
+                    offset: Point { x_nm: p1.width_nm / 2 + 150_000, y_nm: 0 },
+                },
+            }),
+            ..PadStack::default()
+        }));
+    }
+
+    let snap = Arc::new(project);
+    let board = snap.board_view(target).unwrap();
+    let full = board.footprint(&fp_id).unwrap();
+    assert!(full.pad_copper_error.is_none(), "expected valid pad copper artwork on both pads: {:?}", full.pad_copper_error);
+    assert!(board.pad_probe_faces(&full, "1").open[0], "artwork extension must expose pad 1 under the shifted mask opening");
+
+    TERMINAL_NET_INDEX_BUILDS.with(|c| c.set(0));
+    for pad_no in ["1", "2"] {
+        assert_eq!(board.pad_probe_faces_for(&fp_id, pad_no), Some(board.pad_probe_faces(&full, pad_no)), "pad {pad_no}");
+    }
+    assert_eq!(TERMINAL_NET_INDEX_BUILDS.with(|c| c.get()), 0, "pad_probe_faces_for must never build terminal_net_index");
 }
