@@ -617,11 +617,12 @@ mod tests {
             json!({"definition": {"name": "Pad Clearance", "kind": "clearance_nm", "scope": {"boards": [board], "object_kinds": ["pad"]}, "value_nm": 275_000, "priority": 0, "enabled": {"live": true, "full": true}}}),
         );
 
-        // Round-trip through split documents so the opened snapshot has genuinely cold caches.
+        // Round-trip through split documents and clear transient snapshot caches so the opened
+        // snapshot starts with genuinely cold `named_graph`, `BoardNetAuthority`, and `authored_copper`.
         let docs = encode_documents(session.snapshot().unwrap()).unwrap();
-        let cold = decode_documents(&docs).unwrap();
+        let cold = decode_documents(&docs).unwrap().with_cold_explain_caches();
         let pad_addr = format!("{}:1", placed_fps[0]);
-        assert!(!cold.has_cached_named_graph(), "decoded snapshot must start with cold named_graph");
+        assert!(!cold.has_cached_named_graph(), "cold snapshot must start with cold named_graph");
         assert!(!cold.has_cached_board_net_authority(), "decoded snapshot must start with cold BoardNetAuthority");
         assert!(!cold.has_cached_authored_copper(), "decoded snapshot must start with cold authored_copper");
         assert_eq!(cold.explain_prep_needed(board, &pad_addr), Some(ExplainPrepKind::FullCopper));
@@ -670,7 +671,7 @@ mod tests {
         assert_eq!(state.cached_response().expect("cached explanation after worker finishes"), &mcp);
 
         // Reopening a fresh cold snapshot advances history_root_revision and invalidates the cache.
-        let reopened = decode_documents(&docs).unwrap();
+        let reopened = decode_documents(&docs).unwrap().with_cold_explain_caches();
         assert!(!reopened.has_cached_named_graph());
         session.open_snapshot(reopened);
         let reopened_rev = session.revision();

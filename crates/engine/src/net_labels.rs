@@ -273,6 +273,15 @@ impl Project {
         self.named_graph.get().is_some()
     }
 
+    /// Clone this snapshot with cold `named_graph` and `authored_copper` caches for editor tests.
+    #[cfg(feature = "copper-test-diagnostics")]
+    pub fn with_cold_explain_caches(&self) -> Arc<Self> {
+        let mut copy = self.clone();
+        copy.named_graph = Arc::default();
+        copy.authored_copper = Default::default();
+        Arc::new(copy)
+    }
+
     /// Borrow the authoritative whole-project graph for bounded read-only report preparation.
     /// The cache remains attached to this immutable project; no second graph store is created.
     pub fn borrowed_electrical_connectivity(&self) -> &Connectivity {
