@@ -1869,8 +1869,8 @@ fn cooperative_prep_bounds_cold_named_graph_unassigned_vias_and_unused_ties() {
     use crate::{
         ADD_VIA,
         board::track::AuthoredCopperPrep,
-        net_labels::take_named_graph_builds,
-        nets::take_sync_graph_builds,
+        net_labels::NAMED_GRAPH_BUILDS,
+        nets::SYNC_GRAPH_BUILDS,
         persistence::{decode_documents, encode_documents},
     };
 
@@ -1896,15 +1896,15 @@ fn cooperative_prep_bounds_cold_named_graph_unassigned_vias_and_unused_ties() {
             AuthoredCopperPrep::new(Arc::clone(&cold), target)
         };
 
-        take_named_graph_builds();
-        take_sync_graph_builds();
+        NAMED_GRAPH_BUILDS.with(|c| c.set(0));
+        SYNC_GRAPH_BUILDS.with(|c| c.set(0));
 
         let mut steps = 0usize;
         while !prep.step(8) {
             steps += 1;
             assert!(prep.last_step_units() <= 8, "step must not exceed budget 8");
-            assert_eq!(take_named_graph_builds(), 0, "cooperative prep must not call synchronous build_named_graph");
-            assert_eq!(take_sync_graph_builds(), 0, "cooperative prep must not call synchronous Graph::build");
+            assert_eq!(NAMED_GRAPH_BUILDS.with(|c| c.replace(0)), 0, "cooperative prep must not call synchronous build_named_graph");
+            assert_eq!(SYNC_GRAPH_BUILDS.with(|c| c.replace(0)), 0, "cooperative prep must not call synchronous Graph::build");
             assert!(steps < 10_000, "cooperative prep did not terminate");
         }
         assert!(steps >= 4, "cold graph + 32 unassigned vias must take multiple budgeted steps (authority_only={authority_only}, steps={steps})");
