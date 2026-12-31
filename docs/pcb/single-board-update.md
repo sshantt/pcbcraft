@@ -94,7 +94,8 @@ board edit and starts a fresh review. Recheck your choices before applying.
 Zero requires confirmation for even one removal. Set 10 to restore the default.
 
 A non-default limit requires [board format 102](../formats/native-project-storage.md#removal-limit)
-(or [103](../formats/native-project-storage.md#accepted-electrical-targets) when the board has accepted electrical targets),
+(or [103](../formats/native-project-storage.md#accepted-electrical-targets) when the board has accepted electrical targets,
+or [104](../formats/native-project-storage.md#applied-directive-ownership) when schematic directives manage rules, classes or pairs),
 even in desktop recovery snapshots or browser recovery entries taken before Save or Download.
 Before switching to an older build, recover and save unsaved work in a compatible build (on
 desktop, or copy the recovery files elsewhere; in the browser, keep a verified `.pc` download).

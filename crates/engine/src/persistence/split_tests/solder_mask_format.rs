@@ -101,11 +101,11 @@ fn earlier_headers_with_solder_mask_entries_open_and_save_as_format_72() {
     let unmasked = with_board_header(&documents(&board_session()), CURRENT_BOARD_FORMAT, SOLDER_MASK_BOARD_FORMAT);
     assert!(decode_documents(&unmasked).unwrap_err().contains("format 72 requires a front or back solder mask entry"));
     assert!(decode_documents(&with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/43")).unwrap_err().contains("solder mask"));
-    // Format 103 is the newest header, for accepted electrical targets, so the newer-release probe uses 104.
-    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/104");
+    // Format 104 is the newest header, for applied directive ownership, so the newer-release probe uses 105.
+    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/105");
     assert_eq!(
         decode_documents(&newer_header).unwrap_err(),
-        newer(&path, "pcbcraft-board/104", super::super::documents::ELECTRICAL_TARGETS_BOARD_FORMAT)
+        newer(&path, "pcbcraft-board/105", super::super::documents::APPLIED_DIRECTIVES_BOARD_FORMAT)
     );
 }
 
