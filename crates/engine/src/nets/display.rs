@@ -194,5 +194,182 @@ fn qualify(primary: Vec<String>, paths: Vec<String>, digests: Vec<String>, fallb
     result
 }
 
+/// Cooperative version of [`assign`] yielding once per sheet/symbol/endpoint/network/group
+/// so cold `named_graph` preparation never exceeds a small per-step budget.
+pub(crate) async fn assign_async(project: &Project, graph: &mut Connectivity) {
+    let mut endpoints = BTreeMap::new();
+    let mut connected_symbols = BTreeSet::new();
+    for net in &graph.nets {
+        crate::board::work::yield_unit().await;
+        for terminal in net {
+            connected_symbols.insert(terminal.symbol);
+        }
+    }
+    let mut named = BTreeMap::new();
+    let scope = project.net_scope();
+    for sheet in project.sheets() {
+        crate::board::work::yield_unit().await;
+        let Some(own) = project.for_sheet(sheet.target) else { continue };
+        let Some(occurrence) = project.sheet_occurrence(sheet.target) else { continue };
+        let sheet_path = path(project, sheet.target.id());
+        for label in own.net_labels().iter().filter(|label| label.style.contact()) {
+            crate::board::work::yield_unit().await;
+            named.insert(WireEndpoint::NetLabel(label.id), own.resolved_net_name(&label.name).into_owned());
+        }
+        for label in own.hierarchical_labels() {
+            crate::board::work::yield_unit().await;
+            named.insert(WireEndpoint::Label(label.id), own.resolved_net_name(&label.name).into_owned());
+        }
+        for (end, name, _) in own.power_terminals() {
+            crate::board::work::yield_unit().await;
+            named.insert(end, own.resolved_net_name(name).into_owned());
+        }
+        for symbol in own.symbols().iter().filter(|symbol| connected_symbols.contains(&symbol.ordinal)) {
+            crate::board::work::yield_unit().await;
+            if !project.components.contains_key(&symbol.component) {
+                continue;
+            }
+            for terminal in symbol.terminals() {
+                if graph.net_index_for(terminal).is_none() {
+                    continue;
+                }
+                let anchor = Anchor {
+                    kind: AnchorKind::Terminal,
+                    project: project.id,
+                    scope,
+                    occurrence: uuid::Uuid::nil(),
+                    object: symbol.component,
+                    terminal: terminal.number().into(),
+                };
+                endpoints.insert(WireEndpoint::Terminal(terminal), (anchor, sheet_path.clone()));
+            }
+        }
+        for (end, _) in own.hierarchy_endpoints().chain(own.junctions().map(|(id, at)| (WireEndpoint::Junction(id), at))) {
+            crate::board::work::yield_unit().await;
+            let (kind, object) = match end {
+                WireEndpoint::NetLabel(id) => (AnchorKind::Label, id),
+                WireEndpoint::Label(id) => (AnchorKind::Port, id),
+                WireEndpoint::SheetPin(_) => continue,
+                WireEndpoint::Junction(id) => (AnchorKind::Junction, id),
+                WireEndpoint::Terminal(_) => continue,
+            };
+            endpoints.entry(end).or_insert_with(|| {
+                (Anchor { kind, project: project.id, scope, occurrence: occurrence.id, object, terminal: String::new() }, sheet_path.clone())
+            });
+        }
+    }
+    for sheet in project.sheets.iter() {
+        for label in sheet.labels.iter() {
+            crate::board::work::yield_unit().await;
+            if let Some(port) = endpoints.get(&WireEndpoint::Label(label.id)).cloned() {
+                endpoints.insert(WireEndpoint::SheetPin(label.id), port);
+            }
+        }
+    }
+    let mut groups = Vec::with_capacity(graph.nets.len());
+    for index in 0..graph.nets.len() {
+        crate::board::work::yield_unit().await;
+        let anchors = graph.endpoints(index).filter_map(|end| endpoints.get(&end)).fold(
+            BTreeMap::<Anchor, String>::new(),
+            |mut anchors, (anchor, path)| {
+                anchors
+                    .entry(anchor.clone())
+                    .and_modify(|current| {
+                        if path < current {
+                            *current = path.clone();
+                        }
+                    })
+                    .or_insert_with(|| path.clone());
+                anchors
+            },
+        );
+        groups.push(anchors);
+    }
+    let mut networks = Vec::with_capacity(groups.len());
+    for (index, anchors) in groups.iter().enumerate() {
+        crate::board::work::yield_unit().await;
+        networks.push(super::graph::Network {
+            anchors: anchors.keys().filter(|anchor| anchor.kind != AnchorKind::Junction).cloned().collect(),
+            names: graph.net_names(index).iter().cloned().collect(),
+        });
+    }
+    let numbering = super::numbering::plan_async(&project.net_registry, &networks).await.ok();
+    let mut addresses = Vec::with_capacity(groups.len());
+    let mut paths = Vec::with_capacity(groups.len());
+    let mut primaries = Vec::with_capacity(groups.len());
+    let mut fallback = Vec::with_capacity(groups.len());
+    for (index, anchors) in groups.iter().enumerate() {
+        crate::board::work::yield_unit().await;
+        let terminal = anchors.keys().find(|anchor| anchor.kind == AnchorKind::Terminal && project.components.contains_key(&anchor.object));
+        let number = numbering.as_ref().and_then(|plan| plan.networks[index]);
+        fallback.push(graph.net_names(index).is_empty() && number.is_none());
+        let name =
+            graph.net_names(index).iter().min().cloned().or_else(|| number.map(super::numbering::name)).unwrap_or_else(|| "Unconnected".into());
+        let named_anchor = graph.net_names(index).first().and_then(|name| {
+            graph.endpoints(index).filter(|end| named.get(end) == Some(name)).filter_map(|end| endpoints.get(&end).map(|(anchor, _)| anchor)).min()
+        });
+        let selected = named_anchor.or(terminal).or_else(|| anchors.keys().next());
+        let generated = graph.net_names(index).is_empty() && number.is_some();
+        paths.push(if generated { "Generated".into() } else { selected.and_then(|key| anchors.get(key)).cloned().unwrap_or_default() });
+        let address = if generated {
+            format!("{}:{}", project.id, number.unwrap_or_default()).into_bytes()
+        } else {
+            anchors.keys().next().and_then(|anchor| anchor.canonical_key().ok()).unwrap_or_default()
+        };
+        addresses.push(format!("{:x}", Sha256::digest(address)));
+        primaries.push(name);
+    }
+    let qualified = qualify_async(primaries, paths, addresses, &fallback).await;
+    graph.display_names = qualified.into_iter().zip(fallback).map(|(name, fallback)| (!fallback).then_some(name)).collect();
+}
+
+/// Cooperative version of [`qualify`] yielding once per primary name and collision group.
+async fn qualify_async(primary: Vec<String>, paths: Vec<String>, digests: Vec<String>, fallback: &[bool]) -> Vec<String> {
+    let mut counts = BTreeMap::<&str, usize>::new();
+    for (i, name) in primary.iter().enumerate() {
+        crate::board::work::yield_unit().await;
+        if !fallback[i] {
+            *counts.entry(name.as_str()).or_default() += 1;
+        }
+    }
+    let mut names = Vec::with_capacity(primary.len());
+    for (index, (name, path)) in primary.iter().zip(paths).enumerate() {
+        crate::board::work::yield_unit().await;
+        names.push(if !fallback[index] && counts[name.as_str()] > 1 { format!("{path}::{name}") } else { name.clone() });
+    }
+    let mut groups = BTreeMap::<&str, Vec<usize>>::new();
+    for (index, name) in names.iter().enumerate() {
+        crate::board::work::yield_unit().await;
+        if !fallback[index] {
+            groups.entry(name).or_default().push(index);
+        }
+    }
+    let mut result = names.clone();
+    let mut used = BTreeSet::new();
+    for (name, indices) in &groups {
+        crate::board::work::yield_unit().await;
+        if indices.len() < 2 {
+            continue;
+        }
+        let mut ordered = indices.clone();
+        ordered.sort_by(|a, b| digests[*a].cmp(&digests[*b]));
+        for index in ordered {
+            crate::board::work::yield_unit().await;
+            let mut length = 8;
+            let candidate = loop {
+                let candidate = format!("{name}~{}", &digests[index][..length]);
+                let shared_prefix = indices.iter().any(|other| *other != index && digests[*other][..length] == digests[index][..length]);
+                if length == 64 || !shared_prefix && !groups.contains_key(candidate.as_str()) && !used.contains(&candidate) {
+                    break candidate;
+                }
+                length += 2;
+            };
+            used.insert(candidate.clone());
+            result[index] = candidate;
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests;

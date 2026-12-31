@@ -46,7 +46,16 @@ impl BoardNetAuthority {
 pub(crate) async fn prepare_board_net_authority(project: &Project) -> Arc<BoardNetAuthority> {
     let terminal_nets = if let Some(baseline) = &project.board.baseline { Some(Arc::new(baseline.terminal_nets_async().await)) } else { None };
 
-    let need_intent = project.board_intent_is_accepted();
+    let mut need_intent = !project.board.local_nets.is_empty();
+    if !need_intent {
+        for via in &project.board.vias {
+            crate::board::work::yield_unit().await;
+            if via.net_assignment.is_some() {
+                need_intent = true;
+                break;
+            }
+        }
+    }
     let mut intent = crate::board::via_nets::Memberships::default();
     if need_intent {
         for (member, name) in project.board.local_nets.names() {
@@ -54,6 +63,10 @@ pub(crate) async fn prepare_board_net_authority(project: &Project) -> Arc<BoardN
             intent.names.insert(member, name);
         }
     }
+
+    // Cooperatively warm `named_graph` before `GraphBuilder` runs so cold snapshots never
+    // trigger a synchronous whole-project `build_named_graph` inside one poll.
+    let electrical = project.prepare_named_graph_async().await;
 
     let mut builder = GraphBuilder::default();
     let graph = loop {
@@ -72,7 +85,6 @@ pub(crate) async fn prepare_board_net_authority(project: &Project) -> Arc<BoardN
         }
     };
 
-    let electrical = project.borrowed_electrical_connectivity();
     let base = project.board.baseline.as_ref().map_or(electrical.nets.len(), |b| b.nets.len());
 
     // Map each graph network to its active registry record (matching both `selection.rs` and

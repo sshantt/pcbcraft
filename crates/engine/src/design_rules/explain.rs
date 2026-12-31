@@ -1168,7 +1168,119 @@ fn parse_optional_bool<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Res
     bool::deserialize(deserializer).map(Some)
 }
 
+/// Cancellable, budgeted snapshot job for live deferred `rules.explain` execution.
+///
+/// Validates command authorization, staleness, and parameters on capture, then runs cooperative
+/// board net authority / authored copper preparation and rule explanation off the editor UI thread.
+pub struct ExplainJob {
+    source: crate::board::work::Source,
+    request: ExplainRequest,
+    prep: Option<crate::board::track::AuthoredCopperPrep>,
+    canceled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    result: Option<Result<Value, CommandError>>,
+}
+
+impl ExplainJob {
+    /// Immutable publication authority checked by the live worker queue.
+    pub fn source(&self) -> &crate::board::work::Source {
+        &self.source
+    }
+
+    /// Coarse progress across cooperative preparation and rule evaluation.
+    pub fn progress(&self) -> crate::board::work::Progress {
+        if self.result.is_some() {
+            crate::board::work::Progress { stage: "Explaining design rules", completed: 1, total: 1 }
+        } else if self.prep.is_some() {
+            crate::board::work::Progress { stage: "Preparing board copper for rules.explain", completed: 0, total: 2 }
+        } else {
+            crate::board::work::Progress { stage: "Explaining design rules", completed: 1, total: 2 }
+        }
+    }
+
+    /// Shared cancellation flag observed between preparation slices and before evaluation.
+    pub fn cancellation(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.canceled)
+    }
+
+    /// Advance cooperative preparation by at most `budget` units or compute the final explanation.
+    /// Returns `true` when complete or canceled.
+    pub fn step(&mut self, budget: usize) -> bool {
+        if self.canceled.load(std::sync::atomic::Ordering::Acquire) {
+            self.prep = None;
+            return true;
+        }
+        if self.result.is_some() {
+            return true;
+        }
+        if let Some(prep) = self.prep.as_mut() {
+            if !prep.step(budget.max(1)) {
+                return false;
+            }
+            self.prep = None;
+            return false;
+        }
+        if self.canceled.load(std::sync::atomic::Ordering::Acquire) {
+            return true;
+        }
+        let revision = self.source.revision();
+        let response = self.source.snapshot.explain_design_rules(&self.request).map(|explanation| {
+            let mut result = json!(explanation);
+            result["revision"] = json!(revision);
+            result
+        });
+        if !self.canceled.load(std::sync::atomic::Ordering::Acquire) {
+            self.result = Some(response);
+        }
+        true
+    }
+
+    /// Take the completed command reply, or `None` if canceled before completion.
+    pub fn take_result(&mut self) -> Option<Result<Value, CommandError>> {
+        if self.canceled.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        self.result.take()
+    }
+}
+
 impl Session {
+    /// Capture a cancellable background job for `rules.explain`. Validates authorization,
+    /// staleness, parameters, and board existence immediately; cooperative preparation and rule
+    /// explanation run in [`ExplainJob::step`].
+    pub fn design_rule_explain_job(&self, params: &Value) -> Result<ExplainJob, CommandError> {
+        self.authorize_command(EXPLAIN)?;
+        self.refuse_stale(EXPLAIN, params)?;
+        self.validate_project_command(EXPLAIN, params)?;
+        let request = parse_explain_params(params)?;
+        let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("No project is open.".into()))?;
+        let view = snapshot
+            .boards()
+            .find(|view| view.target.board == request.board)
+            .ok_or_else(|| CommandError::NotFound(format!("Unknown board {}.", request.board)))?;
+        let target = view.target;
+        let effective = view.effective_rules();
+        let prep = request.object.as_deref().and_then(|object| snapshot.explain_prep_needed(request.board, object)).map(|kind| match kind {
+            ExplainPrepKind::AuthorityOnly => crate::board::track::AuthoredCopperPrep::new_authority_only(std::sync::Arc::clone(&snapshot), target),
+            ExplainPrepKind::FullCopper => crate::board::track::AuthoredCopperPrep::new(std::sync::Arc::clone(&snapshot), target),
+        });
+        Ok(ExplainJob {
+            source: crate::board::work::Source {
+                fill_authority: snapshot.fill_authority(),
+                fill_slot_stamp: None,
+                snapshot,
+                session: self.clearance_identity.clone(),
+                opening: self.history_root_revision(),
+                revision: self.revision(),
+                target,
+                effective,
+            },
+            request,
+            prep,
+            canceled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            result: None,
+        })
+    }
+
     /// Explain which scoped design rules apply, combine, conflict or are rejected for one target,
     /// without mutating the project, revision or undo history. Shared by MCP and Properties.
     pub(crate) fn design_rule_explain(&self, params: &Value) -> Result<Value, CommandError> {

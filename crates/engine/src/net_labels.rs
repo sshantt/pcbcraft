@@ -179,6 +179,23 @@ impl Project {
                 || sheet.symbols.iter().any(|s| s.definition.power_terminal().is_some())
         })
     }
+
+    /// Cooperative version of [`Self::requires_project_graph`] yielding once per sheet and symbol.
+    pub(crate) async fn requires_project_graph_async(&self) -> bool {
+        for sheet in self.sheets.iter() {
+            crate::board::work::yield_unit().await;
+            if !sheet.net_labels.is_empty() || !sheet.labels.is_empty() {
+                return true;
+            }
+            for symbol in &sheet.symbols {
+                crate::board::work::yield_unit().await;
+                if symbol.definition.units.len() > 1 || symbol.definition.power_terminal().is_some() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
     /// Explicit definition roles name ordinary terminals from the owning component's Value.
     /// Library IDs and drawings never participate in electrical interpretation.
     pub fn power_terminals(&self) -> impl Iterator<Item = (WireEndpoint, &str, Point)> {
@@ -284,6 +301,57 @@ impl Project {
     /// The cache remains attached to this immutable project; no second graph store is created.
     pub fn borrowed_electrical_connectivity(&self) -> &Connectivity {
         self.named_graph.get_or_init(|| self.build_named_graph(None))
+    }
+
+    /// Cooperatively populate and borrow `self.named_graph`, yielding once per symbol, wire,
+    /// marker, graph walk step, and display-name group so callers with a small per-step budget
+    /// never execute a whole-project synchronous graph build in one poll.
+    pub(crate) async fn prepare_named_graph_async(&self) -> &Connectivity {
+        if let Some(graph) = self.named_graph.get() {
+            return graph;
+        }
+        let mut symbols = Vec::new();
+        let mut wires = Vec::new();
+        for sheet in &self.sheets {
+            crate::board::work::yield_unit().await;
+            for symbol in &sheet.symbols {
+                crate::board::work::yield_unit().await;
+                symbols.push(symbol.clone());
+            }
+            for wire in &sheet.wires {
+                crate::board::work::yield_unit().await;
+                wires.push(wire.clone());
+            }
+        }
+        let mut graph = if !self.requires_project_graph_async().await {
+            Connectivity::build_linked_async(&symbols, &wires, Vec::new()).await
+        } else {
+            let mut links = Vec::new();
+            let mut names = BTreeMap::new();
+            let mut globals = BTreeMap::new();
+            for sheet in self.sheets() {
+                crate::board::work::yield_unit().await;
+                let Some(project) = self.for_sheet(sheet.target) else {
+                    continue;
+                };
+                for block in project.sheet_symbols() {
+                    crate::board::work::yield_unit().await;
+                    links.extend(project.sheet_pins(block).map(|pin| [WireEndpoint::SheetPin(pin.label.id), WireEndpoint::Label(pin.label.id)]));
+                }
+                project
+                    .collect_sheet_named_links_async(&mut links, |end, name, global| {
+                        names.insert(end, (u8::from(!global), name.to_owned()));
+                        if global { globals.insert(name.to_owned(), end) } else { None }
+                    })
+                    .await;
+            }
+            let mut graph = Connectivity::build_linked_async(&symbols, &wires, links).await;
+            graph.assign_names_async(&names).await;
+            graph
+        };
+        crate::nets::display::assign_async(self, &mut graph).await;
+        let _ = self.named_graph.set(graph);
+        self.named_graph.get().expect("named_graph populated")
     }
 
     /// Anchors that electrically join every wire through their point on this sheet.
@@ -458,6 +526,88 @@ impl Project {
             }
         };
         for wire in self.wires() {
+            let route = self.wire_path(wire);
+            let target = wire.endpoints()[0];
+            if let Some(first) = route.first()
+                && let Some(&end) = by_xy.get(&(first.x_nm, first.y_nm))
+            {
+                join_route(end, target);
+            }
+            for segment in route.windows(2) {
+                let (a, b) = (segment[0], segment[1]);
+                let (index, line, lo, hi) = if a.x_nm == b.x_nm {
+                    (&by_xy, a.x_nm, a.y_nm.min(b.y_nm), a.y_nm.max(b.y_nm))
+                } else if a.y_nm == b.y_nm {
+                    (&by_yx, a.y_nm, a.x_nm.min(b.x_nm), a.x_nm.max(b.x_nm))
+                } else {
+                    continue;
+                };
+                for (_, &end) in index.range((line, lo)..=(line, hi)) {
+                    join_route(end, target);
+                }
+            }
+        }
+    }
+
+    /// Cooperative version of [`Self::collect_sheet_named_links`] (unfiltered) yielding once
+    /// per contact endpoint, marker, and wire.
+    async fn collect_sheet_named_links_async(
+        &self,
+        links: &mut Vec<[WireEndpoint; 2]>,
+        mut named: impl FnMut(WireEndpoint, &str, bool) -> Option<WireEndpoint>,
+    ) {
+        let mut contacts: BTreeMap<(i64, i64), Vec<WireEndpoint>> = BTreeMap::new();
+        for (end, at) in self.named_contact_endpoints() {
+            crate::board::work::yield_unit().await;
+            contacts.entry((at.x_nm, at.y_nm)).or_default().push(end);
+        }
+        let mut by_xy = BTreeMap::new();
+        let mut by_yx = BTreeMap::new();
+        let mut contacts_joined = BTreeSet::new();
+        let mut unjoined: BTreeMap<WireEndpoint, Vec<WireEndpoint>> = BTreeMap::new();
+        let mut local = BTreeMap::new();
+        for (end, name, at, global) in self.wire_markers() {
+            crate::board::work::yield_unit().await;
+            let name = self.resolved_net_name_on_page(name, None);
+            links.push([end, end]);
+            if let Some(previous) = named(end, name.as_ref(), global) {
+                links.push([previous, end]);
+            }
+            if let Some(previous) = local.insert(name, end) {
+                links.push([previous, end]);
+            }
+            let coord = (at.x_nm, at.y_nm);
+            let representative = *by_xy.entry(coord).or_insert_with(|| {
+                by_yx.insert((at.y_nm, at.x_nm), end);
+                end
+            });
+            if !matches!(end, WireEndpoint::Label(_)) {
+                if contacts_joined.insert(coord) {
+                    unjoined.remove(&representative);
+                    if let Some(ends) = contacts.get(&coord) {
+                        links.extend(ends.iter().copied().filter(|other| *other != end).map(|other| [end, other]));
+                    }
+                }
+            } else {
+                if let Some(ends) = contacts.get(&coord) {
+                    links.extend(ends.iter().copied().filter(|other| port_contact(end, *other)).map(|other| [end, other]));
+                }
+                if representative != end && !contacts_joined.contains(&coord) {
+                    unjoined.entry(representative).or_default().push(end);
+                }
+            }
+        }
+        if by_xy.is_empty() {
+            return;
+        }
+        let mut join_route = |end, target| {
+            links.push([end, target]);
+            if let Some(others) = unjoined.remove(&end) {
+                links.extend(others.into_iter().map(|other| [end, other]));
+            }
+        };
+        for wire in self.wires() {
+            crate::board::work::yield_unit().await;
             let route = self.wire_path(wire);
             let target = wire.endpoints()[0];
             if let Some(first) = route.first()

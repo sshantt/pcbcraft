@@ -167,6 +167,30 @@ impl Work for pcbcraft_engine::board::impedance::RoutedImpedanceJob {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl Work for pcbcraft_engine::design_rules::ExplainJob {
+    type Output = Result<serde_json::Value, pcbcraft_engine::CommandError>;
+    type Source = CheckSource;
+
+    fn source(&self) -> &CheckSource {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.progress()
+    }
+    /// Advance cooperative copper preparation or evaluate the explanation.
+    fn step(&mut self, budget: usize) -> bool {
+        self.step(budget)
+    }
+    /// Preserve command errors separately from worker cancellation.
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_result())
+    }
+    fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.cancellation())
+    }
+}
+
 impl Work for CheckJob {
     type Output = Report;
     type Source = CheckSource;

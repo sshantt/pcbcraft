@@ -1860,3 +1860,82 @@ fn pad_probe_faces_for_matches_full_footprint_with_multi_pad_copper_artwork() {
     }
     assert_eq!(TERMINAL_NET_INDEX_BUILDS.with(|c| c.get()), 0, "pad_probe_faces_for must never build terminal_net_index");
 }
+
+/// F3 regression: both `AuthoredCopperPrep::new` and `AuthoredCopperPrep::new_authority_only`
+/// must bound work per small step on a genuinely cold `named_graph`, a board with many unassigned
+/// vias, and an unused net-tie definition — with zero synchronous `build_named_graph` calls.
+#[test]
+fn cooperative_prep_bounds_cold_named_graph_unassigned_vias_and_unused_ties() {
+    use crate::{
+        ADD_FOOTPRINT, ADD_SYMBOL, ADD_VIA, INITIALIZE_BASELINE, NEW_PROJECT,
+        board::track::AuthoredCopperPrep,
+        net_labels::take_named_graph_builds,
+        nets::graph::take_sync_graph_builds,
+        persistence::{decode_documents, encode_documents},
+    };
+
+    let mut session = Session::new();
+    let run_edit = |session: &mut Session, cmd: &str, mut params: Value| {
+        params["expected_revision"] = json!(session.revision());
+        session.execute(cmd, &params).unwrap()
+    };
+    session.execute(NEW_PROJECT, &json!({"create_board": true})).unwrap();
+    for i in 0..4 {
+        let sym = run_edit(
+            &mut session,
+            ADD_SYMBOL,
+            json!({"definition": "resistor", "at": {"x_nm": i * 20_000_000, "y_nm": 0}, "value": "10k"}),
+        );
+        let component = sym["symbol"]["component"].as_u64().unwrap();
+        run_edit(
+            &mut session,
+            ADD_FOOTPRINT,
+            json!({"component": component, "definition": "0603", "at": {"x_nm": 10_000_000 + i * 5_000_000, "y_nm": 10_000_000}}),
+        );
+    }
+    run_edit(&mut session, INITIALIZE_BASELINE, json!({}));
+
+    let board = session.project().unwrap().board_target().unwrap().board;
+    // Add 32 unassigned vias so the via-intent check must yield cooperatively.
+    for i in 0..32 {
+        run_edit(
+            &mut session,
+            ADD_VIA,
+            json!({"board": board, "at": {"x_nm": 5_000_000 + i * 1_000_000, "y_nm": 25_000_000}}),
+        );
+    }
+
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    for authority_only in [true, false] {
+        let mut cold_project = (*decode_documents(&docs).unwrap()).clone();
+        cold_project.named_graph = Arc::default();
+        cold_project.authored_copper = Default::default();
+        let cold = Arc::new(cold_project);
+        assert!(!cold.has_cached_named_graph());
+        let target = cold.board_target().unwrap();
+
+        let mut prep = if authority_only {
+            AuthoredCopperPrep::new_authority_only(Arc::clone(&cold), target)
+        } else {
+            AuthoredCopperPrep::new(Arc::clone(&cold), target)
+        };
+
+        take_named_graph_builds();
+        take_sync_graph_builds();
+
+        let mut steps = 0usize;
+        while !prep.step(8) {
+            steps += 1;
+            assert!(prep.last_step_units() <= 8, "step must not exceed budget 8");
+            assert_eq!(take_named_graph_builds(), 0, "cooperative prep must not call synchronous build_named_graph");
+            assert_eq!(take_sync_graph_builds(), 0, "cooperative prep must not call synchronous Graph::build");
+            assert!(steps < 10_000, "cooperative prep did not terminate");
+        }
+        assert!(steps >= 4, "cold graph + 32 unassigned vias must take multiple budgeted steps (authority_only={authority_only}, steps={steps})");
+        assert!(cold.has_cached_named_graph(), "cooperative prep must warm named_graph");
+        assert!(cold.has_cached_board_net_authority(), "cooperative prep must warm BoardNetAuthority");
+        if !authority_only {
+            assert!(cold.has_cached_authored_copper(), "full cooperative prep must warm authored_copper");
+        }
+    }
+}

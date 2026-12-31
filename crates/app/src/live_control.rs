@@ -21,6 +21,7 @@ use pcbcraft_engine::{
         track::preparation::{CopperEditJob, PreparedCopperEdit, can_prepare_copper_edit},
         work::{Progress, Source},
     },
+    design_rules,
     error_codes::ErrorCode,
     is_footprint_revision,
     library::sources::{FootprintRevisionJob, PreparedFootprintRevision},
@@ -55,6 +56,8 @@ mod model_states_tests;
 mod reference_tests;
 #[cfg(test)]
 mod routed_impedance_tests;
+#[cfg(test)]
+mod rule_explain_tests;
 #[cfg(test)]
 mod setup_upload_tests;
 pub(super) use crate::live_editor::LiveEditor;
@@ -454,6 +457,7 @@ enum CheckKind {
     Models,
     Swaps,
     RoutedImpedance,
+    RuleExplain,
 }
 
 impl CheckKind {
@@ -468,6 +472,7 @@ impl CheckKind {
             model_states::INSPECT_MODEL_STATES => Some(Self::Models),
             swap_proposal::PROPOSE_SWAPS => Some(Self::Swaps),
             impedance::SOLVE_ROUTED_NET => Some(Self::RoutedImpedance),
+            design_rules::EXPLAIN => Some(Self::RuleExplain),
             _ => None,
         }
     }
@@ -475,7 +480,7 @@ impl CheckKind {
     /// Route swap reads independently of blocking and ticketed board checks.
     fn pool(self) -> WorkerPool {
         match self {
-            Self::Design | Self::Reference | Self::Models | Self::RoutedImpedance => WorkerPool::Shared,
+            Self::Design | Self::Reference | Self::Models | Self::RoutedImpedance | Self::RuleExplain => WorkerPool::Shared,
             Self::Swaps => WorkerPool::Swaps,
         }
     }
@@ -488,6 +493,7 @@ impl CheckKind {
             Self::Models => model_states::INSPECT_MODEL_STATES,
             Self::Swaps => swap_proposal::PROPOSE_SWAPS,
             Self::RoutedImpedance => impedance::SOLVE_ROUTED_NET,
+            Self::RuleExplain => design_rules::EXPLAIN,
         }
     }
 
@@ -499,6 +505,7 @@ impl CheckKind {
             Self::Models => "Model state check",
             Self::Swaps => "Swap proposal",
             Self::RoutedImpedance => "Routed net impedance solve",
+            Self::RuleExplain => "Design rule explanation",
         }
     }
 
@@ -513,6 +520,7 @@ impl CheckKind {
             Self::Models => session.model_states_job(params).map(|job| RemoteCheckJob::Models(Box::new(job))),
             Self::Swaps => session.swap_proposal_job(params).map(|job| RemoteCheckJob::Swaps(Box::new(job))),
             Self::RoutedImpedance => session.routed_impedance_job(params).map(|job| RemoteCheckJob::RoutedImpedance(Box::new(job))),
+            Self::RuleExplain => session.design_rule_explain_job(params).map(|job| RemoteCheckJob::RuleExplain(Box::new(job))),
         }
     }
 }
@@ -802,6 +810,7 @@ enum RemoteCheckJob {
     Models(Box<model_states::Job>),
     Swaps(Box<swap_proposal::Job>),
     RoutedImpedance(Box<impedance::RoutedImpedanceJob>),
+    RuleExplain(Box<design_rules::ExplainJob>),
 }
 
 enum RemoteCheckReport {
@@ -810,6 +819,7 @@ enum RemoteCheckReport {
     Models(model_states::Report),
     Swaps(Result<Value, CommandError>),
     RoutedImpedance(impedance::RoutedImpedanceReport),
+    RuleExplain(Result<Value, CommandError>),
 }
 
 impl RemoteCheckReport {
@@ -821,6 +831,7 @@ impl RemoteCheckReport {
             Self::Models(report) => report.reply(source),
             Self::Swaps(report) => report?,
             Self::RoutedImpedance(report) => report.reply(source),
+            Self::RuleExplain(report) => report?,
         })
     }
 }
@@ -832,7 +843,7 @@ impl Work for RemoteCheckJob {
     /// Match the live admission slot with the corresponding process-wide worker permit.
     fn worker_pool(&self) -> WorkerPool {
         match self {
-            Self::Design(_) | Self::Reference(_) | Self::Models(_) | Self::RoutedImpedance(_) => WorkerPool::Shared,
+            Self::Design(_) | Self::Reference(_) | Self::Models(_) | Self::RoutedImpedance(_) | Self::RuleExplain(_) => WorkerPool::Shared,
             Self::Swaps(_) => WorkerPool::Swaps,
         }
     }
@@ -845,6 +856,7 @@ impl Work for RemoteCheckJob {
             Self::Models(job) => Work::source(job.as_ref()),
             Self::Swaps(job) => job.source(),
             Self::RoutedImpedance(job) => Work::source(job.as_ref()),
+            Self::RuleExplain(job) => Work::source(job.as_ref()),
         }
     }
 
@@ -856,6 +868,7 @@ impl Work for RemoteCheckJob {
             Self::Models(job) => Work::progress(job.as_ref()),
             Self::Swaps(job) => job.progress(),
             Self::RoutedImpedance(job) => Work::progress(job.as_ref()),
+            Self::RuleExplain(job) => Work::progress(job.as_ref()),
         }
     }
 
@@ -870,6 +883,7 @@ impl Work for RemoteCheckJob {
                 true
             }
             Self::RoutedImpedance(job) => Work::step(job.as_mut(), budget),
+            Self::RuleExplain(job) => Work::step(job.as_mut(), budget),
         }
     }
 
@@ -881,6 +895,7 @@ impl Work for RemoteCheckJob {
             Self::Models(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Models)),
             Self::Swaps(job) => Ok(job.take_result().map(RemoteCheckReport::Swaps)),
             Self::RoutedImpedance(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::RoutedImpedance)),
+            Self::RuleExplain(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::RuleExplain)),
         }
     }
 
@@ -892,6 +907,7 @@ impl Work for RemoteCheckJob {
             Self::Models(job) => Work::cancellation(job.as_ref()),
             Self::Swaps(job) => Some(job.cancellation()),
             Self::RoutedImpedance(job) => Work::cancellation(job.as_ref()),
+            Self::RuleExplain(job) => Work::cancellation(job.as_ref()),
         }
     }
 }

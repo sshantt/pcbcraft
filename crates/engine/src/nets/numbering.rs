@@ -57,6 +57,53 @@ pub(super) fn plan(registry: &Registry, networks: &[Network]) -> Result<Plan, St
     Ok(Plan { records, networks: numbered })
 }
 
+/// Cooperative version of [`plan`] yielding once per registry record and network.
+pub(super) async fn plan_async(registry: &Registry, networks: &[Network]) -> Result<Plan, String> {
+    let mut used = BTreeSet::new();
+    for record in registry.records.iter() {
+        crate::board::work::yield_unit().await;
+        if let Some(number) = record.generated_number
+            && (number == 0 || !used.insert(number))
+        {
+            return Err("Generated net numbers must be positive and unique, including retired identities.".into());
+        }
+    }
+    let mut last = used.last().copied().unwrap_or(0);
+    let mut records = BTreeMap::new();
+    for record in registry.records.iter() {
+        crate::board::work::yield_unit().await;
+        let number = match record.generated_number {
+            Some(number) => number,
+            None => allocate(&mut last)?,
+        };
+        records.insert(record.id, number);
+    }
+    let mut active = BTreeMap::<&Anchor, &Record>::new();
+    for record in registry.records.iter() {
+        crate::board::work::yield_unit().await;
+        if matches!(record.state, State::Active {}) {
+            active.insert(&record.primary, record);
+        }
+    }
+    let mut order = Vec::new();
+    for (index, network) in networks.iter().enumerate() {
+        crate::board::work::yield_unit().await;
+        if network.meaningful() {
+            order.push((index, network));
+        }
+    }
+    order.sort_by_key(|(_, network)| network.anchors.first());
+    let mut numbered = vec![None; networks.len()];
+    for (index, network) in order {
+        crate::board::work::yield_unit().await;
+        numbered[index] = Some(match network.anchors.iter().find_map(|anchor| active.get(anchor)) {
+            Some(record) => records[&record.id],
+            None => allocate(&mut last)?,
+        });
+    }
+    Ok(Plan { records, networks: numbered })
+}
+
 /// A short neutral label whose identity never encodes component references or pin names.
 pub(super) fn name(number: u32) -> String {
     format!("Net-{number:04}")

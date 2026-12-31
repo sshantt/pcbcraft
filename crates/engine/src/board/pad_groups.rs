@@ -206,10 +206,21 @@ pub(super) fn accepted_jumpers_with_nets<'a>(view: BoardView<'a>, nets: Option<&
 /// and yields one unit per footprint when jumper groups are present.
 pub(super) async fn accepted_jumpers_async<'a>(view: BoardView<'a>, nets: Option<&super::update::TerminalNets>) -> BTreeMap<u64, Vec<JumperSet<'a>>> {
     let board = &view.project().board;
-    if !board.definitions.values().any(|definition| !definition.jumper_groups.is_empty()) || !view.has_accepted_connectivity() {
+    if !view.has_accepted_connectivity() {
         return BTreeMap::new();
     }
     let Some(nets) = nets else { return BTreeMap::new() };
+    let mut has_jumpers = false;
+    for definition in board.definitions.values() {
+        super::work::yield_unit().await;
+        if !definition.jumper_groups.is_empty() {
+            has_jumpers = true;
+            break;
+        }
+    }
+    if !has_jumpers {
+        return BTreeMap::new();
+    }
     let mut result = BTreeMap::new();
     for footprint in board.footprints() {
         super::work::yield_unit().await;
@@ -418,7 +429,15 @@ impl DirectPadTies {
     /// (with full bridge artwork via `footprints_batch`) and yields per footprint when net ties exist.
     pub(super) async fn capture_async(view: BoardView<'_>, projection: &mut super::view::ProjectionIndex) -> Self {
         let board = &view.project().board;
-        if !board.definitions.values().any(|definition| !definition.net_ties.is_empty()) {
+        let mut has_ties = false;
+        for definition in board.definitions.values() {
+            super::work::yield_unit().await;
+            if !definition.net_ties.is_empty() {
+                has_ties = true;
+                break;
+            }
+        }
+        if !has_ties {
             return Self::default();
         }
         let mut tied_placements = Vec::new();

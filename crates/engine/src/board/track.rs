@@ -1216,14 +1216,12 @@ async fn prepare_authored_copper(snapshot: Arc<Project>, target: super::view::Bo
     }
 
     let mut direct_pad_ties = Vec::new();
-    if has_placed_net_ties(&snapshot) {
-        let ties = DirectPadTies::capture_async(view, &mut projection).await;
-        if !ties.is_empty() {
-            direct_pad_ties.reserve(lands.len());
-            for land in &lands {
-                super::work::yield_unit().await;
-                direct_pad_ties.push(ties.member(&land.key));
-            }
+    let ties = DirectPadTies::capture_async(view, &mut projection).await;
+    if !ties.is_empty() {
+        direct_pad_ties.reserve(lands.len());
+        for land in &lands {
+            super::work::yield_unit().await;
+            direct_pad_ties.push(ties.member(&land.key));
         }
     }
 
