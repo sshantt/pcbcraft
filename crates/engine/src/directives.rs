@@ -171,6 +171,11 @@ pub(crate) fn validate(project: &Project, directives: &[Directive]) -> Result<()
     Ok(())
 }
 
+/// Whether any directive holds an impedance target, which selects a newer project format.
+pub(crate) fn has_impedance(directives: &[Directive]) -> bool {
+    directives.iter().flat_map(|directive| &directive.entries).any(|entry| matches!(entry, Entry::Impedance { .. }))
+}
+
 /// Board targets retain only requirements without a standalone dimensional rule or membership.
 pub(crate) fn validate_targets(project: &Project, targets: &[Directive]) -> Result<(), String> {
     if targets.iter().flat_map(|d| &d.entries).any(|entry| matches!(entry, Entry::Rule { .. } | Entry::Class { .. })) {

@@ -990,7 +990,8 @@ fn clearing_board_net_sizing_targets_on_both_sides_steps_the_project_format_back
 }
 
 /// Schematic directives need `pcbcraft-project/89` in the merged project too, beside a first
-/// comment from the other copy. When each copy clears a different directive, the header steps back.
+/// comment from the other copy, and `/90` when one has an impedance target. When each copy clears a
+/// different target or directive, the header steps back.
 #[test]
 fn schematic_directives_select_the_merged_project_format() {
     use crate::{
@@ -1048,6 +1049,26 @@ fn schematic_directives_select_the_merged_project_format() {
     assert!(parse(&merged).unwrap()[ENTRY_POINT].get("schematic_directives").is_none());
     assert_eq!(merged, plain);
     assert_eq!(save(&open(&merged)), merged);
+
+    let with_impedance = |directive: &Directive| {
+        let mut directive = directive.clone();
+        directive.entries.push(Entry::Impedance { target_milliohms: 50_000 });
+        directive
+    };
+    let (i1, i2) = (with_impedance(&d1), with_impedance(&d2));
+    let targeted = edited(&plain, |session| set(session, vec![i1.clone()]));
+    for (ours, theirs) in [(&comments, &targeted), (&targeted, &comments)] {
+        let merged = merge(&plain, ours, theirs, None).unwrap().documents;
+        let entry = &parse(&merged).unwrap()[ENTRY_POINT];
+        assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/90"), &json!(true)));
+        assert_eq!(open(&merged).project().unwrap().schematic_directives(), std::slice::from_ref(&i1));
+    }
+    let both = edited(&targeted, |session| set(session, vec![i1.clone(), i2.clone()]));
+    let ours = edited(&both, |session| set(session, vec![d1.clone(), i2.clone()]));
+    let theirs = edited(&both, |session| set(session, vec![i1.clone(), d2.clone()]));
+    let merged = merge(&both, &ours, &theirs, None).unwrap().documents;
+    assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/89");
+    assert_eq!(merged, edited(&both, |session| set(session, vec![d1.clone(), d2.clone()])));
 }
 
 #[test]

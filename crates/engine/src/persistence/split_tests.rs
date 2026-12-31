@@ -1045,31 +1045,54 @@ fn a_format_86_project_with_a_sizing_target_is_refused_by_a_format_85_reader() {
 }
 
 /// Readers up to project/86, project/87 or project/88 identify a saved directive as requiring a newer build.
+/// Readers up to project/89 do the same for a directive with an impedance target, and readers up to
+/// board/102 for accepted electrical targets.
 #[test]
-fn schematic_directives_signal_a_newer_project_to_readers_up_to_88() {
-    use super::documents::{BOM_PARTS_PROJECT_FORMAT, PANEL_PROJECT_FORMAT, SIZING_PROJECT_FORMAT, refuse_newer_format};
+fn schematic_directives_and_targets_signal_newer_documents_to_older_readers() {
+    use super::documents::{
+        BOM_PARTS_PROJECT_FORMAT, DIRECTIVES_PROJECT_FORMAT, ELECTRICAL_TARGETS_BOARD_FORMAT, PANEL_PROJECT_FORMAT, REMOVAL_LIMIT_BOARD_FORMAT,
+        SIZING_PROJECT_FORMAT, refuse_newer_format,
+    };
     use crate::{
         directives::{Directive, Entry},
         net_classes::Property,
     };
     let mut s = Session::default();
-    s.apply("project.new", &json!({})).unwrap();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
     apply(&mut s, crate::net_labels::ADD, json!({"name":"CLK","style":"local","x_nm":0,"y_nm":0}));
     let project = s.project().unwrap();
     let net = project.net_registry.records[0].id;
-    let directive = Directive {
+    let project_id = project.id();
+    let mut directive = Directive {
         id: Uuid::from_u128(1),
         net,
         topology_changed: false,
         entries: vec![Entry::Rule { property: Property::ClearanceNm, value_nm: 150_000, priority: 1 }],
     };
-    s.set_schematic_directives(project.id(), s.revision(), vec![directive]).unwrap();
+    s.set_schematic_directives(project_id, s.revision(), vec![directive.clone()]).unwrap();
     let format = document_format(&documents(&s)[ENTRY_POINT]).unwrap();
     assert_eq!(format, "pcbcraft-project/89");
     for newest in [SIZING_PROJECT_FORMAT, PANEL_PROJECT_FORMAT, BOM_PARTS_PROJECT_FORMAT] {
         let refused = refuse_newer_format(ENTRY_POINT, &format, newest).unwrap_err();
         assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/89", newest));
     }
+
+    directive.entries.push(Entry::Impedance { target_milliohms: 50_000 });
+    s.set_schematic_directives(project_id, s.revision(), vec![directive.clone()]).unwrap();
+    let format = document_format(&documents(&s)[ENTRY_POINT]).unwrap();
+    assert_eq!(format, "pcbcraft-project/90");
+    let refused = refuse_newer_format(ENTRY_POINT, &format, DIRECTIVES_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/90", "pcbcraft-project/89"));
+
+    let target = Directive { entries: vec![Entry::Impedance { target_milliohms: 50_000 }], ..directive };
+    let mut accepted = crate::Project::clone(s.project().unwrap());
+    Arc::make_mut(&mut accepted.board).electrical_targets = Arc::new(vec![target]);
+    let saved = encode_documents(Arc::new(accepted)).unwrap();
+    let path = board_path(&saved);
+    let format = document_format(&saved[&path]).unwrap();
+    assert_eq!(format, ELECTRICAL_TARGETS_BOARD_FORMAT);
+    let refused = refuse_newer_format(&path, &format, REMOVAL_LIMIT_BOARD_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(&path, "pcbcraft-board/103", "pcbcraft-board/102"));
 }
 
 /// Each versioned document saved by a newer release is refused as newer before any field or
@@ -1086,9 +1109,9 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => super::documents::DIRECTIVES_PROJECT_FORMAT,
+        ENTRY_POINT => super::documents::IMPEDANCE_DIRECTIVES_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::REMOVAL_LIMIT_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::ELECTRICAL_TARGETS_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V13,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
@@ -1121,10 +1144,10 @@ fn newer_document_formats_are_refused_as_newer() {
     let board = board_path(&saved);
     let mut extended = saved.clone();
     edit(&mut extended, &board, |value| {
-        value["format"] = json!("pcbcraft-board/103");
+        value["format"] = json!("pcbcraft-board/104");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/103", super::documents::REMOVAL_LIMIT_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/104", super::documents::ELECTRICAL_TARGETS_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();

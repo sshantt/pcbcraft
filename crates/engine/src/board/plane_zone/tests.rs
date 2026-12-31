@@ -983,8 +983,8 @@ fn tied_plane_keeps_drill_limits_and_blind_vias() {
 
 /// Outline-tied planes persist under board format 101 (`TIED_PLANE_BOARD_FORMAT`), keeping untied
 /// boards byte-identical on earlier formats, refusing `outline_tie` in formats < 101, refusing
-/// format 101 without any tied zone, refusing format 103 as newer, coexisting with format-102
-/// removal limits, format-94 readable text and format-88 solder mask rules, and reverting format
+/// format 101 without any tied zone, refusing format 104 as newer, coexisting with format-103
+/// electrical targets, format-102 removal limits, format-94 readable text and format-88 solder mask rules, and reverting format
 /// when broken.
 #[test]
 fn tied_plane_persists_in_board_format_101_and_reverts_when_broken() {
@@ -1014,7 +1014,7 @@ fn tied_plane_persists_in_board_format_101_and_reverts_when_broken() {
     let reopened = decode_documents(&tied_docs).unwrap();
     assert_eq!(encode_documents(reopened).unwrap(), tied_docs);
 
-    // Earlier formats refuse outline_tie; format 101 without a tied zone is refused; format 103 is newer.
+    // Earlier formats refuse outline_tie; format 101 without a tied zone is refused; format 104 is newer.
     let relabel = |docs: &crate::persistence::Documents, from: &str, to: &str| {
         let mut copy = docs.clone();
         let text = String::from_utf8(copy[&path].clone()).unwrap().replacen(from, to, 1);
@@ -1026,8 +1026,8 @@ fn tied_plane_persists_in_board_format_101_and_reverts_when_broken() {
     assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/88").contains("solder mask rules require board format pcbcraft-board/88"));
     assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, READABLE_TEXT_BOARD_FORMAT).contains("requires a non-default silkscreen text_readability"));
     assert!(relabel(&untied_docs, &baseline_format, TIED_PLANE_BOARD_FORMAT).contains("format 101 requires a zone tied to the Board Outline"));
-    let newer = relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/103");
-    assert!(newer.contains("saved by a newer PCBCraft in format pcbcraft-board/103; this version reads formats up to pcbcraft-board/102"));
+    let newer = relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/104");
+    assert!(newer.contains("saved by a newer PCBCraft in format pcbcraft-board/104; this version reads formats up to pcbcraft-board/103"));
 
     // Coexists with a non-default removal limit under format 102, validates stored ties there, and
     // reverts byte-identically to format 101 when the limit returns to default.
@@ -1040,6 +1040,25 @@ fn tied_plane_persists_in_board_format_101_and_reverts_when_broken() {
     bad_record["zones"][0]["points"][0]["x_nm"] = json!(123_456);
     bad_tie.insert(path.clone(), serde_json::to_vec(&bad_record).unwrap());
     assert!(decode_documents(&bad_tie).unwrap_err().contains("do not match its outline_tie pullback"));
+    // Accepted electrical targets move the same board to format 103 beside the tie and the limit.
+    let mut targeted = decode_documents(&limited_tied_docs).unwrap();
+    let target = crate::directives::Directive {
+        id: Uuid::from_u128(9),
+        net: targeted.net_registry.records[0].id,
+        entries: vec![crate::directives::Entry::Impedance { target_milliohms: 50_000 }],
+        topology_changed: false,
+    };
+    Arc::make_mut(&mut Arc::make_mut(&mut targeted).board).electrical_targets = Arc::new(vec![target.clone()]);
+    let targeted_docs = encode_documents(targeted).unwrap();
+    assert_eq!(format_of(&targeted_docs), "pcbcraft-board/103");
+    let mut reopened = decode_documents(&targeted_docs).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), targeted_docs);
+    let board_data = Arc::make_mut(&mut Arc::make_mut(&mut reopened).board);
+    assert_eq!(board_data.electrical_targets.as_slice(), [target]);
+    assert_eq!(board_data.removal_limit, Some(4));
+    assert!(board_data.zones[0].outline_tie.is_some());
+    board_data.electrical_targets = Arc::default();
+    assert_eq!(encode_documents(reopened).unwrap(), limited_tied_docs);
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), tied_docs);
 

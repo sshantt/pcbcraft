@@ -280,7 +280,39 @@ fn geometry_checks_count_saved_directive_bytes_against_the_document_limits() {
     assert!(matches!(&error, CommandError::InvalidParams(message) if crate::limits::reports_document_overflow(message)), "{error:?}");
 }
 
-/// Every record that selects an earlier project format stays optional in project/89: a Simulation
+/// An impedance target moves the project to `/90`. Each header refuses the other's content, and
+/// removing the target restores the exact `/89` bytes.
+#[test]
+fn impedance_target_selects_project_90_and_steps_back_when_removed() {
+    let (mut s, mut directive, _) = fixture();
+    let empty = encode_documents(s.snapshot().unwrap()).unwrap();
+    let plain_directive = directive.clone();
+    set(&mut s, vec![plain_directive.clone()]).unwrap();
+    let plain = encode_documents(s.snapshot().unwrap()).unwrap();
+    directive.entries.push(Entry::Impedance { target_milliohms: 100_000 });
+    set(&mut s, vec![directive.clone()]).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let format = |documents: &crate::persistence::Documents| crate::persistence::document_format(&documents[ENTRY_POINT]).unwrap();
+    assert_eq!((format(&plain).as_str(), format(&saved).as_str()), ("pcbcraft-project/89", "pcbcraft-project/90"));
+    let reopened = decode_documents(&saved).unwrap();
+    assert!(crate::persistence::has_current_write_formats(&saved, &reopened));
+    assert_eq!(reopened.schematic_directives(), std::slice::from_ref(&directive));
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+    for (documents, from, to) in [(&saved, "/90", "/89"), (&plain, "/89", "/90")] {
+        let mut relabeled = documents.clone();
+        let text = String::from_utf8(relabeled[ENTRY_POINT].clone()).unwrap();
+        let text = text.replacen(&format!("pcbcraft-project{from}"), &format!("pcbcraft-project{to}"), 1);
+        relabeled.insert(ENTRY_POINT.into(), text.into_bytes());
+        let error = decode_documents(&relabeled).map(drop).unwrap_err();
+        assert!(error.contains("impedance targets in schematic_directives and pcbcraft-project/90 require each other"), "{error}");
+    }
+    set(&mut s, vec![plain_directive]).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), plain);
+    set(&mut s, vec![]).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), empty);
+}
+
+/// Every record that selects an earlier project format stays optional in project/89 and project/90: a Simulation
 /// setup, review comments, class drill limits, schematic matching groups, sizing targets and
 /// BOM-only parts all round-trip beside directives, omitted-entry byte accounting covers dependent
 /// `"comments": true` and `"simulation_setup": true` flags, and clearing directives restores the
@@ -293,10 +325,12 @@ fn directives_keep_the_records_of_earlier_project_formats_and_account_for_flag_d
         Entry::Pair { negative, .. } => *negative,
         _ => panic!("expected pair entry"),
     };
-    let check = |session: &mut Session, format: &str, comments: bool, setup: bool| {
+    let mut with_impedance = directive.clone();
+    with_impedance.entries.push(Entry::Impedance { target_milliohms: 100_000 });
+    let check_one = |session: &mut Session, list: &Directive, written: &str, format: &str, comments: bool, setup: bool| {
         let before = encode_documents(session.snapshot().unwrap()).unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&before[ENTRY_POINT]).unwrap()["format"], format);
-        set(session, vec![directive.clone()]).unwrap();
+        set(session, vec![list.clone()]).unwrap();
         let saved = encode_documents(session.snapshot().unwrap()).unwrap();
         let project = session.snapshot().unwrap();
         let mut stripped = (*project).clone();
@@ -308,7 +342,7 @@ fn directives_keep_the_records_of_earlier_project_formats_and_account_for_flag_d
         let stripped_docs = encode_documents(Arc::new(stripped)).unwrap();
         assert_eq!(entry_bytes + registry_bytes, saved[ENTRY_POINT].len() - stripped_docs[ENTRY_POINT].len(), "{format}");
         let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], "pcbcraft-project/89");
+        assert_eq!(entry["format"], written);
         assert_eq!(entry["comments"], if comments { json!(true) } else { Value::Null });
         assert_eq!(entry["simulation_setup"], if setup { json!(true) } else { Value::Null });
         assert_eq!(project_owns_comments(&saved[ENTRY_POINT]), comments);
@@ -318,6 +352,10 @@ fn directives_keep_the_records_of_earlier_project_formats_and_account_for_flag_d
         assert_eq!(encode_documents(reopened).unwrap(), saved);
         set(session, vec![]).unwrap();
         assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    };
+    let check = |session: &mut Session, format: &str, comments: bool, setup: bool| {
+        check_one(session, &directive, "pcbcraft-project/89", format, comments, setup);
+        check_one(session, &with_impedance, "pcbcraft-project/90", format, comments, setup);
     };
 
     check(&mut session, "pcbcraft-project/68", false, false);

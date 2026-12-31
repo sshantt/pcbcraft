@@ -87,6 +87,81 @@ fn directive_transfer_previews_and_persists_one_scoped_transaction() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Accepted electrical targets save as board/103 and are refused under any other header. A removal
+/// limit and the pad-override marker stay beside them, byte accounting matches the encoder, and an
+/// update that clears the targets returns the board to its earlier format.
+#[test]
+fn directive_transfer_versions_accepted_targets_in_the_board_format() {
+    use crate::persistence::{CURRENT_BOARD_FORMAT, Documents, ENTRY_POINT, document_format, omitted_board_bytes, test_board_path};
+    let (mut s, request) = directive_fixture();
+    let earlier = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = test_board_path(&earlier);
+    let format = |documents: &Documents, path: &str| document_format(&documents[path]).unwrap();
+    assert_eq!(format(&earlier, &path), CURRENT_BOARD_FORMAT);
+    edit(&mut s, crate::directives::SET, request.clone());
+    let review = plan(&mut s);
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":review["plan_token"]}));
+
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(format(&saved, &path), "pcbcraft-board/103");
+    assert_eq!(format(&saved, ENTRY_POINT), "pcbcraft-project/90");
+    let reopened = decode_documents(&saved).unwrap();
+    assert!(crate::persistence::has_current_write_formats(&saved, &reopened));
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    let refusal = |change: &dyn Fn(&mut Value)| {
+        let mut documents = saved.clone();
+        let mut board: Value = serde_json::from_slice(&documents[&path]).unwrap();
+        change(&mut board);
+        documents.insert(path.clone(), serde_json::to_vec(&board).unwrap());
+        decode_documents(&documents).map(drop).unwrap_err()
+    };
+    let paired = "electrical_targets and pcbcraft-board/103 require each other";
+    for header in ["pcbcraft-board/102", CURRENT_BOARD_FORMAT] {
+        let error = refusal(&|board| board["format"] = json!(header));
+        assert!(error.contains(paired), "{header}: {error}");
+    }
+    let error = refusal(&|board| drop(board.as_object_mut().unwrap().remove("electrical_targets")));
+    assert!(error.contains(paired), "{error}");
+    let error = refusal(&|board| board["electrical_targets"] = json!([]));
+    assert!(error.contains("nonempty list"), "{error}");
+
+    for marker in [false, true] {
+        let mut full = crate::Project::clone(s.project().unwrap());
+        Arc::make_mut(&mut full.board).pad_override_format = marker;
+        let mut stripped = full.clone();
+        Arc::make_mut(&mut stripped.board).electrical_targets = Arc::default();
+        let omitted = omitted_board_bytes(&full.board, &stripped.board).unwrap();
+        let full = encode_documents(Arc::new(full)).unwrap();
+        let stripped = encode_documents(Arc::new(stripped)).unwrap();
+        assert_eq!(omitted, full[&path].len() - stripped[&path].len(), "marker {marker}");
+        let board: Value = serde_json::from_slice(&full[&path]).unwrap();
+        assert_eq!(board["pad_override_format"], if marker { json!(true) } else { Value::Null });
+        let reopened = decode_documents(&full).unwrap();
+        assert_eq!(reopened.board.pad_override_format, marker);
+        assert_eq!(encode_documents(reopened).unwrap(), full);
+    }
+
+    edit(&mut s, crate::SET_REMOVAL_LIMIT, json!({"limit":11}));
+    let limited = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(format(&limited, &path), "pcbcraft-board/103");
+    let reopened = decode_documents(&limited).unwrap();
+    assert_eq!(reopened.board.removal_limit, Some(11));
+    assert_eq!(encode_documents(reopened).unwrap(), limited);
+
+    edit(&mut s, crate::directives::SET, json!({"project":request["project"],"directives":[]}));
+    let review = plan(&mut s);
+    assert_eq!(review["can_apply"], true, "{review}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":review["plan_token"]}));
+    assert!(s.project().unwrap().board.electrical_targets.is_empty());
+    let cleared = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(format(&cleared, &path), "pcbcraft-board/102");
+    edit(&mut s, crate::SET_REMOVAL_LIMIT, json!({"limit":10}));
+    let cleared = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(format(&cleared, &path), format(&earlier, &path));
+    assert_eq!(format(&cleared, ENTRY_POINT), format(&earlier, ENTRY_POINT));
+}
+
 #[test]
 fn directive_transfer_defers_for_partial_apply_and_reports_missing_terminals() {
     let (mut s, mut request) = directive_fixture();
