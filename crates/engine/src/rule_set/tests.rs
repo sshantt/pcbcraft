@@ -959,7 +959,6 @@ fn only_scoped_rules_that_limit_something_are_kept() {
         assert!(session.project().unwrap().design_rules().is_empty());
     }
 }
-
 /// A net class named by a schematic directive cannot be removed by `rule_set.import`, and
 /// `rule_set.preview` reports the directive alongside any other class-in-use error.
 #[test]
