@@ -462,7 +462,7 @@ impl State {
                     worker.submit(WorkerRequest {
                         key: key.clone(),
                         prep_key: PrepKey { history_root, revision, board, kind: prep_kind },
-                        snapshot,
+                        snapshot: Arc::clone(&snapshot),
                         target,
                         ctx: ctx.clone(),
                     });
