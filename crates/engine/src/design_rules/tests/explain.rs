@@ -1861,57 +1861,78 @@ fn pad_probe_faces_for_matches_full_footprint_with_multi_pad_copper_artwork() {
     assert_eq!(TERMINAL_NET_INDEX_BUILDS.with(|c| c.get()), 0, "pad_probe_faces_for must never build terminal_net_index");
 }
 
-/// F3 regression: both `AuthoredCopperPrep::new` and `AuthoredCopperPrep::new_authority_only`
-/// must bound work per small step on a genuinely cold `named_graph`, a board with many unassigned
-/// vias, and an unused net-tie definition — with zero synchronous `build_named_graph` calls.
+/// F3 regression: on a cold snapshot, both preparation kinds build the graph without a synchronous
+/// `build_named_graph` or `Graph::build`, and charge each unassigned via before a late assignment
+/// and each placement scanned because an unplaced definition declares a net tie.
 #[test]
-fn cooperative_prep_bounds_cold_named_graph_unassigned_vias_and_unused_ties() {
+fn cooperative_prep_charges_cold_graph_late_via_assignment_and_unused_tie_scans() {
     use crate::{
-        ADD_VIA,
-        board::track::AuthoredCopperPrep,
+        ADD_VIA, SET_VIA_NET,
+        board::{pad_groups::Group, track::AuthoredCopperPrep},
         net_labels::NAMED_GRAPH_BUILDS,
         nets::SYNC_GRAPH_BUILDS,
         persistence::{decode_documents, encode_documents},
     };
 
-    let mut session = routed_fixture();
-    let board = board_id(&session);
-    // Add 32 unassigned vias so the via-intent check must yield cooperatively.
-    for i in 0..32 {
-        edit(&mut session, ADD_VIA, json!({"board": board, "at": {"x_nm": 5_000_000 + i * 1_000_000, "y_nm": 25_000_000}})).unwrap();
-    }
-
-    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
-    for authority_only in [true, false] {
-        let mut cold_project = (*decode_documents(&docs).unwrap()).clone();
-        cold_project.named_graph = Arc::default();
-        cold_project.authored_copper = Default::default();
-        let cold = Arc::new(cold_project);
+    let cold_copy = |session: &Session| {
+        let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+        let mut project = (*decode_documents(&docs).unwrap()).clone();
+        project.named_graph = Arc::default();
+        project.authored_copper = Default::default();
+        project
+    };
+    // Prepare in steps of 8 units and return the total.
+    let prepare = |project: Project, authority_only: bool| {
+        let cold = Arc::new(project);
         assert!(!cold.has_cached_named_graph());
         let target = cold.board_target().unwrap();
-
         let mut prep = if authority_only {
             AuthoredCopperPrep::new_authority_only(Arc::clone(&cold), target)
         } else {
             AuthoredCopperPrep::new(Arc::clone(&cold), target)
         };
-
-        NAMED_GRAPH_BUILDS.with(|c| c.set(0));
-        SYNC_GRAPH_BUILDS.with(|c| c.set(0));
-
-        let mut steps = 0usize;
+        NAMED_GRAPH_BUILDS.with(|count| count.set(0));
+        SYNC_GRAPH_BUILDS.with(|count| count.set(0));
         while !prep.step(8) {
-            steps += 1;
-            assert!(prep.last_step_units() <= 8, "step must not exceed budget 8");
-            assert_eq!(NAMED_GRAPH_BUILDS.with(|c| c.replace(0)), 0, "cooperative prep must not call synchronous build_named_graph");
-            assert_eq!(SYNC_GRAPH_BUILDS.with(|c| c.replace(0)), 0, "cooperative prep must not call synchronous Graph::build");
-            assert!(steps < 10_000, "cooperative prep did not terminate");
+            assert!(prep.last_step_units() <= 8, "a step must not exceed its budget");
+            assert!(prep.total_units() < 200_000, "cooperative preparation did not terminate");
         }
-        assert!(steps >= 4, "cold graph + 32 unassigned vias must take multiple budgeted steps (authority_only={authority_only}, steps={steps})");
-        assert!(cold.has_cached_named_graph(), "cooperative prep must warm named_graph");
-        assert!(cold.has_cached_board_net_authority(), "cooperative prep must warm BoardNetAuthority");
-        if !authority_only {
-            assert!(cold.has_cached_authored_copper(), "full cooperative prep must warm authored_copper");
-        }
+        assert_eq!(NAMED_GRAPH_BUILDS.with(|count| count.get()), 0, "no synchronous build_named_graph");
+        assert_eq!(SYNC_GRAPH_BUILDS.with(|count| count.get()), 0, "no synchronous Graph::build");
+        assert!(cold.has_cached_named_graph() && cold.has_cached_board_net_authority());
+        assert_eq!(cold.has_cached_authored_copper(), !authority_only);
+        prep.total_units()
+    };
+
+    let mut session = routed_fixture();
+    let without_vias = prepare(cold_copy(&session), true);
+    let board = board_id(&session);
+    for i in 0..32 {
+        edit(&mut session, ADD_VIA, json!({"board": board, "at": {"x_nm": 5_000_000 + i * 1_000_000, "y_nm": 25_000_000}})).unwrap();
     }
+    let unassigned = prepare(cold_copy(&session), true);
+    assert!(unassigned >= without_vias + 32, "32 unassigned vias added only {} units", unassigned - without_vias);
+
+    // Only the last via in board order is assigned, so the intent check passes 31 others first.
+    let last = session.project().unwrap().board.vias.last().unwrap().id;
+    let registry = session.project().unwrap().inspect_net_registry().unwrap();
+    let target = json!({"kind": "derived", "anchor": registry["nets"][0]["anchor"]});
+    edit(&mut session, SET_VIA_NET, json!({"vias": [last], "target": target})).unwrap();
+    let vias = &session.project().unwrap().board.vias;
+    assert_eq!(vias.iter().position(|via| via.net_assignment.is_some()), Some(31));
+    prepare(cold_copy(&session), true);
+
+    let plain = cold_copy(&session);
+    let placements = plain.board.footprints().len();
+    assert!(placements > 0 && plain.board.definitions.values().all(|definition| definition.net_ties.is_empty()));
+    // Declare a net tie on a definition that no placement uses, last in scan order.
+    let mut tied = plain.clone();
+    let physical = Arc::make_mut(&mut tied.board);
+    let mut unused = (**physical.definitions.values().next().unwrap()).clone();
+    unused.net_ties = vec![Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
+    let mut key = physical.definitions.keys().next_back().unwrap().clone();
+    key.0.push('~');
+    assert!(physical.definitions.insert(key, Arc::new(unused)).is_none());
+    let (plain, tied) = (prepare(plain, false), prepare(tied, false));
+    assert!(tied > plain + placements, "scanning {placements} placements for an unused tie added only {} units", tied - plain);
 }

@@ -356,12 +356,8 @@ impl Connectivity {
     }
 
     /// Cooperative version of [`Self::build_linked`] yielding once per wire, link, symbol,
-    /// multi-unit terminal, unconnected check, and graph-walk step.
-    pub(crate) async fn build_linked_async(
-        symbols: &[SymbolPlacement],
-        wires: &[Wire],
-        links: Vec<[WireEndpoint; 2]>,
-    ) -> Self {
+    /// terminal, graph edge and collected group member, so no net or symbol is walked in one poll.
+    pub(crate) async fn build_linked_async(symbols: &[SymbolPlacement], wires: &[Wire], links: Vec<[WireEndpoint; 2]>) -> Self {
         let mut adjacency = BTreeMap::<WireEndpoint, Vec<WireEndpoint>>::new();
         for wire in wires {
             crate::board::work::yield_unit().await;
@@ -378,6 +374,7 @@ impl Connectivity {
             crate::board::work::yield_unit().await;
             let mut by_point = BTreeMap::new();
             for (pin, def) in symbol.terminals().into_iter().zip(symbol.unit_definition().pins()) {
+                crate::board::work::yield_unit().await;
                 let end = WireEndpoint::Terminal(pin);
                 let key = (def.offset.x_nm, def.offset.y_nm);
                 if let Some(first) = by_point.insert(key, end) {
@@ -390,6 +387,7 @@ impl Connectivity {
         for symbol in symbols.iter().filter(|symbol| symbol.definition.units.len() > 1) {
             crate::board::work::yield_unit().await;
             for terminal in symbol.terminals() {
+                crate::board::work::yield_unit().await;
                 logical.entry((symbol.component, terminal.number().to_owned())).or_default().push(terminal);
             }
         }
@@ -397,6 +395,7 @@ impl Connectivity {
             crate::board::work::yield_unit().await;
             if terminals.iter().any(|pin| adjacency.contains_key(&WireEndpoint::Terminal(*pin))) {
                 for pair in terminals.windows(2) {
+                    crate::board::work::yield_unit().await;
                     let (from, to) = (WireEndpoint::Terminal(pair[0]), WireEndpoint::Terminal(pair[1]));
                     adjacency.entry(from).or_default().push(to);
                     adjacency.entry(to).or_default().push(from);
@@ -407,6 +406,7 @@ impl Connectivity {
         for symbol in symbols {
             crate::board::work::yield_unit().await;
             for terminal in symbol.terminals() {
+                crate::board::work::yield_unit().await;
                 if !adjacency.contains_key(&WireEndpoint::Terminal(terminal)) {
                     unconnected.push(terminal);
                 }
@@ -435,13 +435,31 @@ impl Connectivity {
                             points.insert(id);
                         }
                     }
-                    pending.extend(neighbors);
+                    for neighbor in neighbors {
+                        crate::board::work::yield_unit().await;
+                        pending.push(neighbor);
+                    }
                 }
             }
-            by_terminal.extend(group.iter().map(|&terminal| (terminal, nets.len())));
-            nets.push(group.into_iter().collect());
-            junctions.push(points.into_iter().collect());
-            interfaces.push(ports.into_iter().collect());
+            let mut terminals = Vec::new();
+            for terminal in group {
+                crate::board::work::yield_unit().await;
+                by_terminal.insert(terminal, nets.len());
+                terminals.push(terminal);
+            }
+            let mut junction_ids = Vec::new();
+            for point in points {
+                crate::board::work::yield_unit().await;
+                junction_ids.push(point);
+            }
+            let mut interface_ends = Vec::new();
+            for port in ports {
+                crate::board::work::yield_unit().await;
+                interface_ends.push(port);
+            }
+            nets.push(terminals);
+            junctions.push(junction_ids);
+            interfaces.push(interface_ends);
         }
         let names = vec![Vec::new(); nets.len()];
         Self { nets, names, display_names: Vec::new(), junctions, interfaces, unconnected, by_terminal, overview_interfaces: OnceLock::new() }
@@ -588,17 +606,17 @@ impl Connectivity {
         }
     }
 
-    /// Cooperative version of [`Self::assign_names`] yielding once per net.
+    /// Cooperative version of [`Self::assign_names`] yielding once per net and net endpoint.
     pub(crate) async fn assign_names_async(&mut self, names: &BTreeMap<WireEndpoint, (u8, String)>) {
         for (index, ends) in self.interfaces.iter().enumerate() {
             crate::board::work::yield_unit().await;
-            let sorted: BTreeSet<_> = ends
-                .iter()
-                .copied()
-                .chain(self.nets[index].iter().copied().map(WireEndpoint::Terminal))
-                .filter_map(|end| names.get(&end))
-                .cloned()
-                .collect();
+            let mut sorted = BTreeSet::new();
+            for end in ends.iter().copied().chain(self.nets[index].iter().copied().map(WireEndpoint::Terminal)) {
+                crate::board::work::yield_unit().await;
+                if let Some(name) = names.get(&end) {
+                    sorted.insert(name.clone());
+                }
+            }
             let mut seen = BTreeSet::new();
             self.names[index] = sorted.into_iter().map(|(_, name)| name).filter(|name| seen.insert(name.clone())).collect();
             self.names[index].sort();

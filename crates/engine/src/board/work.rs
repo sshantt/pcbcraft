@@ -63,3 +63,17 @@ pub(crate) async fn yield_unit() {
     let mut yielded = false;
     std::future::poll_fn(move |_| if std::mem::replace(&mut yielded, true) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }).await
 }
+
+/// Drive a cooperative continuation to completion and count its polls.
+#[cfg(test)]
+pub(crate) fn poll_counted<F: std::future::Future>(future: F) -> (F::Output, usize) {
+    let mut future = std::pin::pin!(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut polls = 0;
+    loop {
+        polls += 1;
+        if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return (output, polls);
+        }
+    }
+}

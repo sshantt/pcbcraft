@@ -47,6 +47,7 @@ fn scope_and_case_are_resolved_before_sheet_projection() {
     let first = s.project().unwrap().for_sheet(main).unwrap().net_labels()[0].clone();
     apply(&mut s, SET, json!({"sheet":main.id(),"id":first.object_id(),"name":"GND","style":"global","x_nm":first.at.x_nm,"y_nm":first.at.y_nm}));
     let p = s.project().unwrap();
+    p.assert_cooperative_graph_matches();
     assert_eq!(p.electrical_connectivity().net_for(a).unwrap(), &[a, b, c]);
     let local = p.for_sheet(child).unwrap();
     assert_eq!(local.connectivity().net_for(c).unwrap(), &[c]);
@@ -80,6 +81,7 @@ fn native_power_drawings_share_global_values_across_sheets() {
         );
     }
     let p = s.snapshot().unwrap();
+    p.assert_cooperative_graph_matches();
     let g = p.electrical_connectivity();
     assert_eq!(g.net_index_for(a), g.net_index_for(b));
     assert_eq!(g.net_name(g.net_index_for(a).unwrap()), "VCC");
@@ -122,6 +124,30 @@ fn wire_contacts_and_moving_pins_rebuild_named_connectivity() {
     assert_eq!(s.project().unwrap().connectivity().nets.len(), n - 1);
 }
 
+/// Cooperative naming charges each member of one large net, not the net as a whole, and matches
+/// the synchronous graph with stacked markers and wires through them.
+#[test]
+fn cooperative_naming_charges_every_member_of_one_large_net() {
+    let mut s = session();
+    for index in 0..48_i64 {
+        let (x, y) = ((index / 2) * G, 0);
+        apply(&mut s, ADD, json!({"name":"BUSY","style":if index % 3 == 0 { "global" } else { "local" },"x_nm":x,"y_nm":y}));
+    }
+    apply(&mut s, DRAW_WIRE, json!({"from":{"x_nm":-G,"y_nm":0},"to":{"x_nm":30*G,"y_nm":0},"bends":[]}));
+    let project = s.project().unwrap();
+    project.assert_cooperative_graph_matches();
+
+    let mut graph = project.build_named_graph(None);
+    assert_eq!(graph.net_names(0), ["BUSY"]);
+    let members = graph.endpoints(0).count();
+    assert!(members >= 48);
+    let names = project.net_labels().iter().map(|label| (WireEndpoint::NetLabel(label.id), (1, label.name.clone()))).collect();
+    let (_, units) = crate::board::work::poll_counted(graph.assign_names_async(&names));
+    assert!(units >= 48, "naming one net of {members} members took only {units} units");
+    let (_, units) = crate::board::work::poll_counted(crate::nets::display::assign_async(project, &mut graph));
+    assert!(units >= 3 * 48, "displaying one net of {members} members took only {units} units");
+}
+
 /// Coincident contact markers share a net and join a wire through their coordinate, while a
 /// separate coordinate stays distinct until a route connects them.
 #[test]
@@ -131,6 +157,7 @@ fn coincident_markers_join_each_other_and_indexed_wire_contacts() {
         apply(&mut s, ADD, json!({"name":name,"style":"local","x_nm":0,"y_nm":y}));
     }
     let check = |p: &Project, wire_joined: bool, vertical_joined: bool| {
+        p.assert_cooperative_graph_matches();
         let ends = p.net_labels().iter().map(|l| WireEndpoint::NetLabel(l.id)).collect::<Vec<_>>();
         for graph in [p.electrical_connectivity(), p.sheet_local_named_connectivity()] {
             let a = graph.net_index_for_endpoint(ends[0]).unwrap();

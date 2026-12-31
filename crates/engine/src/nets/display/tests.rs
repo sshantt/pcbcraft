@@ -45,6 +45,32 @@ fn equal_scoped_names_qualify_all_members_and_extend_digest_collisions() {
     assert_eq!(names, ["Main::Net-(U3-OUT)~12345678aa", "Main::Net-(U3-OUT)~12345678bb", "Power::Net-(U3-OUT)"]);
 }
 
+/// The cooperative qualifier compares digest neighbours only; it must still give the synchronous
+/// names for shared prefixes, equal digests, fallbacks and authored names that look qualified.
+#[test]
+fn cooperative_qualification_matches_the_synchronous_names() {
+    let digest = |head: &str| format!("{head}{}", "0".repeat(64 - head.len()));
+    let rows = [
+        ("A", "Main", digest("12345678bb"), false),
+        ("A", "Main", digest("12345678aa"), false),
+        ("A", "Main", digest("12345678aabb"), false),
+        ("A", "Main", digest("ffff"), false),
+        ("A", "Main", digest("ffff"), false),
+        ("A", "Main", digest("99999999"), false),
+        ("A", "Power", digest("12345678aa"), false),
+        ("Main::A~99999999", "Main", digest("01"), false),
+        ("Unconnected", "", digest("02"), true),
+        ("Unconnected", "", digest("02"), true),
+        ("B", "Main", digest("03"), false),
+    ];
+    let names = || rows.iter().map(|row| row.0.to_owned()).collect::<Vec<_>>();
+    let paths = || rows.iter().map(|row| row.1.to_owned()).collect::<Vec<_>>();
+    let digests = || rows.iter().map(|row| row.2.clone()).collect::<Vec<_>>();
+    let fallback = rows.each_ref().map(|row| row.3);
+    let (cooperative, _) = crate::board::work::poll_counted(qualify_async(names(), paths(), digests(), &fallback));
+    assert_eq!(cooperative, qualify(names(), paths(), digests(), &fallback));
+}
+
 /// Sheet projections retain the qualification decision from the complete project.
 #[test]
 fn local_name_collisions_are_project_wide_and_explicit_aliases_sort_by_bytes() {
@@ -57,6 +83,7 @@ fn local_name_collisions_are_project_wide_and_explicit_aliases_sort_by_bytes() {
             .unwrap();
     }
     let project = s.project().unwrap();
+    project.assert_cooperative_graph_matches();
     let names: BTreeSet<_> = (0..project.electrical_connectivity().nets.len()).map(|i| project.electrical_connectivity().net_name(i)).collect();
     assert_eq!(names, BTreeSet::from(["Main::BUS".into(), "Power%2EA::BUS".into()]));
     for sheet in sheets {
@@ -181,6 +208,7 @@ fn hierarchical_port_aliases_use_the_child_occurrence_path() {
     let bend = crate::schematic::Point { x_nm: own.symbols()[0].pins()[0].x_nm, y_nm: parent_pin.at.y_nm };
     let symbol = own.symbols()[0].id();
     s.apply(crate::DRAW_WIRE,&json!({"sheet":root.id(),"from":{"symbol":symbol,"terminal":"1"},"to":{"sheet_pin":format!("label-{pin}")},"bends":[bend],"expected_revision":s.revision()})).unwrap();
+    s.project().unwrap().assert_cooperative_graph_matches();
     let graph = s.project().unwrap().electrical_connectivity();
     assert_eq!(
         (0..graph.nets.len()).map(|i| graph.net_name(i)).collect::<BTreeSet<_>>(),

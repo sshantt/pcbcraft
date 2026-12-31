@@ -304,8 +304,9 @@ impl Project {
     }
 
     /// Cooperatively populate and borrow `self.named_graph`, yielding once per symbol, wire,
-    /// marker, graph walk step, and display-name group so callers with a small per-step budget
-    /// never execute a whole-project synchronous graph build in one poll.
+    /// contact, graph edge and net member so callers with a small per-step budget never execute a
+    /// whole-project synchronous graph build in one poll. One sheet projection, one symbol's
+    /// terminal list and one wire's route points are each produced inside a single unit.
     pub(crate) async fn prepare_named_graph_async(&self) -> &Connectivity {
         if let Some(graph) = self.named_graph.get() {
             return graph;
@@ -336,7 +337,10 @@ impl Project {
                 };
                 for block in project.sheet_symbols() {
                     crate::board::work::yield_unit().await;
-                    links.extend(project.sheet_pins(block).map(|pin| [WireEndpoint::SheetPin(pin.label.id), WireEndpoint::Label(pin.label.id)]));
+                    for pin in project.sheet_pins(block) {
+                        crate::board::work::yield_unit().await;
+                        links.push([WireEndpoint::SheetPin(pin.label.id), WireEndpoint::Label(pin.label.id)]);
+                    }
                 }
                 project
                     .collect_sheet_named_links_async(&mut links, |end, name, global| {
@@ -351,6 +355,18 @@ impl Project {
         };
         crate::nets::display::assign_async(self, &mut graph).await;
         self.named_graph.get_or_init(|| graph)
+    }
+
+    /// Assert that the cooperative builder gives exactly the synchronous graph for this snapshot,
+    /// and return how many units it took.
+    #[cfg(test)]
+    pub(crate) fn assert_cooperative_graph_matches(&self) -> usize {
+        let mut cold = self.clone();
+        cold.named_graph = Arc::default();
+        let (graph, units) = crate::board::work::poll_counted(cold.prepare_named_graph_async());
+        // Debug output covers every field, including the private endpoint groups.
+        assert_eq!(format!("{graph:#?}"), format!("{:#?}", self.build_named_graph(None)));
+        units
     }
 
     /// Anchors that electrically join every wire through their point on this sheet.
@@ -549,7 +565,7 @@ impl Project {
     }
 
     /// Cooperative version of [`Self::collect_sheet_named_links`] (unfiltered) yielding once
-    /// per contact endpoint, marker, and wire.
+    /// per contact endpoint, marker, joined contact, wire segment and marker on a segment.
     async fn collect_sheet_named_links_async(
         &self,
         links: &mut Vec<[WireEndpoint; 2]>,
@@ -584,12 +600,22 @@ impl Project {
                 if contacts_joined.insert(coord) {
                     unjoined.remove(&representative);
                     if let Some(ends) = contacts.get(&coord) {
-                        links.extend(ends.iter().copied().filter(|other| *other != end).map(|other| [end, other]));
+                        for other in ends.iter().copied() {
+                            crate::board::work::yield_unit().await;
+                            if other != end {
+                                links.push([end, other]);
+                            }
+                        }
                     }
                 }
             } else {
                 if let Some(ends) = contacts.get(&coord) {
-                    links.extend(ends.iter().copied().filter(|other| port_contact(end, *other)).map(|other| [end, other]));
+                    for other in ends.iter().copied() {
+                        crate::board::work::yield_unit().await;
+                        if port_contact(end, other) {
+                            links.push([end, other]);
+                        }
+                    }
                 }
                 if representative != end && !contacts_joined.contains(&coord) {
                     unjoined.entry(representative).or_default().push(end);
@@ -599,12 +625,6 @@ impl Project {
         if by_xy.is_empty() {
             return;
         }
-        let mut join_route = |end, target| {
-            links.push([end, target]);
-            if let Some(others) = unjoined.remove(&end) {
-                links.extend(others.into_iter().map(|other| [end, other]));
-            }
-        };
         for wire in self.wires() {
             crate::board::work::yield_unit().await;
             let route = self.wire_path(wire);
@@ -612,9 +632,14 @@ impl Project {
             if let Some(first) = route.first()
                 && let Some(&end) = by_xy.get(&(first.x_nm, first.y_nm))
             {
-                join_route(end, target);
+                links.push([end, target]);
+                for other in unjoined.remove(&end).into_iter().flatten() {
+                    crate::board::work::yield_unit().await;
+                    links.push([end, other]);
+                }
             }
             for segment in route.windows(2) {
+                crate::board::work::yield_unit().await;
                 let (a, b) = (segment[0], segment[1]);
                 let (index, line, lo, hi) = if a.x_nm == b.x_nm {
                     (&by_xy, a.x_nm, a.y_nm.min(b.y_nm), a.y_nm.max(b.y_nm))
@@ -624,7 +649,12 @@ impl Project {
                     continue;
                 };
                 for (_, &end) in index.range((line, lo)..=(line, hi)) {
-                    join_route(end, target);
+                    crate::board::work::yield_unit().await;
+                    links.push([end, target]);
+                    for other in unjoined.remove(&end).into_iter().flatten() {
+                        crate::board::work::yield_unit().await;
+                        links.push([end, other]);
+                    }
                 }
             }
         }

@@ -721,6 +721,7 @@ fn a_commit_keeps_a_graph_equal_to_a_fresh_build_and_validates_once() {
         assert_eq!(cached.nets, fresh.nets, "{step}");
         assert_eq!(cached.names, fresh.names, "{step}");
         assert_eq!(cached.display_names, fresh.display_names, "{step}");
+        project.assert_cooperative_graph_matches();
         assert!(project.net_registry.has_records_proof(project), "{step}");
         project.net_registry.validate(project).unwrap();
     };

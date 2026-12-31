@@ -57,7 +57,8 @@ pub(super) fn plan(registry: &Registry, networks: &[Network]) -> Result<Plan, St
     Ok(Plan { records, networks: numbered })
 }
 
-/// Cooperative version of [`plan`] yielding once per registry record and network.
+/// Cooperative version of [`plan`] yielding once per registry record, network and
+/// candidate anchor. An ordered map replaces the final sort, which could not yield.
 pub(super) async fn plan_async(registry: &Registry, networks: &[Network]) -> Result<Plan, String> {
     let mut used = BTreeSet::new();
     for record in registry.records.iter() {
@@ -85,18 +86,24 @@ pub(super) async fn plan_async(registry: &Registry, networks: &[Network]) -> Res
             active.insert(&record.primary, record);
         }
     }
-    let mut order = Vec::new();
+    let mut order = BTreeMap::new();
     for (index, network) in networks.iter().enumerate() {
         crate::board::work::yield_unit().await;
         if network.meaningful() {
-            order.push((index, network));
+            order.insert((network.anchors.first(), index), network);
         }
     }
-    order.sort_by_key(|(_, network)| network.anchors.first());
     let mut numbered = vec![None; networks.len()];
-    for (index, network) in order {
-        crate::board::work::yield_unit().await;
-        numbered[index] = Some(match network.anchors.iter().find_map(|anchor| active.get(anchor)) {
+    for ((_, index), network) in order {
+        let mut record = None;
+        for anchor in &network.anchors {
+            crate::board::work::yield_unit().await;
+            record = active.get(anchor);
+            if record.is_some() {
+                break;
+            }
+        }
+        numbered[index] = Some(match record {
             Some(record) => records[&record.id],
             None => allocate(&mut last)?,
         });

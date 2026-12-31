@@ -2,10 +2,11 @@
 //!
 //! Executes the exact same `rules.explain` engine command exposed over MCP, cached per
 //! `(history_root, revision, board, object, mode)`, so Properties and MCP never diverge. On native
-//! targets, cold snapshot preparation and explanation run on a single coalescing background worker
+//! targets, cold snapshot preparation and explanation run on one coalescing background worker per view,
 //! with at most one replaceable pending request, cooperative cancellation between preparation
 //! slices when the snapshot changes, preparation reuse across object/mode changes on the same
-//! snapshot, and strict `(history_root, revision, board, object, mode)` stale-result checks.
+//! snapshot, and strict `(history_root, revision, board, object, mode)` stale-result checks. A panic
+//! during a request is caught and shown as an error in the section; the worker keeps serving.
 //! Browser builds fall back to bounded cooperative preparation (`AuthoredCopperPrep`).
 use crate::editor_view::ViewId;
 use egui::Ui;
@@ -24,6 +25,10 @@ use uuid::Uuid;
 /// Maximum cooperative preparation units advanced per render frame on browser builds.
 #[cfg(target_arch = "wasm32")]
 const COPPER_PREP_BUDGET: usize = 2048;
+
+/// Shown in place of an explanation when evaluating a request panicked on the worker.
+#[cfg(not(target_arch = "wasm32"))]
+const WORKER_STOPPED: &str = "Rule explanation worker stopped unexpectedly.";
 
 /// Cooperative preparation units per cancellation-check slice on the native background worker.
 #[cfg(not(target_arch = "wasm32"))]
@@ -85,17 +90,18 @@ struct TestHold {
     entered_cv: Condvar,
     released: Mutex<bool>,
     released_cv: Condvar,
+    /// Panic on the worker once released, standing in for a defect in preparation or evaluation.
+    fail: bool,
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 impl TestHold {
     fn new() -> Self {
-        Self {
-            entered: Mutex::new(false),
-            entered_cv: Condvar::new(),
-            released: Mutex::new(false),
-            released_cv: Condvar::new(),
-        }
+        Self { entered: Mutex::new(false), entered_cv: Condvar::new(), released: Mutex::new(false), released_cv: Condvar::new(), fail: false }
+    }
+
+    fn failing() -> Self {
+        Self { fail: true, ..Self::new() }
     }
 
     fn pause_worker(&self) {
@@ -181,7 +187,7 @@ impl ExplainWorker {
     fn run(shared: Arc<(Mutex<WorkerState>, Condvar)>) {
         let (lock, cv) = &*shared;
         loop {
-            let mut req = {
+            let req = {
                 let mut state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 while state.pending.is_none() && !state.shutdown {
                     state = cv.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -200,129 +206,148 @@ impl ExplainWorker {
                 req
             };
 
-            #[cfg(test)]
-            {
-                let hold = {
-                    let mut state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.hold.take()
-                };
-                if let Some(hold) = hold {
-                    hold.pause_worker();
+            let ctx = req.ctx.clone();
+            let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::serve(&shared, req)));
+            if served.is_err() {
+                let mut state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(key) = state.active_key.take()
+                    && !state.shutdown
+                    && state.pending.is_none()
+                {
+                    state.completed = Some((key, Err(WORKER_STOPPED.to_owned())));
+                    ctx.request_repaint();
                 }
             }
+        }
+    }
 
-            let mut prep = match req.prep_key.kind {
-                ExplainPrepKind::AuthorityOnly => AuthoredCopperPrep::new_authority_only(Arc::clone(&req.snapshot), req.target),
-                ExplainPrepKind::FullCopper => AuthoredCopperPrep::new(Arc::clone(&req.snapshot), req.target),
+    /// Prepare the snapshot in slices and publish one explanation. Returns without publishing when
+    /// the view closed or a newer request made this snapshot obsolete.
+    fn serve(shared: &(Mutex<WorkerState>, Condvar), mut req: WorkerRequest) {
+        let (lock, _) = shared;
+        #[cfg(test)]
+        {
+            let hold = {
+                let mut state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.hold.take()
             };
+            if let Some(hold) = hold {
+                hold.pause_worker();
+                assert!(!hold.fail, "injected worker failure");
+            }
+        }
 
-            let mut abandoned = false;
-            while !prep.is_done() {
-                let should_abandon = {
-                    let state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.shutdown
-                        || state.pending.as_ref().is_some_and(|next| {
-                            next.prep_key.history_root != req.prep_key.history_root
-                                || next.prep_key.revision != req.prep_key.revision
-                                || next.prep_key.board != req.prep_key.board
-                                || (next.prep_key.kind == ExplainPrepKind::FullCopper && req.prep_key.kind == ExplainPrepKind::AuthorityOnly)
-                        })
-                };
-                if should_abandon {
+        let mut prep = match req.prep_key.kind {
+            ExplainPrepKind::AuthorityOnly => AuthoredCopperPrep::new_authority_only(Arc::clone(&req.snapshot), req.target),
+            ExplainPrepKind::FullCopper => AuthoredCopperPrep::new(Arc::clone(&req.snapshot), req.target),
+        };
+
+        let mut abandoned = false;
+        while !prep.is_done() {
+            let should_abandon = {
+                let state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.shutdown
+                    || state.pending.as_ref().is_some_and(|next| {
+                        next.prep_key.history_root != req.prep_key.history_root
+                            || next.prep_key.revision != req.prep_key.revision
+                            || next.prep_key.board != req.prep_key.board
+                            || (next.prep_key.kind == ExplainPrepKind::FullCopper && req.prep_key.kind == ExplainPrepKind::AuthorityOnly)
+                    })
+            };
+            if should_abandon {
+                abandoned = true;
+                break;
+            }
+            let _ = prep.step(NATIVE_PREP_SLICE);
+        }
+
+        if abandoned {
+            let mut state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.active_key = None;
+            #[cfg(test)]
+            {
+                state.builds_abandoned += 1;
+            }
+            return;
+        }
+
+        #[cfg(test)]
+        {
+            let mut state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.builds_completed += 1;
+        }
+
+        // Reuse the just-warmed snapshot cache if a newer request on the same snapshot arrived.
+        loop {
+            let maybe_superseded = {
+                let mut state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.shutdown {
+                    state.active_key = None;
+                    return;
+                }
+                if let Some(next) = state.pending.as_ref() {
+                    let same_snapshot = next.prep_key.history_root == req.prep_key.history_root
+                        && next.prep_key.revision == req.prep_key.revision
+                        && next.prep_key.board == req.prep_key.board
+                        && (next.prep_key.kind == req.prep_key.kind || req.prep_key.kind == ExplainPrepKind::FullCopper);
+                    if same_snapshot {
+                        if let Some(next_req) = state.pending.take() {
+                            state.active_key = Some(next_req.key.clone());
+                            Some(Ok(next_req))
+                        } else {
+                            None
+                        }
+                    } else {
+                        state.active_key = None;
+                        Some(Err(()))
+                    }
+                } else {
+                    None
+                }
+            };
+            match maybe_superseded {
+                Some(Ok(next_req)) => {
+                    req = next_req;
+                }
+                Some(Err(())) => {
                     abandoned = true;
                     break;
                 }
-                let _ = prep.step(NATIVE_PREP_SLICE);
+                None => break,
             }
+        }
+        if abandoned {
+            return;
+        }
 
-            if abandoned {
-                let mut state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.active_key = None;
-                #[cfg(test)]
-                {
-                    state.builds_abandoned += 1;
-                }
-                continue;
-            }
+        let request = design_rules::ExplainRequest {
+            board: req.key.board,
+            mode: req.key.mode,
+            object: Some(req.key.object.clone()),
+            net: None,
+            part_instance: None,
+            object_kind: None,
+            layer: None,
+            at: None,
+            kind: None,
+            include_non_matching: false,
+        };
+        let response = req
+            .snapshot
+            .explain_design_rules(&request)
+            .map(|explanation| {
+                let mut result = json!(explanation);
+                result["revision"] = json!(req.key.revision);
+                result
+            })
+            .map_err(|error| error.to_string());
 
-            #[cfg(test)]
-            {
-                let mut state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.builds_completed += 1;
-            }
-
-            // Reuse the just-warmed snapshot cache if a newer request on the same snapshot arrived.
-            loop {
-                let maybe_superseded = {
-                    let mut state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if state.shutdown {
-                        state.active_key = None;
-                        return;
-                    }
-                    if let Some(next) = state.pending.as_ref() {
-                        let same_snapshot = next.prep_key.history_root == req.prep_key.history_root
-                            && next.prep_key.revision == req.prep_key.revision
-                            && next.prep_key.board == req.prep_key.board
-                            && (next.prep_key.kind == req.prep_key.kind || req.prep_key.kind == ExplainPrepKind::FullCopper);
-                        if same_snapshot {
-                            if let Some(next_req) = state.pending.take() {
-                                state.active_key = Some(next_req.key.clone());
-                                Some(Ok(next_req))
-                            } else {
-                                None
-                            }
-                        } else {
-                            state.active_key = None;
-                            Some(Err(()))
-                        }
-                    } else {
-                        None
-                    }
-                };
-                match maybe_superseded {
-                    Some(Ok(next_req)) => {
-                        req = next_req;
-                    }
-                    Some(Err(())) => {
-                        abandoned = true;
-                        break;
-                    }
-                    None => break,
-                }
-            }
-            if abandoned {
-                continue;
-            }
-
-            let request = design_rules::ExplainRequest {
-                board: req.key.board,
-                mode: req.key.mode,
-                object: Some(req.key.object.clone()),
-                net: None,
-                part_instance: None,
-                object_kind: None,
-                layer: None,
-                at: None,
-                kind: None,
-                include_non_matching: false,
-            };
-            let response = req
-                .snapshot
-                .explain_design_rules(&request)
-                .map(|explanation| {
-                    let mut result = json!(explanation);
-                    result["revision"] = json!(req.key.revision);
-                    result
-                })
-                .map_err(|error| error.to_string());
-
-            let ctx = req.ctx.clone();
-            let mut state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.active_key = None;
-            if !state.shutdown && state.pending.is_none() {
-                state.completed = Some((req.key, response));
-                ctx.request_repaint();
-            }
+        let ctx = req.ctx.clone();
+        let mut state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active_key = None;
+        if !state.shutdown && state.pending.is_none() {
+            state.completed = Some((req.key, response));
+            ctx.request_repaint();
         }
     }
 
@@ -338,8 +363,7 @@ impl ExplainWorker {
     fn is_working_on(&self, key: &CacheKey) -> bool {
         let (lock, _) = &*self.shared;
         let state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.pending.as_ref().is_some_and(|req| &req.key == key)
-            || (state.pending.is_none() && state.active_key.as_ref() == Some(key))
+        state.pending.as_ref().is_some_and(|req| &req.key == key) || (state.pending.is_none() && state.active_key.as_ref() == Some(key))
     }
 
     fn submit(&self, req: WorkerRequest) {
@@ -450,10 +474,7 @@ impl State {
                     ) {
                         Ok(worker) => self.worker = Some(worker),
                         Err(error) => {
-                            self.cache = Some(CacheEntry {
-                                key,
-                                response: Err(format!("Could not start rule explanation worker: {error}")),
-                            });
+                            self.cache = Some(CacheEntry { key, response: Err(format!("Could not start rule explanation worker: {error}")) });
                             return LoadState::Ready;
                         }
                     }
@@ -1076,5 +1097,98 @@ mod tests {
 
         let expected = session.execute(design_rules::EXPLAIN, &json!({"board": board, "object": pad_c, "mode": "full"})).unwrap();
         assert_eq!(state.cached_response().expect("latest payload displayed"), &expected);
+    }
+
+    /// A one-part board whose snapshot has cold preparation caches, with both pad addresses.
+    fn cold_pad_session() -> (Session, Uuid, [String; 2]) {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board": true})).unwrap();
+        for (command, mut params) in [
+            (pcbcraft_engine::INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2})),
+            (pcbcraft_engine::PLACE_SYMBOL, json!({"definition": "resistor", "x_nm": 0, "y_nm": 0})),
+        ] {
+            params["expected_revision"] = json!(session.revision());
+            session.apply(command, &params).unwrap();
+        }
+        let symbol = session.project().unwrap().symbols().last().unwrap().id();
+        let place = json!({"symbol": symbol, "definition": "resistor-0402", "mapping": {"1": "1", "2": "2"}, "x_nm": 10_000_000, "y_nm": 10_000_000, "expected_revision": session.revision()});
+        session.apply(pcbcraft_engine::PLACE_FOOTPRINT, &place).unwrap();
+        let baseline = json!({"expected_revision": session.revision()});
+        session.apply(INITIALIZE_BASELINE, &baseline).unwrap();
+        let view = session.project().unwrap().boards().next().unwrap();
+        let (board, footprint) = (view.target.board, view.footprint_ids().last().unwrap());
+        let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+        session.open_snapshot(decode_documents(&docs).unwrap().with_cold_explain_caches());
+        (session, board, [format!("{footprint}:1"), format!("{footprint}:2")])
+    }
+
+    /// Draw one frame of the section for `object` at the session's current revision.
+    fn frame(ctx: &egui::Context, state: &mut State, session: &mut Session, board: Uuid, object: &str) {
+        let revision = session.revision();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                state.show(ui, session, board, object, units::Unit::Mm, ViewId(1), revision);
+            });
+        });
+        output.textures_delta.clear();
+    }
+
+    /// Draw frames until the section holds a reply or an error, for at most two seconds.
+    fn settle(ctx: &egui::Context, state: &mut State, session: &mut Session, board: Uuid, object: &str) {
+        for _ in 0..1000 {
+            frame(ctx, state, session, board, object);
+            if state.cache.is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("the section stayed pending");
+    }
+
+    /// Changing the object and mode on one snapshot reuses the preparation already running: one
+    /// build serves the latest selection, and the superseded selection is never shown.
+    #[test]
+    fn native_worker_reuses_one_build_for_a_changed_selection_on_the_same_snapshot() {
+        let (mut session, board, [pad_a, pad_b]) = cold_pad_session();
+        let ctx = egui::Context::default();
+        pcbcraft_chrome::install(&ctx);
+        let hold = Arc::new(TestHold::new());
+        let mut state = State { next_hold: Some(Arc::clone(&hold)), ..State::default() };
+
+        frame(&ctx, &mut state, &mut session, board, &pad_a);
+        hold.wait_entered();
+        state.mode = Mode::Full;
+        frame(&ctx, &mut state, &mut session, board, &pad_b);
+        assert!(state.cache.is_none());
+        hold.release();
+        settle(&ctx, &mut state, &mut session, board, &pad_b);
+
+        assert_eq!(state.worker.as_ref().unwrap().stats(), (1, 1, 0), "one build must serve the changed selection");
+        let expected = session.execute(design_rules::EXPLAIN, &json!({"board": board, "object": pad_b, "mode": "full"})).unwrap();
+        assert_eq!(state.cached_response().expect("latest selection displayed"), &expected);
+    }
+
+    /// A panic while serving a request ends in a visible error rather than an endless pending
+    /// state, and the same worker still answers the next request.
+    #[test]
+    fn native_worker_panic_shows_an_error_and_the_next_request_succeeds() {
+        let (mut session, board, [pad_a, pad_b]) = cold_pad_session();
+        let ctx = egui::Context::default();
+        pcbcraft_chrome::install(&ctx);
+        let hold = Arc::new(TestHold::failing());
+        let mut state = State { next_hold: Some(Arc::clone(&hold)), ..State::default() };
+
+        frame(&ctx, &mut state, &mut session, board, &pad_a);
+        hold.wait_entered();
+        hold.release();
+        settle(&ctx, &mut state, &mut session, board, &pad_a);
+        assert_eq!(state.cache.as_ref().unwrap().response, Err(WORKER_STOPPED.to_owned()));
+
+        state.cache = None;
+        frame(&ctx, &mut state, &mut session, board, &pad_b);
+        settle(&ctx, &mut state, &mut session, board, &pad_b);
+        let expected = session.execute(design_rules::EXPLAIN, &json!({"board": board, "object": pad_b, "mode": "live"})).unwrap();
+        assert_eq!(state.cached_response().expect("the worker recovered"), &expected);
+        assert_eq!(state.worker.as_ref().unwrap().stats(), (2, 1, 0));
     }
 }

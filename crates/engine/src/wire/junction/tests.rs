@@ -990,6 +990,7 @@ fn a_terminal_repeated_across_units_keeps_the_branch_connected_like_the_committe
         DRAW_WIRE,
         json!({"from":j_at,"to":WireEndpoint::Terminal(pin_a).inspect(),"bends":[Point { x_nm: at_a.x_nm, y_nm: row }],"auto_heal":false}),
     );
+    s.project().unwrap().assert_cooperative_graph_matches();
     let junction = s.project().unwrap().junctions().find(|(_, at)| *at == j_at).unwrap().0;
     run(
         &mut s,
@@ -1073,6 +1074,7 @@ fn cross_sheet_unit_aliases_keep_the_branch_connected_like_the_committed_result(
             "auto_heal":false,
         }),
     );
+    s.project().unwrap().assert_cooperative_graph_matches();
     let junction = s.project().unwrap().for_sheet(sheet1).unwrap().junctions().find(|(_, at)| *at == j_at).unwrap().0;
     run(
         &mut s,

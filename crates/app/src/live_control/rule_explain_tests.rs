@@ -49,9 +49,8 @@ fn cold_live_rules_explain_defers_off_ui_thread_and_matches_headless() {
     assert!(!cold.has_cached_board_net_authority());
     assert!(!cold.has_cached_authored_copper());
     app.session.open_snapshot(cold);
-    app.live_control = Some(
-        LiveControl::start_with_waits(&ctx, Waits { command: Duration::from_millis(100), deferred: Duration::from_secs(10) }).unwrap(),
-    );
+    app.live_control =
+        Some(LiveControl::start_with_waits(&ctx, Waits { command: Duration::from_millis(100), deferred: Duration::from_secs(10) }).unwrap());
 
     #[cfg(feature = "performance-harness")]
     let _worker_lock = jobs::native_test_lock();
