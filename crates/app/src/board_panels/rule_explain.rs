@@ -850,7 +850,8 @@ fn kind_label(kind: &str) -> &str {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
     use pcbcraft_engine::{
