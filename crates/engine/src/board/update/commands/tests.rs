@@ -629,6 +629,86 @@ fn directive_transfer_blocks_mixed_class_and_scoped_rule_via_conflict() {
 }
 
 #[test]
+fn directive_transfer_blocks_mixed_class_pref_and_scoped_min_width_with_sizing_intent() {
+    let (mut s, request) = directive_fixture();
+    let project_value = request["project"].clone();
+    let project_id = s.project().unwrap().id();
+    let net_value = request["directives"][0]["net"].clone();
+    let net: Uuid = serde_json::from_value(net_value.clone()).unwrap();
+
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"Pref250Sized","rules":{"preferred_track_width_nm":250_000}}));
+    let sized_class = s.project().unwrap().net_classes().definitions.iter().find(|d| d.name == "Pref250Sized").unwrap().id;
+    edit(
+        &mut s,
+        crate::nets::intent::SET,
+        json!({
+            "version": 1,
+            "target": {"kind": "net_class", "project": project_id, "class": sized_class},
+            "intent": {"maximum_continuous_current": {"value": "1", "unit": "A"}, "allowed_temperature_rise": {"value": "10", "unit": "K"}}
+        }),
+    );
+
+    // Mixed class preferred_track_width_nm (250_000 nm) with sizing intent and scoped rule min_track_width_nm (500_000 nm)
+    // must still block Apply even when layerless derived sizing is inconclusive.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_value,"directives":[{"id":Uuid::from_u128(109),"net":net_value,"entries":[
+            {"kind":"class","class":sized_class},
+            {"kind":"rule","property":"min_track_width_nm","value_nm":500_000,"priority":10}
+        ]}]}),
+    );
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_arc = s.snapshot().unwrap();
+    let rev = s.revision();
+    let blocked = plan(&mut s);
+    assert_eq!(blocked["can_apply"], false, "{blocked}");
+    let conflicts = blocked["directives"]["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{blocked}");
+    let conflict = conflicts[0].as_str().unwrap();
+    assert!(conflict.contains(&net.to_string()), "{conflict}");
+    assert!(conflict.contains("preferred_track_width_nm") && conflict.contains("min_track_width_nm"), "{conflict}");
+    let sizing_warnings: Vec<_> = blocked["directives"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|m| m.contains("min_track_width_nm sizing") && m.contains("UNRESOLVED"))
+        .collect();
+    assert_eq!(sizing_warnings.len(), 1, "{blocked}");
+    assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":rev})).is_err());
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before_arc, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+    assert!(s.project().unwrap().design_rules().is_empty());
+
+    // Compatible control (200_000 nm min <= 250_000 nm preferred) passes preview with UNRESOLVED sizing warning and applies cleanly.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_value,"directives":[{"id":Uuid::from_u128(110),"net":net_value,"entries":[
+            {"kind":"class","class":sized_class},
+            {"kind":"rule","property":"min_track_width_nm","value_nm":200_000,"priority":10}
+        ]}]}),
+    );
+    let allowed = plan(&mut s);
+    assert_eq!(allowed["can_apply"], true, "{allowed}");
+    assert!(allowed["directives"]["conflicts"].as_array().unwrap().is_empty(), "{allowed}");
+    let allowed_warnings: Vec<_> = allowed["directives"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|m| m.contains("min_track_width_nm sizing") && m.contains("UNRESOLVED"))
+        .collect();
+    assert_eq!(allowed_warnings.len(), 1, "{allowed}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":allowed["plan_token"]}));
+    assert_eq!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.len(), 1);
+    assert_eq!(s.project().unwrap().design_rules().len(), 1);
+}
+
+#[test]
 fn directive_transfer_blocks_conflicting_class_working_voltages() {
     let (mut s, request) = directive_fixture();
     let project_value = request["project"].clone();

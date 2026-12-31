@@ -183,7 +183,7 @@ impl DirectiveReview {
                                     self.record_derived_width(net, derived);
                                 }
                             }
-                            if let Some(value_nm) = resolution.value_nm {
+                            if let Some(value_nm) = resolution.value_nm.or_else(|| resolution.winner.map(|rule| rule.value_nm)) {
                                 combined
                                     .entry(kind)
                                     .and_modify(|existing| {
