@@ -977,31 +977,23 @@ mod tests {
     /// preparation without stale cache replacement, and display only the latest payload.
     #[test]
     fn native_worker_coalesces_churn_and_abandons_obsolete_snapshots() {
-        use pcbcraft_engine::{
-            ADD_FOOTPRINT, ADD_SYMBOL, INITIALIZE_BASELINE, NEW_PROJECT, Session,
-            persistence::{decode_documents, encode_documents},
-        };
-
-        let mut session = Session::new();
+        let mut session = Session::default();
         let run_edit = |session: &mut Session, cmd: &str, mut params: Value| {
             params["expected_revision"] = json!(session.revision());
-            session.execute(cmd, &params).unwrap()
+            session.apply(cmd, &params).unwrap();
         };
-        session.execute(NEW_PROJECT, &json!({"create_board": true})).unwrap();
+        session.apply("project.new", &json!({"create_board": true})).unwrap();
+        run_edit(&mut session, pcbcraft_engine::INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2}));
         let mut placed_fps = Vec::new();
-        for i in 0..4 {
-            let sym = run_edit(
+        for i in 0..4_i64 {
+            run_edit(&mut session, pcbcraft_engine::PLACE_SYMBOL, json!({"definition": "resistor", "x_nm": i * 20_000_000, "y_nm": 0}));
+            let sym = session.project().unwrap().symbols().last().unwrap().id();
+            run_edit(
                 &mut session,
-                ADD_SYMBOL,
-                json!({"definition": "resistor", "at": {"x_nm": i * 20_000_000, "y_nm": 0}, "value": "10k"}),
+                pcbcraft_engine::PLACE_FOOTPRINT,
+                json!({"symbol": sym, "definition": "resistor-0402", "mapping": {"1": "1", "2": "2"}, "x_nm": 10_000_000 + i * 5_000_000, "y_nm": 10_000_000}),
             );
-            let component = sym["symbol"]["component"].as_u64().unwrap();
-            let fp = run_edit(
-                &mut session,
-                ADD_FOOTPRINT,
-                json!({"component": component, "definition": "0603", "at": {"x_nm": 10_000_000 + i * 5_000_000, "y_nm": 10_000_000}}),
-            );
-            placed_fps.push(fp["footprint"]["id"].as_str().unwrap().to_owned());
+            placed_fps.push(session.project().unwrap().boards().next().unwrap().footprint_ids().last().unwrap());
         }
         run_edit(&mut session, INITIALIZE_BASELINE, json!({}));
 

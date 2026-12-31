@@ -4,14 +4,14 @@
 use super::*;
 use craft_control::loopback::Connection;
 use pcbcraft_engine::{
-    ADD_FOOTPRINT, ADD_SYMBOL, INITIALIZE_BASELINE, NEW_PROJECT,
+    INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL,
     board::{
         track::take_synchronous_contact_builds,
-        update::take_terminal_net_index_builds,
+        update::{INITIALIZE_BASELINE, take_terminal_net_index_builds},
     },
     design_rules,
     net_labels::take_named_graph_builds,
-    nets::graph::{take_graph_builder_steps, take_sync_graph_builds},
+    nets::{take_graph_builder_steps, take_sync_graph_builds},
     persistence::{decode_documents, encode_documents},
 };
 
@@ -19,19 +19,20 @@ use pcbcraft_engine::{
 fn cold_live_rules_explain_defers_off_ui_thread_and_matches_headless() {
     let mut app = PcbApp::default();
     let ctx = egui::Context::default();
-    app.session.execute(NEW_PROJECT, &json!({"create_board": true})).unwrap();
+    app.session.apply("project.new", &json!({"create_board": true})).unwrap();
     let edit = |session: &mut Session, command, mut params: Value| {
         params["expected_revision"] = json!(session.revision());
-        session.execute(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"))
+        session.apply(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"));
     };
-    let sym = edit(&mut app.session, ADD_SYMBOL, json!({"definition": "resistor", "at": {"x_nm": 0, "y_nm": 0}, "value": "10k"}));
-    let component = sym["symbol"]["component"].as_u64().unwrap();
-    let fp = edit(
+    edit(&mut app.session, INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2}));
+    edit(&mut app.session, PLACE_SYMBOL, json!({"definition": "resistor", "x_nm": 0, "y_nm": 0}));
+    let sym = app.session.project().unwrap().symbols().last().unwrap().id();
+    edit(
         &mut app.session,
-        ADD_FOOTPRINT,
-        json!({"component": component, "definition": "0603", "at": {"x_nm": 10_000_000, "y_nm": 10_000_000}}),
+        PLACE_FOOTPRINT,
+        json!({"symbol": sym, "definition": "resistor-0402", "mapping": {"1": "1", "2": "2"}, "x_nm": 10_000_000, "y_nm": 10_000_000}),
     );
-    let fp_id = fp["footprint"]["id"].as_str().unwrap().to_owned();
+    let fp_id = app.session.project().unwrap().boards().next().unwrap().footprint_ids().last().unwrap();
     edit(&mut app.session, INITIALIZE_BASELINE, json!({}));
 
     let board = app.session.project().unwrap().board_target().unwrap().board;

@@ -178,7 +178,7 @@ impl BoardView<'_> {
         let mut nets = BTreeMap::new();
         let mut scoped_rules = Vec::new();
         for rule in set.scoped_rules.unwrap_or_default() {
-            let Scope { boards: board_ids, net_classes, nets: net_ids } = rule.scope;
+            let Scope { boards: board_ids, net_classes, nets: net_ids, .. } = rule.scope;
             let scope = Selectors {
                 boards: selectors(board_ids, &mut boards),
                 net_classes: net_classes.map(|ids| ids.into_iter().map(class_slot).collect::<Result<_, _>>()).transpose()?,
@@ -255,9 +255,16 @@ impl RuleTemplate {
         for rule in &self.scoped_rules {
             let Selectors { boards: board_slots, net_classes, nets: net_slots } = &rule.scope;
             net_classes.iter().flatten().try_for_each(check_class)?;
-            let scope = Scope { boards: term(board_slots), net_classes: term(net_classes), nets: term(net_slots) };
-            let draft =
-                Draft { name: "Template".into(), kind: rule.kind, scope, value_nm: rule.value_nm, priority: rule.priority, enabled: rule.enabled };
+            let scope = Scope { boards: term(board_slots), net_classes: term(net_classes), nets: term(net_slots), ..Scope::default() };
+            let draft = Draft {
+                name: "Template".into(),
+                kind: rule.kind,
+                scope,
+                value_nm: Some(rule.value_nm),
+                rule_set: None,
+                priority: rule.priority,
+                enabled: rule.enabled,
+            };
             draft.validate_fields()?;
             boards.extend(board_slots.iter().flatten().copied());
             nets.extend(net_slots.iter().flatten().copied());

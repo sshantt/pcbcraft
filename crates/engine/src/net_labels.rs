@@ -187,7 +187,7 @@ impl Project {
             if !sheet.net_labels.is_empty() || !sheet.labels.is_empty() {
                 return true;
             }
-            for symbol in &sheet.symbols {
+            for symbol in sheet.symbols.iter() {
                 crate::board::work::yield_unit().await;
                 if symbol.definition.units.len() > 1 || symbol.definition.power_terminal().is_some() {
                     return true;
@@ -312,13 +312,13 @@ impl Project {
         }
         let mut symbols = Vec::new();
         let mut wires = Vec::new();
-        for sheet in &self.sheets {
+        for sheet in self.sheets.iter() {
             crate::board::work::yield_unit().await;
-            for symbol in &sheet.symbols {
+            for symbol in sheet.symbols.iter() {
                 crate::board::work::yield_unit().await;
                 symbols.push(symbol.clone());
             }
-            for wire in &sheet.wires {
+            for wire in sheet.wires.iter() {
                 crate::board::work::yield_unit().await;
                 wires.push(wire.clone());
             }

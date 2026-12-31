@@ -1867,42 +1867,18 @@ fn pad_probe_faces_for_matches_full_footprint_with_multi_pad_copper_artwork() {
 #[test]
 fn cooperative_prep_bounds_cold_named_graph_unassigned_vias_and_unused_ties() {
     use crate::{
-        ADD_FOOTPRINT, ADD_SYMBOL, ADD_VIA, INITIALIZE_BASELINE, NEW_PROJECT,
+        ADD_VIA,
         board::track::AuthoredCopperPrep,
         net_labels::take_named_graph_builds,
-        nets::graph::take_sync_graph_builds,
+        nets::take_sync_graph_builds,
         persistence::{decode_documents, encode_documents},
     };
 
-    let mut session = Session::new();
-    let run_edit = |session: &mut Session, cmd: &str, mut params: Value| {
-        params["expected_revision"] = json!(session.revision());
-        session.execute(cmd, &params).unwrap()
-    };
-    session.execute(NEW_PROJECT, &json!({"create_board": true})).unwrap();
-    for i in 0..4 {
-        let sym = run_edit(
-            &mut session,
-            ADD_SYMBOL,
-            json!({"definition": "resistor", "at": {"x_nm": i * 20_000_000, "y_nm": 0}, "value": "10k"}),
-        );
-        let component = sym["symbol"]["component"].as_u64().unwrap();
-        run_edit(
-            &mut session,
-            ADD_FOOTPRINT,
-            json!({"component": component, "definition": "0603", "at": {"x_nm": 10_000_000 + i * 5_000_000, "y_nm": 10_000_000}}),
-        );
-    }
-    run_edit(&mut session, INITIALIZE_BASELINE, json!({}));
-
-    let board = session.project().unwrap().board_target().unwrap().board;
+    let mut session = routed_fixture();
+    let board = board_id(&session);
     // Add 32 unassigned vias so the via-intent check must yield cooperatively.
     for i in 0..32 {
-        run_edit(
-            &mut session,
-            ADD_VIA,
-            json!({"board": board, "at": {"x_nm": 5_000_000 + i * 1_000_000, "y_nm": 25_000_000}}),
-        );
+        edit(&mut session, ADD_VIA, json!({"board": board, "at": {"x_nm": 5_000_000 + i * 1_000_000, "y_nm": 25_000_000}})).unwrap();
     }
 
     let docs = encode_documents(session.snapshot().unwrap()).unwrap();
