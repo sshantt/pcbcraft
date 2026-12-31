@@ -532,13 +532,14 @@ fn directive_shared_classes_net_retarget_retired_delete_and_malformed_applied_re
     assert_eq!(p2.net_registry.record(net0).unwrap().class_bindings.len(), 1);
     assert_eq!(p2.net_registry.record(net4).unwrap().class_bindings.len(), 1);
 
-    // Test backward-compatible reopen when applied_directives is absent from an older board.json,
+    // Test backward-compatible reopen of a format 103 board.json, which has no applied_directives,
     // and refusal of malformed applied_directives records.
     let mut docs = encode_documents(p2.clone()).unwrap();
     let board_path = docs.keys().find(|k| k.ends_with("board.json")).cloned().unwrap();
     let stored: Value = serde_json::from_slice(&docs[&board_path]).unwrap();
     let mut legacy = stored.clone();
     legacy.as_object_mut().unwrap().remove("applied_directives");
+    legacy["format"] = json!("pcbcraft-board/103");
     docs.insert(board_path.clone(), serde_json::to_vec(&legacy).unwrap());
     let legacy_reopened = decode_documents(&docs).unwrap();
     assert!(legacy_reopened.board.applied_directives.is_empty());
