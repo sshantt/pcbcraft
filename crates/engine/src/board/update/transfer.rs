@@ -10,6 +10,7 @@ use crate::{
     nets::{ClassBinding, Pair},
 };
 use serde::Serialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -454,18 +455,48 @@ impl DirectiveReview {
                     }
                 }
             }
+            if let Some(message) = next.working_voltage_conflict(net)
+                && !self.conflicts.contains(&message)
+            {
+                self.conflicts.push(message);
+            }
         }
     }
 
     /// Resolve final staged rules for every affected net across live and full modes so
-    /// incompatible dimensions (such as min > max) block full Apply before mutation.
+    /// incompatible dimensions (such as min > max, including across authored class bounds and
+    /// scoped rules) and conflicting class sizing targets block full Apply before mutation, while
+    /// missing or unverified sizing inputs stay visible as UNRESOLVED warnings.
     fn check_staged_rules(&mut self, next: &Project, board: Uuid, affected_nets: &BTreeSet<Uuid>) {
         let mut seen = BTreeSet::new();
         for &net in affected_nets {
+            let authored_class_values = self.authored_class_values(next, net);
+            let mut derived_checked = false;
             for mode in [Mode::Live, Mode::Full] {
+                let mut combined = authored_class_values.clone();
                 for kind in RULE_KINDS {
                     match next.resolve_design_rule(board, Some(net), kind, mode) {
                         Ok(resolution) => {
+                            if kind == Property::MinTrackWidthNm && !derived_checked {
+                                derived_checked = true;
+                                if let Some(derived) = &resolution.derived {
+                                    self.record_derived_width(net, derived);
+                                }
+                            }
+                            if let Some(value_nm) = resolution.value_nm.or_else(|| resolution.winner.map(|rule| rule.value_nm)) {
+                                combined
+                                    .entry(kind)
+                                    .and_modify(|existing| {
+                                        *existing = if kind.is_preference() {
+                                            value_nm
+                                        } else if kind.is_maximum() {
+                                            (*existing).min(value_nm)
+                                        } else {
+                                            (*existing).max(value_nm)
+                                        };
+                                    })
+                                    .or_insert(value_nm);
+                            }
                             for conflict in resolution.conflicts {
                                 if seen.insert((net, conflict.properties.clone(), conflict.message)) {
                                     let dims: Vec<_> = conflict.properties.iter().map(|p| p.as_str()).collect();
@@ -481,7 +512,91 @@ impl DirectiveReview {
                         }
                     }
                 }
+                for (properties, message) in crate::net_classes::relationships(&combined) {
+                    if seen.insert((net, properties.clone(), message)) {
+                        let dims: Vec<_> = properties.iter().map(|p| p.as_str()).collect();
+                        self.conflicts.push(format!("{net}: {message} ({})", dims.join(", ")));
+                    }
+                }
             }
+        }
+    }
+
+    /// Collect effective dimensional values explicitly authored by the net's final staged classes
+    /// (excluding board defaults and built-ins) for cross-checking against scoped design rules.
+    fn authored_class_values(&self, next: &Project, net: Uuid) -> BTreeMap<Property, i64> {
+        let Some(record) = next.net_registry.record(net) else {
+            return BTreeMap::new();
+        };
+        let mut classes: Vec<_> = record.class_bindings.iter().map(|b| b.class).collect();
+        classes.sort();
+        classes.dedup();
+        if classes.is_empty() {
+            return BTreeMap::new();
+        }
+        let Ok(result) = next.resolve_net_classes(&classes, next.board_target()) else {
+            return BTreeMap::new();
+        };
+        let mut values = BTreeMap::new();
+        for (property, value) in result.values {
+            let Some(value_nm) = value else {
+                continue;
+            };
+            let has_class = result
+                .contributions
+                .get(&property)
+                .is_some_and(|list| list.iter().any(|c| matches!(c.source, crate::net_classes::Source::Class { .. })));
+            if has_class {
+                values.insert(property, value_nm);
+            }
+        }
+        values
+    }
+
+    /// Surface the staged minimum-width derived status once per affected net. Conflicting class
+    /// sizing targets block full Apply; missing, unreviewed or layer-dependent inputs stay
+    /// visible as UNRESOLVED warnings without blocking ordinary unverified transfer.
+    fn record_derived_width(&mut self, net: Uuid, derived: &Value) {
+        let source = if let Some(classes) = derived["source"]["net_classes"].as_array() {
+            let ids: Vec<_> = classes.iter().filter_map(Value::as_str).collect();
+            match ids.as_slice() {
+                [] => "net classes".to_owned(),
+                [only] => format!("class {only}"),
+                many => format!("classes {}", many.join(", ")),
+            }
+        } else if let Some(owner) = derived["source"]["net"].as_str() {
+            format!("net {owner}")
+        } else {
+            "authored intent".to_owned()
+        };
+        match derived["status"].as_str() {
+            Some("conflicting_classes") => {
+                self.conflicts.push(format!(
+                    "{net}: conflicting current/temperature sizing targets across {source}; set matching class inputs or an explicit net intent."
+                ));
+            }
+            Some("incomplete_intent") => {
+                let missing = match (derived["current_a"].is_null(), derived["rise_k"].is_null()) {
+                    (true, false) => "maximum_continuous_current",
+                    (false, true) => "allowed_temperature_rise",
+                    _ => "maximum_continuous_current and allowed_temperature_rise",
+                };
+                self.messages.push(format!("{net}: min_track_width_nm sizing UNRESOLVED ({source}) — missing {missing}."));
+            }
+            Some("layer_required") => {
+                let current = derived["current_a"].as_str().unwrap_or("?");
+                let rise = derived["rise_k"].as_str().unwrap_or("?");
+                self.messages.push(format!(
+                    "{net}: min_track_width_nm sizing ({current} A, {rise} K, {source}) UNRESOLVED — needs copper layer and stackup thickness."
+                ));
+            }
+            Some("needs_review") => {
+                self.messages.push(format!("{net}: min_track_width_nm sizing UNRESOLVED ({source}) — sizing intent needs review after net split."));
+            }
+            Some(status) => {
+                self.messages.push(format!("{net}: min_track_width_nm sizing UNRESOLVED ({source}) — {status}."));
+            }
+            None => {}
         }
     }
 

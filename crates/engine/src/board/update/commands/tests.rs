@@ -92,6 +92,81 @@ fn directive_transfer_previews_and_persists_one_scoped_transaction() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Accepted electrical targets save as board/103 and are refused under any other header. A removal
+/// limit and the pad-override marker stay beside them, byte accounting matches the encoder, and an
+/// update that clears the targets returns the board to its earlier format.
+#[test]
+fn directive_transfer_versions_accepted_targets_in_the_board_format() {
+    use crate::persistence::{CURRENT_BOARD_FORMAT, Documents, ENTRY_POINT, document_format, omitted_board_bytes, test_board_path};
+    let (mut s, request) = directive_fixture();
+    let earlier = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = test_board_path(&earlier);
+    let format = |documents: &Documents, path: &str| document_format(&documents[path]).unwrap();
+    assert_eq!(format(&earlier, &path), CURRENT_BOARD_FORMAT);
+    edit(&mut s, crate::directives::SET, request.clone());
+    let review = plan(&mut s);
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":review["plan_token"]}));
+
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(format(&saved, &path), "pcbcraft-board/103");
+    assert_eq!(format(&saved, ENTRY_POINT), "pcbcraft-project/90");
+    let reopened = decode_documents(&saved).unwrap();
+    assert!(crate::persistence::has_current_write_formats(&saved, &reopened));
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    let refusal = |change: &dyn Fn(&mut Value)| {
+        let mut documents = saved.clone();
+        let mut board: Value = serde_json::from_slice(&documents[&path]).unwrap();
+        change(&mut board);
+        documents.insert(path.clone(), serde_json::to_vec(&board).unwrap());
+        decode_documents(&documents).map(drop).unwrap_err()
+    };
+    let paired = "electrical_targets and pcbcraft-board/103 require each other";
+    for header in ["pcbcraft-board/102", CURRENT_BOARD_FORMAT] {
+        let error = refusal(&|board| board["format"] = json!(header));
+        assert!(error.contains(paired), "{header}: {error}");
+    }
+    let error = refusal(&|board| drop(board.as_object_mut().unwrap().remove("electrical_targets")));
+    assert!(error.contains(paired), "{error}");
+    let error = refusal(&|board| board["electrical_targets"] = json!([]));
+    assert!(error.contains("nonempty list"), "{error}");
+
+    for marker in [false, true] {
+        let mut full = crate::Project::clone(s.project().unwrap());
+        Arc::make_mut(&mut full.board).pad_override_format = marker;
+        let mut stripped = full.clone();
+        Arc::make_mut(&mut stripped.board).electrical_targets = Arc::default();
+        let omitted = omitted_board_bytes(&full.board, &stripped.board).unwrap();
+        let full = encode_documents(Arc::new(full)).unwrap();
+        let stripped = encode_documents(Arc::new(stripped)).unwrap();
+        assert_eq!(omitted, full[&path].len() - stripped[&path].len(), "marker {marker}");
+        let board: Value = serde_json::from_slice(&full[&path]).unwrap();
+        assert_eq!(board["pad_override_format"], if marker { json!(true) } else { Value::Null });
+        let reopened = decode_documents(&full).unwrap();
+        assert_eq!(reopened.board.pad_override_format, marker);
+        assert_eq!(encode_documents(reopened).unwrap(), full);
+    }
+
+    edit(&mut s, crate::SET_REMOVAL_LIMIT, json!({"limit":11}));
+    let limited = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(format(&limited, &path), "pcbcraft-board/103");
+    let reopened = decode_documents(&limited).unwrap();
+    assert_eq!(reopened.board.removal_limit, Some(11));
+    assert_eq!(encode_documents(reopened).unwrap(), limited);
+
+    edit(&mut s, crate::directives::SET, json!({"project":request["project"],"directives":[]}));
+    let review = plan(&mut s);
+    assert_eq!(review["can_apply"], true, "{review}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":review["plan_token"]}));
+    assert!(s.project().unwrap().board.electrical_targets.is_empty());
+    let cleared = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(format(&cleared, &path), "pcbcraft-board/102");
+    edit(&mut s, crate::SET_REMOVAL_LIMIT, json!({"limit":10}));
+    let cleared = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(format(&cleared, &path), format(&earlier, &path));
+    assert_eq!(format(&cleared, ENTRY_POINT), format(&earlier, ENTRY_POINT));
+}
+
 #[test]
 fn directive_transfer_defers_for_partial_apply_and_reports_missing_terminals() {
     let (mut s, mut request) = directive_fixture();
@@ -1327,6 +1402,351 @@ fn directive_transfer_resolves_complementary_classes_regardless_of_order() {
     }
 }
 
+#[test]
+fn directive_transfer_blocks_conflicting_class_sizing_and_warns_on_missing_inputs() {
+    let (mut s, request) = directive_fixture();
+    let project_value = request["project"].clone();
+    let project_id = s.project().unwrap().id();
+    let scope = s.project().unwrap().net_scope();
+    let net_value = request["directives"][0]["net"].clone();
+    let net: Uuid = serde_json::from_value(net_value.clone()).unwrap();
+
+    for name in ["Sizing1A", "Sizing2A", "Sizing1AMatch", "SizingPartial"] {
+        edit(&mut s, crate::net_classes::CREATE, json!({"name":name,"rules":{}}));
+    }
+    let class_id = |s: &Session, name: &str| s.project().unwrap().net_classes().definitions.iter().find(|d| d.name == name).unwrap().id;
+    let c_1a = class_id(&s, "Sizing1A");
+    let c_2a = class_id(&s, "Sizing2A");
+    let c_1a_match = class_id(&s, "Sizing1AMatch");
+    let c_partial = class_id(&s, "SizingPartial");
+
+    let set_intent = |s: &mut Session, target: Value, intent: Value| {
+        edit(s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":intent}));
+    };
+    let class_target = |class: Uuid| json!({"kind":"net_class","project":project_id,"class":class});
+    let sizing_1a = json!({"maximum_continuous_current":{"value":"1","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    let sizing_2a = json!({"maximum_continuous_current":{"value":"2","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    let sizing_partial = json!({"maximum_continuous_current":{"value":"1","unit":"A"}});
+    set_intent(&mut s, class_target(c_1a), sizing_1a.clone());
+    set_intent(&mut s, class_target(c_2a), sizing_2a);
+    set_intent(&mut s, class_target(c_1a_match), sizing_1a);
+    set_intent(&mut s, class_target(c_partial), sizing_partial);
+
+    // Conflicting class sizing targets (1 A / 10 K vs 2 A / 10 K) block full Apply without mutation.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_value,"directives":[{"id":Uuid::from_u128(101),"net":net_value,"entries":[
+            {"kind":"class","class":c_1a},
+            {"kind":"class","class":c_2a}
+        ]}]}),
+    );
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_arc = s.snapshot().unwrap();
+    let rev = s.revision();
+    let blocked = plan(&mut s);
+    assert_eq!(blocked["can_apply"], false, "{blocked}");
+    let conflicts = blocked["directives"]["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{blocked}");
+    let conflict = conflicts[0].as_str().unwrap();
+    assert!(conflict.contains(&net.to_string()), "{conflict}");
+    assert!(conflict.contains(&c_1a.to_string()) && conflict.contains(&c_2a.to_string()), "{conflict}");
+    assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":rev})).is_err());
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before_arc, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+
+    // Missing sizing input surfaces an UNRESOLVED warning without blocking unverified impedance transfer.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_value,"directives":[{"id":Uuid::from_u128(102),"net":net_value,"entries":[
+            {"kind":"class","class":c_partial},
+            {"kind":"impedance","target_milliohms":50000}
+        ]}]}),
+    );
+    let warning = plan(&mut s);
+    assert_eq!(warning["can_apply"], true, "{warning}");
+    assert!(warning["directives"]["conflicts"].as_array().unwrap().is_empty(), "{warning}");
+    let messages = warning["directives"]["messages"].as_array().unwrap();
+    let sizing_warnings: Vec<_> = messages.iter().filter_map(Value::as_str).filter(|m| m.contains("min_track_width_nm sizing UNRESOLVED")).collect();
+    assert_eq!(sizing_warnings.len(), 1, "{warning}");
+    assert!(sizing_warnings[0].contains(&c_partial.to_string()), "{warning}");
+    assert!(sizing_warnings[0].contains("allowed_temperature_rise"), "{warning}");
+    assert!(messages.iter().filter_map(Value::as_str).any(|m| m.contains("50000 mΩ UNRESOLVED")), "{warning}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":warning["plan_token"]}));
+    assert_eq!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.len(), 1);
+    assert_eq!(s.project().unwrap().board.electrical_targets.len(), 1);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+
+    // Matching class sizing targets pass preview with an UNRESOLVED layer warning and apply both classes.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_value,"directives":[{"id":Uuid::from_u128(103),"net":net_value,"entries":[
+            {"kind":"class","class":c_1a},
+            {"kind":"class","class":c_1a_match}
+        ]}]}),
+    );
+    let matching = plan(&mut s);
+    assert_eq!(matching["can_apply"], true, "{matching}");
+    assert!(matching["directives"]["conflicts"].as_array().unwrap().is_empty(), "{matching}");
+    let matching_warnings: Vec<_> = matching["directives"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|m| m.contains("min_track_width_nm sizing"))
+        .collect();
+    assert_eq!(matching_warnings.len(), 1, "{matching}");
+    assert!(matching_warnings[0].contains("UNRESOLVED"), "{matching}");
+    assert!(matching_warnings[0].contains(&c_1a.to_string()) && matching_warnings[0].contains(&c_1a_match.to_string()), "{matching}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":matching["plan_token"]}));
+    let assigned: BTreeSet<_> = s.project().unwrap().net_registry.record(net).unwrap().class_bindings.iter().map(|b| b.class).collect();
+    assert_eq!(assigned, BTreeSet::from([c_1a, c_1a_match]));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+
+    // An explicit net-level sizing override resolves the class disagreement and allows Apply.
+    let net_target = json!({"kind":"net","address":{"project":project_id,"scope":scope,"net":net}});
+    set_intent(
+        &mut s,
+        net_target,
+        json!({"maximum_continuous_current":{"value":"1.5","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}}),
+    );
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_value,"directives":[{"id":Uuid::from_u128(104),"net":net_value,"entries":[
+            {"kind":"class","class":c_1a},
+            {"kind":"class","class":c_2a}
+        ]}]}),
+    );
+    let overridden = plan(&mut s);
+    assert_eq!(overridden["can_apply"], true, "{overridden}");
+    assert!(overridden["directives"]["conflicts"].as_array().unwrap().is_empty(), "{overridden}");
+    let override_warnings: Vec<_> = overridden["directives"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|m| m.contains("min_track_width_nm sizing"))
+        .collect();
+    assert_eq!(override_warnings.len(), 1, "{overridden}");
+    assert!(override_warnings[0].contains("1.5 A") && override_warnings[0].contains("UNRESOLVED"), "{overridden}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":overridden["plan_token"]}));
+    let assigned: BTreeSet<_> = s.project().unwrap().net_registry.record(net).unwrap().class_bindings.iter().map(|b| b.class).collect();
+    assert_eq!(assigned, BTreeSet::from([c_1a, c_2a]));
+}
+
+#[test]
+fn directive_transfer_blocks_mixed_class_and_scoped_rule_via_conflict() {
+    let (mut s, request) = directive_fixture();
+    let project_value = request["project"].clone();
+    let net_value = request["directives"][0]["net"].clone();
+    let net: Uuid = serde_json::from_value(net_value.clone()).unwrap();
+
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"ViaCap700","rules":{"max_via_diameter_nm":700_000}}));
+    let cap_class = s.project().unwrap().net_classes().definitions.iter().find(|d| d.name == "ViaCap700").unwrap().id;
+
+    // Mixed class max (700_000 nm) and scoped rule min (800_000 nm) on the same net blocks Apply without mutation.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_value,"directives":[{"id":Uuid::from_u128(105),"net":net_value,"entries":[
+            {"kind":"class","class":cap_class},
+            {"kind":"rule","property":"min_via_diameter_nm","value_nm":800_000,"priority":10}
+        ]}]}),
+    );
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_arc = s.snapshot().unwrap();
+    let rev = s.revision();
+    let blocked = plan(&mut s);
+    assert_eq!(blocked["can_apply"], false, "{blocked}");
+    let conflicts = blocked["directives"]["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{blocked}");
+    let conflict = conflicts[0].as_str().unwrap();
+    assert!(conflict.contains(&net.to_string()), "{conflict}");
+    assert!(conflict.contains("min_via_diameter_nm") && conflict.contains("max_via_diameter_nm"), "{conflict}");
+    assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":rev})).is_err());
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before_arc, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+    assert!(s.project().unwrap().design_rules().is_empty());
+
+    // Compatible control (650_000 nm min <= 700_000 nm max) passes preview and applies cleanly.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_value,"directives":[{"id":Uuid::from_u128(106),"net":net_value,"entries":[
+            {"kind":"class","class":cap_class},
+            {"kind":"rule","property":"min_via_diameter_nm","value_nm":650_000,"priority":10}
+        ]}]}),
+    );
+    let allowed = plan(&mut s);
+    assert_eq!(allowed["can_apply"], true, "{allowed}");
+    assert!(allowed["directives"]["conflicts"].as_array().unwrap().is_empty(), "{allowed}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":allowed["plan_token"]}));
+    assert_eq!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.len(), 1);
+    assert_eq!(s.project().unwrap().design_rules().len(), 1);
+}
+
+#[test]
+fn directive_transfer_blocks_mixed_class_pref_and_scoped_min_width_with_sizing_intent() {
+    let (mut s, request) = directive_fixture();
+    let project_value = request["project"].clone();
+    let project_id = s.project().unwrap().id();
+    let net_value = request["directives"][0]["net"].clone();
+    let net: Uuid = serde_json::from_value(net_value.clone()).unwrap();
+
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"Pref250Sized","rules":{"preferred_track_width_nm":250_000}}));
+    let sized_class = s.project().unwrap().net_classes().definitions.iter().find(|d| d.name == "Pref250Sized").unwrap().id;
+    edit(
+        &mut s,
+        crate::nets::intent::SET,
+        json!({
+            "version": 1,
+            "target": {"kind": "net_class", "project": project_id, "class": sized_class},
+            "intent": {"maximum_continuous_current": {"value": "1", "unit": "A"}, "allowed_temperature_rise": {"value": "10", "unit": "K"}}
+        }),
+    );
+
+    // Mixed class preferred_track_width_nm (250_000 nm) with sizing intent and scoped rule min_track_width_nm (500_000 nm)
+    // must still block Apply even when layerless derived sizing is inconclusive.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_value,"directives":[{"id":Uuid::from_u128(109),"net":net_value,"entries":[
+            {"kind":"class","class":sized_class},
+            {"kind":"rule","property":"min_track_width_nm","value_nm":500_000,"priority":10}
+        ]}]}),
+    );
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_arc = s.snapshot().unwrap();
+    let rev = s.revision();
+    let blocked = plan(&mut s);
+    assert_eq!(blocked["can_apply"], false, "{blocked}");
+    let conflicts = blocked["directives"]["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{blocked}");
+    let conflict = conflicts[0].as_str().unwrap();
+    assert!(conflict.contains(&net.to_string()), "{conflict}");
+    assert!(conflict.contains("preferred_track_width_nm") && conflict.contains("min_track_width_nm"), "{conflict}");
+    let sizing_warnings: Vec<_> = blocked["directives"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|m| m.contains("min_track_width_nm sizing") && m.contains("UNRESOLVED"))
+        .collect();
+    assert_eq!(sizing_warnings.len(), 1, "{blocked}");
+    assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":rev})).is_err());
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before_arc, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+    assert!(s.project().unwrap().design_rules().is_empty());
+
+    // Compatible control (200_000 nm min <= 250_000 nm preferred) passes preview with UNRESOLVED sizing warning and applies cleanly.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_value,"directives":[{"id":Uuid::from_u128(110),"net":net_value,"entries":[
+            {"kind":"class","class":sized_class},
+            {"kind":"rule","property":"min_track_width_nm","value_nm":200_000,"priority":10}
+        ]}]}),
+    );
+    let allowed = plan(&mut s);
+    assert_eq!(allowed["can_apply"], true, "{allowed}");
+    assert!(allowed["directives"]["conflicts"].as_array().unwrap().is_empty(), "{allowed}");
+    let allowed_warnings: Vec<_> = allowed["directives"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|m| m.contains("min_track_width_nm sizing") && m.contains("UNRESOLVED"))
+        .collect();
+    assert_eq!(allowed_warnings.len(), 1, "{allowed}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":allowed["plan_token"]}));
+    assert_eq!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.len(), 1);
+    assert_eq!(s.project().unwrap().design_rules().len(), 1);
+}
+
+#[test]
+fn directive_transfer_blocks_conflicting_class_working_voltages() {
+    let (mut s, request) = directive_fixture();
+    let project_value = request["project"].clone();
+    let project_id = s.project().unwrap().id();
+    let net_value = request["directives"][0]["net"].clone();
+    let net: Uuid = serde_json::from_value(net_value.clone()).unwrap();
+
+    for name in ["Volt5V", "Volt12V", "Volt5VMatch"] {
+        edit(&mut s, crate::net_classes::CREATE, json!({"name":name,"rules":{}}));
+    }
+    let class_id = |s: &Session, name: &str| s.project().unwrap().net_classes().definitions.iter().find(|d| d.name == name).unwrap().id;
+    let c_5v = class_id(&s, "Volt5V");
+    let c_12v = class_id(&s, "Volt12V");
+    let c_5v_match = class_id(&s, "Volt5VMatch");
+
+    let set_voltage = |s: &mut Session, class: Uuid, volts: &str| {
+        edit(
+            s,
+            crate::nets::intent::SET,
+            json!({
+                "version": 1,
+                "target": {"kind": "net_class", "project": project_id, "class": class},
+                "intent": {"working_voltage": {"magnitude": {"value": volts, "unit": "V"}, "basis": "dc", "reference": {"kind": "earth"}}}
+            }),
+        );
+    };
+    set_voltage(&mut s, c_5v, "5");
+    set_voltage(&mut s, c_12v, "12");
+    set_voltage(&mut s, c_5v_match, "5");
+
+    // Conflicting working voltages (5 V vs 12 V DC to earth) block full Apply without mutation.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_value,"directives":[{"id":Uuid::from_u128(107),"net":net_value,"entries":[
+            {"kind":"class","class":c_5v},
+            {"kind":"class","class":c_12v}
+        ]}]}),
+    );
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_arc = s.snapshot().unwrap();
+    let rev = s.revision();
+    let blocked = plan(&mut s);
+    assert_eq!(blocked["can_apply"], false, "{blocked}");
+    let conflicts = blocked["directives"]["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{blocked}");
+    let conflict = conflicts[0].as_str().unwrap();
+    assert!(conflict.contains(&net.to_string()), "{conflict}");
+    assert!(conflict.contains(&c_5v.to_string()) && conflict.contains(&c_12v.to_string()), "{conflict}");
+    assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":rev})).is_err());
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before_arc, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+
+    // Agreeing working voltages (5 V and 5 V DC to earth) pass preview and apply both classes.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_value,"directives":[{"id":Uuid::from_u128(108),"net":net_value,"entries":[
+            {"kind":"class","class":c_5v},
+            {"kind":"class","class":c_5v_match}
+        ]}]}),
+    );
+    let allowed = plan(&mut s);
+    assert_eq!(allowed["can_apply"], true, "{allowed}");
+    assert!(allowed["directives"]["conflicts"].as_array().unwrap().is_empty(), "{allowed}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":allowed["plan_token"]}));
+    let assigned: BTreeSet<_> = s.project().unwrap().net_registry.record(net).unwrap().class_bindings.iter().map(|b| b.class).collect();
+    assert_eq!(assigned, BTreeSet::from([c_5v, c_5v_match]));
+}
+
 /// Update PCB keeps a local override across a revision whose pad is unchanged.
 /// The preview identifies overrides that Apply cannot carry and leaves the board untouched.
 #[test]
@@ -1521,6 +1941,29 @@ fn stage_parts(session: &mut Session, count: u64, assign: bool) -> Vec<u64> {
             id
         })
         .collect()
+}
+
+/// Keep a deferred addition across two selective accepts, then introduce a new change.
+#[test]
+fn compare_outstanding_agrees_with_mixed_revision_update() {
+    let mut session = initialized();
+    let ids = stage_parts(&mut session, 5, true);
+    let first = plan(&mut session);
+    let choices = &first["change_choices"];
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":first["plan_token"],"exclude_changes":[choices[2]["id"],choices[4]["id"]]}));
+    edit(&mut session, PLACE_RESISTOR, json!({"x_nm":100_000_000,"y_nm":0}));
+    let second = plan(&mut session);
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":second["plan_token"],"exclude_changes":[second["change_choices"][0]["id"]]}));
+    edit(&mut session, PLACE_RESISTOR, json!({"x_nm":120_000_000,"y_nm":0}));
+    let expected = plan(&mut session);
+    let before = session.snapshot().unwrap();
+    let comparison = crate::board::diff::design::outstanding(&before, before.board_target().unwrap()).unwrap();
+    assert_eq!(json!(comparison.changes), expected["changes"]);
+    assert_eq!(comparison.changes.components.len(), 3);
+    assert_eq!(comparison.changes.components[0].component(), ids[2]);
+    assert_eq!(comparison.changes.blockers.len(), 2);
+    assert_eq!(session.board_update_report().unwrap(), expected);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
 /// Leave one of five independent changes pending across save/reopen, with exactly one undo step.
@@ -2902,3 +3345,222 @@ fn complete_report_limit_is_enforced_without_retaining_payload() {
 
 mod annotation;
 mod eligibility;
+
+/// Build an accepted board of the requested size using only project, schematic and PCB commands.
+fn removal_fixture(accepted_parts: u64, connected: bool) -> Session {
+    let mut session = super::super::tests::fixture();
+    stage_parts(&mut session, accepted_parts - 2, true);
+    if connected {
+        let symbols = &session.project().unwrap().symbols;
+        let (first, second) = (symbols[0].id(), symbols[1].id());
+        edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+    }
+    edit(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
+    session
+}
+
+/// Delete schematic symbols, leaving their accepted board predecessors pending review.
+fn stage_removals(session: &mut Session, count: usize) {
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().take(count).map(|symbol| symbol.id()).collect();
+    assert_eq!(symbols.len(), count);
+    for symbol in symbols {
+        edit(session, DELETE_SYMBOL, json!({"symbol":symbol}));
+    }
+}
+
+/// Removing 30% is refused through both Apply modes without confirmation, with no
+/// authored mutation. The same plan can be explicitly confirmed and undone in one step.
+#[test]
+fn removal_safety_refuses_thirty_percent_without_confirmation() {
+    let mut session = removal_fixture(40, false);
+    stage_removals(&mut session, 12);
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    session.open_snapshot(decode_documents(&saved).unwrap());
+    let report = plan(&mut session);
+    let parts = report["removal_safety"]["parts"].as_array().unwrap();
+    assert_eq!(report["removal_safety"]["limit"], 10);
+    let accepted = session.project().unwrap().board.baseline.as_ref().unwrap();
+    let removed: Vec<_> = accepted
+        .components
+        .iter()
+        .filter(|(id, _)| !session.project().unwrap().components.contains_key(id))
+        .map(|(id, part)| (format!("component-{id}"), part.reference.clone()))
+        .collect();
+    assert_eq!(removed.len(), 12);
+    assert_eq!(parts.len(), removed.len());
+    for (part, (id, reference)) in parts.iter().zip(removed) {
+        assert_eq!(part["part_id"], id);
+        assert_eq!(part["reference"], reference);
+    }
+    let token = &report["plan_token"];
+    let revision = session.revision();
+    let before = session.snapshot().unwrap();
+    for mut params in [json!({}), json!({"exclude_changes":[]}), json!({"confirm_removals":false})] {
+        params["plan_token"] = token.clone();
+        params["expected_revision"] = json!(revision);
+        let error = session.apply(APPLY_UPDATE, &params).unwrap_err();
+        assert!(error.to_string().contains("remove 12 of 40 accepted parts (limit 10)"), "{error}");
+        assert_eq!(session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.board_update_report().unwrap(), report);
+    }
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":token,"confirm_removals":true}));
+    assert_eq!(session.revision(), revision + 1);
+    let accepted = session.snapshot().unwrap();
+    assert_eq!(accepted.board.baseline.as_ref().unwrap().components.len(), 28);
+    assert!(accepted.board.footprints().is_empty());
+    assert!(session.cached_board_update().is_none());
+    let updated = encode_documents(accepted).unwrap();
+    assert_eq!(encode_documents(decode_documents(&updated).unwrap()).unwrap(), updated);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// Both parameter validation and execution accept integer-valued JSON floats, not truncation or saturation.
+#[test]
+fn removal_limit_accepts_only_whole_numbers_in_range() {
+    let mut session = initialized();
+    for limit in [0, 11, u32::MAX, 10] {
+        edit(&mut session, crate::SET_REMOVAL_LIMIT, json!({"limit":f64::from(limit)}));
+        assert_eq!(plan(&mut session)["removal_safety"]["limit"], limit);
+    }
+    assert_eq!(session.project().unwrap().board.removal_limit, None);
+    let revision = session.revision();
+    for limit in [json!(-1.0), json!(11.5), json!(4294967296.0), json!(4294967296_u64), json!("11"), Value::Null] {
+        let result = session.apply(crate::SET_REMOVAL_LIMIT, &json!({"limit":limit,"expected_revision":revision}));
+        assert!(matches!(result, Err(CommandError::InvalidParams(_))), "limit: {limit}");
+        assert_eq!(session.revision(), revision);
+    }
+}
+
+/// The fixed limit survives reopening, while undo and reset recover the original bytes.
+#[test]
+fn removal_limit_round_trip_and_inclusive_boundary() {
+    let mut session = removal_fixture(44, false);
+    stage_removals(&mut session, 11);
+    let original = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(plan(&mut session)["removal_safety"]["limit"], 10);
+    edit(&mut session, crate::SET_REMOVAL_LIMIT, json!({"limit":11}));
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_ne!(original, saved);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
+    session.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    let report = plan(&mut session);
+    assert_eq!(report["removal_safety"]["limit"], 11);
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"]}));
+    session.apply("edit.undo", &json!({})).unwrap();
+    edit(&mut session, crate::SET_REMOVAL_LIMIT, json!({"limit":10}));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
+}
+
+/// Preview and Apply exclusions compose, and the reported list is precisely the reviewed subset.
+#[test]
+fn removal_safety_applies_only_the_retained_parts() {
+    let mut session = removal_fixture(6, false);
+    stage_removals(&mut session, 4);
+    edit(&mut session, crate::SET_REMOVAL_LIMIT, json!({"limit":2}));
+    let full = plan(&mut session);
+    let parts = full["removal_safety"]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 4);
+    edit(&mut session, PREVIEW_UPDATE, json!({"exclude_changes":[parts[0]["choice"]]}));
+    let report = session.board_update_report().unwrap();
+    assert_eq!(report["removal_safety"]["parts"], json!(&parts[1..]));
+    let token = &report["plan_token"];
+    let error = session.apply(APPLY_UPDATE, &json!({"plan_token":token,"expected_revision":session.revision()})).unwrap_err();
+    assert!(error.to_string().contains("remove 3 of 6"), "{error}");
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":token,"exclude_changes":[parts[1]["choice"]]}));
+    let residual = plan(&mut session);
+    let pending = residual["removal_safety"]["parts"].as_array().unwrap();
+    assert_eq!(pending.len(), 2);
+    for (remaining, deferred) in pending.iter().zip(parts) {
+        assert_eq!(remaining["part_id"], deferred["part_id"]);
+    }
+}
+
+/// Count parts, not checkboxes. Deferring a shared choice omits both connected removals.
+#[test]
+fn removal_safety_counts_each_part_in_a_selected_group() {
+    let mut session = removal_fixture(20, true);
+    stage_removals(&mut session, 11);
+    let report = plan(&mut session);
+    let choices = &report["change_choices"];
+    let group = &choices[0]["id"];
+    assert_eq!(*group, choices[1]["id"]);
+    let revision = session.revision();
+    let error =
+        session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"exclude_changes":[],"expected_revision":revision})).unwrap_err();
+    assert!(error.to_string().contains("remove 11 of 20 accepted parts (limit 10)"), "{error}");
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[group]}));
+    let residual = plan(&mut session);
+    assert_eq!(residual["removal_safety"]["parts"].as_array().unwrap().len(), 2);
+    assert_eq!(session.project().unwrap().board.footprints().len(), 2);
+}
+
+/// Editing the removal limit changes no copper, so boards with arcs or teardrops accept it,
+/// preserve that geometry across save/reopen, and undo cleanly back to the original bytes.
+#[test]
+fn removal_limit_can_be_edited_on_boards_with_arcs_and_teardrops() {
+    use crate::board::{arc, setup, teardrop};
+    use crate::{ADD_DRAWING, ADD_TRACKS, ADD_VIA, schematic::Point};
+
+    for arc in [true, false] {
+        let mut s = initialized();
+        edit(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+        let board = s.project().unwrap().board_target().unwrap().board;
+        let layer = s.project().unwrap().board_setup().unwrap().copper_stack().next().unwrap().layer;
+        if arc {
+            let track = arc::ArcTrack {
+                id: Uuid::from_u128(0xa11c),
+                layer,
+                width_nm: 250_000,
+                center: Point { x_nm: 0, y_nm: 0 },
+                start: Point { x_nm: 5_000_000, y_nm: 0 },
+                end: Point { x_nm: 0, y_nm: 5_000_000 },
+                direction: arc::Direction::Clockwise,
+            };
+            edit(&mut s, arc::SET_ARCS, json!({"board":board,"arcs":[track]}));
+            assert_eq!(s.project().unwrap().board.arcs.len(), 1);
+        } else {
+            let outline = s.project().unwrap().board_setup().unwrap().layers().iter().find(|l| l.purpose == setup::LayerPurpose::Outline).unwrap().id;
+            let raw = [(-5_000_000, -5_000_000), (5_000_000, -5_000_000), (5_000_000, 5_000_000), (-5_000_000, 5_000_000)];
+            let corners = raw.map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+            edit(&mut s, ADD_DRAWING, json!({"board":board,"layer":outline,"points":corners,"closed":true,"stroke_nm":10_000}));
+            let via_at = Point { x_nm: 0, y_nm: 0 };
+            let end = Point { x_nm: 600_000, y_nm: 0 };
+            edit(&mut s, ADD_VIA, json!({"board":board,"at":via_at,"via_diameter_nm":500_000,"via_drill_nm":300_000}));
+            edit(&mut s, ADD_TRACKS, json!({"board":board,"layer":layer,"width_nm":100_000,"points":[via_at,end]}));
+            let physical = s.project().unwrap().boards().next().unwrap();
+            let record = teardrop::Record {
+                id: Uuid::from_u128(0xd20f),
+                via: physical.vias()[0].id,
+                track: physical.tracks()[0].id,
+                parameters: teardrop::Parameters { length: teardrop::Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+            };
+            edit(&mut s, teardrop::EDIT_TEARDROPS, json!({"board":board,"edits":{"add":[record],"remove":[]}}));
+            assert_eq!(s.project().unwrap().board.teardrops, vec![record]);
+        }
+
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        edit(&mut s, crate::SET_REMOVAL_LIMIT, json!({"board":board,"limit":4}));
+        assert_eq!(s.project().unwrap().board.removal_limit, Some(4), "arc {arc}");
+        if arc {
+            assert_eq!(s.project().unwrap().board.arcs.len(), 1);
+        } else {
+            assert_eq!(s.project().unwrap().board.teardrops.len(), 1);
+        }
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        let reopened = decode_documents(&saved).unwrap();
+        assert_eq!(reopened.board.removal_limit, Some(4), "arc {arc}");
+        if arc {
+            assert_eq!(reopened.board.arcs.len(), 1);
+        } else {
+            assert_eq!(reopened.board.teardrops.len(), 1);
+        }
+        assert_eq!(encode_documents(reopened).unwrap(), saved, "arc {arc}");
+
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before, "arc {arc}");
+    }
+}

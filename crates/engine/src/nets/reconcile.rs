@@ -14,9 +14,7 @@ use uuid::Uuid;
 /// Allocate one net at the current record count. The collision set also reserves pair UUIDs,
 /// but those do not consume net-record capacity.
 pub(super) fn allocate(net_count: usize, ids: &mut BTreeSet<Uuid>) -> Result<Uuid, CommandError> {
-    if net_count >= MAX_RECORDS {
-        return Err(CommandError::Unavailable("Net identity registry is full.".into()));
-    }
+    crate::limits::check("net_records", MAX_RECORDS, net_count + 1).map_err(CommandError::Unavailable)?;
     for _ in 0..4 {
         let id = crate::fresh_id()?;
         if ids.insert(id) {
@@ -81,10 +79,10 @@ fn is_named_network(network: &Network) -> bool {
     !network.names.is_empty() || network.anchors.first().is_some_and(|anchor| anchor.kind != AnchorKind::Terminal)
 }
 
-/// Collect persistent net IDs referenced by differential pairs, unresolved ambiguity choices,
-/// authored working-voltage references (on nets or net classes) or board objects in `before`, so
-/// an unnamed network carrying such references is never treated as a disposable anonymous network
-/// during merge reconciliation.
+/// Collect persistent net IDs referenced by schematic directives, differential pairs, unresolved
+/// ambiguity choices, authored working-voltage references (on nets or net classes) or board
+/// objects in `before`, so an unnamed network carrying such references is never treated as a
+/// disposable anonymous network during merge reconciliation.
 fn collect_referenced_ids(before: &Project, registry: &Registry, old_scope: Scope) -> BTreeSet<Uuid> {
     let mut ids = BTreeSet::new();
     for rule in before.design_rules() {
@@ -153,11 +151,11 @@ impl<'a> RetainContext<'a> {
     /// When multiple parents join, an existing named net still retains its ID if it is the sole
     /// named parent, `chosen` selects `after_index` as its continuation, and every other parent is
     /// a wholly absorbed unnamed network (not split into another result) without authored net
-    /// intent, class bindings, appearance overrides or external references (pairs, ambiguity
-    /// branches, working-voltage references, zones, explicit vias or matching groups). Joins
-    /// between two named nets, two unnamed nets, any splitting unnamed parent, or any unnamed net with
-    /// authored state or external references remain real merges and receive a fresh ID with
-    /// lineage to all sources.
+    /// intent, class bindings, appearance overrides or external references (schematic directive
+    /// targets, pairs, ambiguity branches, working-voltage references, zones, explicit vias or
+    /// matching groups). Joins between two named nets, two unnamed nets, any splitting unnamed
+    /// parent, or any unnamed net with authored state or external references remain real merges
+    /// and receive a fresh ID with lineage to all sources.
     fn source(&mut self, after_index: usize, parents: &[usize]) -> Option<&'a Record> {
         if let &[source] = parents {
             return self.by_source.get(&source).filter(|record| self.chosen.get(&record.id) == Some(&Some(after_index)));
@@ -328,14 +326,15 @@ impl Project {
     /// Validate a unit transfer's exact electrical continuation, including connected appearances
     /// of shared pins. Unlike an ordinary wire edit, a transfer may replace every anchor of a
     /// net; identity follows the verified endpoint correspondence, not the old owner number.
-    pub(crate) fn rekey_nets(&mut self, before: &Project, pins: &BTreeMap<Terminal, Terminal>) -> Result<(), CommandError> {
+    /// `action` starts a refusal, such as "Package completion".
+    pub(crate) fn rekey_nets(&mut self, before: &Project, pins: &BTreeMap<Terminal, Terminal>, action: &str) -> Result<(), CommandError> {
         let old = Graph::build(before).map_err(CommandError::InvalidParams)?;
         let new = Graph::build(self).map_err(CommandError::InvalidParams)?;
         let remap = |endpoint| match endpoint {
             WireEndpoint::Terminal(pin) => WireEndpoint::Terminal(pins.get(&pin).copied().unwrap_or(pin)),
             _ => endpoint,
         };
-        let changed = || CommandError::InvalidParams("Completing these packages would change connectivity, including shared terminals.".into());
+        let changed = || CommandError::InvalidParams(format!("{action} would change connectivity, including shared terminals."));
         if old.endpoints.len() != new.endpoints.len() || old.networks.len() != new.networks.len() {
             return Err(changed());
         }
@@ -370,7 +369,7 @@ impl Project {
             .filter_map(|record| old.network(&record.primary))
             .collect();
         if old.networks.iter().enumerate().any(|(index, network)| network.meaningful() && !numbered.contains(&index)) {
-            return Err(CommandError::InvalidParams("Package completion requires persisted net identities and numbers.".into()));
+            return Err(CommandError::InvalidParams(format!("{action} requires persisted net identities and numbers.")));
         }
         for record in Arc::make_mut(&mut registry.records) {
             if matches!(record.state, State::Active {}) {
@@ -406,9 +405,14 @@ impl Project {
     ///
     /// Wholly joining one or more anonymous, unauthored networks (not split across multiple
     /// results, and with no authored name, class bindings, authored intent, appearance override or
-    /// external pair/ambiguity/voltage/board references) into a single named net whose chosen
-    /// continuation is the resulting network retains that named net's persistent ID and retires
-    /// the absorbed anonymous records as merged into it.
+    /// external schematic-directive/pair/ambiguity/voltage/board references) into a single named
+    /// net whose chosen continuation is the resulting network retains that named net's persistent
+    /// ID and retires the absorbed anonymous records as merged into it.
+    ///
+    /// Stored schematic directives retain their original target net IDs; any declaration targeting
+    /// a net that splits or merges during reconciliation is marked `topology_changed = true` in
+    /// `schematic_directives` so it requires explicit review even if its primary anchor kept the
+    /// UUID.
     ///
     /// Board zones and explicit via assignments on an identity this edit retires with a unique
     /// active successor (a merge or an explicit ambiguity resolution) follow that successor in
@@ -429,7 +433,8 @@ impl Project {
         Ok(())
     }
 
-    /// Reconcile the registry itself; see [`Self::reconcile_nets`] for the contract.
+    /// Reconcile the net registry and flag affected `schematic_directives`; see
+    /// [`Self::reconcile_nets`] for the contract.
     fn reconcile_registry(&mut self, before: Option<&Project>, relocated: &BTreeMap<Anchor, Anchor>) -> Result<(), CommandError> {
         let Some(before) = before.filter(|before| before.same_document(self)) else {
             return self.net_registry.validate(self).map_err(CommandError::InvalidParams);
@@ -643,11 +648,20 @@ impl Project {
                     (branches.len() > 1 || branches.iter().any(|&branch| sources[branch].len() > 1)).then_some(record.id)
                 })
                 .collect();
+            let affects = |d: &crate::directives::Directive| !d.topology_changed && d.targets().any(|id| changed.contains(&id));
             if !changed.is_empty() {
-                let targets = &mut Arc::make_mut(&mut self.board).electrical_targets;
-                for directive in Arc::make_mut(&mut self.schematic_directives).iter_mut().chain(Arc::make_mut(targets)) {
-                    if directive.targets().any(|id| changed.contains(&id)) {
-                        directive.topology_changed = true;
+                if self.schematic_directives.iter().any(affects) {
+                    for directive in Arc::make_mut(&mut self.schematic_directives) {
+                        if affects(directive) {
+                            directive.topology_changed = true;
+                        }
+                    }
+                }
+                if self.board.electrical_targets.iter().any(affects) {
+                    for directive in Arc::make_mut(&mut Arc::make_mut(&mut self.board).electrical_targets) {
+                        if affects(directive) {
+                            directive.topology_changed = true;
+                        }
                     }
                 }
             }
