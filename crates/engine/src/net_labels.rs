@@ -350,8 +350,7 @@ impl Project {
             graph
         };
         crate::nets::display::assign_async(self, &mut graph).await;
-        let _ = self.named_graph.set(graph);
-        self.named_graph.get().expect("named_graph populated")
+        self.named_graph.get_or_init(|| graph)
     }
 
     /// Anchors that electrically join every wire through their point on this sheet.

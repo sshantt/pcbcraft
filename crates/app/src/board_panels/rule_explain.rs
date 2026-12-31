@@ -189,7 +189,9 @@ impl ExplainWorker {
                 if state.shutdown {
                     return;
                 }
-                let req = state.pending.take().expect("pending request present");
+                let Some(req) = state.pending.take() else {
+                    continue;
+                };
                 state.active_key = Some(req.key.clone());
                 #[cfg(test)]
                 {
@@ -263,9 +265,12 @@ impl ExplainWorker {
                             && next.prep_key.board == req.prep_key.board
                             && (next.prep_key.kind == req.prep_key.kind || req.prep_key.kind == ExplainPrepKind::FullCopper);
                         if same_snapshot {
-                            let next_req = state.pending.take().expect("pending present");
-                            state.active_key = Some(next_req.key.clone());
-                            Some(Ok(next_req))
+                            if let Some(next_req) = state.pending.take() {
+                                state.active_key = Some(next_req.key.clone());
+                                Some(Ok(next_req))
+                            } else {
+                                None
+                            }
                         } else {
                             state.active_key = None;
                             Some(Err(()))
