@@ -21,8 +21,8 @@ use crate::{
     directives::{AppliedClass, AppliedDirectives, AppliedPair, AppliedRule, Entry},
     nets::{ClassBinding, Pair, State},
     persistence::{
-        COMMENT_FLAG_FORMATS, Documents, SIMULATION_SETUP_PATH, UNUSED_DOCUMENT, decode_documents, encode_documents, newest_format,
-        oldest_written_format, simulation_setup_flagged,
+        COMMENT_FLAG_FORMATS, Documents, SIMULATION_SETUP_PATH, UNUSED_DOCUMENT, decode_documents, decode_merge_trial, encode_documents,
+        newest_format, oldest_written_format, simulation_setup_flagged,
     },
 };
 use serde_json::{Value, json};
@@ -320,10 +320,11 @@ fn drop_linked_models(merged: &Parsed, documents: &mut Documents) {
 }
 
 /// Decode the merged documents, dropping each `restored` library file that the project turns out
-/// not to use, until it opens or fails for another reason. That error is returned.
+/// not to use, until it opens or fails for another reason. That error is returned. The board may
+/// still have the header of the directive ownership that [`merge`] carries outside the documents.
 fn decode_pruned(documents: &mut Documents, restored: &BTreeSet<String>) -> Result<Arc<Project>, String> {
     loop {
-        let error = match decode_documents(documents) {
+        let error = match decode_merge_trial(documents) {
             Ok(project) => return Ok(project),
             Err(error) => error,
         };

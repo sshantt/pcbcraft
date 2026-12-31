@@ -983,7 +983,7 @@ fn tied_plane_keeps_drill_limits_and_blind_vias() {
 
 /// Outline-tied planes persist under board format 101 (`TIED_PLANE_BOARD_FORMAT`), keeping untied
 /// boards byte-identical on earlier formats, refusing `outline_tie` in formats < 101, refusing
-/// format 101 without any tied zone, refusing format 104 as newer, coexisting with format-103
+/// format 101 without any tied zone, refusing format 105 as newer, coexisting with format-103
 /// electrical targets, format-102 removal limits, format-94 readable text and format-88 solder mask rules, and reverting format
 /// when broken.
 #[test]
@@ -1014,7 +1014,7 @@ fn tied_plane_persists_in_board_format_101_and_reverts_when_broken() {
     let reopened = decode_documents(&tied_docs).unwrap();
     assert_eq!(encode_documents(reopened).unwrap(), tied_docs);
 
-    // Earlier formats refuse outline_tie; format 101 without a tied zone is refused; format 104 is newer.
+    // Earlier formats refuse outline_tie; format 101 without a tied zone is refused; format 105 is newer.
     let relabel = |docs: &crate::persistence::Documents, from: &str, to: &str| {
         let mut copy = docs.clone();
         let text = String::from_utf8(copy[&path].clone()).unwrap().replacen(from, to, 1);
@@ -1026,8 +1026,8 @@ fn tied_plane_persists_in_board_format_101_and_reverts_when_broken() {
     assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/88").contains("solder mask rules require board format pcbcraft-board/88"));
     assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, READABLE_TEXT_BOARD_FORMAT).contains("requires a non-default silkscreen text_readability"));
     assert!(relabel(&untied_docs, &baseline_format, TIED_PLANE_BOARD_FORMAT).contains("format 101 requires a zone tied to the Board Outline"));
-    let newer = relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/104");
-    assert!(newer.contains("saved by a newer PCBCraft in format pcbcraft-board/104; this version reads formats up to pcbcraft-board/103"));
+    let newer = relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/105");
+    assert!(newer.contains("saved by a newer PCBCraft in format pcbcraft-board/105; this version reads formats up to pcbcraft-board/104"));
 
     // Coexists with a non-default removal limit under format 102, validates stored ties there, and
     // reverts byte-identically to format 101 when the limit returns to default.

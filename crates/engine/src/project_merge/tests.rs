@@ -675,6 +675,9 @@ fn directive_merge_omits_empty_ownership_and_keeps_independent_additions() {
     assert!(empty.board.applied_directives.is_empty());
     assert!(empty.design_rules().is_empty());
     assert!(empty.net_registry.record(nets[1]).unwrap().class_bindings.is_empty());
+    let format = |documents: &Documents| board(&parse(documents).unwrap()).unwrap()["format"].clone();
+    assert_eq!(format(&both), "pcbcraft-board/104");
+    assert_eq!(format(&merged.documents), format(&seed));
 
     // One copy omits the entire record while the other adds a membership.
     let removed = with_applied_directives(&rule_only, json!([]));
@@ -731,6 +734,48 @@ fn directive_merge_combines_disjoint_rules_classes_and_pairs_by_identity() {
     assert_eq!(project.board.applied_directives, expected.board.applied_directives);
     assert_eq!(project.design_rules(), expected.design_rules());
     assert_eq!(project.differential_pairs(), expected.differential_pairs());
+}
+
+/// The merge opens its trial under format 104 without the ownership it carries separately, and the
+/// result has the format its own records need, in both merge orders.
+#[test]
+fn directive_merge_selects_the_board_format_of_the_merged_ownership() {
+    let (seed, nets, class) = directive_merge_seed();
+    let format = |documents: &Documents| board(&parse(documents).unwrap()).unwrap()["format"].as_str().unwrap().to_owned();
+    let request = |id: u128, net: usize, entry: Value| json!({"id":uuid::Uuid::from_u128(id),"net":nets[net],"entries":[entry]});
+    let rule = request(1, 0, json!({"kind":"rule","property":"clearance_nm","value_nm":250_000,"priority":7}));
+    let membership = request(2, 1, json!({"kind":"class","class":class}));
+    let target = request(3, 2, json!({"kind":"impedance","target_milliohms":50_000}));
+    let with_rule = with_applied_directives(&seed, json!([rule]));
+    let with_class = with_applied_directives(&seed, json!([membership]));
+    let with_target = with_applied_directives(&seed, json!([target]));
+    let with_both = with_applied_directives(&with_rule, json!([rule, target]));
+    let released = with_applied_directives(&with_rule, json!([]));
+    let earlier = format(&seed);
+    assert_eq!([&with_rule, &with_class, &with_target, &with_both].map(format), [104, 104, 103, 104].map(|n| format!("pcbcraft-board/{n}")));
+    assert_eq!(format(&released), earlier);
+
+    // Neither copy edits the board, so its document is not one the merge may relabel.
+    let first = edited(&with_rule, |session| apply(session, crate::net_classes::CREATE, json!({"name":"Slow","rules":{}})));
+    let second = edited(&with_rule, |session| apply(session, crate::sheets::CREATE_SHEET, json!({"name":"Second"})));
+    assert_eq!(board(&parse(&first).unwrap()), board(&parse(&second).unwrap()));
+
+    for (base, left, right, expected, rules, classes, targets) in [
+        (&seed, &with_rule, &with_class, "pcbcraft-board/104", 1, 1, 0),
+        (&seed, &with_rule, &with_target, "pcbcraft-board/104", 1, 0, 1),
+        (&with_rule, &released, &with_both, "pcbcraft-board/103", 0, 0, 1),
+        (&with_rule, &first, &second, "pcbcraft-board/104", 1, 0, 0),
+    ] {
+        for (ours, theirs) in [(left, right), (right, left)] {
+            let merged = merge(base, ours, theirs, None).unwrap();
+            assert_eq!(format(&merged.documents), expected);
+            let project = decode_documents(&merged.documents).unwrap();
+            let applied = &project.board.applied_directives;
+            assert_eq!((applied.rules.len(), applied.classes.len(), project.board.electrical_targets.len()), (rules, classes, targets));
+            assert_eq!(project.design_rules().len(), rules);
+            assert_eq!(encode_documents(project).unwrap(), merged.documents);
+        }
+    }
 }
 
 /// F2: Opposite deletions of the last two directive owners of a shared class binding must not
