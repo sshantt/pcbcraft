@@ -227,7 +227,8 @@ impl HoleCheck {
     /// a limit of zero when the rule is unset. Both `index` and `other` must be valid indices
     /// into `self.holes`. Returns `None` when `other <= index` (so each pair is visited once),
     /// when both holes belong to the same object or share no copper layer, or when their gap
-    /// meets the limit without overlapping or touching. Overlapping or touching holes always
+    /// meets the limit, or misses it by no more than the rounding slack, without overlapping or
+    /// touching. Overlapping or touching holes always
     /// violate, with or without a rule, and two vias that duplicate each other are named so
     /// one can be removed.
     pub(super) fn measure_pair(&self, index: usize, other: usize) -> Option<Violation> {
@@ -237,14 +238,15 @@ impl HoleCheck {
             return None;
         }
         let gap = hole.contour.gap(&near.contour);
-        if !violates(gap, limit) {
+        if !reportable(gap, limit) {
             return None;
         }
         let message = if hole.duplicates(near) {
             let (first, second) = if hole.name <= near.name { (hole, near) } else { (near, hole) };
             format!("Vias {} and {} are on the same position, net and layers; remove one of them", first.name, second.name)
         } else if gap > 0. {
-            format!("Hole-to-hole distance {} is below the {} rule", mm(gap), mm(limit as f64))
+            let (shown, rule) = crate::board::gap_text::gap_and_rule_mm(gap, limit as f64);
+            format!("Hole-to-hole distance {shown} is below the {rule} rule")
         } else if self.hole_to_hole.is_some() {
             format!("Drilled holes overlap or touch; distance {} is below the {} rule", mm(0.), mm(limit as f64))
         } else {
@@ -286,7 +288,8 @@ impl HoleCheck {
     }
 
     /// Record copper candidate `candidate` in `nearest` when it is of another net, or of no
-    /// net, and closer than the hole-to-copper limit to hole `index`. The hole's own lands and
+    /// net, and closer to hole `index` than the hole-to-copper limit by more than the rounding
+    /// slack, or touching it. The hole's own lands and
     /// barrel, copper on the same physical island or the same single resolved net as them, and
     /// copper on layers the hole does not pass through are excluded. Only the nearest land of each copper object is kept.
     fn measure_copper(&self, index: usize, candidate: usize, geometry: &BoardGeometry, nearest: &mut BTreeMap<String, (f64, usize)>) {
@@ -304,7 +307,7 @@ impl HoleCheck {
             return;
         }
         let gap = hole.contour.clearance_gap(&item.contour, hole.contour.gap(&item.contour), limit as f64);
-        if violates(gap, limit) && nearest.get(item.name.as_str()).is_none_or(|(best, _)| gap < *best) {
+        if reportable(gap, limit) && nearest.get(item.name.as_str()).is_none_or(|(best, _)| gap < *best) {
             nearest.insert(item.name.clone(), (gap, candidate));
         }
     }
@@ -323,7 +326,8 @@ impl HoleCheck {
         let message = if gap <= 0. {
             format!("Drilled hole touches copper of another net; distance {} is below the {} rule", mm(0.), mm(limit as f64))
         } else {
-            format!("Hole-to-copper distance {} is below the {} rule", mm(gap), mm(limit as f64))
+            let (shown, rule) = crate::board::gap_text::gap_and_rule_mm(gap, limit as f64);
+            format!("Hole-to-copper distance {shown} is below the {rule} rule")
         };
         violation(
             Kind::HoleToCopper,
@@ -353,8 +357,16 @@ struct Cursor {
 const CANDIDATES_PER_UNIT: usize = 64;
 
 /// A strict minimum: equality passes, while contact or overlap fails even at a zero limit.
+/// Fan-out and escape planning place drills with this, so nothing they accept is reported.
 pub(in crate::board) fn violates(gap: f64, limit: i64) -> bool {
     gap <= 0. || gap < limit as f64
+}
+
+/// The design check's minimum: equality and a gap within
+/// [`ROUNDING_SLACK_NM`](crate::board::clearance::ROUNDING_SLACK_NM) of the limit pass, while
+/// contact or overlap fails even at a zero limit. Every gap this reports also [`violates`].
+fn reportable(gap: f64, limit: i64) -> bool {
+    gap <= 0. || crate::board::clearance::short_of_rule(gap, limit as f64)
 }
 
 /// Copper on the hole owner's physical island, or on its one resolved net, is the same net.
@@ -414,7 +426,7 @@ fn nearest_segment_arc_pair(a: (f64, f64), b: (f64, f64), arc: &ArcGeometry) -> 
     let on_circle = |p: (f64, f64)| {
         let (dx, dy) = (p.0 - cx, p.1 - cy);
         let distance = dx.hypot(dy);
-        (distance > 0. && arc.contains_angle(dy.atan2(dx))).then(|| (cx + dx / distance * radius, cy + dy / distance * radius))
+        if distance > 0. && arc.contains_angle(dy.atan2(dx)) { Some((cx + dx / distance * radius, cy + dy / distance * radius)) } else { None }
     };
     let mut candidates = vec![(a, nearest_on_arc(arc, a)), (b, nearest_on_arc(arc, b))];
     for end in [as_f64(arc.start_point()), as_f64(arc.end_point())] {

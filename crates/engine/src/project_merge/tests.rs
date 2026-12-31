@@ -1482,6 +1482,279 @@ fn both_copies_accept_the_same_directive_pair_and_rule() {
     assert_eq!(project.boards().next().unwrap().tracks().len(), 2);
 }
 
+/// F1: Settling conflicting first directive rule transfers with `Some(Side::Ours)` or
+/// `Some(Side::Theirs)` drops only the losing side's generated rule so it never survives as an
+/// unowned effective rule, while preserving independent additions and manual rules.
+#[test]
+fn directive_merge_preferred_side_reconciles_conflicting_first_rule_transfers() {
+    use crate::{design_rules::Mode, net_classes::Property};
+
+    let (seed, nets, _) = directive_merge_seed();
+    let d_id = uuid::Uuid::from_u128(21);
+    let other_d_id = uuid::Uuid::from_u128(22);
+    let unapplied = edited(&seed, |session| {
+        let project_id = session.project().unwrap().id();
+        let initial = json!([{"id": d_id, "net": nets[0], "entries": [{"kind": "impedance", "target_milliohms": 50_000}]}]);
+        apply(session, crate::directives::SET, json!({"project": project_id, "directives": initial}));
+    });
+    assert!(decode_documents(&unapplied).unwrap().design_rules().is_empty());
+    assert!(decode_documents(&unapplied).unwrap().board.applied_directives.is_empty());
+
+    let dir_a = json!({"id": d_id, "net": nets[0], "entries": [{"kind": "rule", "property": "clearance_nm", "value_nm": 250_000, "priority": 7}]});
+    let dir_b = json!({"id": d_id, "net": nets[2], "entries": [{"kind": "rule", "property": "clearance_nm", "value_nm": 320_000, "priority": 7}]});
+    let rule_a = with_applied_directives(&unapplied, json!([dir_a]));
+    let rule_b = with_applied_directives(&unapplied, json!([dir_b]));
+    let expected_a = decode_documents(&rule_a).unwrap().design_rules()[0].clone();
+    let expected_b = decode_documents(&rule_b).unwrap().design_rules()[0].clone();
+    assert_ne!(expected_a.id, expected_b.id);
+    assert!(matches!(merge(&unapplied, &rule_a, &rule_b, None), Err(Refusal::Conflicts(_))));
+
+    let resolved = |project: &Project, net: uuid::Uuid, mode: Mode| {
+        let board = project.board_target().unwrap().board;
+        project.resolve_design_rule(board, Some(net), Property::ClearanceNm, mode).unwrap().winner.map(|rule| (rule.id, rule.value_nm))
+    };
+
+    for (ours, theirs, prefer, winner, win_net, lose_net) in [
+        (&rule_a, &rule_b, Side::Ours, &expected_a, nets[0], nets[2]),
+        (&rule_a, &rule_b, Side::Theirs, &expected_b, nets[2], nets[0]),
+        (&rule_b, &rule_a, Side::Ours, &expected_b, nets[2], nets[0]),
+        (&rule_b, &rule_a, Side::Theirs, &expected_a, nets[0], nets[2]),
+    ] {
+        let merged = merge(&unapplied, ours, theirs, Some(prefer)).unwrap();
+        assert!(!merged.settled.is_empty());
+        let mut session = open(&merged.documents);
+        let project = session.project().unwrap();
+        let project_id = project.id();
+        assert_eq!(project.design_rules(), std::slice::from_ref(winner));
+        assert_eq!(project.board.applied_directives.rules.len(), 1);
+        assert_eq!(project.board.applied_directives.rules[0].rule, winner.id);
+        assert_eq!(project.board.applied_directives.rules[0].net, win_net);
+        for mode in [Mode::Live, Mode::Full] {
+            assert_eq!(resolved(project, win_net, mode), Some((winner.id, winner.value_nm)));
+            assert_eq!(resolved(project, lose_net, mode), None);
+        }
+        let preview = session.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision": session.revision()})).unwrap();
+        assert_eq!(preview["board_update_preview"]["can_apply"], true, "{preview}");
+        assert_eq!(preview["board_update_preview"]["directives"]["changed"], false, "{preview}");
+        assert_eq!(preview["board_update_preview"]["directives"]["conflicts"], json!([]), "{preview}");
+        apply(&mut session, crate::directives::SET, json!({"project": project_id, "directives": []}));
+        update_board(&mut session);
+        let after = session.project().unwrap();
+        assert!(after.design_rules().is_empty());
+        assert!(after.board.applied_directives.is_empty());
+        for mode in [Mode::Live, Mode::Full] {
+            assert_eq!(resolved(after, nets[0], mode), None);
+            assert_eq!(resolved(after, nets[2], mode), None);
+        }
+    }
+
+    // Controls: an unrelated manual rule and an independent directive addition on the losing side
+    // both survive preferred-side settlement, and a manually edited/detached losing rule is kept.
+    let other_dir =
+        json!({"id": other_d_id, "net": nets[3], "entries": [{"kind": "rule", "property": "clearance_nm", "value_nm": 400_000, "priority": 5}]});
+    let rule_b_with_extras = edited(&unapplied, |session| {
+        let project_id = session.project().unwrap().id();
+        let board_id = session.project().unwrap().board_target().unwrap().board;
+        apply(
+            session,
+            crate::design_rules::CREATE,
+            json!({
+                "definition": {
+                    "name": "ManualControl",
+                    "kind": "clearance_nm",
+                    "scope": {"boards": [board_id], "nets": [nets[1]]},
+                    "value_nm": 350_000,
+                    "priority": 3,
+                    "enabled": {"live": true, "full": true}
+                }
+            }),
+        );
+        apply(session, crate::directives::SET, json!({"project": project_id, "directives": [dir_b, other_dir]}));
+        update_board(session);
+    });
+    let extras_project = decode_documents(&rule_b_with_extras).unwrap();
+    let manual_rule = extras_project.design_rules().iter().find(|r| r.name == "ManualControl").unwrap().clone();
+    let other_rule = extras_project.board.applied_directives.rules.iter().find(|item| item.directive == other_d_id).unwrap().rule;
+    for (ours, theirs, prefer) in [(&rule_a, &rule_b_with_extras, Side::Ours), (&rule_b_with_extras, &rule_a, Side::Theirs)] {
+        let merged = merge(&unapplied, ours, theirs, Some(prefer)).unwrap();
+        let project = decode_documents(&merged.documents).unwrap();
+        let ids: Vec<_> = project.design_rules().iter().map(|r| r.id).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.contains(&expected_a.id));
+        assert!(ids.contains(&manual_rule.id));
+        assert!(ids.contains(&other_rule));
+        assert!(!ids.contains(&expected_b.id));
+        assert_eq!(resolved(&project, nets[2], Mode::Live), None);
+        assert_eq!(resolved(&project, nets[1], Mode::Live), Some((manual_rule.id, 350_000)));
+        assert_eq!(resolved(&project, nets[3], Mode::Live), Some((other_rule, 400_000)));
+    }
+
+    let rule_b_manual_takeover = edited(&rule_b, |session| {
+        let definition = json!({
+            "name": expected_b.name,
+            "kind": expected_b.kind,
+            "scope": expected_b.scope,
+            "value_nm": 360_000,
+            "priority": expected_b.priority,
+            "enabled": expected_b.enabled
+        });
+        apply(session, crate::design_rules::UPDATE, json!({"rule": expected_b.id, "definition": definition}));
+    });
+    assert!(decode_documents(&rule_b_manual_takeover).unwrap().board.applied_directives.rules.is_empty());
+    for (ours, theirs, prefer) in [(&rule_a, &rule_b_manual_takeover, Side::Ours), (&rule_b_manual_takeover, &rule_a, Side::Theirs)] {
+        let merged = merge(&unapplied, ours, theirs, Some(prefer)).unwrap();
+        let project = decode_documents(&merged.documents).unwrap();
+        assert_eq!(project.design_rules().len(), 2);
+        assert_eq!(resolved(&project, nets[0], Mode::Live), Some((expected_a.id, 250_000)));
+        assert_eq!(resolved(&project, nets[2], Mode::Live), Some((expected_b.id, 360_000)));
+    }
+}
+
+/// F2: Settling conflicting first directive pair transfers with `Some(Side::Ours)` or
+/// `Some(Side::Theirs)` drops only the losing side's generated differential pair, keeping its
+/// endpoints free, preserving historical matching-group member UUIDs without repurposing them,
+/// and never removing manual pairs.
+#[test]
+fn directive_merge_preferred_side_reconciles_conflicting_first_pair_transfers() {
+    use crate::directives::Entry;
+
+    let (seed, nets, _) = directive_merge_seed();
+    let d_id = uuid::Uuid::from_u128(31);
+    let unapplied = edited(&seed, |session| {
+        let project_id = session.project().unwrap().id();
+        let initial = json!([{"id": d_id, "net": nets[0], "entries": [{"kind": "impedance", "target_milliohms": 90_000}]}]);
+        apply(session, crate::directives::SET, json!({"project": project_id, "directives": initial}));
+    });
+    assert!(decode_documents(&unapplied).unwrap().differential_pairs().is_empty());
+    assert!(decode_documents(&unapplied).unwrap().board.applied_directives.is_empty());
+
+    let dir_a = json!({"id": d_id, "net": nets[0], "entries": [{"kind": "pair", "negative": nets[1], "name": "PairA", "gap_nm": 150_000}]});
+    let dir_b = json!({"id": d_id, "net": nets[2], "entries": [{"kind": "pair", "negative": nets[3], "name": "PairB", "gap_nm": 210_000}]});
+    let pair_a = with_applied_directives(&unapplied, json!([dir_a]));
+    let pair_b = with_applied_directives(&unapplied, json!([dir_b]));
+    let expected_a = decode_documents(&pair_a).unwrap().differential_pairs()[0].clone();
+    let expected_b = decode_documents(&pair_b).unwrap().differential_pairs()[0].clone();
+    assert_ne!(expected_a.id, expected_b.id);
+    assert!(matches!(merge(&unapplied, &pair_a, &pair_b, None), Err(Refusal::Conflicts(_))));
+
+    for (ours, theirs, prefer, winner, expected_gap) in [
+        (&pair_a, &pair_b, Side::Ours, &expected_a, 150_000_i64),
+        (&pair_a, &pair_b, Side::Theirs, &expected_b, 210_000_i64),
+        (&pair_b, &pair_a, Side::Ours, &expected_b, 210_000_i64),
+        (&pair_b, &pair_a, Side::Theirs, &expected_a, 150_000_i64),
+    ] {
+        let merged = merge(&unapplied, ours, theirs, Some(prefer)).unwrap();
+        assert!(!merged.settled.is_empty());
+        let mut session = open(&merged.documents);
+        let project = session.project().unwrap();
+        let project_id = project.id();
+        assert_eq!(project.differential_pairs(), std::slice::from_ref(winner));
+        assert_eq!(project.board.applied_directives.pairs.len(), 1);
+        let applied = &project.board.applied_directives.pairs[0];
+        assert_eq!(
+            (applied.directive, applied.pair, applied.positive, applied.negative, applied.name.as_str()),
+            (d_id, winner.id, winner.positive, winner.negative, winner.name.as_str())
+        );
+        assert_eq!(project.board.electrical_targets.len(), 1);
+        assert_eq!(project.board.electrical_targets[0].id, d_id);
+        assert_eq!(
+            project.board.electrical_targets[0].entries,
+            vec![Entry::Pair { negative: winner.negative, name: winner.name.clone(), gap_nm: expected_gap }]
+        );
+        let preview = session.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision": session.revision()})).unwrap();
+        assert_eq!(preview["board_update_preview"]["can_apply"], true, "{preview}");
+        assert_eq!(preview["board_update_preview"]["directives"]["changed"], false, "{preview}");
+        assert_eq!(preview["board_update_preview"]["directives"]["conflicts"], json!([]), "{preview}");
+        apply(&mut session, crate::directives::SET, json!({"project": project_id, "directives": []}));
+        update_board(&mut session);
+        let after = session.project().unwrap();
+        assert!(after.differential_pairs().is_empty());
+        assert!(after.board.applied_directives.is_empty());
+        assert!(after.board.electrical_targets.is_empty());
+        // Both endpoint sets are free for new relationships.
+        apply(
+            &mut session,
+            crate::nets::CREATE_PAIR,
+            json!({"pair": uuid::Uuid::from_u128(901), "name": "FreeA", "positive": nets[0], "negative": nets[1]}),
+        );
+        apply(
+            &mut session,
+            crate::nets::CREATE_PAIR,
+            json!({"pair": uuid::Uuid::from_u128(902), "name": "FreeB", "positive": nets[2], "negative": nets[3]}),
+        );
+        assert_eq!(session.project().unwrap().differential_pairs().len(), 2);
+    }
+
+    // Overlapping endpoints on the two conflicting copies also settle cleanly for the chosen side.
+    let dir_overlap =
+        json!({"id": d_id, "net": nets[0], "entries": [{"kind": "pair", "negative": nets[2], "name": "PairOverlap", "gap_nm": 180_000}]});
+    let pair_overlap = with_applied_directives(&unapplied, json!([dir_overlap]));
+    let expected_overlap = decode_documents(&pair_overlap).unwrap().differential_pairs()[0].clone();
+    for (ours, theirs, prefer, winner) in
+        [(&pair_a, &pair_overlap, Side::Ours, &expected_a), (&pair_a, &pair_overlap, Side::Theirs, &expected_overlap)]
+    {
+        let merged = merge(&unapplied, ours, theirs, Some(prefer)).unwrap();
+        let project = decode_documents(&merged.documents).unwrap();
+        assert_eq!(project.differential_pairs(), std::slice::from_ref(winner));
+        assert_eq!(project.board.applied_directives.pairs.len(), 1);
+        assert_eq!(project.board.applied_directives.pairs[0].pair, winner.id);
+    }
+
+    // Control: a matching group referencing the losing pair preserves that UUID as historical
+    // (never repurposed when later creating a pair on those endpoints).
+    let pair_b_with_group = edited(&pair_b, |session| {
+        apply(
+            session,
+            crate::board::matching_groups::CREATE,
+            json!({
+                "name": "LoseHist",
+                "members": [{"kind": "net", "net": nets[0]}, {"kind": "pair", "pair": expected_b.id}],
+                "tolerance": {"kind": "absolute", "length_nm": 500_000}
+            }),
+        );
+    });
+    let historical_member = json!({"kind": "pair", "pair": expected_b.id});
+    for (ours, theirs, prefer) in [(&pair_a, &pair_b_with_group, Side::Ours), (&pair_b_with_group, &pair_a, Side::Theirs)] {
+        let merged = merge(&unapplied, ours, theirs, Some(prefer)).unwrap();
+        let mut session = open(&merged.documents);
+        let project = session.project().unwrap();
+        assert_eq!(project.differential_pairs(), std::slice::from_ref(&expected_a));
+        assert_eq!(project.inspect_matching_groups()[0]["historical_members"], json!([historical_member]));
+        let project_id = project.id();
+        apply(&mut session, crate::directives::SET, json!({"project": project_id, "directives": []}));
+        update_board(&mut session);
+        assert!(session.project().unwrap().differential_pairs().is_empty());
+        apply(&mut session, crate::directives::SET, json!({"project": project_id, "directives": [dir_b]}));
+        update_board(&mut session);
+        let after = session.project().unwrap();
+        assert_eq!(after.differential_pairs().len(), 1);
+        let recreated = &after.differential_pairs()[0];
+        assert_eq!((recreated.positive, recreated.negative, recreated.name.as_str()), (nets[2], nets[3], "PairB"));
+        assert_ne!(recreated.id, expected_b.id);
+        assert_ne!(recreated.id, expected_a.id);
+        assert_eq!(after.inspect_matching_groups()[0]["historical_members"], json!([historical_member]));
+    }
+
+    // Control: a manually edited/detached losing pair is never deleted by settling D.
+    let pair_b_manual = edited(&pair_b, |session| {
+        apply(
+            session,
+            crate::nets::UPDATE_PAIR,
+            json!({"pair": expected_b.id, "positive": expected_b.positive, "negative": expected_b.negative, "name": "ManualB"}),
+        );
+    });
+    assert!(decode_documents(&pair_b_manual).unwrap().board.applied_directives.pairs.is_empty());
+    for (ours, theirs, prefer) in [(&pair_a, &pair_b_manual, Side::Ours), (&pair_b_manual, &pair_a, Side::Theirs)] {
+        let merged = merge(&unapplied, ours, theirs, Some(prefer)).unwrap();
+        let project = decode_documents(&merged.documents).unwrap();
+        assert_eq!(project.differential_pairs().len(), 2);
+        assert!(project.differential_pairs().iter().any(|p| p.id == expected_a.id && p.name == "PairA"));
+        assert!(project.differential_pairs().iter().any(|p| p.id == expected_b.id && p.name == "ManualB"));
+        assert_eq!(project.board.applied_directives.pairs.len(), 1);
+        assert_eq!(project.board.applied_directives.pairs[0].pair, expected_a.id);
+    }
+}
+
 /// One copy adds a Simulation setup, saved as project format 74, which claims it without a
 /// field; the other adds class thermal settings, saved as format 75 without a setup. The merged
 /// project needs format 75 with `simulation_setup` set, and keeps both edits.
@@ -1704,6 +1977,171 @@ fn a_first_comment_merges_with_a_first_class_drill_limit() {
         assert_eq!(session.project().unwrap().review_comments().len(), 1);
         assert_eq!(save(&session), merged);
     }
+}
+
+/// Current and rise targets need `pcbcraft-project/86` in the merged project too, beside a first
+/// comment from the other copy. When each copy clears a different target, the header steps back.
+#[test]
+fn sizing_targets_select_the_merged_project_format() {
+    let set = |session: &mut Session, class: usize, current: Value| {
+        let project = session.project().unwrap();
+        let target = json!({"kind":"net_class","project":project.id(),"class":project.net_classes().definitions[class].id});
+        apply(session, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":{"maximum_continuous_current":current}}));
+    };
+    let two_amps = json!({"value":"2","unit":"A"});
+    let base = edited(&base(), |session| {
+        for name in ["Power", "Signal"] {
+            apply(session, crate::net_classes::CREATE, json!({"name":name,"rules":{}}));
+        }
+    });
+    let comments = edited(&base, |session| {
+        comment(session, json!({"at":{"x_nm":0,"y_nm":0}}));
+    });
+    let sized = edited(&base, |session| set(session, 0, two_amps.clone()));
+    for (ours, theirs) in [(&comments, &sized), (&sized, &comments)] {
+        let merged = merge(&base, ours, theirs, None).unwrap().documents;
+        let entry = &parse(&merged).unwrap()[ENTRY_POINT];
+        assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/86"), &json!(true)));
+        let session = open(&merged);
+        assert_eq!(session.project().unwrap().review_comments().len(), 1);
+        assert_eq!(save(&session), merged);
+    }
+
+    let both = edited(&sized, |session| set(session, 1, two_amps.clone()));
+    let ours = edited(&both, |session| set(session, 0, Value::Null));
+    let theirs = edited(&both, |session| set(session, 1, Value::Null));
+    let merged = merge(&both, &ours, &theirs, None).unwrap().documents;
+    assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/68");
+    assert_eq!(save(&open(&merged)), merged);
+}
+
+/// Targets on the nets of a board are saved with its instances, so two copies that each clear a
+/// different one have the same project document. The merged header still steps back to the format
+/// the remaining records need, and stays while another target is left.
+#[test]
+fn clearing_board_net_sizing_targets_on_both_sides_steps_the_project_format_back() {
+    let current = |session: &mut Session, name: &str, value: Value| {
+        let project = session.project().unwrap();
+        let label = project.net_labels().iter().find(|label| label.name == name).unwrap().id;
+        let net = project.net_registry.records.iter().find(|record| record.primary.object == label).unwrap().id;
+        let target = json!({"kind":"net","address":{"project":project.id(),"scope":project.net_scope(),"net":net}});
+        apply(session, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":{"maximum_continuous_current":value}}));
+    };
+    let two_amps = json!({"value":"2","unit":"A"});
+    let plain = edited(&base(), |session| {
+        for (index, name) in ["FIRST", "SECOND", "THIRD"].into_iter().enumerate() {
+            let y_nm = 25_400_000 * (index as i64 + 1);
+            apply(session, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":0,"y_nm":y_nm}));
+        }
+    });
+    let commented = edited(&plain, |session| {
+        comment(session, json!({"at":{"x_nm":0,"y_nm":0}}));
+    });
+    for (before, format) in [(&plain, "pcbcraft-project/68"), (&commented, "pcbcraft-project/79")] {
+        assert_eq!(parse(before).unwrap()[ENTRY_POINT]["format"], format);
+        let both = edited(before, |session| {
+            current(session, "FIRST", two_amps.clone());
+            current(session, "SECOND", two_amps.clone());
+        });
+        let first = edited(&both, |session| current(session, "FIRST", Value::Null));
+        let second = edited(&both, |session| current(session, "SECOND", Value::Null));
+        for (ours, theirs) in [(&first, &second), (&second, &first)] {
+            assert_eq!(ours[ENTRY_POINT], theirs[ENTRY_POINT]);
+            assert_eq!(parse(ours).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/86");
+            let merged = merge(&both, ours, theirs, None).unwrap().documents;
+            assert_eq!(&merged, before);
+            assert_eq!(save(&open(&merged)), merged);
+        }
+
+        let three = edited(&both, |session| current(session, "THIRD", two_amps.clone()));
+        let first = edited(&three, |session| current(session, "FIRST", Value::Null));
+        let second = edited(&three, |session| current(session, "SECOND", Value::Null));
+        let merged = merge(&three, &first, &second, None).unwrap().documents;
+        assert_eq!(merged, edited(before, |session| current(session, "THIRD", two_amps.clone())));
+        assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/86");
+    }
+}
+
+/// Schematic directives need `pcbcraft-project/89` in the merged project too, beside a first
+/// comment from the other copy, and `/90` when one has an impedance target. When each copy clears a
+/// different target or directive, the header steps back.
+#[test]
+fn schematic_directives_select_the_merged_project_format() {
+    use crate::{
+        directives::{Directive, Entry},
+        net_classes::Property,
+    };
+    let net_of = |session: &Session, name: &str| {
+        let project = session.project().unwrap();
+        let label = project.net_labels().iter().find(|label| label.name == name).unwrap().id;
+        project.net_registry.records.iter().find(|record| record.primary.object == label).unwrap().id
+    };
+    let set = |session: &mut Session, list: Vec<Directive>| {
+        let id = session.project().unwrap().id();
+        let rev = session.revision();
+        session.set_schematic_directives(id, rev, list).unwrap();
+    };
+    let rule = |id: u128, net: uuid::Uuid| Directive {
+        id: uuid::Uuid::from_u128(id),
+        net,
+        topology_changed: false,
+        entries: vec![Entry::Rule { property: Property::ClearanceNm, value_nm: 150_000, priority: 1 }],
+    };
+    let plain = edited(&base(), |session| {
+        for (index, name) in ["FIRST", "SECOND"].into_iter().enumerate() {
+            let y_nm = 25_400_000 * (index as i64 + 1);
+            apply(session, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":0,"y_nm":y_nm}));
+        }
+    });
+    let (first_net, second_net) = {
+        let session = open(&plain);
+        (net_of(&session, "FIRST"), net_of(&session, "SECOND"))
+    };
+    let d1 = rule(1, first_net);
+    let d2 = rule(2, second_net);
+
+    let comments = edited(&plain, |session| {
+        comment(session, json!({"at":{"x_nm":0,"y_nm":0}}));
+    });
+    let directed = edited(&plain, |session| set(session, vec![d1.clone()]));
+    for (ours, theirs) in [(&comments, &directed), (&directed, &comments)] {
+        let merged = merge(&plain, ours, theirs, None).unwrap().documents;
+        let entry = &parse(&merged).unwrap()[ENTRY_POINT];
+        assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/89"), &json!(true)));
+        let session = open(&merged);
+        assert_eq!(session.project().unwrap().review_comments().len(), 1);
+        assert_eq!(session.project().unwrap().schematic_directives(), std::slice::from_ref(&d1));
+        assert_eq!(save(&session), merged);
+    }
+
+    let both = edited(&directed, |session| set(session, vec![d1.clone(), d2.clone()]));
+    let ours = edited(&both, |session| set(session, vec![d2.clone()]));
+    let theirs = edited(&both, |session| set(session, vec![d1.clone()]));
+    let merged = merge(&both, &ours, &theirs, None).unwrap().documents;
+    assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/68");
+    assert!(parse(&merged).unwrap()[ENTRY_POINT].get("schematic_directives").is_none());
+    assert_eq!(merged, plain);
+    assert_eq!(save(&open(&merged)), merged);
+
+    let with_impedance = |directive: &Directive| {
+        let mut directive = directive.clone();
+        directive.entries.push(Entry::Impedance { target_milliohms: 50_000 });
+        directive
+    };
+    let (i1, i2) = (with_impedance(&d1), with_impedance(&d2));
+    let targeted = edited(&plain, |session| set(session, vec![i1.clone()]));
+    for (ours, theirs) in [(&comments, &targeted), (&targeted, &comments)] {
+        let merged = merge(&plain, ours, theirs, None).unwrap().documents;
+        let entry = &parse(&merged).unwrap()[ENTRY_POINT];
+        assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/90"), &json!(true)));
+        assert_eq!(open(&merged).project().unwrap().schematic_directives(), std::slice::from_ref(&i1));
+    }
+    let both = edited(&targeted, |session| set(session, vec![i1.clone(), i2.clone()]));
+    let ours = edited(&both, |session| set(session, vec![d1.clone(), i2.clone()]));
+    let theirs = edited(&both, |session| set(session, vec![i1.clone(), d2.clone()]));
+    let merged = merge(&both, &ours, &theirs, None).unwrap().documents;
+    assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/89");
+    assert_eq!(merged, edited(&both, |session| set(session, vec![d1.clone(), d2.clone()])));
 }
 
 #[test]
@@ -1972,4 +2410,32 @@ fn decoupling_ties_merge_one_by_one() {
 
     let merged = merge(&added, &edit(&added, json!({"remove":[ids[0]]})), &edit(&added, json!({"remove":[ids[1]]})), None).unwrap();
     assert!(decode_documents(&merged.documents).unwrap().decoupling().is_empty());
+}
+
+/// A non-default `removal_limit` whose value falls inside the renumbered object-ID range `(after,
+/// last]` is treated as a plain count and survives three-way merge renumbering unchanged.
+#[test]
+fn removal_limit_in_renumbered_id_range_survives_merge() {
+    let base = base();
+    let after = parse(&base).unwrap()[ENTRY_POINT]["numeric_id_high_water"].as_u64().unwrap();
+    let ours = edited(&base, |session| {
+        let symbol = resistor(session, 3);
+        rename(session, &symbol, "R50");
+        update_board(session);
+    });
+    let mut chosen = 0u32;
+    let theirs = edited(&base, |session| {
+        let symbol = resistor(session, 4);
+        rename(session, &symbol, "R60");
+        update_board(session);
+        let last = session.project().unwrap().numeric_id_high_water.unwrap();
+        let limit = (after + 1..=last).find(|&n| n != u64::from(crate::board::update::DEFAULT_REMOVAL_LIMIT)).unwrap();
+        chosen = u32::try_from(limit).unwrap();
+        apply(session, crate::SET_REMOVAL_LIMIT, json!({"limit":chosen}));
+    });
+    assert!(u64::from(chosen) > after);
+    let merged = merge(&base, &ours, &theirs, None).unwrap();
+    assert!(merged.renumbered > 0);
+    let project = decode_documents(&merged.documents).unwrap();
+    assert_eq!(project.board.removal_limit, Some(chosen));
 }

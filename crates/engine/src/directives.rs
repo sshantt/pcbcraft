@@ -67,6 +67,8 @@ impl<'de> Deserialize<'de> for Directive {
 }
 
 impl Directive {
+    /// Yield every persistent net UUID referenced by this directive: the subject net followed by
+    /// any differential-pair negative net and reference net.
     pub(crate) fn targets(&self) -> impl Iterator<Item = Uuid> + '_ {
         std::iter::once(self.net).chain(self.entries.iter().filter_map(|entry| match entry {
             Entry::Pair { negative, .. } => Some(*negative),
@@ -108,6 +110,9 @@ impl Directive {
         })
     }
 
+    /// Validate directive identity, entry count, per-entry ranges and uniqueness, and that every
+    /// referenced net and class exists in `project`. Existing inactive nets remain valid so
+    /// historical declarations stay readable until reviewed.
     fn validate(&self, project: &Project) -> Result<(), String> {
         if self.id.is_nil() || self.entries.is_empty() || self.entries.len() > MAX_ENTRIES {
             return Err(format!("A schematic directive requires a non-nil UUID and 1 to {MAX_ENTRIES} entries."));
@@ -158,6 +163,8 @@ impl Directive {
     }
 }
 
+/// Validate a project's schematic directives: at most [`MAX_DIRECTIVES`] records in strictly
+/// increasing UUID order, each valid against `project`.
 pub(crate) fn validate(project: &Project, directives: &[Directive]) -> Result<(), String> {
     if directives.len() > MAX_DIRECTIVES || directives.windows(2).any(|d| d[0].id >= d[1].id) {
         return Err(format!("List at most {MAX_DIRECTIVES} schematic directives in strictly increasing UUID order."));
@@ -166,6 +173,11 @@ pub(crate) fn validate(project: &Project, directives: &[Directive]) -> Result<()
         directive.validate(project)?;
     }
     Ok(())
+}
+
+/// Whether any directive holds an impedance target, which selects a newer project format.
+pub(crate) fn has_impedance(directives: &[Directive]) -> bool {
+    directives.iter().flat_map(|directive| &directive.entries).any(|entry| matches!(entry, Entry::Impedance { .. }))
 }
 
 /// Board targets retain only requirements without a standalone dimensional rule or membership.
@@ -638,7 +650,6 @@ impl Session {
         candidate.prepare_storage_metadata().map_err(CommandError::InvalidParams)?;
         candidate.schematic_directives = Arc::new(directives);
         let prepared = self.prepare_change(candidate)?;
-        crate::persistence::check_documents_size(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
         self.publish(prepared);
         Ok(())
     }

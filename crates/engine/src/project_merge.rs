@@ -209,13 +209,26 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
                 rules["format"] = json!(settings.values.saved_format());
             }
         }
+    }
+    let dropped_rules = losing_directive_rules(&base_project, &our_project, &their_project, merged_applied.as_ref());
+    let dropped_pairs = losing_directive_pairs(&base_project, &our_project, &their_project, merged_applied.as_ref());
+    let emptied_pair_paths = drop_losing_directive_artifacts(&mut merged, &dropped_rules, &dropped_pairs);
+    for (path, document) in &merged {
         documents.insert(path.clone(), serde_json::to_vec(document).map_err(|error| format!("{path}: {error}"))?);
     }
     let fits = |error| format!("The merged project does not fit together: {error}");
     let mut mixed = mixed_formats(&our_json, &their_json);
-    // A header whose format claims the dropped setup document must move to one that does not.
-    if setup_dropped && !mixed.iter().any(|path| path == ENTRY_POINT) {
+    // The project header also states what other documents hold, so it can need another format while
+    // both copies have the same one: it may claim the dropped setup document, or current and rise
+    // targets that were on board-owned nets and that the copies cleared between them.
+    let instances_changed = mixed.iter().any(|path| path == "instances.json" || path.ends_with("/instances.json"));
+    if (setup_dropped || instances_changed || !emptied_pair_paths.is_empty()) && !mixed.iter().any(|path| path == ENTRY_POINT) {
         mixed.push(ENTRY_POINT.to_owned());
+    }
+    for path in emptied_pair_paths {
+        if !mixed.iter().any(|existing| existing == &path) {
+            mixed.push(path);
+        }
     }
     let mut project = open_merged(&mut documents, &restored, &mixed, owns_comments).map_err(fits)?;
     if let Some(applied) = merged_applied {
@@ -852,6 +865,95 @@ fn reconcile_directive_classes(base: &Project, ours: &Project, theirs: &Project,
 
 fn find_rule(project: &Project, id: Uuid) -> Option<&Arc<Rule>> {
     project.design_rules().binary_search_by_key(&id, |rule| rule.id).ok().map(|index| &project.design_rules()[index])
+}
+
+/// Rule UUIDs created solely as one side's directive-managed rule whose `(directive, property)`
+/// ownership row lost a settled merge conflict and that did not exist in the base or opposite
+/// copy. Dropping these before trial decoding prevents rejected directive branches from leaving
+/// orphaned effective rules without touching base, manual or independently added rules.
+fn losing_directive_rules(base: &Project, ours: &Project, theirs: &Project, merged_applied: Option<&AppliedDirectives>) -> BTreeSet<Uuid> {
+    if ours.board.applied_directives.rules.is_empty() && theirs.board.applied_directives.rules.is_empty() {
+        return BTreeSet::new();
+    }
+    let survived: BTreeSet<Uuid> = merged_applied.into_iter().flat_map(|applied| applied.rules.iter().map(|item| item.rule)).collect();
+    let mut dropped = BTreeSet::new();
+    for (side, other) in [(ours, theirs), (theirs, ours)] {
+        let side_board = side.board_target().map(|target| target.board);
+        for item in &side.board.applied_directives.rules {
+            if !survived.contains(&item.rule)
+                && find_rule(base, item.rule).is_none()
+                && find_rule(other, item.rule).is_none()
+                && find_rule(side, item.rule).is_some_and(|rule| side_board.is_some_and(|board| item.matches_rule(rule, board)))
+            {
+                dropped.insert(item.rule);
+            }
+        }
+    }
+    dropped
+}
+
+/// Differential pair UUIDs created solely as one side's directive-managed pair whose `directive`
+/// ownership row lost a settled merge conflict and that did not exist in the base or opposite
+/// copy. Dropping these before trial decoding keeps losing endpoints free and allows overlapping
+/// preferred-side settlements without removing base, manual or independently added pairs.
+fn losing_directive_pairs(base: &Project, ours: &Project, theirs: &Project, merged_applied: Option<&AppliedDirectives>) -> BTreeSet<Uuid> {
+    if ours.board.applied_directives.pairs.is_empty() && theirs.board.applied_directives.pairs.is_empty() {
+        return BTreeSet::new();
+    }
+    let survived: BTreeSet<Uuid> = merged_applied.into_iter().flat_map(|applied| applied.pairs.iter().map(|item| item.pair)).collect();
+    let mut dropped = BTreeSet::new();
+    for (side, other) in [(ours, theirs), (theirs, ours)] {
+        for item in &side.board.applied_directives.pairs {
+            if !survived.contains(&item.pair)
+                && find_pair(base, item.pair).is_none()
+                && find_pair(other, item.pair).is_none()
+                && find_pair(side, item.pair).is_some_and(|pair| item.matches_pair_fields(pair))
+            {
+                dropped.insert(item.pair);
+            }
+        }
+    }
+    dropped
+}
+
+/// Remove proven losing-side generated directive rules and pairs from the merged JSON documents
+/// before trial decoding, updating rule format tags and omitting emptied lists. Returns any
+/// registry document paths whose `pairs` list became empty.
+fn drop_losing_directive_artifacts(merged: &mut Parsed, dropped_rules: &BTreeSet<Uuid>, dropped_pairs: &BTreeSet<Uuid>) -> Vec<String> {
+    let keep = |ids: &BTreeSet<Uuid>, value: &Value| {
+        value.get("id").and_then(Value::as_str).and_then(|id| Uuid::parse_str(id).ok()).is_none_or(|id| !ids.contains(&id))
+    };
+    if !dropped_rules.is_empty()
+        && let Some(entry) = merged.get_mut(ENTRY_POINT).and_then(Value::as_object_mut)
+        && let Some(record) = entry.get_mut("design_rules").and_then(Value::as_object_mut)
+        && let Some(rules) = record.get_mut("rules").and_then(Value::as_array_mut)
+    {
+        let before = rules.len();
+        rules.retain(|rule| keep(dropped_rules, rule));
+        if rules.len() < before {
+            if rules.is_empty() {
+                entry.remove("design_rules");
+            } else {
+                let net_scoped = rules.iter().any(|rule| rule["scope"].get("nets").is_some());
+                record.insert("format".into(), json!(if net_scoped { crate::design_rules::NET_FORMAT } else { crate::design_rules::FORMAT }));
+            }
+        }
+    }
+    let mut emptied_pair_paths = Vec::new();
+    if !dropped_pairs.is_empty() {
+        for (path, document) in merged.iter_mut() {
+            let owner = if document.get("schematic_instances").is_some() { &mut document["schematic_instances"] } else { document };
+            let Some(registry) = owner.get_mut("net_registry").and_then(Value::as_object_mut) else { continue };
+            let Some(pairs) = registry.get_mut("pairs").and_then(Value::as_array_mut) else { continue };
+            let before = pairs.len();
+            pairs.retain(|pair| keep(dropped_pairs, pair));
+            if pairs.len() < before && pairs.is_empty() {
+                registry.remove("pairs");
+                emptied_pair_paths.push(path.clone());
+            }
+        }
+    }
+    emptied_pair_paths
 }
 
 fn owns_rule(board: Option<Uuid>, applied: &BTreeMap<Uuid, &AppliedRule>, rule: &Rule) -> bool {
