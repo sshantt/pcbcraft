@@ -1524,6 +1524,7 @@ fn directive_merge_preferred_side_reconciles_conflicting_first_rule_transfers() 
         assert!(!merged.settled.is_empty());
         let mut session = open(&merged.documents);
         let project = session.project().unwrap();
+        let project_id = project.id();
         assert_eq!(project.design_rules(), std::slice::from_ref(winner));
         assert_eq!(project.board.applied_directives.rules.len(), 1);
         assert_eq!(project.board.applied_directives.rules[0].rule, winner.id);
@@ -1536,8 +1537,6 @@ fn directive_merge_preferred_side_reconciles_conflicting_first_rule_transfers() 
         assert_eq!(preview["board_update_preview"]["can_apply"], true, "{preview}");
         assert_eq!(preview["board_update_preview"]["directives"]["changed"], false, "{preview}");
         assert_eq!(preview["board_update_preview"]["directives"]["conflicts"], json!([]), "{preview}");
-
-        let project_id = project.id();
         apply(&mut session, crate::directives::SET, json!({"project": project_id, "directives": []}));
         update_board(&mut session);
         let after = session.project().unwrap();
@@ -1648,6 +1647,7 @@ fn directive_merge_preferred_side_reconciles_conflicting_first_pair_transfers() 
         assert!(!merged.settled.is_empty());
         let mut session = open(&merged.documents);
         let project = session.project().unwrap();
+        let project_id = project.id();
         assert_eq!(project.differential_pairs(), std::slice::from_ref(winner));
         assert_eq!(project.board.applied_directives.pairs.len(), 1);
         let applied = &project.board.applied_directives.pairs[0];
@@ -1665,8 +1665,6 @@ fn directive_merge_preferred_side_reconciles_conflicting_first_pair_transfers() 
         assert_eq!(preview["board_update_preview"]["can_apply"], true, "{preview}");
         assert_eq!(preview["board_update_preview"]["directives"]["changed"], false, "{preview}");
         assert_eq!(preview["board_update_preview"]["directives"]["conflicts"], json!([]), "{preview}");
-
-        let project_id = project.id();
         apply(&mut session, crate::directives::SET, json!({"project": project_id, "directives": []}));
         update_board(&mut session);
         let after = session.project().unwrap();
