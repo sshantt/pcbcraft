@@ -22,6 +22,15 @@ type AppliedRuleMap = BTreeMap<(Uuid, Property), AppliedRule>;
 type DesiredRuleMap = BTreeMap<(Uuid, Property), (Uuid, i64, u32)>;
 type AppliedPairMap = BTreeMap<Uuid, AppliedPair>;
 
+#[derive(Clone, Copy)]
+struct RuleRequest {
+    directive: Uuid,
+    net: Uuid,
+    kind: Property,
+    value_nm: i64,
+    priority: u32,
+}
+
 /// Derive a repeatable UUID v8 from a fixed domain and stable inputs so two copies accepting
 /// the same directive produce the same rule or pair identity.
 fn derived_uuid(domain: &[u8], update: impl FnOnce(&mut Sha256)) -> Uuid {
@@ -127,26 +136,14 @@ impl DirectiveReview {
         let mut newly_created_classes: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
         let mut targets = Vec::new();
         let mut requested = BTreeMap::new();
+        let mut rules = BTreeMap::<_, Vec<RuleRequest>>::new();
 
         for directive in &ready {
             let mut electrical = (*directive).clone();
             electrical.entries.clear();
             for entry in &directive.entries {
                 match entry {
-                    Entry::Rule { property, value_nm, priority } => {
-                        affected_nets.insert(directive.net);
-                        self.rule(
-                            next,
-                            proposed.board,
-                            directive,
-                            *property,
-                            *value_nm,
-                            *priority,
-                            kept_rules.get(&(directive.id, *property)),
-                            reusable_rules.remove(&(directive.id, *property)),
-                            &mut next_applied.rules,
-                        )?;
-                    }
+                    Entry::Rule { .. } => {} // Staged below after class membership is final.
                     Entry::Class { class } => {
                         self.membership(
                             next,
@@ -190,6 +187,15 @@ impl DirectiveReview {
             if !electrical.entries.is_empty() {
                 targets.push(electrical);
             }
+        }
+
+        // A net-scoped board rule can also require class membership. Match against the final
+        // memberships, including those requested by later entries or later directives.
+        for (key @ (directive, kind), (net, value_nm, priority)) in desired_rules {
+            affected_nets.insert(net);
+            let request = RuleRequest { directive, net, kind, value_nm, priority };
+            rules.entry((net, kind)).or_default().push(request);
+            self.rule(next, proposed.board, request, kept_rules.get(&key), reusable_rules.remove(&key), &mut next_applied.rules)?;
         }
 
         if targets != *project.board.electrical_targets {
@@ -237,7 +243,7 @@ impl DirectiveReview {
         }
         affected_nets.extend(&class_nets);
         self.check_staged_classes(next, &class_nets);
-        self.check_staged_rules(next, proposed.board, &affected_nets);
+        self.check_staged_rules(next, proposed.board, &affected_nets, &rules);
         self.check_pair_references(next);
         Ok(())
     }
@@ -467,7 +473,13 @@ impl DirectiveReview {
     /// incompatible dimensions (such as min > max, including across authored class bounds and
     /// scoped rules) and conflicting class sizing targets block full Apply before mutation, while
     /// missing or unverified sizing inputs stay visible as UNRESOLVED warnings.
-    fn check_staged_rules(&mut self, next: &Project, board: Uuid, affected_nets: &BTreeSet<Uuid>) {
+    fn check_staged_rules(
+        &mut self,
+        next: &Project,
+        board: Uuid,
+        affected_nets: &BTreeSet<Uuid>,
+        rules: &BTreeMap<(Uuid, Property), Vec<RuleRequest>>,
+    ) {
         let mut seen = BTreeSet::new();
         for &net in affected_nets {
             let authored_class_values = self.authored_class_values(next, net);
@@ -477,6 +489,11 @@ impl DirectiveReview {
                 for kind in RULE_KINDS {
                     match next.resolve_design_rule(board, Some(net), kind, mode) {
                         Ok(resolution) => {
+                            if let (Some(winner), Some(requests)) = (resolution.winner, rules.get(&(net, kind))) {
+                                for &request in requests {
+                                    self.check_override(request, winner, mode);
+                                }
+                            }
                             if kind == Property::MinTrackWidthNm && !derived_checked {
                                 derived_checked = true;
                                 if let Some(derived) = &resolution.derived {
@@ -632,40 +649,55 @@ impl DirectiveReview {
         electrical.entries.push(entry.clone());
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// A higher-priority rule may tighten a limit, but not silently relax it or substitute a
+    /// different preference. Use the shared resolver's authored winner for the mode under review.
+    fn check_override(&mut self, request: RuleRequest, winner: &Rule, mode: Mode) {
+        let RuleRequest { directive, net, kind, value_nm, priority } = request;
+        if winner.priority <= priority || winner.value_nm == value_nm {
+            return;
+        }
+        let detail = format!(
+            "Directive {directive} on {net}: {} {value_nm} nm (priority {priority}) overridden in {mode:?} by rule {} ({} nm, priority {}).",
+            kind.as_str(),
+            winner.id,
+            winner.value_nm,
+            winner.priority
+        );
+        let weaker = if kind.is_maximum() { winner.value_nm > value_nm } else { winner.value_nm < value_nm };
+        if kind.is_preference() || weaker {
+            self.conflicts.push(format!("{detail} Reconcile the values or priorities before Apply."));
+        } else {
+            self.messages.push(detail);
+        }
+    }
+
     fn rule(
         &mut self,
         next: &mut Project,
         board: Uuid,
-        directive: &Directive,
-        kind: Property,
-        value_nm: i64,
-        priority: u32,
+        request: RuleRequest,
         kept: Option<&AppliedRule>,
         reusable: Option<AppliedRule>,
         next_applied: &mut Vec<AppliedRule>,
     ) -> Result<(), CommandError> {
-        let net = directive.net;
-        if let Some(old) = kept {
-            self.messages.push(format!("{net}: keep rule {} ({} {value_nm} nm, priority {priority}).", old.rule, kind.as_str()));
-            next_applied.push(old.clone());
-            return Ok(());
-        }
+        let RuleRequest { directive, net, kind, value_nm, priority } = request;
         let scope = Scope { boards: Some(vec![board]), nets: Some(vec![net]), net_classes: None };
+        let classes = next.net_registry.record(net).into_iter().flat_map(|r| r.class_bindings.iter().map(|b| b.class)).collect();
+        if let Some(old) = kept {
+            next_applied.push(old.clone());
+        }
         let mut found = None;
         for rule in next.design_rules().iter().filter(|r| {
-            r.kind == kind
-                && r.priority == priority
-                && r.scope.nets.as_ref().is_some_and(|ids| ids.binary_search(&net).is_ok())
-                && r.scope.boards.as_ref().is_none_or(|ids| ids.binary_search(&board).is_ok())
-                && r.scope.net_classes.is_none()
+            r.kind == kind && r.priority == priority && r.scope.level() == design_rules::Level::Net && r.scope.matches(board, Some(net), &classes)
         }) {
             if rule.value_nm != value_nm || !rule.enabled.live || !rule.enabled.full {
                 self.conflicts.push(format!(
-                    "{net}: {} {value_nm} nm conflicts with rule {} ({} nm, priority {priority}); review its value and enablement.",
+                    "Directive {directive} on {net}: {} {value_nm} nm conflicts with rule {} ({} nm, priority {priority}, live={}, full={}); review its value and enablement.",
                     kind.as_str(),
                     rule.id,
-                    rule.value_nm
+                    rule.value_nm,
+                    rule.enabled.live,
+                    rule.enabled.full
                 ));
                 return Ok(());
             }
@@ -673,7 +705,9 @@ impl DirectiveReview {
                 found = Some(rule.id);
             }
         }
-        if let Some(id) = found {
+        if let Some(old) = kept {
+            self.messages.push(format!("{net}: keep rule {} ({} {value_nm} nm, priority {priority}).", old.rule, kind.as_str()));
+        } else if let Some(id) = found {
             if let Some(old) = reusable {
                 self.messages.push(format!(
                     "{}: remove rule {} ({} {} nm, priority {}).",
@@ -692,11 +726,11 @@ impl DirectiveReview {
                 return Ok(());
             };
             let id = old.rule;
-            let name = AppliedRule::generated_name(directive.id, kind);
+            let name = AppliedRule::generated_name(directive, kind);
             let rule = Rule { id, revision, name, kind, scope, value_nm, priority, enabled: Enabled { live: true, full: true } };
             let rules = Arc::make_mut(&mut next.design_rules);
             rules.insert(rules.partition_point(|r| r.id < id), Arc::new(rule));
-            next_applied.push(AppliedRule { directive: directive.id, property: kind, rule: id, net, value_nm, priority, revision });
+            next_applied.push(AppliedRule { directive, property: kind, rule: id, net, value_nm, priority, revision });
             self.messages.push(format!("{net}: update rule {id} ({} {value_nm} nm, priority {priority}).", kind.as_str()));
             self.changed = true;
         } else if next.design_rules().len() >= design_rules::MAX_RULES {
@@ -705,7 +739,7 @@ impl DirectiveReview {
             let candidate = derived_uuid(b"pcbcraft:directive-rule:1\0", |hash| {
                 hash.update(next.id().as_bytes());
                 hash.update(board.as_bytes());
-                hash.update(directive.id.as_bytes());
+                hash.update(directive.as_bytes());
                 hash.update(net.as_bytes());
                 hash.update(kind.as_str().as_bytes());
                 hash.update(b"\0");
@@ -713,11 +747,11 @@ impl DirectiveReview {
                 hash.update(priority.to_le_bytes());
             });
             let id = if next.design_rules().binary_search_by_key(&candidate, |r| r.id).is_ok() { crate::fresh_id()? } else { candidate };
-            let name = AppliedRule::generated_name(directive.id, kind);
+            let name = AppliedRule::generated_name(directive, kind);
             let rule = Rule { id, revision: 1, name, kind, scope, value_nm, priority, enabled: Enabled { live: true, full: true } };
             let rules = Arc::make_mut(&mut next.design_rules);
             rules.insert(rules.partition_point(|r| r.id < id), Arc::new(rule));
-            next_applied.push(AppliedRule { directive: directive.id, property: kind, rule: id, net, value_nm, priority, revision: 1 });
+            next_applied.push(AppliedRule { directive, property: kind, rule: id, net, value_nm, priority, revision: 1 });
             self.messages.push(format!("{net}: create rule {id} ({} {value_nm} nm, priority {priority}).", kind.as_str()));
             self.changed = true;
         }

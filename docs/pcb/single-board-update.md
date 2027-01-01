@@ -163,10 +163,32 @@ Ordinary project inspection includes a smaller cached-preview summary.
 rows with the same ID are one choice. A `blocked_by` component ID links to a
 blocker in the report, such as a missing package or pad-override conflict.
 
+### Conflicts with schematic rules
+
+A complete preview checks [schematic directives](../formats/native-project-storage.md#schematic-routing-directives)
+against the proposed board, even when a previously accepted rule has not changed.
+Update PCB lists the same errors as `board_update_preview.directives.conflicts`.
+Use the directive, net and competing rule IDs to inspect the two settings. Net
+selectors with a class condition use the proposed memberships, not just the
+classes assigned before the update.
+
+- At the same net specificity and priority, a different value or a rule disabled
+  for live or full checks blocks the update. A matching manual rule stays manual.
+- A higher-priority winner that would relax a limit or replace a preference blocks
+  the update in the affected mode. A tighter limit is reported in `directives.messages`
+  and can be accepted. For example, a 250 µm clearance request can coexist with a
+  higher-priority 300 µm minimum, but not a higher-priority 200 µm minimum.
+
+Reconcile the conflicting values, enablement or priorities and preview again.
+A blocked full Apply does not change the board. Applying only a subset of physical
+changes defers the directives, including when relinking by designator.
+
+### Choosing changes
+
 For UI automation, report handles ending in `:row:<index>:choice` identify
 visible checkboxes. A missing footprint has an assignment action without a
 checkbox, so a list with no disabled choices can still have blockers. Read
-`changes.blockers` from the preview for the complete list. The status line
+`changes.blockers` for physical blockers and `directives.conflicts` for directive errors. The status line
 counts each selected or applied choice ID once, even when it spans several rows.
 
 When `exclude_changes` is passed to `pcb.preview_update` with unique choice IDs,

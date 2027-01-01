@@ -117,6 +117,41 @@ fn relink_recovers_every_stripped_id_without_additions_or_removals() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// A recovered link must not bypass the directive review or publish a different, unstaged candidate.
+#[test]
+fn directive_conflict_blocks_relink_until_the_board_rule_is_reconciled() {
+    let mut s = super::super::super::tests::fixture();
+    let old: [u64; 2] = s.project().unwrap().components.keys().copied().collect::<Vec<_>>().try_into().unwrap();
+    connect(&mut s, old);
+    name_net(&mut s, old[0]);
+    edit(&mut s, INITIALIZE_UPDATE_BASELINE, json!({}));
+    let new = [replace_part(&mut s, old[0], "R1"), replace_part(&mut s, old[1], "R2")];
+    connect(&mut s, new);
+    let project = s.project().unwrap();
+    let id = project.id();
+    let net = project.persistent_terminal_nets().unwrap()[&(new[0], "1".into())];
+    let rule = json!({"name":"Manual","kind":"clearance_nm","scope":{"nets":[net]},"value_nm":200_000,
+        "priority":1,"enabled":{"live":true,"full":true}});
+    edit(&mut s, crate::design_rules::CREATE, json!({"definition":rule}));
+    let manual = s.project().unwrap().design_rules()[0].id;
+    let directive = json!({"id":Uuid::from_u128(55),"net":net,"entries":[{"kind":"rule","property":"clearance_nm","value_nm":250_000,"priority":1}]});
+    edit(&mut s, crate::directives::SET, json!({"project":id,"directives":[directive]}));
+    let blocked = recovery(&mut s);
+    assert_eq!(blocked["can_apply"], false, "{blocked}");
+    assert!(blocked["directives"]["conflicts"].to_string().contains(&manual.to_string()));
+    let before = s.snapshot().unwrap();
+    assert!(s.apply(APPLY_UPDATE, &json!({"expected_revision":s.revision(),"plan_token":blocked["plan_token"]})).is_err());
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    edit(&mut s, crate::design_rules::REMOVE, json!({"rule":manual}));
+    let review = recovery(&mut s);
+    assert_eq!(review["can_apply"], true, "{review}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":review["plan_token"]}));
+    let p = s.project().unwrap();
+    assert_eq!(p.board.baseline.as_ref().unwrap().nets[0].terminals.iter().map(|t| t.component).collect::<Vec<_>>(), new);
+    assert_eq!(p.design_rules()[0].scope.nets, Some(vec![net]));
+    assert_eq!(p.board.applied_directives.rules[0].rule, p.design_rules()[0].id);
+}
+
 /// A regenerated display name can be deferred independently of either link.
 #[test]
 fn relink_preserves_review_of_regenerated_net_display_names() {

@@ -13,7 +13,7 @@ pub enum Mode {
 }
 
 impl Scope {
-    fn matches(&self, board: Uuid, net: Option<Uuid>, classes: &BTreeSet<Uuid>) -> bool {
+    pub(crate) fn matches(&self, board: Uuid, net: Option<Uuid>, classes: &BTreeSet<Uuid>) -> bool {
         self.boards.as_ref().is_none_or(|ids| ids.contains(&board))
             && self.nets.as_ref().is_none_or(|ids| net.is_some_and(|id| ids.contains(&id)))
             && self.net_classes.as_ref().is_none_or(|ids| ids.iter().any(|id| classes.contains(id)))

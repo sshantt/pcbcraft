@@ -313,6 +313,105 @@ fn directive_transfer_only_update_rejects_stale_or_conflicting_review() {
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }
 
+/// An unchanged managed rule is not a shortcut past a newly authored board conflict.
+#[test]
+fn directive_conflict_rechecks_kept_rules_after_reopen_and_rejects_stale_authority() {
+    let (mut s, request) = directive_fixture();
+    edit(&mut s, crate::directives::SET, request.clone());
+    let first = plan(&mut s);
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":first["plan_token"]}));
+    let stale = plan(&mut s);
+    let managed = s.project().unwrap().design_rules()[0].clone();
+    let definition = json!({"name":"Board clearance","kind":"clearance_nm","scope":managed.scope,"value_nm":200_000,
+        "priority":7,"enabled":{"live":true,"full":true}});
+    edit(&mut s, crate::design_rules::CREATE, json!({"definition":definition}));
+    let manual = s.project().unwrap().design_rules().iter().find(|r| r.id != managed.id).unwrap().id;
+    assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":stale["plan_token"],"expected_revision":s.revision()})).is_err());
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.open_snapshot(decode_documents(&saved).unwrap());
+    let blocked = plan(&mut s);
+    assert_eq!(blocked["can_apply"], false, "{blocked}");
+    assert_eq!(blocked["directives"]["changed"], false);
+    let conflict = blocked["directives"]["conflicts"][0].as_str().unwrap();
+    for expected in [request["directives"][0]["id"].as_str().unwrap(), &manual.to_string(), "clearance_nm", "250000", "200000", "priority 7"] {
+        assert!(conflict.contains(expected), "{conflict}");
+    }
+    assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":s.revision()})).is_err());
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+    edit(&mut s, crate::design_rules::REMOVE, json!({"rule":manual}));
+    assert_eq!(plan(&mut s)["directives"]["conflicts"], json!([]));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(plan(&mut s)["directives"]["conflicts"], blocked["directives"]["conflicts"]);
+}
+
+/// The class part of a net selector sees the final draft, not just memberships already staged
+/// when the rule entry was visited. A different net and a nonmember do not match.
+#[test]
+fn directive_conflict_uses_final_memberships_and_matching_net_identity() {
+    let (mut s, mut request) = directive_fixture();
+    let directive = &request["directives"][0];
+    let net = directive["net"].clone();
+    let class = directive["entries"][0]["class"].clone();
+    let other = directive["entries"][2]["negative"].clone();
+    let rule = directive["entries"][1].clone();
+    let definition = json!({"name":"Conditional","kind":"clearance_nm","scope":{"nets":[net],"net_classes":[class]},
+        "value_nm":250_000,"priority":7,"enabled":{"live":true,"full":false}});
+    edit(&mut s, crate::design_rules::CREATE, json!({"definition":definition}));
+    request["directives"][0]["entries"] = json!([rule]);
+    request["directives"].as_array_mut().unwrap().push(json!({"id":Uuid::from_u128(56),"net":other,"entries":[{"kind":"class","class":class}]}));
+    edit(&mut s, crate::directives::SET, request.clone());
+    let allowed = plan(&mut s);
+    assert_eq!(allowed["can_apply"], true, "{allowed}");
+    request["directives"][1]["net"] = net;
+    edit(&mut s, crate::directives::SET, request);
+    let blocked = plan(&mut s);
+    assert_eq!(blocked["can_apply"], false, "{blocked}");
+    assert!(blocked["directives"]["conflicts"][0].as_str().unwrap().contains("live=true, full=false"));
+    assert_eq!(s.project().unwrap().design_rules().len(), 1);
+    assert!(s.project().unwrap().board.applied_directives.is_empty());
+}
+
+/// Only the winning rule in each mode matters. A tighter bound is visible but compatible;
+/// a weaker bound or changed preference must be reconciled before the transaction can commit.
+#[test]
+fn directive_conflict_compares_effective_board_priority_by_mode() {
+    for (property, board_value, live, blocked) in [
+        ("clearance_nm", 200_000, true, true),
+        ("clearance_nm", 300_000, false, false),
+        ("max_via_diameter_nm", 300_000, false, true),
+        ("max_via_diameter_nm", 200_000, true, false),
+        ("preferred_track_width_nm", 300_000, true, true),
+    ] {
+        let (mut s, nets) = directive_nets(1);
+        let net = nets[0];
+        let project = s.project().unwrap().id();
+        let board = s.project().unwrap().board_target().unwrap().board;
+        let definition = json!({"name":"Board override","kind":property,"scope":{"nets":[net],"boards":[board]},
+            "value_nm":board_value,"priority":8,"enabled":{"live":live,"full":!live}});
+        edit(&mut s, crate::design_rules::CREATE, json!({"definition":definition}));
+        let manual = s.project().unwrap().design_rules()[0].clone();
+        let entry = json!({"kind":"rule","property":property,"value_nm":250_000,"priority":7});
+        edit(&mut s, crate::directives::SET, json!({"project":project,"directives":[{"id":Uuid::from_u128(5),"net":net,"entries":[entry]}]}));
+        let review = plan(&mut s);
+        assert_eq!(review["can_apply"], !blocked, "{review}");
+        let rows = &review["directives"][if blocked { "conflicts" } else { "messages" }];
+        let mode = if live { "Live" } else { "Full" };
+        assert!(rows.to_string().contains(&format!("overridden in {mode} by rule {}", manual.id)), "{review}");
+        if blocked {
+            assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":review["plan_token"],"expected_revision":s.revision()})).is_err());
+            assert_eq!(s.project().unwrap().design_rules().len(), 1);
+        } else {
+            edit(&mut s, APPLY_UPDATE, json!({"plan_token":review["plan_token"]}));
+            let p = s.project().unwrap();
+            for (mode, enabled) in [(crate::design_rules::Mode::Live, live), (crate::design_rules::Mode::Full, !live)] {
+                let resolved = p.resolve_design_rule(board, Some(net), manual.kind, mode).unwrap();
+                assert_eq!(resolved.value_nm, Some(if enabled { board_value } else { 250_000 }));
+            }
+        }
+        assert!(s.project().unwrap().design_rules().contains(&manual));
+    }
+}
+
 #[test]
 fn directive_edit_propagates_rules_classes_pairs_and_targets_across_save_and_undo() {
     let (mut s, mut request) = directive_fixture();

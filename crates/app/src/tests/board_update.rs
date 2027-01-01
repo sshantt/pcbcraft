@@ -1275,6 +1275,34 @@ fn selective_apply_long_checkbox_row_wraps_and_toggles() {
     assert!(h.query_by_label(short_label).is_none());
 }
 
+/// The dialog shows the same conflict as the command report, with no separate resolution policy.
+#[test]
+fn directive_conflict_in_dialog_matches_command_and_disables_full_apply() {
+    let mut h = fixture(true);
+    add_assigned_resistor(&mut h);
+    let symbols: Vec<_> = h.state().session.project().unwrap().symbols().iter().map(|s| s.id()).collect();
+    edit(&mut h, pcbcraft_engine::CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}));
+    let project = h.state().session.project().unwrap();
+    let id = project.id();
+    let net = project.inspect_net_registry().unwrap()["nets"][0]["id"].clone();
+    let definition = json!({"name":"Local clearance","kind":"clearance_nm","scope":{"nets":[net]},
+        "value_nm":200_000,"priority":3,"enabled":{"live":true,"full":true}});
+    edit(&mut h, pcbcraft_engine::design_rules::CREATE, json!({"definition":definition}));
+    let directive = json!({"id":"00000000-0000-4000-8000-000000000055","net":net,
+        "entries":[{"kind":"rule","property":"clearance_nm","value_nm":250_000,"priority":3}]});
+    edit(&mut h, pcbcraft_engine::directives::SET, json!({"project":id,"directives":[directive]}));
+    let revision = h.state().session.revision();
+    let report = h.state_mut().session.execute(PREVIEW_UPDATE, &json!({"expected_revision":revision})).unwrap();
+    let preview = &report["board_update_preview"];
+    assert_eq!(preview["can_apply"], false);
+    let conflict = preview["directives"]["conflicts"][0].as_str().unwrap();
+    assert!(conflict.contains("clearance_nm 250000 nm conflicts with rule"), "{conflict}");
+    open(&mut h);
+    h.get_by_label(conflict);
+    assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    assert_eq!(h.state().session.revision(), revision);
+}
+
 /// Directive-only edits and deletions enable Update PCB in the dialog, show change rows, and
 /// propagate to board rules, class bindings, pairs and targets in sync with MCP inspection.
 #[test]
