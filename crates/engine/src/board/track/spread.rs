@@ -550,39 +550,46 @@ impl<'a> Scene<'a> {
                 link[b][eb] = Some((a, ea));
             }
         }
-        let mut visited = vec![false; count];
-        let mut seeded = vec![false; count];
-        let mut walk_chain = |start: usize, start_end: usize| {
+        fn walk_chain(
+            tracks: &[Track],
+            link: &[[Option<(usize, usize)>; 2]],
+            start: usize,
+            start_end: usize,
+            visited: &mut [bool],
+            seeded: &mut [bool],
+        ) {
             let mut segs: Vec<(usize, Point, Point)> = Vec::new();
             let mut cur = start;
             let mut entry_end = start_end;
             while !visited[cur] {
                 visited[cur] = true;
                 let exit_end = 1 - entry_end;
-                let track = &self.tracks[cur];
+                let track = &tracks[cur];
                 let (p0, p1) = if entry_end == 0 { (track.start, track.end) } else { (track.end, track.start) };
                 segs.push((cur, p0, p1));
                 let Some((next, next_entry)) = link[cur][exit_end] else { break };
                 cur = next;
                 entry_end = next_entry;
             }
-            mark_tuned_chain(&segs, &mut seeded);
-        };
+            mark_tuned_chain(&segs, seeded);
+        }
+        let mut visited = vec![false; count];
+        let mut seeded = vec![false; count];
         // Walk open chains from their degree-1 / branch / pad ends first.
         for at in 0..count {
             if visited[at] {
                 continue;
             }
             match link[at] {
-                [None, Some(_)] => walk_chain(at, 0),
-                [Some(_), None] => walk_chain(at, 1),
+                [None, Some(_)] => walk_chain(&self.tracks, &link, at, 0, &mut visited, &mut seeded),
+                [Some(_), None] => walk_chain(&self.tracks, &link, at, 1, &mut visited, &mut seeded),
                 _ => {}
             }
         }
         // Walk any remaining closed loops.
         for at in 0..count {
             if !visited[at] && link[at][0].is_some() && link[at][1].is_some() {
-                walk_chain(at, 0);
+                walk_chain(&self.tracks, &link, at, 0, &mut visited, &mut seeded);
             }
         }
         let mut tuned_islands = BTreeSet::new();
