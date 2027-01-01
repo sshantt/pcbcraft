@@ -222,7 +222,8 @@ fn a_selection_moves_only_its_tracks() {
     assert_eq!((&row["proposed_gap_nm"], &row["limit"]["kind"]), (&json!(MIN_GAP_NM), &json!("not_selected")), "{row}");
 
     let before = saved(&s);
-    let stale = json!({"tracks":tracks,"selection":report["spread"],"plan_token":report["plan_token"],"gap_nm":TARGET_NM,"expected_revision":reviewed});
+    let stale =
+        json!({"tracks":tracks,"selection":report["spread"],"plan_token":report["plan_token"],"gap_nm":TARGET_NM,"expected_revision":reviewed});
     let error = s.execute(SPREAD_TRACKS, &stale).unwrap_err();
     assert!(matches!(error, CommandError::StaleRevision { .. }), "{error}");
     assert_eq!((s.revision(), saved(&s) == before), (reviewed + 1, true), "a stale apply changes nothing");
@@ -609,9 +610,7 @@ fn a_standalone_tuned_meander_keeps_its_length() {
         }),
     );
     let measure = |s: &mut Session| {
-        s.execute(MEASURE_ROUTES, &json!({"target":target,"from":from,"to":to})).unwrap()["route_length"]["path"]["length_nm"]
-            .as_i64()
-            .unwrap()
+        s.execute(MEASURE_ROUTES, &json!({"target":target,"from":from,"to":to})).unwrap()["route_length"]["path"]["length_nm"].as_i64().unwrap()
     };
     let tuned_tracks: Vec<Track> = view(&s).tracks().to_vec();
     let before_length = measure(&mut s);
@@ -663,12 +662,8 @@ fn a_standalone_tuned_meander_keeps_its_length() {
         json!({"track":base,"add_length_nm":2_000_000,"spacing_nm":600_000,"chamfer_nm":400_000,"amplitude_max_nm":3_000_000,"side":"right"}),
     );
     let tuned_unassigned: Vec<Track> = view(&u).tracks().to_vec();
-    let u_top = tuned_unassigned
-        .iter()
-        .filter(|t| t.start.y_nm == t.end.y_nm && t.start.y_nm > 40 * MM)
-        .max_by_key(|t| t.start.y_nm)
-        .unwrap()
-        .clone();
+    let u_top =
+        tuned_unassigned.iter().filter(|t| t.start.y_nm == t.end.y_nm && t.start.y_nm > 40 * MM).max_by_key(|t| t.start.y_nm).unwrap().clone();
     let ux0 = u_top.start.x_nm.min(u_top.end.x_nm);
     let ux1 = u_top.start.x_nm.max(u_top.end.x_nm);
     let u_beside = draw(&mut u, p(ux0 - MM, u_top.start.y_nm + PITCH_NM), p(ux1 + MM, u_top.start.y_nm + PITCH_NM));
@@ -691,9 +686,8 @@ fn apply_requires_matching_plan_token_for_request_and_edits() {
     let (before, revision) = (saved(&s), s.revision());
 
     // Missing plan_token is refused.
-    let missing = s
-        .execute(SPREAD_TRACKS, &json!({"tracks":[a, b],"selection":report["spread"],"gap_nm":TARGET_NM,"expected_revision":revision}))
-        .unwrap_err();
+    let missing =
+        s.execute(SPREAD_TRACKS, &json!({"tracks":[a, b],"selection":report["spread"],"gap_nm":TARGET_NM,"expected_revision":revision})).unwrap_err();
     assert!(missing.to_string().contains("plan_token"), "{missing}");
 
     // Supplying plan_token on dry_run is refused.
@@ -753,12 +747,9 @@ fn apply_requires_matching_plan_token_for_request_and_edits() {
     assert_eq!((s.revision(), saved(&s) == before), (revision, true));
 
     // Previewing that reduced selection returns a token matching the reshaped leg's exact endpoints.
-    let reduced = run(
-        &mut s,
-        SPREAD_TRACKS,
-        json!({"tracks":[h1, h2, leg, g1, g2],"selection":[h1],"gap_nm":TARGET_NM,"dry_run":true}),
-    )["spread_tracks"]
-        .clone();
+    let reduced =
+        run(&mut s, SPREAD_TRACKS, json!({"tracks":[h1, h2, leg, g1, g2],"selection":[h1],"gap_nm":TARGET_NM,"dry_run":true}))["spread_tracks"]
+            .clone();
     assert_ne!(reduced["plan_token"], full["plan_token"]);
     spread(&mut s, scope, &json!([h1]), &reduced["plan_token"]).unwrap();
     assert_eq!(ends(&s, h1), [p(40 * MM, 40 * MM - MIN_GAP_NM), p(50 * MM, 40 * MM - MIN_GAP_NM)]);
@@ -818,7 +809,11 @@ fn changed_initially_wider_gaps_are_reported() {
     let report = preview(&mut s, scope);
     assert_eq!(report["gaps"].as_array().unwrap().len(), 2, "{report:#}");
     let first = gap(&report, t0, t1);
-    assert_eq!((&first["old_gap_nm"], &first["proposed_gap_nm"], &first["reached_target"]), (&json!(150_000), &json!(300_000), &json!(true)), "{first}");
+    assert_eq!(
+        (&first["old_gap_nm"], &first["proposed_gap_nm"], &first["reached_target"]),
+        (&json!(150_000), &json!(300_000), &json!(true)),
+        "{first}"
+    );
     let second = gap(&report, t1, t2);
     assert_eq!(
         (&second["old_gap_nm"], &second["proposed_gap_nm"], &second["reached_target"], &second["limit"]),
@@ -894,9 +889,7 @@ fn dense_locked_tracks_hit_early_report_cap() {
     let mut large = make_dense(500);
     let large_before = saved(&large);
     let large_rev = large.revision();
-    let err = large
-        .execute(SPREAD_TRACKS, &json!({"gap_nm": 900 * MM, "dry_run": true, "expected_revision": large_rev}))
-        .unwrap_err();
+    let err = large.execute(SPREAD_TRACKS, &json!({"gap_nm": 900 * MM, "dry_run": true, "expected_revision": large_rev})).unwrap_err();
     assert!(matches!(err, CommandError::CapExceeded(_)), "{err}");
     assert_eq!((large.revision(), saved(&large) == large_before), (large_rev, true));
 }

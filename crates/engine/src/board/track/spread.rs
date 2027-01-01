@@ -747,28 +747,17 @@ impl<'a> Scene<'a> {
     }
 
     /// The facing tracks within `reach_nm` of a track's edge on one side (1 left, -1 right).
-    fn neighbours<'b>(
-        &'b self,
-        layout: &'b Layout,
-        row: &'b [usize],
-        track: usize,
-        side: i64,
-        reach_nm: f64,
-    ) -> impl Iterator<Item = usize> + 'b {
+    fn neighbours<'b>(&'b self, layout: &'b Layout, row: &'b [usize], track: usize, side: i64, reach_nm: f64) -> impl Iterator<Item = usize> + 'b {
         let from = self.place(layout, track);
         let within = reach_nm + (self.tracks[track].width_nm + self.widest_nm) as f64 / 2.;
         let (low, high) = if side > 0 { (from, from + within) } else { (from - within, from) };
         let first = row.partition_point(|&other| self.place(layout, other) < low);
-        row[first..]
-            .iter()
-            .copied()
-            .take_while(move |&other| self.place(layout, other) <= high)
-            .filter(move |&other| {
-                other != track
-                    && (self.place(layout, other) - from) * side as f64 > 0.
-                    && self.gap(layout, track, other) <= reach_nm
-                    && self.faces(layout, track, other)
-            })
+        row[first..].iter().copied().take_while(move |&other| self.place(layout, other) <= high).filter(move |&other| {
+            other != track
+                && (self.place(layout, other) - from) * side as f64 > 0.
+                && self.gap(layout, track, other) <= reach_nm
+                && self.faces(layout, track, other)
+        })
     }
 
     /// The facing pairs below the target with at least one addressed track, in a stable order.
@@ -855,11 +844,7 @@ impl<'a> Scene<'a> {
         let max_rows = self.max_gap_rows();
         let mut pairs: BTreeSet<[usize; 2]> = BTreeSet::new();
         let canonical = |a: usize, b: usize| {
-            if self.place(&original, a).total_cmp(&self.place(&original, b)).then(a.cmp(&b)).is_le() {
-                [a, b]
-            } else {
-                [b, a]
-            }
+            if self.place(&original, a).total_cmp(&self.place(&original, b)).then(a.cmp(&b)).is_le() { [a, b] } else { [b, a] }
         };
         for tight in self.tight(&original, &orig_rows)? {
             if !pairs.contains(&tight.pair) {
