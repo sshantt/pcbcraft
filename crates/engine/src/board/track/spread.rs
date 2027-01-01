@@ -581,15 +581,15 @@ impl<'a> Scene<'a> {
                 continue;
             }
             match link[at] {
-                [None, Some(_)] => walk_chain(&self.tracks, &link, at, 0, &mut visited, &mut seeded),
-                [Some(_), None] => walk_chain(&self.tracks, &link, at, 1, &mut visited, &mut seeded),
+                [None, Some(_)] => walk_chain(self.tracks, &link, at, 0, &mut visited, &mut seeded),
+                [Some(_), None] => walk_chain(self.tracks, &link, at, 1, &mut visited, &mut seeded),
                 _ => {}
             }
         }
         // Walk any remaining closed loops.
         for at in 0..count {
             if !visited[at] && link[at][0].is_some() && link[at][1].is_some() {
-                walk_chain(&self.tracks, &link, at, 0, &mut visited, &mut seeded);
+                walk_chain(self.tracks, &link, at, 0, &mut visited, &mut seeded);
             }
         }
         let mut tuned_islands = BTreeSet::new();
@@ -1551,8 +1551,8 @@ impl Plan {
             skipped_rows.push(row);
         }
         let mut retained = Vec::new();
-        for at in 0..scene.tracks.len() {
-            if scene.addressed[at] && !layout.placed.contains_key(&at) {
+        for (at, &addressed) in scene.addressed.iter().enumerate() {
+            if addressed && !layout.placed.contains_key(&at) {
                 let entry = json!(id(at));
                 charge(&entry)?;
                 retained.push(entry);
