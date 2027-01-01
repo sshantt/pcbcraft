@@ -2,7 +2,7 @@
 
 use super::{
     Baseline, ChangeChoice, ComponentChange, PartInstanceState, Preview, SourceCapture, apply_candidate, apply_candidate_for_preview,
-    apply_selected_candidate, apply_selected_candidate_for_preview, require_unlocked_removals, selection::Selection,
+    apply_selected_candidate, apply_selected_candidate_for_preview, relink, require_unlocked_removals, selection::Selection,
 };
 use crate::{
     CommandError, Session,
@@ -32,6 +32,7 @@ pub(crate) struct CachedPlan {
     base: Base,
     accepted: Arc<Baseline>,
     proposed: Baseline,
+    recovered: BTreeMap<u64, u64>,
     changes: Preview,
     selection: Selection,
     directives: super::DirectiveReview,
@@ -345,7 +346,13 @@ impl Session {
         let requested = params.get("exclude_changes").map(parse_exclude_changes).transpose()?;
         let partial_consent = requested.is_some();
         let excluded = requested.unwrap_or_default();
-        let (accepted, proposed, changes) = super::reconcile(&snapshot)?;
+        let relink_by_designator = match params.get("relink_by_designator") {
+            None => false,
+            Some(Value::Bool(enabled)) => *enabled,
+            Some(_) => return Err(CommandError::InvalidParams("`relink_by_designator` must be a boolean".into())),
+        };
+        let super::Reconciliation { accepted, proposed, changes, recovered } = super::reconcile_with_relinks(&snapshot, relink_by_designator)?;
+        let has_relinks = !recovered.is_empty();
         let selection = Selection::new(&accepted, &proposed, &changes).map_err(CommandError::InvalidParams)?;
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::EcoDiff);
@@ -368,7 +375,12 @@ impl Session {
                 directives.deferred = true;
                 directives.messages.push("Schematic directives deferred until a complete board update.".into());
             } else {
-                let mut next = apply_candidate_for_preview(&snapshot, &accepted, &proposed).map_err(CommandError::InvalidParams)?;
+                let mut next = if has_relinks {
+                    relink::candidate(&snapshot, &proposed, &recovered, false)
+                } else {
+                    apply_candidate_for_preview(&snapshot, &accepted, &proposed)
+                }
+                .map_err(CommandError::InvalidParams)?;
                 directives.stage(&snapshot, &proposed, &mut next)?;
                 if directives.changed {
                     candidate = Some(next);
@@ -378,7 +390,7 @@ impl Session {
         }
         let (plan_target, payload) = if !directives.conflicts.is_empty() {
             (PlanTarget::Full, Payload::Blocked(directives.conflicts.join("\n")))
-        } else if partial {
+        } else if has_relinks || partial {
             let selected = selection.baseline(&accepted, &proposed, &changes, &excluded);
             let payload = match &selected {
                 Err(reason) if !excluded.is_empty() => return Err(CommandError::InvalidParams(reason.clone())),
@@ -393,18 +405,25 @@ impl Session {
                     }
                     Payload::NoOp
                 }
-                Ok(Some(_)) if snapshot.board.relations.is_none() && choices.is_empty() => Payload::LegacyLazy,
+                Ok(Some(_)) if candidate.is_none() && snapshot.board.relations.is_none() && choices.is_empty() => Payload::LegacyLazy,
                 Ok(Some(selected)) => {
                     use sha2::{Digest, Sha256};
-                    let key = json!({
+                    let mut key = json!({
                         "project": target.project,
                         "board": target.board,
                         "source": proposed.source,
                         "choices": &choices,
                         "exclude_changes": excluded,
                     });
+                    if has_relinks {
+                        key["relinks"] = json!(recovered);
+                    }
                     let intent = serde_json::to_vec(&key).map_err(relations::commands::invalid)?;
-                    let next = if selected == &proposed {
+                    let next = if let Some(next) = candidate {
+                        next
+                    } else if has_relinks {
+                        relink::candidate(&snapshot, selected, &recovered, false).map_err(CommandError::InvalidParams)?
+                    } else if selected == &proposed {
                         apply_candidate_for_preview(&snapshot, &accepted, &proposed).map_err(CommandError::InvalidParams)?
                     } else {
                         apply_selected_candidate_for_preview(&snapshot, &accepted, selected).map_err(CommandError::InvalidParams)?
@@ -419,7 +438,7 @@ impl Session {
             };
             let plan_target = match selected.ok().flatten() {
                 None => PlanTarget::Empty,
-                Some(selected) if selected == proposed => PlanTarget::Full,
+                Some(selected) if !has_relinks && selected == proposed => PlanTarget::Full,
                 Some(selected) => PlanTarget::Subset(Box::new(selected)),
             };
             (plan_target, payload)
@@ -445,6 +464,7 @@ impl Session {
             base,
             accepted,
             proposed,
+            recovered,
             changes,
             selection,
             directives,
@@ -515,7 +535,9 @@ impl Session {
                         if plan.base.snapshot.board.relations.is_none() {
                             Disclosure::default().consent(params, true)?;
                         }
-                        let next = if selected == plan.proposed {
+                        let next = if !plan.recovered.is_empty() {
+                            relink::candidate(&plan.base.snapshot, &selected, &plan.recovered, true).map_err(CommandError::InvalidParams)?
+                        } else if selected == plan.proposed {
                             apply_candidate(&plan.base.snapshot, &plan.accepted, &plan.proposed).map_err(CommandError::InvalidParams)?.0
                         } else {
                             apply_selected_candidate(&plan.base.snapshot, &plan.accepted, &selected).map_err(CommandError::InvalidParams)?
@@ -571,7 +593,12 @@ impl Session {
                         self.change(next)?;
                     }
                     PlanTarget::Subset(subset) => {
-                        let next = apply_selected_candidate(&plan.base.snapshot, &plan.accepted, subset).map_err(CommandError::InvalidParams)?;
+                        let next = if plan.recovered.is_empty() {
+                            apply_selected_candidate(&plan.base.snapshot, &plan.accepted, subset)
+                        } else {
+                            relink::candidate(&plan.base.snapshot, subset, &plan.recovered, true)
+                        }
+                        .map_err(CommandError::InvalidParams)?;
                         let prepared = self.prepare_with_board_check(next, &RelationInput::default(), false)?;
                         prepared.disclosure.require_no_decisions()?;
                         if prepared.digest.is_none() {

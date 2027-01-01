@@ -111,7 +111,7 @@ fn directive_transfer_versions_accepted_targets_in_the_board_format() {
 
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(format(&saved, &path), "pcbcraft-board/103");
-    assert_eq!(format(&saved, ENTRY_POINT), "pcbcraft-project/90");
+    assert_eq!(format(&saved, ENTRY_POINT), "pcbcraft-project/91");
     let reopened = decode_documents(&saved).unwrap();
     assert!(crate::persistence::has_current_write_formats(&saved, &reopened));
     assert_eq!(encode_documents(reopened).unwrap(), saved);
@@ -3434,6 +3434,7 @@ fn complete_report_limit_is_enforced_without_retaining_payload() {
 
 mod annotation;
 mod eligibility;
+mod relink;
 
 /// Build an accepted board of the requested size using only project, schematic and PCB commands.
 fn removal_fixture(accepted_parts: u64, connected: bool) -> Session {
