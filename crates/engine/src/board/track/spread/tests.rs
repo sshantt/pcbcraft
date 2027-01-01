@@ -232,13 +232,13 @@ fn a_selection_moves_only_its_tracks() {
     // Repeating the same three-track scope and same selection `[tracks[2]]` at the resulting
     // revision with a fresh preview token must be a no-op (must not commit an orphan push to
     // 0.375 mm while the unselected 0.15 mm gap stays unchanged).
-    let repeat_preview = run(
-        &mut s,
-        SPREAD_TRACKS,
-        json!({"tracks":tracks,"selection":[tracks[2]],"gap_nm":TARGET_NM,"dry_run":true}),
-    )["spread_tracks"]
-        .clone();
-    assert_eq!((&repeat_preview["changed"], &repeat_preview["changes"], &repeat_preview["selected"]), (&json!(false), &json!([]), &json!([])), "{repeat_preview:#}");
+    let repeat_preview =
+        run(&mut s, SPREAD_TRACKS, json!({"tracks":tracks,"selection":[tracks[2]],"gap_nm":TARGET_NM,"dry_run":true}))["spread_tracks"].clone();
+    assert_eq!(
+        (&repeat_preview["changed"], &repeat_preview["changes"], &repeat_preview["selected"]),
+        (&json!(false), &json!([]), &json!([])),
+        "{repeat_preview:#}"
+    );
     let repeat_applied = spread(&mut s, scope.clone(), &json!([tracks[2]]), &repeat_preview["plan_token"]).unwrap();
     assert_eq!((&repeat_applied["changed"], &repeat_applied["changes"]), (&json!(false), &json!([])), "{repeat_applied:#}");
     assert_eq!(moved(&s, tracks), [0, 0, MIN_GAP_NM]);
@@ -884,12 +884,9 @@ fn changed_initially_wider_gaps_are_reported() {
 
     let v0 = draw(&mut wide, p(40 * MM, TOP_NM + 5 * MM), p(50 * MM, TOP_NM + 5 * MM));
     let v1 = draw(&mut wide, p(40 * MM, TOP_NM + 5 * MM + PITCH_NM), p(50 * MM, TOP_NM + 5 * MM + PITCH_NM));
-    let reduced_wide = run(
-        &mut wide,
-        SPREAD_TRACKS,
-        json!({"tracks":[w0, w1, w2, v0, v1],"selection":[w0, w1],"gap_nm":TARGET_NM,"dry_run":true}),
-    )["spread_tracks"]
-        .clone();
+    let reduced_wide =
+        run(&mut wide, SPREAD_TRACKS, json!({"tracks":[w0, w1, w2, v0, v1],"selection":[w0, w1],"gap_nm":TARGET_NM,"dry_run":true}))["spread_tracks"]
+            .clone();
     let reduced_far = gap(&reduced_wide, w1, w2);
     assert_eq!((&reduced_far["old_gap_nm"], &reduced_far["proposed_gap_nm"]), (&json!(500_000), &json!(425_000)), "{reduced_far}");
 

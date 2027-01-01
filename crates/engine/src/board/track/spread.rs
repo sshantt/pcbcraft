@@ -559,10 +559,7 @@ impl<'a> Scene<'a> {
                 .into_iter()
                 .flatten()
                 .filter_map(|&(other, end)| {
-                    if other == exclude
-                        || self.tracks[other].width_nm != width_nm
-                        || self.object(other).intended_nets != nets
-                    {
+                    if other == exclude || self.tracks[other].width_nm != width_nm || self.object(other).intended_nets != nets {
                         return None;
                     }
                     let far = if end == 0 { self.tracks[other].end } else { self.tracks[other].start };
