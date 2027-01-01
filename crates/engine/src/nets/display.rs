@@ -226,12 +226,11 @@ pub(crate) async fn assign_async(project: &Project, graph: &mut Connectivity) {
             crate::board::work::yield_unit().await;
             named.insert(WireEndpoint::Label(label.id), own.resolved_net_name(&label.name).into_owned());
         }
-        for (end, name, _) in own.power_terminals() {
-            crate::board::work::yield_unit().await;
-            named.insert(end, own.resolved_net_name(name).into_owned());
-        }
         for symbol in own.symbols() {
             crate::board::work::yield_unit().await;
+            if let Some((end, name, _)) = own.power_terminal_for(symbol) {
+                named.insert(end, own.resolved_net_name(name).into_owned());
+            }
             if !connected_symbols.contains(&symbol.ordinal) || !project.components.contains_key(&symbol.component) {
                 continue;
             }

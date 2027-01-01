@@ -1735,6 +1735,10 @@ fn explain_matches_inspect_for_current_based_minimum_width_sizing() {
     assert_eq!(pref_with_low_min["status"], "conflict");
     assert_eq!(pref_with_low_min["related_rules"][0]["id"], low_min.to_string());
     assert_eq!(pref_with_low_min["related_rules"][0]["value_nm"], 300_000);
+    let floor = &pref_with_low_min["conflicts"][0]["derived_floor"];
+    assert_eq!(floor["value_nm"], floor_nm);
+    assert_eq!(floor["source"]["net_classes"], json!([power]));
+    assert_eq!(floor["layer"], json!(top));
     assert_eq!(pref_with_low_min["related_derived"]["binding"], true);
     assert_eq!(pref_with_low_min["related_derived"]["derived"]["value_nm"], floor_nm);
     assert!(pref_with_low_min["related_derived"]["reason"].as_str().unwrap().contains("300000 nm"), "{pref_with_low_min:#}");
@@ -1746,6 +1750,7 @@ fn explain_matches_inspect_for_current_based_minimum_width_sizing() {
     assert_eq!(rule_beats_floor["effective_value_nm"], 1_500_000);
     assert_eq!(rule_beats_floor["active_rules"].as_array().unwrap().len(), 1);
     assert_eq!(rule_beats_floor["active_rules"][0]["id"], high_min.to_string());
+    assert!(rule_beats_floor["conflicts"][0].get("derived_floor").is_none());
 
     // 7. Conflicting class intent makes sizing inconclusive even with authored winners -> status unresolved,
     //    high_min entry unresolved, low_min entry less_restrictive, effective_value_nm null.
@@ -1861,6 +1866,27 @@ fn pad_probe_faces_for_matches_full_footprint_with_multi_pad_copper_artwork() {
     assert_eq!(TERMINAL_NET_INDEX_BUILDS.with(|c| c.get()), 0, "pad_probe_faces_for must never build terminal_net_index");
 }
 
+/// A worker on an obsolete project clone must not replace the newer snapshot's prepared data,
+/// even if its last slice runs after publication on a different view or the live MCP queue.
+#[test]
+fn late_copper_preparation_cannot_evict_a_newer_snapshot() {
+    use crate::board::track::AuthoredCopperPrep;
+
+    let mut session = routed_fixture();
+    let old = session.snapshot().unwrap();
+    let target = old.board_target().unwrap();
+    let mut late = AuthoredCopperPrep::new(Arc::clone(&old), target);
+    assert!(!late.step(1));
+    edit(&mut session, crate::ADD_VIA, json!({"board":target.board, "at":{"x_nm":5_000_000,"y_nm":25_000_000}})).unwrap();
+    let new = session.snapshot().unwrap();
+    let mut current = AuthoredCopperPrep::new(Arc::clone(&new), target);
+    assert!(current.step(200_000));
+    assert!(new.has_cached_authored_copper());
+    assert!(late.step(200_000));
+    assert!(old.has_cached_authored_copper());
+    assert!(new.has_cached_authored_copper() && new.has_cached_board_net_authority());
+}
+
 /// F3 regression: on a cold snapshot, both preparation kinds build the graph without a synchronous
 /// `build_named_graph` or `Graph::build`, and charge each unassigned via before a late assignment
 /// and each placement scanned because an unplaced definition declares a net tie.
@@ -1868,7 +1894,7 @@ fn pad_probe_faces_for_matches_full_footprint_with_multi_pad_copper_artwork() {
 fn cooperative_prep_charges_cold_graph_late_via_assignment_and_unused_tie_scans() {
     use crate::{
         ADD_VIA, SET_VIA_NET,
-        board::{pad_groups::Group, track::AuthoredCopperPrep},
+        board::{pad_groups::Group, track::AuthoredCopperPrep, work::EXPLAIN_SCAN_VISITS},
         net_labels::NAMED_GRAPH_BUILDS,
         nets::SYNC_GRAPH_BUILDS,
         persistence::{decode_documents, encode_documents},
@@ -1893,13 +1919,31 @@ fn cooperative_prep_charges_cold_graph_late_via_assignment_and_unused_tie_scans(
         };
         NAMED_GRAPH_BUILDS.with(|count| count.set(0));
         SYNC_GRAPH_BUILDS.with(|count| count.set(0));
-        while !prep.step(8) {
+        let mut visits = 0;
+        loop {
+            EXPLAIN_SCAN_VISITS.with(|count| count.set(0));
+            let done = prep.step(8);
+            let scanned = EXPLAIN_SCAN_VISITS.with(|count| count.get());
+            assert!(scanned <= 8, "one slice inspected {scanned} vias, definitions or placements");
+            visits += scanned;
             assert!(prep.last_step_units() <= 8, "a step must not exceed its budget");
             assert!(prep.total_units() < 200_000, "cooperative preparation did not terminate");
+            if done {
+                break;
+            }
         }
+        let mut expected = cold.board.vias.len();
+        if !authority_only {
+            expected += cold.board.definitions.len();
+            if cold.board.definitions.values().any(|definition| !definition.net_ties.is_empty()) {
+                expected += cold.board.footprints().len();
+            }
+        }
+        assert_eq!(visits, expected);
         assert_eq!(NAMED_GRAPH_BUILDS.with(|count| count.get()), 0, "no synchronous build_named_graph");
         assert_eq!(SYNC_GRAPH_BUILDS.with(|count| count.get()), 0, "no synchronous Graph::build");
         assert!(cold.has_cached_named_graph() && cold.has_cached_board_net_authority());
+        assert!(cold.borrowed_electrical_connectivity().has_overview_index());
         assert_eq!(cold.has_cached_authored_copper(), !authority_only);
         prep.total_units()
     };

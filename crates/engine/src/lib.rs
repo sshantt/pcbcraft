@@ -10150,9 +10150,8 @@ pub struct Project {
     board_fill: Arc<std::sync::Mutex<board::fill::Cache>>,
     /// One retained physical via-contact report, keyed by the fill observation it came from.
     via_contacts: Arc<std::sync::Mutex<Option<board::via_nets::ViaContactCache>>>,
-    /// Snapshot-keyed authored copper net memberships (without zone fill), shared across
-    /// `rules.explain` queries so selection and mode changes never rebuild whole-board islands.
-    authored_copper: Arc<std::sync::Mutex<Option<board::track::AuthoredCopperCache>>>,
+    /// Shared by reads of this snapshot only; a late worker cannot evict a newer revision's data.
+    authored_copper: board::track::AuthoredCopperSlot,
     /// The older format this snapshot was migrated from when it was opened, if any.
     upgraded_from: Option<u32>,
     /// Versioned project storage metadata; absent for untouched flat-board files.
@@ -13462,7 +13461,7 @@ impl Session {
                     board_graphics: Arc::default(),
                     board_fill: Arc::default(),
                     via_contacts: Arc::default(),
-                    authored_copper: Arc::default(),
+                    authored_copper: Default::default(),
                     upgraded_from: None,
                     layout: Some(persistence::layout::Layout::default()),
                     circuit_use: Some(fresh_id()?),

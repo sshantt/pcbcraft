@@ -215,6 +215,7 @@ impl ExplainWorker {
                     && state.pending.is_none()
                 {
                     state.completed = Some((key, Err(WORKER_STOPPED.to_owned())));
+                    drop(state);
                     ctx.request_repaint();
                 }
             }
@@ -347,6 +348,7 @@ impl ExplainWorker {
         state.active_key = None;
         if !state.shutdown && state.pending.is_none() {
             state.completed = Some((req.key, response));
+            drop(state);
             ctx.request_repaint();
         }
     }

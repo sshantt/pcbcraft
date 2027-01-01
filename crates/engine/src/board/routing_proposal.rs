@@ -109,13 +109,7 @@ impl Project {
     /// DRC can populate or evict board-specific caches even when checking the baseline.
     fn routing_snapshot(&self) -> Self {
         let fill = self.board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner).detached();
-        Self {
-            board_fill: Arc::new(std::sync::Mutex::new(fill)),
-            board_graphics: Arc::default(),
-            via_contacts: Arc::default(),
-            authored_copper: Arc::default(),
-            ..self.clone()
-        }
+        Self { board_fill: Arc::new(std::sync::Mutex::new(fill)), board_graphics: Arc::default(), via_contacts: Arc::default(), ..self.clone() }
     }
 }
 

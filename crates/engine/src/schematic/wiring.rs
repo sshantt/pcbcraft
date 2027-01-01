@@ -654,6 +654,7 @@ impl Connectivity {
                     sorted.insert(name.1.clone());
                 }
             }
+            self.names[index].clear();
             for name in sorted {
                 crate::board::work::yield_unit().await;
                 self.names[index].push(name);

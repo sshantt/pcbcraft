@@ -432,6 +432,8 @@ impl DirectPadTies {
         let mut has_ties = false;
         for definition in board.definitions.values() {
             super::work::yield_unit().await;
+            #[cfg(test)]
+            super::work::EXPLAIN_SCAN_VISITS.with(|visits| visits.set(visits.get() + 1));
             if !definition.net_ties.is_empty() {
                 has_ties = true;
                 break;
@@ -443,6 +445,8 @@ impl DirectPadTies {
         let mut tied_placements = Vec::new();
         for (fp_idx, footprint) in board.footprints().iter().enumerate() {
             super::work::yield_unit().await;
+            #[cfg(test)]
+            super::work::EXPLAIN_SCAN_VISITS.with(|visits| visits.set(visits.get() + 1));
             if let Some(definition) = board.definition_for(footprint).filter(|definition| !definition.net_ties.is_empty()) {
                 tied_placements.push((fp_idx, definition));
             }

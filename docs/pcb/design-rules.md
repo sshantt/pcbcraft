@@ -290,7 +290,8 @@ Each entry in `kinds` reports:
   rank. `rules.explain` never fabricates a single winner when constraints
   combine; instead `active_rules` lists every contributing rule that attains
   the effective value, ordered by UUID for stable presentation only.
-- `entries`: every rule of that kind in stable presentation order, with its
+- `entries`: matching rules of that kind (also non-matches when requested)
+  in stable presentation order, each with its
   `source` (`{"kind":"inline"}` or `{"kind":"rule_set","id":…,"revision":…,"name":…}`),
   `outcome` (`applied` or `rejected`), `status` (`active`, `less_restrictive`,
   `conflicting`, `unresolved`, `outranked`, `disabled`, or `not_matching`),
@@ -303,7 +304,7 @@ Each entry in `kinds` reports:
   `conflicts` even when filtered to one `kind`, the `derived` current-based
   width report on `min_track_width_nm` when current/temperature-rise intent
   applies (omitted otherwise), and `related_derived` on
-  `preferred_track_width_nm` (omitted when no current/rise target applies)
+  `preferred_track_width_nm` (when a preference matches and a current/rise target applies)
   carrying the shared `min_track_width_nm` `derived` report, `binding` flag,
   and plain-text `reason` so filtered preference queries still expose the
   derived floor, owner (`source`), or `layer_required`/inconclusive status.
@@ -319,8 +320,14 @@ incomplete evaluation. In PCB Layout, selecting one track, arc, via, pad, or
 zone shows a collapsible read-only **Design rules** section in **Properties**
 populated from `rules.explain`, displaying rule and rule-set IDs/revisions and
 any unevaluated scope notices so the inspector and MCP present the same result
-for the same selection.
+for the same selection. Switch **Live** / **Full** to see which rules are enabled
+in each mode. Expand a dimension to inspect rejected values and their reasons.
+A conflict or an inconclusive calculation is not a passing check.
 
+On desktop, Properties prepares cold copper data in the background. Live MCP
+uses the editor's snapshot-check queue, so a request can return `busy` while
+another check is running. Retry after it finishes. If the project changed,
+query the current selection again. Headless queries run synchronously.
 
 ## Current-based minimum width
 

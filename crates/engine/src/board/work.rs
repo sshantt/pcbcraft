@@ -64,6 +64,12 @@ pub(crate) async fn yield_unit() {
     std::future::poll_fn(move |_| if std::mem::replace(&mut yielded, true) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }).await
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Via-intent probes and tie definition/placement inspections, independent of poll counts.
+    pub(crate) static EXPLAIN_SCAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Drive a cooperative continuation to completion and count its polls.
 #[cfg(test)]
 pub(crate) fn poll_counted<F: std::future::Future>(future: F) -> (F::Output, usize) {

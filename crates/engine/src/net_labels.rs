@@ -199,12 +199,15 @@ impl Project {
     /// Explicit definition roles name ordinary terminals from the owning component's Value.
     /// Library IDs and drawings never participate in electrical interpretation.
     pub fn power_terminals(&self) -> impl Iterator<Item = (WireEndpoint, &str, Point)> {
-        self.symbols().iter().filter_map(|symbol| {
-            let number = symbol.definition.power_terminal()?;
-            let index = symbol.unit_definition().pin_index(number)?;
-            let component = self.component(symbol)?;
-            Some((WireEndpoint::Terminal(symbol.terminals()[index]), component.value(), symbol.pins()[index]))
-        })
+        self.symbols().iter().filter_map(|symbol| self.power_terminal_for(symbol))
+    }
+
+    /// Resolve just one placement so cooperative reads can charge non-power symbols too.
+    pub(crate) fn power_terminal_for(&self, symbol: &SymbolPlacement) -> Option<(WireEndpoint, &str, Point)> {
+        let number = symbol.definition.power_terminal()?;
+        let index = symbol.unit_definition().pin_index(number)?;
+        let component = self.component(symbol)?;
+        Some((WireEndpoint::Terminal(symbol.terminals()[index]), component.value(), symbol.pins()[index]))
     }
 
     /// Named anchors on the addressed schematic sheet.
@@ -581,8 +584,15 @@ impl Project {
         let mut contacts_joined = BTreeSet::new();
         let mut unjoined: BTreeMap<WireEndpoint, Vec<WireEndpoint>> = BTreeMap::new();
         let mut local = BTreeMap::new();
-        for (end, name, at, global) in self.wire_markers() {
+        let ports = self.hierarchical_labels().iter().map(|label| Some((WireEndpoint::Label(label.id), label.name.as_str(), label.at, false)));
+        let labels = self
+            .net_labels()
+            .iter()
+            .map(|label| label.style.contact().then_some((WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at, label.style.global())));
+        let power = self.symbols().iter().map(|symbol| self.power_terminal_for(symbol).map(|(end, name, at)| (end, name, at, true)));
+        for marker in ports.chain(labels).chain(power) {
             crate::board::work::yield_unit().await;
+            let Some((end, name, at, global)) = marker else { continue };
             let name = self.resolved_net_name_on_page(name, None);
             links.push([end, end]);
             if let Some(previous) = named(end, name.as_ref(), global) {

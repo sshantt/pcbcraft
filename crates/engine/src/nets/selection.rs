@@ -50,6 +50,8 @@ pub(crate) async fn prepare_board_net_authority(project: &Project) -> Arc<BoardN
     if !need_intent {
         for via in &project.board.vias {
             crate::board::work::yield_unit().await;
+            #[cfg(test)]
+            crate::board::work::EXPLAIN_SCAN_VISITS.with(|visits| visits.set(visits.get() + 1));
             if via.net_assignment.is_some() {
                 need_intent = true;
                 break;
@@ -67,6 +69,13 @@ pub(crate) async fn prepare_board_net_authority(project: &Project) -> Arc<BoardN
     // Cooperatively warm `named_graph` before `GraphBuilder` runs so cold snapshots never
     // trigger a synchronous whole-project `build_named_graph` inside one poll.
     let electrical = project.prepare_named_graph_async().await;
+    // A warm named graph can still have a cold label/port index. Its lazy fallback scans
+    // every interface on the first nonterminal anchor, so populate it before that lookup.
+    let mut index = crate::schematic::wiring::OverviewIndexBuilder::default();
+    while !electrical.has_overview_index() {
+        crate::board::work::yield_unit().await;
+        electrical.step_overview_index(&mut index, 1);
+    }
 
     let mut builder = GraphBuilder::default();
     let graph = loop {

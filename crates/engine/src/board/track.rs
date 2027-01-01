@@ -759,7 +759,24 @@ impl PartialEq for AuthoredCopperMemberships {
 
 impl Eq for AuthoredCopperMemberships {}
 
-/// Snapshot-keyed cache for [`BoardNetAuthority`] and [`AuthoredCopperMemberships`]. Reused
+/// Sharing an `Arc<Project>` shares the cache. Cloning the project to edit its inputs must
+/// detach the slot: old snapshot jobs may still publish after a newer revision finishes.
+#[derive(Debug, Default)]
+pub(crate) struct AuthoredCopperSlot(std::sync::Mutex<Option<AuthoredCopperCache>>);
+
+impl Clone for AuthoredCopperSlot {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl AuthoredCopperSlot {
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Option<AuthoredCopperCache>>> {
+        self.0.lock()
+    }
+}
+
+/// Snapshot-keyed cache for [`crate::nets::BoardNetAuthority`] and [`AuthoredCopperMemberships`]. Reused
 /// across selection and mode changes on an unchanged snapshot; automatically invalidated whenever
 /// any underlying input allocation moves.
 #[derive(Debug)]
@@ -1124,8 +1141,8 @@ impl AuthoredCopperPrep {
     }
 }
 
-/// Cooperatively build [`AuthoredCopperMemberships`] yielding once per constant-time unit across
-/// every phase so no single `AuthoredCopperPrep::step(budget)` call can exceed `budget` units.
+/// Cooperatively build [`AuthoredCopperMemberships`]. Each yield charges a poll; an individual
+/// placement projection or geometry operation can cost more than an index lookup.
 async fn prepare_authored_copper(snapshot: Arc<Project>, target: super::view::BoardTarget) -> Option<Result<Arc<AuthoredCopperMemberships>, String>> {
     let view = snapshot.board_view(target)?;
     if let Err(message) = view.require_no_teardrops() {
