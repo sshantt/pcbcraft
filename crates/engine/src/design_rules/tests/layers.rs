@@ -37,7 +37,7 @@ fn layer_edits_follow_the_current_stack_and_round_trip_without_orphaning_selecto
 }
 
 #[test]
-fn nil_layer_is_invalid_before_lookup_for_edits_and_inspection() {
+fn nil_layer_is_refused_for_edits_and_inspection() {
     let mut s = board_fixture();
     let board = board_id(&s);
     let rule = create(&mut s, definition("Gap", "clearance_nm", json!({}), 200_000));
@@ -46,12 +46,13 @@ fn nil_layer_is_invalid_before_lookup_for_edits_and_inspection() {
     for (name, params) in [
         (CREATE, json!({"expected_revision":revision,"definition":bad})),
         (UPDATE, json!({"expected_revision":revision,"rule":rule,"definition":bad})),
-        (INSPECT, json!({"resolve":{"board":board,"layer":Uuid::nil(),"kind":"clearance_nm","mode":"full"}})),
     ] {
         let command = crate::command(name).unwrap();
         assert!(matches!(crate::check_params(command, &params), Err(CommandError::InvalidParams(_))), "{name}");
         assert!(matches!(s.execute(name, &params), Err(CommandError::InvalidParams(_))), "{name}");
     }
+    let query = json!({"resolve":{"board":board,"layer":Uuid::nil(),"kind":"clearance_nm","mode":"full"}});
+    assert!(matches!(s.execute(INSPECT, &query), Err(CommandError::NotFound(_))));
     assert_eq!(s.revision(), revision);
 }
 
