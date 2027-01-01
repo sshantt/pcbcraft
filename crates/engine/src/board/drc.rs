@@ -906,9 +906,11 @@ impl Findings {
     /// Merge a buffer from [`Self::worker`] into this one, preserving the board-wide outcome,
     /// exact matching totals, per-kind counts, fingerprint and the canonical retained page.
     ///
-    /// Board-level outline findings (`NoOutline`, `AmbiguousOutline`) are emitted serially before
-    /// parallel chunking, and cursor-mode pages stay serial, so worker buffers never carry them.
+    /// Board-level singleton and outline findings (`CoreShort`, `NoOutline`, `AmbiguousOutline`)
+    /// are emitted serially before parallel chunking, and cursor-mode pages stay serial, so worker
+    /// buffers never carry them.
     fn merge(&mut self, other: Self) {
+        debug_assert!(!other.overall_counts.contains_key(&Kind::CoreShort));
         debug_assert!(!other.overall_counts.contains_key(&Kind::NoOutline));
         debug_assert!(!other.overall_counts.contains_key(&Kind::AmbiguousOutline) && other.ambiguous_outlines.is_empty());
         debug_assert!(other.page.after.is_none() && other.before == 0 && !other.stale_compact);

@@ -342,6 +342,51 @@ fn core_contact_filters_match_between_checkers() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+/// Parallel clearance workers merge around the serial core-short finding without disturbing its
+/// slot-zero priority, board-wide counts, net filters or report fingerprint.
+#[test]
+fn core_contact_matches_across_parallel_workers_and_resumable_checker() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::{
+        ADD_TRACKS,
+        board::setup::{LayerPurpose, Side},
+    };
+
+    let mut s = fixture("VOUT", true)?;
+    let front = view(&s)
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(Side::Front))
+        .ok_or("missing front copper layer")?
+        .id;
+    // 6 columns x 48 segments = 288 front tracks (> 256 clearance worker threshold); columns 0 and
+    // 1 are 300 um apart with 200 um width so parallel workers emit real clearance violations.
+    for column in 0..6_i64 {
+        let x = match column {
+            0 => 40_000_000,
+            1 => 40_300_000,
+            _ => 40_000_000 + column * 2_000_000,
+        };
+        let points: Vec<_> = (0..49_i64).map(|step| Point { x_nm: x, y_nm: step * 1_000_000 }).collect();
+        s.apply(ADD_TRACKS, &json!({"layer":front,"width_nm":200_000,"points":points,"expected_revision":s.revision()}))?;
+    }
+    assert_eq!(view(&s).tracks().len(), 288);
+
+    for params in [json!({}), json!({"limit":1}), json!({"nets":["VOUT"]})] {
+        let serial = s.check_design_with_workers(&params, 1)?;
+        let parallel = s.check_design_with_workers(&params, 4)?;
+        assert_eq!(parallel, serial, "{params}");
+        let mut job = s.design_check_job(&params)?;
+        assert!((0..100_000).any(|_| job.step(4096)), "resumable check did not finish");
+        assert_eq!(serde_json::to_value(job.take_report().ok_or("missing report")?)?, serial, "{params}");
+        let violations = serial["violations"].as_array().ok_or("missing violations")?;
+        assert_eq!(violations.first().and_then(|finding| finding["kind"].as_str()), Some("core_short"), "{params}");
+        let counts = if params.get("nets").is_some() { &serial["overall"]["counts"] } else { &serial["counts"] };
+        assert_eq!(counts["core_short"], 1, "{params}");
+        assert!(counts["clearance"].as_u64().unwrap_or(0) >= 48, "{params}: {counts}");
+    }
+    Ok(())
+}
+
 /// Joining two marked pads on the same intended net is not a short.
 #[test]
 fn core_contact_same_net_is_clean() -> Result<(), Box<dyn std::error::Error>> {
