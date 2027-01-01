@@ -173,40 +173,29 @@ fn deferred_component_clearance_rejects_removed_library_and_retries_as_missing()
     let reads = Arc::new(AtomicUsize::new(0));
     let (mut app, _) = linked_box_app(Arc::clone(&reads));
     let ctx = egui::Context::default();
-    app.live_control =
-        Some(LiveControl::start_with_waits(&ctx, Waits { command: Duration::from_millis(100), deferred: Duration::from_secs(10) }).unwrap());
     let params = json!({"min_clearance_nm":500_000,"max_height_nm":20_000_000});
     let revision = app.session.revision();
     let before = app.session.snapshot().unwrap();
     let resolved = app.session.execute(CHECK_COMPONENT_CLEARANCE, &params).unwrap();
     assert_eq!(resolved["component_clearance"]["height_checks"][0]["outcome"], "within_limit", "{resolved}");
     reads.store(0, Ordering::SeqCst);
-    let enqueue = |app: &mut PcbApp| {
-        let body = json!({"method":"engine.execute_versioned","params":{"command":CHECK_COMPONENT_CLEARANCE,
-            "version":pcbcraft_engine::command_api::COMMAND_API_VERSION,"inspect":false,"params":params}});
-        let endpoint = app.live_control.as_ref().unwrap();
-        let client = Connection::connect(endpoint.port(), &endpoint.token, body, Duration::from_secs(10)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while app.remote_check.request.is_none() {
-            app.poll_live_control(&ctx);
-            assert!(Instant::now() < deadline, "the editor did not defer the clearance check");
-            thread::yield_now();
-        }
-        client
-    };
-    let mut stale = enqueue(&mut app);
+    let body = json!({"method":"engine.execute","params":{"command":CHECK_COMPONENT_CLEARANCE,"inspect":false,"params":params}});
+    let (stale, _) = app.begin_test_live_request(&ctx, body.clone());
+    assert!(app.remote_check.queue.busy() && stale.try_recv().is_err());
     app.session.execute(sources::REMOVE, &json!({"source":"native-parts"})).unwrap();
     assert_eq!(app.session.revision(), revision);
     assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
     app.poll_remote_check(&ctx);
-    let reply = stale.receive(8192).unwrap().unwrap();
+    let reply = stale.try_recv().unwrap();
     assert_eq!(reply["code"], "stale_revision", "{reply}");
+    assert_eq!(reply["details"]["current_revision"], revision, "{reply}");
+    assert_eq!(reply["error"], "Component clearance check canceled because the library catalog changed");
     assert!(reply.get("result").is_none(), "{reply}");
     assert_eq!(reads.load(Ordering::SeqCst), 0, "the queued job must not use the removed reader");
 
-    let mut retry = enqueue(&mut app);
+    let (retry, _) = app.begin_test_live_request(&ctx, body);
     app.poll_remote_check(&ctx);
-    let fresh = retry.receive(8192).unwrap().unwrap();
+    let fresh = retry.try_recv().unwrap();
     assert_eq!(fresh["result"]["revision"], revision, "{fresh}");
     assert_eq!(fresh["result"]["component_clearance"]["height_checks"][0]["outcome"], "missing", "{fresh}");
 }

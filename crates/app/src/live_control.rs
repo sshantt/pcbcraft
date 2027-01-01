@@ -1711,11 +1711,13 @@ impl PcbApp {
         if let Some(pending) = request.as_ref() {
             let valid = pending.valid(self.live_control.as_ref(), &self.assistant);
             // The captured source validates its board; MCP does not depend on the focused view.
-            if !valid || !queue.authority_current(&self.session) || !pending.catalog_current(&self.session) {
+            let catalog_changed = valid && !pending.catalog_current(&self.session);
+            if !valid || !queue.authority_current(&self.session) || catalog_changed {
                 queue.cancel();
                 if let Some(pending) = request.take() {
                     let subject = pending.kind.subject();
-                    pending.request.answer(Err(obsolete(valid, &format!("{subject} canceled or its source changed"), self.session.revision())));
+                    let reason = if catalog_changed { "canceled because the library catalog changed" } else { "canceled or request expired" };
+                    pending.request.answer(Err(obsolete(valid, &format!("{subject} {reason}"), self.session.revision())));
                 }
             }
         }
