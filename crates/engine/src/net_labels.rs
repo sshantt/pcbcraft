@@ -103,28 +103,16 @@ impl Project {
         self.resolved_net_name_on_page(name, None)
     }
 
-    /// Resolve electrical identity on an explicit sheet without projecting a new snapshot.
-    pub(crate) fn resolved_net_name_on_sheet<'a>(&self, sheet: SheetTarget, name: &'a str) -> std::borrow::Cow<'a, str> {
-        self.resolved_net_name_for(sheet, name, None)
-    }
-
     /// Resolve electrical identity with an optional source instance page for a flat clipboard.
     pub(crate) fn resolved_net_name_on_page<'a>(&self, name: &'a str, page: Option<(usize, usize)>) -> std::borrow::Cow<'a, str> {
-        self.resolved_net_name_for(self.sheet_target(), name, page)
-    }
-
-    fn resolved_net_name_for<'a>(&self, sheet: SheetTarget, name: &'a str, page: Option<(usize, usize)>) -> std::borrow::Cow<'a, str> {
         if !name.contains("${") {
             return std::borrow::Cow::Borrowed(name);
         }
+        let sheet = self.sheet_target();
         let resolved = match page {
             Some((number, total)) => self.resolve_text_for_output_page(sheet, name, number, total),
             None => self.resolve_text(Some(sheet), name),
         };
-        Self::validated_net_name(name, resolved)
-    }
-
-    pub(crate) fn validated_net_name(name: &str, resolved: crate::parameters::Resolved) -> std::borrow::Cow<'_, str> {
         if !resolved.unknown.is_empty()
             || resolved.text.trim().is_empty()
             || resolved.text.trim() != resolved.text
@@ -217,9 +205,7 @@ impl Project {
     pub(crate) fn validate_net_labels(&self) -> Result<(), String> {
         let mut ids = BTreeSet::new();
         for sheet in self.sheets.iter() {
-            if sheet.net_labels.len() > MAX_LABELS {
-                return Err("sheet exceeds the named-label limit".into());
-            }
+            crate::limits::check("net_labels", MAX_LABELS, sheet.net_labels.len())?;
             for label in sheet.net_labels.iter() {
                 persistence::validate_id(&mut ids, label.id)?;
                 if label.name.is_empty()
@@ -290,7 +276,7 @@ impl Project {
     }
 
     /// Endpoints an ordinary named marker can join by exact coincidence on this sheet.
-    fn named_contact_endpoints(&self) -> impl Iterator<Item = (WireEndpoint, Point)> + '_ {
+    pub(crate) fn named_contact_endpoints(&self) -> impl Iterator<Item = (WireEndpoint, Point)> + '_ {
         self.symbols()
             .iter()
             .flat_map(|symbol| symbol.terminals().into_iter().map(WireEndpoint::Terminal).zip(symbol.pins()))
@@ -503,8 +489,8 @@ impl Session {
                 project.prune_junctions();
             }
         } else {
-            if index.is_none() && project.net_labels.len() >= MAX_LABELS {
-                return Err(CommandError::CapExceeded("sheet already has 256 named labels".into()));
+            if index.is_none() {
+                crate::limits::check("net_labels", MAX_LABELS, project.net_labels.len() + 1).map_err(CommandError::CapExceeded)?;
             }
             let id = match index {
                 Some(index) => project.net_labels[index].id,

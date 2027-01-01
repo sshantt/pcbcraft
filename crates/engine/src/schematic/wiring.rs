@@ -74,16 +74,6 @@ impl Terminal {
         Some(Self { symbol, number: PinNumber::new(number)? })
     }
 
-    /// Build a terminal from an already-validated pin number without rescanning its unit definition.
-    pub(crate) fn from_pin_number(symbol: u64, number: PinNumber) -> Self {
-        Self { symbol, number }
-    }
-
-    /// Rebuild a validated terminal address from its symbol ID and already-validated pin number.
-    pub(crate) fn with_number(symbol: u64, number: PinNumber) -> Self {
-        Self { symbol, number }
-    }
-
     /// Publish the terminal reference in the same shape that the command accepts.
     pub fn inspect(self) -> Value {
         json!({"symbol": symbol_id(self.symbol), "terminal": self.number.as_str()})
@@ -218,6 +208,8 @@ pub struct Connectivity {
     pub nets: Vec<Vec<Terminal>>,
     pub(crate) names: Vec<Vec<String>>,
     pub(crate) display_names: Vec<Option<String>>,
+    /// Full-project rows, populated with display names during the existing numbering projection.
+    pub(crate) active_net_rows: Arc<BTreeMap<uuid::Uuid, usize>>,
     pub unconnected: Vec<Terminal>,
     junctions: Vec<Vec<u64>>,
     interfaces: Vec<Vec<WireEndpoint>>,
@@ -230,6 +222,16 @@ impl Connectivity {
     /// persistent electrical net identity, and can change after wiring edits.
     pub fn net_index_for(&self, terminal: Terminal) -> Option<usize> {
         self.by_terminal.get(&terminal).copied()
+    }
+
+    /// The row index of the net holding a wire endpoint, as [`Self::net_index_for`] does for a
+    /// terminal.
+    pub(crate) fn net_index_of(&self, end: WireEndpoint) -> Option<usize> {
+        match end {
+            WireEndpoint::Terminal(terminal) => self.net_index_for(terminal),
+            WireEndpoint::Junction(id) => self.junctions.iter().position(|junctions| junctions.contains(&id)),
+            other => self.interfaces.iter().position(|interfaces| interfaces.contains(&other)),
+        }
     }
 
     /// Find the connected group for a terminal without walking the schematic.
@@ -352,7 +354,17 @@ impl Connectivity {
             interfaces.push(ports.into_iter().collect());
         }
         let names = vec![Vec::new(); nets.len()];
-        Self { nets, names, display_names: Vec::new(), junctions, interfaces, unconnected, by_terminal, overview_interfaces: OnceLock::new() }
+        Self {
+            nets,
+            names,
+            display_names: Vec::new(),
+            active_net_rows: Arc::default(),
+            junctions,
+            interfaces,
+            unconnected,
+            by_terminal,
+            overview_interfaces: OnceLock::new(),
+        }
     }
 }
 
@@ -403,6 +415,10 @@ impl Connectivity {
     /// Borrow actual authored or generated net names, without the fallback text for unnamed groups.
     pub(crate) fn borrowed_net_name(&self, index: usize) -> Option<&str> {
         self.display_names.get(index).and_then(Option::as_deref)
+    }
+    /// Borrow the current display name for an exactly addressed active persistent net.
+    pub(crate) fn active_net_name(&self, id: uuid::Uuid) -> Option<&str> {
+        self.borrowed_net_name(*self.active_net_rows.get(&id)?)
     }
     /// All authored names on this group, including aliases introduced by wired connections.
     pub fn net_names(&self, index: usize) -> &[String] {
@@ -498,6 +514,8 @@ impl Connectivity {
     /// Project the complete graph onto local endpoints, retaining connections made remotely
     /// without displaying remote terminals as if they belonged to the current sheet.
     pub(crate) fn retain_endpoints(&mut self, own: &BTreeSet<WireEndpoint>) {
+        // A sheet projection renumbers rows and cannot resolve project-wide UUIDs.
+        self.active_net_rows = Arc::default();
         let mut nets = Vec::new();
         let mut names = Vec::new();
         let mut display_names = Vec::new();
