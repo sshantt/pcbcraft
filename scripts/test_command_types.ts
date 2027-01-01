@@ -87,6 +87,60 @@ client["app.library_source"]({ action: "remove" });
 client["app.library_source"]({ action: "refresh" });
 // @ts-expect-error a source alone does not exempt other actions from the view
 client["app.library_source"]({ action: "add", source: "library-1" });
+// @ts-expect-error undefined cannot satisfy a required view branch
+client["app.library_source"]({ action: "remove", view: undefined });
+// @ts-expect-error undefined cannot satisfy a required refresh source branch
+client["app.library_source"]({ action: "refresh", source: undefined });
+const fenceCommon = {
+  board: waiver.board,
+  expected_revision: 1,
+  target: { kind: "persistent" as const, project: waiver.board, scope: { kind: "board" as const, id: waiver.board }, net: waiver.board },
+  offset_nm: 500_000,
+  pitch_nm: 1_000_000,
+  group: waiver.board,
+};
+client["pcb.fence_route"]({ ...fenceCommon, tracks: ["track-1"] });
+const fencePair = {
+  ...fenceCommon,
+  pair: waiver.board,
+  positive_tracks: ["track-p"],
+  negative_tracks: ["track-n"],
+};
+client["pcb.fence_route"](fencePair);
+// @ts-expect-error both track lists still require a pair ID
+client["pcb.fence_route"]({ ...fencePair, pair: undefined });
+// @ts-expect-error the positive chain cannot be undefined
+client["pcb.fence_route"]({ ...fencePair, positive_tracks: undefined });
+// @ts-expect-error the negative chain cannot be undefined
+client["pcb.fence_route"]({ ...fencePair, negative_tracks: undefined });
+// @ts-expect-error at least one route form is required
+client["pcb.fence_route"]({ ...fenceCommon });
+// @ts-expect-error undefined cannot satisfy the required tracks branch
+client["pcb.fence_route"]({ ...fenceCommon, tracks: undefined });
+// @ts-expect-error undefined cannot satisfy the required differential-pair branch
+client["pcb.fence_route"]({ ...fenceCommon, pair: undefined, positive_tracks: undefined, negative_tracks: undefined });
+// @ts-expect-error tracks and pair forms are mutually exclusive
+client["pcb.fence_route"]({ ...fenceCommon, tracks: ["track-1"], pair: waiver.board });
+const shared = { name: "Isolation", values: { clearance_nm: 300_000 } };
+const unscoped = {
+  name: "Spacing",
+  kind: "clearance_nm" as const,
+  priority: 1,
+  enabled: { live: true, full: true },
+};
+const scoped = { ...unscoped, scope: {} };
+client["rules.create"]({ expected_revision: 1, definition: shared });
+client["rules.create"]({ expected_revision: 1, definition: { ...scoped, value_nm: 300_000 } });
+client["rules.create"]({ expected_revision: 1, definition: { ...scoped, rule_set: waiver.board } });
+// @ts-expect-error an inline value and a set reference are mutually exclusive
+client["rules.create"]({ expected_revision: 1, definition: { ...scoped, value_nm: 300_000, rule_set: waiver.board } });
+// @ts-expect-error a scoped rule needs a value source
+client["rules.create"]({ expected_revision: 1, definition: scoped });
+// @ts-expect-error a rule needs a scope
+client["rules.create"]({ expected_revision: 1, definition: { ...unscoped, value_nm: 300_000 } });
+client["rules.update"]({ expected_revision: 1, rule: waiver.board, definition: shared });
+// @ts-expect-error a named set has no scope
+client["rules.update"]({ expected_revision: 1, rule: waiver.board, definition: { ...shared, scope: {} } });
 const variant = { expected_revision: 1, variant: "27b22cbc-faea-4fb3-8cd5-2fa4a5415385" };
 client["project.set_variant_overrides"]({
   ...variant,

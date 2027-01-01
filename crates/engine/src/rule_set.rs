@@ -25,6 +25,7 @@ use std::{collections::BTreeSet, io::Write};
 use uuid::Uuid;
 
 mod commands;
+mod csv;
 mod diff;
 mod merge;
 mod plan;
@@ -32,6 +33,7 @@ mod template;
 #[cfg(test)]
 mod tests;
 
+pub use csv::{CSV_FORMAT, CSV_HEADER, ClassMembership, RuleCsvDocument};
 pub use diff::{DiffChange, DiffEntry, DiffMappedBy, DiffMapping, DiffMappingEntry, DiffSummary, FieldDiff, RuleSetDiff, diff};
 pub use merge::{Change, Row, Section};
 pub use plan::{MappedBy, Mapping, MappingEntry, Options, Unresolved};
@@ -55,6 +57,12 @@ pub const PREVIEW: &str = "rules.preview_set_import";
 pub const IMPORT: &str = "rules.import_set";
 /// Compare two rule-set documents without editing anything.
 pub const DIFF: &str = "rules.diff";
+/// Export a board's rules and active class memberships as versioned CSV.
+pub const EXPORT_CSV: &str = "rules.export_csv";
+/// Compare a versioned rules CSV document with the open project without changing it.
+pub const PREVIEW_CSV: &str = "rules.preview_csv_import";
+/// Apply a previewed rules CSV document as one undo step.
+pub const IMPORT_CSV: &str = "rules.import_csv";
 
 /// Stands in for the board record's own ID while a document or a preview is checked. The ID is
 /// never exported or reported, and an import replaces it.
@@ -166,6 +174,12 @@ pub struct ScopedRule {
 
 impl ScopedRule {
     /// The portable part of a saved rule.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a rule that borrows its value from a named set, for a part-group, layer, layer-group,
+    /// object-kind or region selector and for a class-pair cell, because the portable formats have
+    /// no form for any of them.
     fn of(rule: &Rule) -> Result<Self, String> {
         let Rule { id, revision: _, name, kind, scope, value_nm, rule_set: _, priority, enabled } = rule;
         let value_nm = value_nm.ok_or_else(|| format!("Portable rule sets cannot represent the named set reference in \"{name}\"."))?;
@@ -349,6 +363,12 @@ fn validate_scoped_rules(rules: &[ScopedRule]) -> Result<(), String> {
 
 impl BoardView<'_> {
     /// Build and field-validate the rule set without enforcing the 1 MiB rule-set size limit.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the project has any named set, even one no rule uses, a part-group, layer, layer-group,
+    /// object-kind or region selector, or a class-pair cell, because leaving them out would lose
+    /// rules. Also fails when a field is invalid.
     pub(super) fn build_rule_set(self, name: &str) -> Result<RuleSet, String> {
         let project = self.project();
         let mut classes: Vec<_> = project.net_classes().definitions.iter().map(ClassRules::of).collect();

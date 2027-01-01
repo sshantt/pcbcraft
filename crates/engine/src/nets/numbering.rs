@@ -23,6 +23,8 @@ pub(super) fn allocate(last: &mut u32) -> Result<u32, String> {
 pub(super) struct Plan {
     pub records: BTreeMap<Uuid, u32>,
     pub networks: Vec<Option<u32>>,
+    /// Active UUIDs whose primary is present, indexed into the supplied networks.
+    pub active_networks: BTreeMap<Uuid, usize>,
 }
 
 /// Number existing identities first, preserving all stored values, then legacy derived networks
@@ -48,13 +50,17 @@ pub(super) fn plan(registry: &Registry, networks: &[Network]) -> Result<Plan, St
     let mut order: Vec<_> = networks.iter().enumerate().filter(|(_, network)| network.meaningful()).collect();
     order.sort_by_key(|(_, network)| network.anchors.first());
     let mut numbered = vec![None; networks.len()];
+    let mut active_networks = BTreeMap::new();
     for (index, network) in order {
         numbered[index] = Some(match network.anchors.iter().find_map(|anchor| active.get(anchor)) {
-            Some(record) => records[&record.id],
+            Some(record) => {
+                active_networks.insert(record.id, index);
+                records[&record.id]
+            }
             None => allocate(&mut last)?,
         });
     }
-    Ok(Plan { records, networks: numbered })
+    Ok(Plan { records, networks: numbered, active_networks })
 }
 
 /// Cooperative version of [`plan`] yielding once per registry record, network and
@@ -87,14 +93,17 @@ pub(super) async fn plan_async(registry: &Registry, networks: &[Network]) -> Res
         }
     }
     let mut order = BTreeMap::new();
+    let mut numbered = Vec::with_capacity(networks.len());
     for (index, network) in networks.iter().enumerate() {
         crate::board::work::yield_unit().await;
+        numbered.push(None);
         if network.meaningful() {
             order.insert((network.anchors.first(), index), network);
         }
     }
-    let mut numbered = vec![None; networks.len()];
+    let mut active_networks = BTreeMap::new();
     for ((_, index), network) in order {
+        crate::board::work::yield_unit().await;
         let mut record = None;
         for anchor in &network.anchors {
             crate::board::work::yield_unit().await;
@@ -104,11 +113,14 @@ pub(super) async fn plan_async(registry: &Registry, networks: &[Network]) -> Res
             }
         }
         numbered[index] = Some(match record {
-            Some(record) => records[&record.id],
+            Some(record) => {
+                active_networks.insert(record.id, index);
+                records[&record.id]
+            }
             None => allocate(&mut last)?,
         });
     }
-    Ok(Plan { records, networks: numbered })
+    Ok(Plan { records, networks: numbered, active_networks })
 }
 
 /// A short neutral label whose identity never encodes component references or pin names.

@@ -36,6 +36,9 @@ impl Mode {
 }
 
 impl Scope {
+    /// A unary lookup must match each present selector: the board, the object's net, any
+    /// listed net class and any listed part group. A class-pair cell applies between two
+    /// objects, not here. [`super::layers::LayerContext`] matches the layer terms.
     pub(super) fn matches(&self, board: Uuid, net: Option<Uuid>, classes: &BTreeSet<Uuid>, part_groups: &BTreeSet<Uuid>) -> bool {
         self.class_pair.is_none()
             && self.boards.as_ref().is_none_or(|ids| ids.contains(&board))
@@ -94,8 +97,10 @@ pub struct TiedContributor {
 }
 
 /// Non-blocking notice emitted when equally ranked hard-limit rules supply different values.
-/// The stricter bound remains active; both stricter (`active`) and weaker (`less_restrictive`)
-/// rules are named in ascending rule UUID order.
+/// The stricter authored bound remains active; both stricter (`active`) and weaker
+/// (`less_restrictive`) rules are named in ascending rule UUID order. `effective_value_nm`
+/// records the authored tie result (matching `winner`), distinct from any final floor-adjusted
+/// `Resolution::value_nm`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct TieWarning {
     pub property: Property,
@@ -103,6 +108,24 @@ pub struct TieWarning {
     pub effective_value_nm: i64,
     pub message: &'static str,
     pub contributors: Vec<TiedContributor>,
+}
+
+/// Electrical-intent owner behind a current-derived minimum track width floor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DerivedFloorSource {
+    Net(Uuid),
+    NetClasses(Vec<Uuid>),
+}
+
+/// Current-derived minimum track width floor when it sets or co-defines the limiting bound in
+/// a [`Conflict`], together with its copper layer and electrical-intent owner.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DerivedFloor {
+    pub property: Property,
+    pub value_nm: i64,
+    pub layer: Uuid,
+    pub source: DerivedFloorSource,
 }
 
 /// Incompatible dimensions or equally ranked preferences that disagree.
@@ -113,6 +136,10 @@ pub struct Conflict {
     pub policy: Option<TiePolicy>,
     pub message: &'static str,
     pub contributors: Vec<TiedContributor>,
+    /// Present when a current-derived minimum width floor sets or co-defines the bound that
+    /// triggered this conflict.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub derived_floor: Option<DerivedFloor>,
 }
 
 /// One requested dimension and the sources of its value, warnings or conflicts.
@@ -142,10 +169,12 @@ pub struct Resolution<'a> {
 }
 
 impl Resolution<'_> {
-    /// Classify the top-ranked contributors of `property` without re-resolving or mutating.
-    /// Mirrors [`crate::net_classes::Resolution::contribution_statuses`]: bound-defining rules
+    /// Classify the top-ranked authored contributors of `property` against the authored tie
+    /// result without re-resolving or mutating. Mirrors
+    /// [`crate::net_classes::Resolution::contribution_statuses`]: bound-defining authored rules
     /// are `Active`, weaker hard-limit rules are `LessRestrictive`, and invalidated preferences
-    /// are `Conflicting`.
+    /// are `Conflicting`. Any current-based width floor is reported separately via `value_nm`,
+    /// `derived` and [`Conflict::derived_floor`].
     pub fn contribution_statuses(&self, property: Property) -> impl Iterator<Item = (&Contributor, ContributionStatus)> + '_ {
         let policy = property.tie_policy();
         let effective = if property.is_preference() && self.conflicts.iter().any(|conflict| conflict.properties.contains(&property)) {
@@ -295,51 +324,33 @@ impl Project {
     ) -> Result<Resolution<'_>, CommandError> {
         super::validate_kind(kind).map_err(CommandError::InvalidParams)?;
         let context = self.build_rule_context(board, net, part_instance, layer, object_kind, at, mode)?;
-        let (sizing, floor) = self.width_sizing_for(&context, kind);
+        let sizing = self.width_sizing_for(&context, Some(kind));
         let groups = self.collect_top_groups(&context)?;
-        let mut result = resolve_groups(&groups, kind, floor);
-        if let Some((width, report)) = sizing {
-            let authored = result.value_nm;
-            result.value_nm = width.map(|w| authored.map_or(w, |a| a.max(w)));
-            result.derived = Some(report);
-        }
-        Ok(result)
+        Ok(resolve_groups(&groups, kind, sizing.as_ref()))
     }
 
     /// Compute the current-based minimum track width estimate for a validated query context.
     /// Shared by [`Self::resolve_design_rule_for`] and [`Self::explain_design_rules`].
-    pub(super) fn width_target_for(&self, context: &Context) -> Option<(Option<i64>, Value)> {
+    pub(super) fn width_sizing_for(&self, context: &Context, kind: Option<Property>) -> Option<(Option<DerivedFloor>, Value)> {
+        if !matches!(kind, None | Some(Property::MinTrackWidthNm | Property::PreferredTrackWidthNm)) {
+            return None;
+        }
         let id = context.net?;
         let record = self.net_registry.canonical_record(id)?;
         let setup = self.boards().find(|view| view.target.board == context.board).and_then(|view| view.setup());
-        self.width_target(record, &context.classes, setup, context.layer.layer())
+        self.width_target_with_source(record, &context.classes, setup, context.layer.layer())
     }
 
-    /// Compute the `(sizing, floor)` inputs for one property kind using the shared sizing path.
-    pub(super) fn width_sizing_for(&self, context: &Context, kind: Property) -> (Option<(Option<i64>, Value)>, Option<i64>) {
-        if kind == Property::MinTrackWidthNm {
-            let sizing = self.width_target_for(context);
-            let floor = sizing.as_ref().and_then(|(width, _)| *width);
-            (sizing, floor)
-        } else if kind == Property::PreferredTrackWidthNm && context.layer.layer().is_some() {
-            let floor = self.width_target_for(context).and_then(|(width, _)| width);
-            (None, floor)
-        } else {
-            (None, None)
-        }
-    }
-
-    /// Select one coherent owner's inputs. Equal class targets agree; conflicting
-    /// targets need an explicit net declaration, not an arbitrary class tie-break.
-    fn width_target(
+    /// Select one coherent owner's inputs alongside its typed [`DerivedFloorSource`].
+    fn width_target_with_source(
         &self,
         record: &crate::nets::Record,
         classes: &BTreeSet<Uuid>,
         setup: Option<&crate::board::setup::BoardSetup>,
         layer: Option<Uuid>,
-    ) -> Option<(Option<i64>, Value)> {
+    ) -> Option<(Option<DerivedFloor>, Value)> {
         let (source, inputs) = if let Some(inputs) = record.authored_intent.width_inputs() {
-            let source = json!({"net":record.id});
+            let source = DerivedFloorSource::Net(record.id);
             if record.authored_intent.needs_width_review(self, record.id) {
                 return Some((None, json!({"source":source,"status":"needs_review"})));
             }
@@ -347,7 +358,7 @@ impl Project {
         } else {
             let targets: Vec<_> = classes.iter().filter_map(|id| Some((*id, self.net_classes().get(*id)?.authored_intent.width_inputs()?))).collect();
             let inputs = targets.first()?.1;
-            let source = json!({"net_classes":targets.iter().map(|t| t.0).collect::<Vec<_>>()});
+            let source = DerivedFloorSource::NetClasses(targets.iter().map(|t| t.0).collect());
             if targets.iter().any(|t| t.1 != inputs) {
                 return Some((None, json!({"source":source,"status":"conflicting_classes"})));
             }
@@ -360,14 +371,49 @@ impl Project {
             return Some((None, json!({"source":source,"status":"layer_required","current_a":current,"rise_k":rise})));
         };
         let (width, mut report) = crate::board::power::width_estimate(setup, layer, current, rise);
-        report["source"] = source;
-        Some((width, report))
+        report["source"] = json!(&source);
+        let floor = width.map(|value_nm| DerivedFloor { property: Property::MinTrackWidthNm, value_nm, layer, source });
+        Some((floor, report))
+    }
+
+    /// Select one coherent owner's inputs. Equal class targets agree; conflicting
+    /// targets need an explicit net declaration, not an arbitrary class tie-break. The
+    /// current-neck report uses the same selection, so every consumer shares one owner rule.
+    pub(crate) fn width_target(
+        &self,
+        record: &crate::nets::Record,
+        classes: &BTreeSet<Uuid>,
+        setup: Option<&crate::board::setup::BoardSetup>,
+        layer: Option<Uuid>,
+    ) -> Option<(Option<i64>, Value)> {
+        self.width_target_with_source(record, classes, setup, layer).map(|(floor, report)| (floor.map(|floor| floor.value_nm), report))
     }
 }
 
 /// Check the same dimensional relationships as net classes, but only report conflicts
 /// involving the requested property. A bad preference cannot invalidate a hard limit.
-pub(super) fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<Input<'a>>>, kind: Property, floor: Option<i64>) -> Resolution<'a> {
+pub(super) fn resolve_groups<'a>(
+    groups: &BTreeMap<Property, Vec<Input<'a>>>,
+    kind: Property,
+    sizing: Option<&(Option<DerivedFloor>, Value)>,
+) -> Resolution<'a> {
+    let floor = match kind {
+        Property::MinTrackWidthNm | Property::PreferredTrackWidthNm => sizing.and_then(|(floor, _)| floor.as_ref()),
+        _ => None,
+    };
+    let mut result = combine_groups(groups, kind, floor);
+    if kind == Property::MinTrackWidthNm
+        && let Some((_, report)) = sizing
+    {
+        let authored = result.value_nm;
+        result.value_nm = floor.map(|floor| authored.map_or(floor.value_nm, |a| a.max(floor.value_nm)));
+        result.derived = Some(report.clone());
+    }
+    result
+}
+
+/// Combine authored winners, retaining the typed floor only for conflicts it actually defines.
+fn combine_groups<'a>(groups: &BTreeMap<Property, Vec<Input<'a>>>, kind: Property, floor: Option<&DerivedFloor>) -> Resolution<'a> {
     let requested = groups.get(&kind).map_or(&[][..], Vec::as_slice);
     if requested.is_empty() && floor.is_none() {
         return Resolution::default();
@@ -398,6 +444,7 @@ pub(super) fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<Input<'a>>>, ki
             policy: Some(policy),
             message: "Equally ranked preferences disagree; raise one rule's priority to choose.",
             contributors: status_rows(kind, None),
+            derived_floor: None,
         });
     } else {
         if let Some(selected) = winner
@@ -405,12 +452,17 @@ pub(super) fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<Input<'a>>>, ki
         {
             warnings.push(warning);
         }
-        let mut values: BTreeMap<_, _> =
+        let authored_values: BTreeMap<_, _> =
             groups.iter().filter_map(|(&property, rules)| combine(property, rules).map(|input| (property, input.value_nm))).collect();
-        if let Some(width) = floor {
-            values.entry(Property::MinTrackWidthNm).and_modify(|min| *min = (*min).max(width)).or_insert(width);
+        let mut effective_values = authored_values.clone();
+        if let Some(derived_floor) = floor {
+            effective_values
+                .entry(Property::MinTrackWidthNm)
+                .and_modify(|min| *min = (*min).max(derived_floor.value_nm))
+                .or_insert(derived_floor.value_nm);
         }
-        for (properties, message) in crate::net_classes::relationships(&values) {
+        let decisive_floor = floor.filter(|f| authored_values.get(&Property::MinTrackWidthNm).is_none_or(|&a| f.value_nm >= a));
+        for (properties, message) in crate::net_classes::relationships(&effective_values) {
             if properties.contains(&kind) {
                 if kind.is_preference() || !properties.iter().any(|property| property.is_preference()) {
                     winner = None;
@@ -419,11 +471,12 @@ pub(super) fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<Input<'a>>>, ki
                 let conflict_contributors = properties
                     .iter()
                     .flat_map(|&property| {
-                        let effective = if property.is_preference() { None } else { values.get(&property).copied() };
+                        let effective = if property.is_preference() { None } else { authored_values.get(&property).copied() };
                         status_rows(property, effective)
                     })
                     .collect();
-                conflicts.push(Conflict { properties, policy: None, message, contributors: conflict_contributors });
+                let derived_floor = decisive_floor.filter(|_| properties.contains(&Property::MinTrackWidthNm)).cloned();
+                conflicts.push(Conflict { properties, policy: None, message, contributors: conflict_contributors, derived_floor });
             }
         }
     }
@@ -483,9 +536,6 @@ pub(crate) fn parse_query(value: &Value) -> Result<Query, String> {
                 .ok_or_else(|| format!("Expected a part-instance ID such as {}.", crate::part_groups::part_instance_address(1)))
         })
         .transpose()?;
-    if layer == Some(Uuid::nil()) {
-        return Err("Expected a non-nil layer UUID.".into());
-    }
     if let Some(point) = at
         && !crate::wire::valid_point(&point)
     {
@@ -503,9 +553,8 @@ pub(crate) fn query_schema() -> Value {
     // Inspection accepts the same rule vocabulary as authoring, not every net-class property.
     let kind = super::draft_schema()["properties"]["kind"].take();
     json!({"type":"object","additionalProperties":false,"required":["board","kind","mode"],"properties":{
-        "board":{"type":"string","format":"uuid"},"net":{"type":"string","format":"uuid"},
+        "board":{"type":"string","format":"uuid"},"net":{"type":"string","format":"uuid"},"layer":{"type":"string","format":"uuid"},
         "part_instance":{"type":"string","pattern":"^component-[1-9][0-9]*$"},
-        "layer":crate::non_nil_uuid_schema(),
         "object_kind":super::terms::object_kind_schema(),
         "at":crate::point_schema(),
         "kind":kind,"mode":{"type":"string","enum":["live","full"]}

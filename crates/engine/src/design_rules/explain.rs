@@ -829,18 +829,15 @@ impl Project {
         let notice_kinds: BTreeSet<Property> = requested_kinds.iter().copied().flat_map(crate::net_classes::relationship_operands).collect();
         let unevaluated_scope_dimensions = collect_unevaluated_dimensions(self.design_rules(), &context, &notice_kinds);
 
+        let sizing = self.width_sizing_for(&context, request.kind);
         let mut kinds = Vec::with_capacity(requested_kinds.len());
         for kind in requested_kinds {
-            let (sizing, floor) = self.width_sizing_for(&context, kind);
-            let resolution = resolve_groups(&top_groups, kind, floor);
+            let resolution = resolve_groups(&top_groups, kind, sizing.as_ref());
             let policy = kind.tie_policy();
             let top = top_groups.get(&kind);
             let combined_value_nm = top.and_then(|group| combine(kind, group)).map(|input| input.value_nm);
-            let authored_value_nm = resolution.value_nm;
-            let (effective_value_nm, derived) = match sizing {
-                Some((width, report)) => (width.map(|w| authored_value_nm.map_or(w, |a| a.max(w))), Some(report)),
-                None => (authored_value_nm, None),
-            };
+            let effective_value_nm = resolution.value_nm;
+            let derived = resolution.derived;
             let derived_inconclusive = derived.is_some() && effective_value_nm.is_none();
             let combining = top.is_some_and(|group| group.len() > 1);
             let status = if effective_value_nm.is_some() {
@@ -1003,7 +1000,8 @@ impl Project {
             }
             let related_rules: Vec<RelatedRule> = related_map.into_values().collect();
             let related_derived = if kind == Property::PreferredTrackWidthNm && top.is_some() {
-                self.width_target_for(&context).map(|(width, report)| {
+                sizing.as_ref().map(|(floor, report)| {
+                    let width = floor.as_ref().map(|floor| floor.value_nm);
                     let owner = format_derived_source(&report["source"]);
                     let min_conflict = resolution.conflicts.iter().any(|c| c.properties.contains(&Property::MinTrackWidthNm));
                     let authored_min = top_groups
@@ -1053,7 +1051,7 @@ impl Project {
                             (false, reason)
                         }
                     };
-                    RelatedDerivedConstraint { kind: Property::MinTrackWidthNm, binding, reason, derived: report }
+                    RelatedDerivedConstraint { kind: Property::MinTrackWidthNm, binding, reason, derived: report.clone() }
                 })
             } else {
                 None

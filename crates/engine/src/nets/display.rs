@@ -147,6 +147,9 @@ pub(crate) fn assign(project: &Project, graph: &mut Connectivity) {
         addresses.push(format!("{:x}", Sha256::digest(address)));
         primaries.push(name);
     }
+    if let Some(plan) = numbering {
+        graph.active_net_rows = plan.active_networks.into();
+    }
     graph.display_names =
         qualify(primaries, paths, addresses, &fallback).into_iter().zip(fallback).map(|(name, fallback)| (!fallback).then_some(name)).collect();
 }
@@ -213,9 +216,11 @@ pub(crate) async fn assign_async(project: &Project, graph: &mut Connectivity) {
         let Some(own) = project.for_sheet(sheet.target) else { continue };
         let Some(occurrence) = project.sheet_occurrence(sheet.target) else { continue };
         let sheet_path = path(project, sheet.target.id());
-        for label in own.net_labels().iter().filter(|label| label.style.contact()) {
+        for label in own.net_labels() {
             crate::board::work::yield_unit().await;
-            named.insert(WireEndpoint::NetLabel(label.id), own.resolved_net_name(&label.name).into_owned());
+            if label.style.contact() {
+                named.insert(WireEndpoint::NetLabel(label.id), own.resolved_net_name(&label.name).into_owned());
+            }
         }
         for label in own.hierarchical_labels() {
             crate::board::work::yield_unit().await;
@@ -225,9 +230,9 @@ pub(crate) async fn assign_async(project: &Project, graph: &mut Connectivity) {
             crate::board::work::yield_unit().await;
             named.insert(end, own.resolved_net_name(name).into_owned());
         }
-        for symbol in own.symbols().iter().filter(|symbol| connected_symbols.contains(&symbol.ordinal)) {
+        for symbol in own.symbols() {
             crate::board::work::yield_unit().await;
-            if !project.components.contains_key(&symbol.component) {
+            if !connected_symbols.contains(&symbol.ordinal) || !project.components.contains_key(&symbol.component) {
                 continue;
             }
             for terminal in symbol.terminals() {
@@ -296,7 +301,12 @@ pub(crate) async fn assign_async(project: &Project, graph: &mut Connectivity) {
                 identities.insert(anchor.clone());
             }
         }
-        networks.push(super::graph::Network { anchors: identities, names: graph.net_names(index).iter().cloned().collect() });
+        let mut names = BTreeSet::new();
+        for name in graph.net_names(index) {
+            crate::board::work::yield_unit().await;
+            names.insert(name.clone());
+        }
+        networks.push(super::graph::Network { anchors: identities, names });
     }
     let numbering = super::numbering::plan_async(&project.net_registry, &networks).await.ok();
     let mut addresses = Vec::with_capacity(groups.len());
@@ -315,8 +325,7 @@ pub(crate) async fn assign_async(project: &Project, graph: &mut Connectivity) {
         }
         let number = numbering.as_ref().and_then(|plan| plan.networks[index]);
         fallback.push(graph.net_names(index).is_empty() && number.is_none());
-        let name =
-            graph.net_names(index).iter().min().cloned().or_else(|| number.map(super::numbering::name)).unwrap_or_else(|| "Unconnected".into());
+        let name = graph.net_names(index).first().cloned().or_else(|| number.map(super::numbering::name)).unwrap_or_else(|| "Unconnected".into());
         let mut named_anchor: Option<&Anchor> = None;
         if let Some(name) = graph.net_names(index).first() {
             for end in graph.endpoints(index) {
@@ -340,8 +349,15 @@ pub(crate) async fn assign_async(project: &Project, graph: &mut Connectivity) {
         addresses.push(format!("{:x}", Sha256::digest(address)));
         primaries.push(name);
     }
+    if let Some(plan) = numbering {
+        graph.active_net_rows = plan.active_networks.into();
+    }
     let qualified = qualify_async(primaries, paths, addresses, &fallback).await;
-    graph.display_names = qualified.into_iter().zip(fallback).map(|(name, fallback)| (!fallback).then_some(name)).collect();
+    graph.display_names.clear();
+    for (name, fallback) in qualified.into_iter().zip(fallback) {
+        crate::board::work::yield_unit().await;
+        graph.display_names.push((!fallback).then_some(name));
+    }
 }
 
 /// Cooperative version of [`qualify`] yielding once per primary name and collision member. Digest order
@@ -366,7 +382,11 @@ async fn qualify_async(primary: Vec<String>, paths: Vec<String>, digests: Vec<St
             groups.entry(name).or_default().push(index);
         }
     }
-    let mut result = names.clone();
+    let mut result = Vec::with_capacity(names.len());
+    for name in &names {
+        crate::board::work::yield_unit().await;
+        result.push(name.clone());
+    }
     let mut used = BTreeSet::new();
     for (name, indices) in &groups {
         crate::board::work::yield_unit().await;

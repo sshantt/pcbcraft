@@ -178,7 +178,19 @@ impl BoardView<'_> {
         let mut nets = BTreeMap::new();
         let mut scoped_rules = Vec::new();
         for rule in set.scoped_rules.unwrap_or_default() {
-            let Scope { boards: board_ids, net_classes, nets: net_ids, .. } = rule.scope;
+            // `build_rule_set` refuses part-group, layer, object-kind and region selectors,
+            // class-pair cells and set references, which have no slot form.
+            let Scope {
+                boards: board_ids,
+                net_classes,
+                nets: net_ids,
+                part_groups: _,
+                layer: _,
+                layer_group: _,
+                class_pair: _,
+                object_kinds: _,
+                regions: _,
+            } = rule.scope;
             let scope = Selectors {
                 boards: selectors(board_ids, &mut boards),
                 net_classes: net_classes.map(|ids| ids.into_iter().map(class_slot).collect::<Result<_, _>>()).transpose()?,
@@ -221,6 +233,14 @@ impl RuleTemplate {
         write_document(self, Vec::new(), "Rule template")
     }
 
+    /// Check the template on its own, with the validators of the saved records.
+    ///
+    /// # Errors
+    ///
+    /// Fails for another format, too many classes or rules, a class slot outside `net_classes`, a
+    /// class clearance to itself, or board and net slots that do not start at zero or leave gaps
+    /// (slot zero is always the exporting board). Also fails for board, class or rule values and
+    /// scopes that the saved records would refuse.
     fn validate_fields(&self) -> Result<(), String> {
         if self.format != TEMPLATE_FORMAT {
             return Err(format!("Expected {TEMPLATE_FORMAT}."));

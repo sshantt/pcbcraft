@@ -208,6 +208,8 @@ pub struct Connectivity {
     pub nets: Vec<Vec<Terminal>>,
     pub(crate) names: Vec<Vec<String>>,
     pub(crate) display_names: Vec<Option<String>>,
+    /// Full-project rows, populated with display names during the existing numbering projection.
+    pub(crate) active_net_rows: Arc<BTreeMap<uuid::Uuid, usize>>,
     pub unconnected: Vec<Terminal>,
     junctions: Vec<Vec<u64>>,
     interfaces: Vec<Vec<WireEndpoint>>,
@@ -352,7 +354,17 @@ impl Connectivity {
             interfaces.push(ports.into_iter().collect());
         }
         let names = vec![Vec::new(); nets.len()];
-        Self { nets, names, display_names: Vec::new(), junctions, interfaces, unconnected, by_terminal, overview_interfaces: OnceLock::new() }
+        Self {
+            nets,
+            names,
+            display_names: Vec::new(),
+            active_net_rows: Arc::default(),
+            junctions,
+            interfaces,
+            unconnected,
+            by_terminal,
+            overview_interfaces: OnceLock::new(),
+        }
     }
 
     /// Cooperative version of [`Self::build_linked`] yielding once per wire, link, symbol,
@@ -370,8 +382,11 @@ impl Connectivity {
             adjacency.entry(from).or_default().push(to);
             adjacency.entry(to).or_default().push(from);
         }
-        for symbol in symbols.iter().filter(|symbol| symbol.definition.format_version >= 7) {
+        for symbol in symbols {
             crate::board::work::yield_unit().await;
+            if symbol.definition.format_version < 7 {
+                continue;
+            }
             let mut by_point = BTreeMap::new();
             for (pin, def) in symbol.terminals().into_iter().zip(symbol.unit_definition().pins()) {
                 crate::board::work::yield_unit().await;
@@ -384,8 +399,11 @@ impl Connectivity {
             }
         }
         let mut logical = BTreeMap::<_, Vec<Terminal>>::new();
-        for symbol in symbols.iter().filter(|symbol| symbol.definition.units.len() > 1) {
+        for symbol in symbols {
             crate::board::work::yield_unit().await;
+            if symbol.definition.units.len() <= 1 {
+                continue;
+            }
             for terminal in symbol.terminals() {
                 crate::board::work::yield_unit().await;
                 logical.entry((symbol.component, terminal.number().to_owned())).or_default().push(terminal);
@@ -461,8 +479,22 @@ impl Connectivity {
             junctions.push(junction_ids);
             interfaces.push(interface_ends);
         }
-        let names = vec![Vec::new(); nets.len()];
-        Self { nets, names, display_names: Vec::new(), junctions, interfaces, unconnected, by_terminal, overview_interfaces: OnceLock::new() }
+        let mut names = Vec::with_capacity(nets.len());
+        for _ in &nets {
+            crate::board::work::yield_unit().await;
+            names.push(Vec::new());
+        }
+        Self {
+            nets,
+            names,
+            display_names: Vec::new(),
+            active_net_rows: Arc::default(),
+            junctions,
+            interfaces,
+            unconnected,
+            by_terminal,
+            overview_interfaces: OnceLock::new(),
+        }
     }
 }
 
@@ -513,6 +545,10 @@ impl Connectivity {
     /// Borrow actual authored or generated net names, without the fallback text for unnamed groups.
     pub(crate) fn borrowed_net_name(&self, index: usize) -> Option<&str> {
         self.display_names.get(index).and_then(Option::as_deref)
+    }
+    /// Borrow the current display name for an exactly addressed active persistent net.
+    pub(crate) fn active_net_name(&self, id: uuid::Uuid) -> Option<&str> {
+        self.borrowed_net_name(*self.active_net_rows.get(&id)?)
     }
     /// All authored names on this group, including aliases introduced by wired connections.
     pub fn net_names(&self, index: usize) -> &[String] {
@@ -614,17 +650,21 @@ impl Connectivity {
             for end in ends.iter().copied().chain(self.nets[index].iter().copied().map(WireEndpoint::Terminal)) {
                 crate::board::work::yield_unit().await;
                 if let Some(name) = names.get(&end) {
-                    sorted.insert(name.clone());
+                    // Synchronous assignment deduplicates the spelling, then sorts alphabetically.
+                    sorted.insert(name.1.clone());
                 }
             }
-            let mut seen = BTreeSet::new();
-            self.names[index] = sorted.into_iter().map(|(_, name)| name).filter(|name| seen.insert(name.clone())).collect();
-            self.names[index].sort();
+            for name in sorted {
+                crate::board::work::yield_unit().await;
+                self.names[index].push(name);
+            }
         }
     }
     /// Project the complete graph onto local endpoints, retaining connections made remotely
     /// without displaying remote terminals as if they belonged to the current sheet.
     pub(crate) fn retain_endpoints(&mut self, own: &BTreeSet<WireEndpoint>) {
+        // A sheet projection renumbers rows and cannot resolve project-wide UUIDs.
+        self.active_net_rows = Arc::default();
         let mut nets = Vec::new();
         let mut names = Vec::new();
         let mut display_names = Vec::new();
