@@ -75,7 +75,7 @@ pub const RULE_KINDS: [Property; 11] = [
 ];
 
 /// Decode a record only from a JSON object; derived Serde struct decoders also accept positional arrays.
-fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
+pub(crate) fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
     struct MapOnly<T>(std::marker::PhantomData<T>);
     impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for MapOnly<T> {
         type Value = T;
@@ -362,6 +362,7 @@ impl<'de> Deserialize<'de> for Draft {
     }
 }
 
+/// Ensure `kind` is one of the supported dimensional [`RULE_KINDS`].
 fn validate_kind(kind: Property) -> Result<(), String> {
     if !RULE_KINDS.contains(&kind) {
         return Err(format!("{} is not a design rule kind.", kind.as_str()));
@@ -369,7 +370,9 @@ fn validate_kind(kind: Property) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_value(kind: Property, value_nm: i64) -> Result<(), String> {
+/// Validate that `kind` is a supported design-rule property and `value_nm` lies within its
+/// allowed integer-nanometre range.
+pub(crate) fn validate_value(kind: Property, value_nm: i64) -> Result<(), String> {
     validate_kind(kind)?;
     let (min, max) = kind.range();
     if !(min..=max).contains(&value_nm) {
@@ -481,7 +484,8 @@ impl Rule {
     }
 }
 
-/// The saved `design_rules` record of a project. A project without rules omits it.
+/// The saved `design_rules` record of a project. A project omits it only when it has neither
+/// rules nor named sets; a record that holds sets may have no rules.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Record {
     /// The oldest supported vocabulary that expresses the catalog: [`FORMAT`], [`NET_FORMAT`],
@@ -614,8 +618,8 @@ fn scope_set_schema() -> Value {
     json!({"type":"array","minItems":1,"maxItems":MAX_SCOPE_IDS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
 }
 
-/// The command-catalog schema of a draft, with the same bounds as native validation.
-pub(crate) fn draft_schema() -> Value {
+/// Shared property, dimension and conditional per-property bounds for rule commands.
+pub(crate) fn dimension_schema(field: &str) -> (Value, Value, Vec<Value>) {
     let kinds: Vec<_> = RULE_KINDS.iter().map(|property| property.as_str()).collect();
     let min_value = RULE_KINDS.iter().map(|property| property.range().0).min().unwrap_or(0);
     let max_value = RULE_KINDS.iter().map(|property| property.range().1).max().unwrap_or(0);
@@ -624,14 +628,37 @@ pub(crate) fn draft_schema() -> Value {
         .map(|property| {
             let (min, max) = property.range();
             json!({
-                "if":{"required":["kind"],"properties":{"kind":{"const":property.as_str()}}},
+                "if":{"required":[field],"properties":{(field):{"const":property.as_str()}}},
                 "then":{"properties":{"value_nm":{"minimum":min,"maximum":max}}}
             })
         })
         .collect();
+    (json!({"type":"string","enum":kinds}), json!({"type":"integer","minimum":min_value,"maximum":max_value}), kind_ranges)
+}
+
+/// The command-catalog schema of a definition, with the same bounds as native validation.
+///
+/// `oneOf` separates a named set, an inline rule and a rule that borrows from a set. It lists only
+/// required names, and the added conditions apply only to definitions that name `values` or
+/// `class_pair`, so every rule that was valid before named sets still matches exactly one form.
+/// Likewise, each scope condition on `layer`, `layer_group`, `object_kinds` or `regions` applies only
+/// to scopes that name that term.
+pub(crate) fn draft_schema() -> Value {
+    let (kind, dimension, mut conditions) = dimension_schema("kind");
+    conditions.push(json!({
+        "if":{"required":["values"]},
+        "then":{"properties":{"kind":false,"scope":false,"value_nm":false,"rule_set":false,"priority":false,"enabled":false}}
+    }));
+    conditions.push(json!({
+        "if":{"required":["scope"],"properties":{"scope":{"required":["class_pair"]}}},
+        "then":{"properties":{
+            "kind":{"const":Property::ClearanceNm.as_str()},
+            "enabled":{"const":{"live":true,"full":true}}
+        }}
+    }));
     let mut values = crate::net_classes::rules_schema();
     if let Some(fields) = values["properties"].as_object_mut() {
-        fields.retain(|name, _| kinds.contains(&name.as_str()));
+        fields.retain(|name, _| RULE_KINDS.iter().any(|kind| kind.as_str() == name));
     }
     values["minProperties"] = json!(1);
     json!({
@@ -640,7 +667,7 @@ pub(crate) fn draft_schema() -> Value {
             "values":values,
             "rule_set":crate::non_nil_uuid_schema(),
             "name":{"type":"string","minLength":1,"maxLength":200},
-            "kind":{"type":"string","enum":kinds},
+            "kind":kind,
             "scope":{"type":"object","properties":{
                 "boards":scope_set_schema(),"net_classes":scope_set_schema(),"part_groups":scope_set_schema(),"nets":scope_set_schema(),
                 "layer":crate::non_nil_uuid_schema(),
@@ -648,30 +675,26 @@ pub(crate) fn draft_schema() -> Value {
                 "class_pair":{"type":"array","items":crate::non_nil_uuid_schema(),"uniqueItems":true,"minItems":2,"maxItems":2},
                 "object_kinds":{"type":"array","minItems":1,"maxItems":ObjectKind::ALL.len(),"uniqueItems":true,"items":terms::object_kind_schema()},
                 "regions":{"type":"array","minItems":1,"maxItems":MAX_SCOPE_REGIONS,"uniqueItems":true,"items":terms::region_schema()}
-            },"additionalProperties":false,"not":{"required":["layer","layer_group"]},"allOf":[
-                {"if":{"required":["class_pair"]},"then":{"not":{"anyOf":[{"required":["nets"]},{"required":["net_classes"]},{"required":["part_groups"]},{"required":["layer"]},{"required":["layer_group"]},{"required":["object_kinds"]},{"required":["regions"]}]}}},
-                {"if":{"required":["regions"]},"then":{"required":["boards"],"properties":{"boards":{"maxItems":1}}}}
+            },"additionalProperties":false,"if":{"required":["class_pair"]},"then":{"not":{"anyOf":[{"required":["nets"]},{"required":["net_classes"]}]}},
+            "allOf":[
+                {"if":{"required":["layer"]},"then":{"properties":{"layer_group":false,"class_pair":false}}},
+                {"if":{"required":["layer_group"]},"then":{"properties":{"class_pair":false}}},
+                {"if":{"required":["object_kinds"]},"then":{"properties":{"class_pair":false}}},
+                {"if":{"required":["regions"]},"then":{"required":["boards"],"properties":{"boards":{"maxItems":1},"class_pair":false}}},
+                {"if":{"required":["part_groups"]},"then":{"properties":{"class_pair":false}}}
             ]},
-            "value_nm":{"type":"integer","minimum":min_value,"maximum":max_value},
+            "value_nm":dimension,
             "priority":{"type":"integer","minimum":0,"maximum":u32::MAX},
             "enabled":{"type":"object","properties":{"live":{"type":"boolean"},"full":{"type":"boolean"}},"required":["live","full"],"additionalProperties":false}
         },
         "required":["name"],
-        "if":{"required":["values"]},"then":{"maxProperties":2},
-        "else":{
-            "if":{"required":["scope"],"properties":{"scope":{"required":["class_pair"]}}},
-            "then":{"properties":{
-                "kind":{"const":Property::ClearanceNm.as_str()},
-                "enabled":{"const":{"live":true,"full":true}}
-            }}
-        },
         "oneOf":[
             {"required":["values"]},
             {"required":["kind","scope","priority","enabled","value_nm"]},
             {"required":["kind","scope","priority","enabled","rule_set"]}
         ],
         "additionalProperties":false,
-        "allOf":kind_ranges
+        "allOf":conditions
     })
 }
 

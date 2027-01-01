@@ -17,6 +17,9 @@ pub enum Mode {
 }
 
 impl Scope {
+    /// A unary lookup must match each present selector: the board, the object's net, any
+    /// listed net class and any listed part group. A class-pair cell applies between two
+    /// objects, not here. [`super::layers::LayerContext`] matches the layer terms.
     fn matches(&self, board: Uuid, net: Option<Uuid>, classes: &BTreeSet<Uuid>, part_groups: &BTreeSet<Uuid>) -> bool {
         self.class_pair.is_none()
             && self.boards.as_ref().is_none_or(|ids| ids.contains(&board))
@@ -249,8 +252,9 @@ impl Project {
     }
 
     /// Select one coherent owner's inputs. Equal class targets agree; conflicting
-    /// targets need an explicit net declaration, not an arbitrary class tie-break.
-    fn width_target(
+    /// targets need an explicit net declaration, not an arbitrary class tie-break. The
+    /// current-neck report uses the same selection, so every consumer shares one owner rule.
+    pub(crate) fn width_target(
         &self,
         record: &crate::nets::Record,
         classes: &BTreeSet<Uuid>,
@@ -402,9 +406,6 @@ pub(crate) fn parse_query(value: &Value) -> Result<Query, String> {
                 .ok_or_else(|| format!("Expected a part-instance ID such as {}.", crate::part_groups::part_instance_address(1)))
         })
         .transpose()?;
-    if layer == Some(Uuid::nil()) {
-        return Err("Expected a non-nil layer UUID.".into());
-    }
     if let Some(point) = at
         && !crate::wire::valid_point(&point)
     {
@@ -422,9 +423,8 @@ pub(crate) fn query_schema() -> Value {
     // Inspection accepts the same rule vocabulary as authoring, not every net-class property.
     let kind = super::draft_schema()["properties"]["kind"].take();
     json!({"type":"object","additionalProperties":false,"required":["board","kind","mode"],"properties":{
-        "board":{"type":"string","format":"uuid"},"net":{"type":"string","format":"uuid"},
+        "board":{"type":"string","format":"uuid"},"net":{"type":"string","format":"uuid"},"layer":{"type":"string","format":"uuid"},
         "part_instance":{"type":"string","pattern":"^component-[1-9][0-9]*$"},
-        "layer":crate::non_nil_uuid_schema(),
         "object_kind":super::terms::object_kind_schema(),
         "at":crate::point_schema(),
         "kind":kind,"mode":{"type":"string","enum":["live","full"]}
