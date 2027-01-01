@@ -148,8 +148,10 @@ winner, or equally ranked rules that agree on the same value).
 
 Check `conflicts` for incompatible requirements involving this dimension.
 Each entry names the `properties`, an optional `policy` (set for equal-rank
-preference disagreement), a `message` and the implicated `contributors` with
-their status (`active`, `less_restrictive` or `conflicting`). For example, a via
+preference disagreement), a `message`, the implicated `contributors` with
+their status (`active`, `less_restrictive` or `conflicting`), and an optional
+`derived_floor` when a current-based minimum track width floor sets or
+co-defines the limiting bound. For example, a via
 minimum above its maximum leaves both unresolved. Conflicting preferences
 are unresolved too; raise one rule's priority to choose. A preference outside a
 hard limit leaves the hard limit in force and never weakens a hard bound. An
@@ -255,12 +257,19 @@ or dropping a dimension they use. Set and rule identities are not interchangeabl
  "net":"<active net UUID>","layer":"<copper layer UUID>","kind":"min_track_width_nm","mode":"full"}}}
 ```
 
-`winner` and `level` still describe the saved rule. Use `value_nm` for the
-resolved minimum: the larger of that winner and the calculated floor, or the
-only available bound. If a saved preference falls below this floor, the
-minimum-width query reports the conflict and lists the preference as a
-contributor even when there is no saved minimum. The floor stays in force.
-The `derived` report is null without a current or rise
+`winner` and `level` still describe the saved rule, and any equal-rank tie
+`warnings` or authored-rule `contributors` statuses classify those saved rules
+against the authored tie result (`winner.value_nm`). Use `value_nm` for the
+final floor-adjusted minimum: the larger of that authored winner and the
+calculated floor, or the only available bound. If a saved preference falls below
+this bound, both `min_track_width_nm` and `preferred_track_width_nm` queries
+report the conflict and name the implicated authored rules; whenever the
+calculated floor sets or co-defines the limiting minimum (no saved minimum or
+`derived.value_nm >= winner.value_nm`), the conflict entry also includes
+`derived_floor` (`property`, `value_nm`, `layer` and `source` naming the net or
+net classes). When a saved minimum is strictly stricter than the floor,
+`derived_floor` is omitted and the stricter saved minimum applies. The floor
+stays in force. The `derived` report is null without a current or rise
 target. A [net declaration](../formats/electrical-intent.md) of either input
 takes precedence over class targets. Otherwise, classes that declare either
 input must agree on both. Values from different owners are never combined.

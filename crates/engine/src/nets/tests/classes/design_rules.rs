@@ -1079,12 +1079,20 @@ fn three_amp_class_target_resolves_the_worked_example_widths() {
     let conflict = s.execute(INSPECT, &min_query).unwrap();
     assert_eq!(conflict["value_nm"], stated["value_nm"]);
     assert_eq!(conflict["conflicts"][0]["properties"], json!(["preferred_track_width_nm", "min_track_width_nm"]));
+    assert_eq!(
+        conflict["conflicts"][0]["derived_floor"],
+        json!({"property":"min_track_width_nm","value_nm":stated["value_nm"],"layer":layer,"source":{"net_classes":[power]}})
+    );
     assert_eq!(conflict["contributors"][0]["value_nm"], 1_200_000);
     let pref_conflict = s.execute(INSPECT, &pref_query).unwrap();
     assert!(pref_conflict["winner"].is_null());
     assert!(pref_conflict["value_nm"].is_null());
     assert!(pref_conflict["derived"].is_null());
     assert_eq!(pref_conflict["conflicts"][0]["properties"], json!(["preferred_track_width_nm", "min_track_width_nm"]));
+    assert_eq!(
+        pref_conflict["conflicts"][0]["derived_floor"],
+        json!({"property":"min_track_width_nm","value_nm":stated["value_nm"],"layer":layer,"source":{"net_classes":[power]}})
+    );
     let miss = s.execute(INSPECT, &pref_miss).unwrap();
     assert!(miss["winner"].is_null());
     assert!(miss["value_nm"].is_null());
@@ -1109,6 +1117,150 @@ fn three_amp_class_target_resolves_the_worked_example_widths() {
     assert!(miss_ok["winner"].is_null());
     assert!(miss_ok["value_nm"].is_null());
     assert_eq!(miss_ok["conflicts"], json!([]));
+}
+
+/// Tied minimum track width rules keep one consistent authored-rule status basis across typed
+/// `contribution_statuses`, `warnings` and `conflicts` when combined with a current-based floor.
+/// When the floor sets or co-defines the limiting minimum in a conflict, `conflicts[].derived_floor`
+/// names its value, copper layer and net/class source on both minimum and preference queries; when
+/// an authored minimum is strictly stricter, `derived_floor` is omitted and the stricter bound wins.
+#[test]
+fn tied_min_track_width_with_current_floor_keeps_consistent_statuses_and_names_decisive_floor() {
+    use ContributionStatus::*;
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let power = class(&mut s, "Power", json!({}));
+    let net = assign(&mut s, &pins[0], &[power]);
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let project_id = project.id();
+    let net_scope = project.net_scope();
+    let mut setup = serde_json::to_value(project.board_setup().unwrap()).unwrap();
+    let layer: Uuid = serde_json::from_value(setup["stackup"]["strata"][0]["layer"].clone()).unwrap();
+    setup["stackup"]["layer_groups"] = json!([]);
+    setup["stackup"]["strata"][0]["thickness_nm"] = json!(46_000);
+    setup["stackup"]["strata"][0]["thickness_basis"] = json!("minimum");
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+
+    let intent = json!({"maximum_continuous_current":{"value":"3","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    let class_target = json!({"kind":"net_class","project":project_id,"class":power});
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":class_target,"intent":intent}));
+
+    let scope = json!({"boards":[board],"net_classes":[power],"layer":layer});
+    let enabled = json!({"live":true,"full":true});
+    let create_rule = |s: &mut Session, name: &str, kind: Property, value_nm: i64| -> Uuid {
+        let before: Vec<_> = s.project().unwrap().design_rules().iter().map(|r| r.id).collect();
+        apply(
+            s,
+            CREATE,
+            json!({"definition":{"name":name,"kind":kind.as_str(),"scope":scope,"value_nm":value_nm,"priority":0,"enabled":enabled}}),
+        );
+        s.project().unwrap().design_rules().iter().find(|r| !before.contains(&r.id)).unwrap().id
+    };
+    let update_rule = |s: &mut Session, id: Uuid, name: &str, kind: Property, value_nm: i64| {
+        apply(
+            s,
+            UPDATE,
+            json!({"rule":id,"definition":{"name":name,"kind":kind.as_str(),"scope":scope,"value_nm":value_nm,"priority":0,"enabled":enabled}}),
+        );
+    };
+
+    let min_lo = create_rule(&mut s, "MinLo", Property::MinTrackWidthNm, 200_000);
+    let min_hi = create_rule(&mut s, "MinHi", Property::MinTrackWidthNm, 300_000);
+    let pref = create_rule(&mut s, "Pref", Property::PreferredTrackWidthNm, 600_000);
+    let min_query = json!({"resolve":{"board":board,"net":net,"layer":layer,"kind":"min_track_width_nm","mode":"full"}});
+    let pref_query = json!({"resolve":{"board":board,"net":net,"layer":layer,"kind":"preferred_track_width_nm","mode":"full"}});
+
+    let mut expected_min_statuses = vec![(min_lo, LessRestrictive), (min_hi, Active)];
+    expected_min_statuses.sort_by_key(|(id, _)| *id);
+    let statuses = |res: &crate::design_rules::Resolution<'_>, prop: Property| {
+        res.contribution_statuses(prop).map(|(c, st)| (c.id, st)).collect::<Vec<_>>()
+    };
+
+    // 1. Floor (1_040_134 nm) above tied authored minima (200_000 / 300_000 nm) with 600_000 nm preference.
+    let expected_class_floor = json!({"property":"min_track_width_nm","value_nm":1_040_134,"layer":layer,"source":{"net_classes":[power]}});
+    let min_res = s.execute(INSPECT, &min_query).unwrap();
+    assert_eq!(min_res["winner"]["id"], json!(min_hi));
+    assert_eq!(min_res["winner"]["value_nm"], 300_000);
+    assert_eq!(min_res["value_nm"], 1_040_134);
+    assert_eq!(min_res["derived"]["value_nm"], 1_040_134);
+    assert_eq!(min_res["warnings"][0]["effective_value_nm"], 300_000);
+    let warn_rows = min_res["warnings"][0]["contributors"].as_array().unwrap();
+    assert!(warn_rows.iter().any(|r| r["id"] == json!(min_lo) && r["status"] == "less_restrictive"));
+    assert!(warn_rows.iter().any(|r| r["id"] == json!(min_hi) && r["status"] == "active"));
+    assert_eq!(min_res["conflicts"][0]["derived_floor"], expected_class_floor);
+    let min_conflict_rows = min_res["conflicts"][0]["contributors"].as_array().unwrap();
+    assert!(min_conflict_rows.iter().any(|r| r["id"] == json!(pref) && r["status"] == "conflicting"));
+    assert!(min_conflict_rows.iter().any(|r| r["id"] == json!(min_lo) && r["status"] == "less_restrictive"));
+    assert!(min_conflict_rows.iter().any(|r| r["id"] == json!(min_hi) && r["status"] == "active"));
+    let typed_min = s.project().unwrap().resolve_design_rule_on_layer(board, Some(net), Property::MinTrackWidthNm, Mode::Full, Some(layer)).unwrap();
+    assert_eq!(typed_min.value_nm, Some(1_040_134));
+    assert_eq!(statuses(&typed_min, Property::MinTrackWidthNm), expected_min_statuses);
+    assert_eq!(statuses(&typed_min, Property::PreferredTrackWidthNm), vec![(pref, Conflicting)]);
+
+    let pref_res = s.execute(INSPECT, &pref_query).unwrap();
+    assert!(pref_res["winner"].is_null());
+    assert!(pref_res["value_nm"].is_null());
+    assert!(pref_res["derived"].is_null());
+    assert_eq!(pref_res["conflicts"][0]["derived_floor"], expected_class_floor);
+    let pref_conflict_rows = pref_res["conflicts"][0]["contributors"].as_array().unwrap();
+    assert!(pref_conflict_rows.iter().any(|r| r["id"] == json!(pref) && r["status"] == "conflicting"));
+    assert!(pref_conflict_rows.iter().any(|r| r["id"] == json!(min_lo) && r["status"] == "less_restrictive"));
+    assert!(pref_conflict_rows.iter().any(|r| r["id"] == json!(min_hi) && r["status"] == "active"));
+    let typed_pref =
+        s.project().unwrap().resolve_design_rule_on_layer(board, Some(net), Property::PreferredTrackWidthNm, Mode::Full, Some(layer)).unwrap();
+    assert!(typed_pref.winner.is_none());
+    assert_eq!(statuses(&typed_pref, Property::MinTrackWidthNm), expected_min_statuses);
+    assert_eq!(statuses(&typed_pref, Property::PreferredTrackWidthNm), vec![(pref, Conflicting)]);
+
+    // 2. Net-owned intent overrides class intent and is named in `conflicts[].derived_floor.source`.
+    let net_target = json!({"kind":"net","address":{"project":project_id,"scope":net_scope,"net":net}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":net_target,"intent":intent}));
+    let expected_net_floor = json!({"property":"min_track_width_nm","value_nm":1_040_134,"layer":layer,"source":{"net":net}});
+    assert_eq!(s.execute(INSPECT, &min_query).unwrap()["conflicts"][0]["derived_floor"], expected_net_floor);
+    assert_eq!(s.execute(INSPECT, &pref_query).unwrap()["conflicts"][0]["derived_floor"], expected_net_floor);
+
+    // 3. Authored winner exactly matching the floor co-defines the bound; both stay reported.
+    update_rule(&mut s, min_hi, "MinHi", Property::MinTrackWidthNm, 1_040_134);
+    let tied_floor_min = s.execute(INSPECT, &min_query).unwrap();
+    assert_eq!(tied_floor_min["winner"]["value_nm"], 1_040_134);
+    assert_eq!(tied_floor_min["value_nm"], 1_040_134);
+    assert_eq!(tied_floor_min["conflicts"][0]["derived_floor"], expected_net_floor);
+    let tied_floor_pref = s.execute(INSPECT, &pref_query).unwrap();
+    assert!(tied_floor_pref["winner"].is_null());
+    assert_eq!(tied_floor_pref["conflicts"][0]["derived_floor"], expected_net_floor);
+
+    // 4. Floor (1_040_134 nm) below tied authored minima (1_200_000 / 1_500_000 nm): the stricter
+    // authored minimum wins `value_nm`, authored statuses stay consistent, and `derived_floor` is omitted.
+    update_rule(&mut s, min_lo, "MinLo", Property::MinTrackWidthNm, 1_200_000);
+    update_rule(&mut s, min_hi, "MinHi", Property::MinTrackWidthNm, 1_500_000);
+    let authored_min_res = s.execute(INSPECT, &min_query).unwrap();
+    assert_eq!(authored_min_res["winner"]["id"], json!(min_hi));
+    assert_eq!(authored_min_res["winner"]["value_nm"], 1_500_000);
+    assert_eq!(authored_min_res["value_nm"], 1_500_000);
+    assert_eq!(authored_min_res["derived"]["value_nm"], 1_040_134);
+    assert_eq!(authored_min_res["warnings"][0]["effective_value_nm"], 1_500_000);
+    assert!(authored_min_res["conflicts"][0].get("derived_floor").is_none(), "{authored_min_res}");
+    let authored_min_rows = authored_min_res["conflicts"][0]["contributors"].as_array().unwrap();
+    assert!(authored_min_rows.iter().any(|r| r["id"] == json!(pref) && r["status"] == "conflicting"));
+    assert!(authored_min_rows.iter().any(|r| r["id"] == json!(min_lo) && r["status"] == "less_restrictive"));
+    assert!(authored_min_rows.iter().any(|r| r["id"] == json!(min_hi) && r["status"] == "active"));
+
+    let authored_pref_res = s.execute(INSPECT, &pref_query).unwrap();
+    assert!(authored_pref_res["winner"].is_null());
+    assert!(authored_pref_res["conflicts"][0].get("derived_floor").is_none(), "{authored_pref_res}");
+    let authored_pref_rows = authored_pref_res["conflicts"][0]["contributors"].as_array().unwrap();
+    assert!(authored_pref_rows.iter().any(|r| r["id"] == json!(pref) && r["status"] == "conflicting"));
+    assert!(authored_pref_rows.iter().any(|r| r["id"] == json!(min_lo) && r["status"] == "less_restrictive"));
+    assert!(authored_pref_rows.iter().any(|r| r["id"] == json!(min_hi) && r["status"] == "active"));
+    let typed_below_min =
+        s.project().unwrap().resolve_design_rule_on_layer(board, Some(net), Property::MinTrackWidthNm, Mode::Full, Some(layer)).unwrap();
+    assert_eq!(typed_below_min.value_nm, Some(1_500_000));
+    assert_eq!(statuses(&typed_below_min, Property::MinTrackWidthNm), expected_min_statuses);
+    let typed_below_pref =
+        s.project().unwrap().resolve_design_rule_on_layer(board, Some(net), Property::PreferredTrackWidthNm, Mode::Full, Some(layer)).unwrap();
+    assert_eq!(statuses(&typed_below_pref, Property::MinTrackWidthNm), expected_min_statuses);
 }
 
 /// A minimum-width rule borrowing its value from a named rule set participates in the resolved

@@ -720,7 +720,7 @@ mod resolve;
 pub use crate::net_classes::{
     AllowedSetConflict, AllowedSetContribution, AllowedSetContributor, AllowedSetResolution, AllowedSetWarning, TiePolicy, resolve_allowed_set,
 };
-pub use resolve::{Conflict, Contributor, Mode, Resolution, TieWarning, TiedContributor};
+pub use resolve::{Conflict, Contributor, DerivedFloor, DerivedFloorSource, Mode, Resolution, TieWarning, TiedContributor};
 pub(crate) use resolve::{parse_query, query_schema};
 
 impl Project {
