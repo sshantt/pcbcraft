@@ -532,10 +532,10 @@ impl<'a> Scene<'a> {
         if count < 5 {
             return vec![false; count];
         }
-        let mut endpoints: BTreeMap<(Uuid, Point), Vec<(usize, usize)>> = BTreeMap::new();
+        let mut endpoints: BTreeMap<(Uuid, i64, i64), Vec<(usize, usize)>> = BTreeMap::new();
         for (at, track) in self.tracks.iter().enumerate() {
-            endpoints.entry((track.layer, track.start)).or_default().push((at, 0));
-            endpoints.entry((track.layer, track.end)).or_default().push((at, 1));
+            endpoints.entry((track.layer, track.start.x_nm, track.start.y_nm)).or_default().push((at, 0));
+            endpoints.entry((track.layer, track.end.x_nm, track.end.y_nm)).or_default().push((at, 1));
         }
         // Degree-2 internal joints connecting two straight segments of the same layer, width and
         // intended net set.
@@ -1240,10 +1240,10 @@ impl<'a> Scene<'a> {
             None => {
                 let baseline = self.project.routing_snapshot();
                 let view = baseline.board_view(self.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-                before.insert(view.check_design_resolved(view.effective_rules(), Page::default()))
+                before.insert(view.check_design_with_connectivity(view.effective_rules(), Page::default()).0)
             }
         };
-        let report = after.check_design_resolved(after.effective_rules(), Page::default());
+        let report = after.check_design_with_connectivity(after.effective_rules(), Page::default()).0;
         let Some((finding, items)) = drc_regression(before, &report) else { return Ok(None) };
         let mut named: BTreeSet<usize> = layout
             .placed
