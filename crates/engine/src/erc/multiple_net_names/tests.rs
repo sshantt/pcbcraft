@@ -382,7 +382,8 @@ fn load_net_tie_footprint(s: &mut Session, library: &str, id: &str, pads: &[&str
 /// Place a label at an arbitrary sheet point and return its endpoint JSON and object ID.
 fn label_at(s: &mut Session, sheet: SheetTarget, name: &str, style: &str, at: Point) -> (Value, String) {
     apply(s, net_labels::ADD, json!({"sheet": sheet.id(), "name": name, "style": style, "x_nm": at.x_nm, "y_nm": at.y_nm}));
-    let label = s.project().unwrap().for_sheet(sheet).unwrap().net_labels().last().unwrap();
+    let view = s.project().unwrap().for_sheet(sheet).unwrap();
+    let label = view.net_labels().last().unwrap();
     (label.inspect()["endpoint"].clone(), label.object_id())
 }
 
