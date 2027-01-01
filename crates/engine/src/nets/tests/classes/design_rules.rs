@@ -1151,11 +1151,7 @@ fn tied_min_track_width_with_current_floor_keeps_consistent_statuses_and_names_d
     let enabled = json!({"live":true,"full":true});
     let create_rule = |s: &mut Session, name: &str, kind: Property, value_nm: i64| -> Uuid {
         let before: Vec<_> = s.project().unwrap().design_rules().iter().map(|r| r.id).collect();
-        apply(
-            s,
-            CREATE,
-            json!({"definition":{"name":name,"kind":kind.as_str(),"scope":scope,"value_nm":value_nm,"priority":0,"enabled":enabled}}),
-        );
+        apply(s, CREATE, json!({"definition":{"name":name,"kind":kind.as_str(),"scope":scope,"value_nm":value_nm,"priority":0,"enabled":enabled}}));
         s.project().unwrap().design_rules().iter().find(|r| !before.contains(&r.id)).unwrap().id
     };
     let update_rule = |s: &mut Session, id: Uuid, name: &str, kind: Property, value_nm: i64| {
@@ -1174,9 +1170,8 @@ fn tied_min_track_width_with_current_floor_keeps_consistent_statuses_and_names_d
 
     let mut expected_min_statuses = vec![(min_lo, LessRestrictive), (min_hi, Active)];
     expected_min_statuses.sort_by_key(|(id, _)| *id);
-    let statuses = |res: &crate::design_rules::Resolution<'_>, prop: Property| {
-        res.contribution_statuses(prop).map(|(c, st)| (c.id, st)).collect::<Vec<_>>()
-    };
+    let statuses =
+        |res: &crate::design_rules::Resolution<'_>, prop: Property| res.contribution_statuses(prop).map(|(c, st)| (c.id, st)).collect::<Vec<_>>();
 
     // 1. Floor (1_040_134 nm) above tied authored minima (200_000 / 300_000 nm) with 600_000 nm preference.
     let expected_class_floor = json!({"property":"min_track_width_nm","value_nm":1_040_134,"layer":layer,"source":{"net_classes":[power]}});
