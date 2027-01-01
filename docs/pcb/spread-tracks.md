@@ -45,6 +45,8 @@ These tracks never move. The report lists them under `skipped`:
 | `branch_connection` | Tracks joined by an arc or by another track other than at a plain corner |
 | `held_corner` | Tracks whose neighbour at a corner is locked, tuned, runs at another angle or continues in the same line |
 
+Pad, via and branch connections stay intact; the opposite end of a connected leg
+may still be lengthened or shortened (`reshaped`) when a reviewed corner moves.
 Arcs do not move, and gaps to them are not listed.
 
 ## Review, then apply
@@ -52,9 +54,10 @@ Arcs do not move, and gaps to them are not listed.
 1. Preview with `dry_run: true`, `gap_nm` and `expected_revision`, for the whole
    board, for listed `tracks`, or for one `target` net. Only the tracks you
    address may move.
-2. Review the reply. `gaps` lists below-target gaps beside addressed tracks and
-   directly facing gaps whose spacing changes, each with its old and proposed
-   size, track IDs, nets and any `limit` that keeps it below target. `changes`
+2. Review the reply. `gaps` lists below-target gaps beside addressed tracks,
+   newly facing neighbors and directly facing gaps whose spacing changes, each
+   with its old and proposed size (`null` when tracks did not overlap in that
+   state), track IDs, nets and any `limit` that keeps it below target. `changes`
    lists every moved or reshaped track with its old and new ends, `retained` the
    addressed tracks that do not change, `spread` the tracks you can select, and
    `plan_token` the token binding that preview's request and proposed edits.
@@ -64,13 +67,16 @@ Arcs do not move, and gaps to them are not listed.
    selection and obtain its `plan_token`.
 
 Tracks left out of `selection` stay in place, and the selected ones move on
-their previewed lines. The remaining changes are checked together again. If the
-`plan_token` does not match the request or proposed endpoints, if the remaining
-set is unsafe, if a track left out would have to change at a shared corner, or
-if omitting one side of a split opening would leave a gap only partway open, the
-whole edit is refused. A stale revision or an oversized report (`cap_exceeded`,
-enforced early while enumerating pairs) is refused too. A refusal or abandoned
-preview leaves the board and its Undo/Redo history unchanged.
+their previewed lines. The remaining changes are checked together again, and
+only moves supporting a selected below-target opening (and its required push
+chain) are kept. If the `plan_token` does not match the request or proposed
+endpoints, if the remaining set is unsafe, if a track left out would have to
+change at a shared corner, if omitting one side of a split opening would leave a
+gap only partway open, or if a selected track's previewed shift depends on
+excluded tracks, the whole edit is refused. A stale revision or an oversized
+report (`cap_exceeded`, enforced early while enumerating pairs) is refused too.
+A refusal or abandoned preview leaves the board and its Undo/Redo history
+unchanged.
 
 The edit is one Undo step, and repeating an applied selection at the resulting
 revision changes nothing. The command runs to its end without a cancel step; to

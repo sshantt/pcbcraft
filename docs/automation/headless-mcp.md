@@ -359,14 +359,15 @@ reports. The result is `revision` plus `straighten_tracks`: `nets`, one entry pe
 nanometres), an optional `board`, `expected_revision`, and at most one of
 `tracks` (unique UUIDs) or `target` (a net class target); without either, any
 track of the board may move. With `dry_run` true it reports `plan_token`,
-`changes`, below-target and changed directly facing `gaps` with their old and
-proposed size and any `limit`, `retained` and `skipped` tracks (including
-standalone length-tuned routes), and in `spread` the tracks that can be
-selected. Applying needs the same request with `selection` and the preview's
-`plan_token`, and is refused with `invalid_params` when the token or endpoints
-do not match, when a split opening would open only partway, or when the
-remaining changes are unsafe together. The result is `revision` plus
-`spread_tracks`. See [Spread tracks](../pcb/spread-tracks.md).
+`changes`, below-target, newly facing and changed directly facing `gaps` with
+their old and proposed size (`null` when tracks did not overlap in that state)
+and any `limit`, `retained` and `skipped` tracks (including standalone
+length-tuned routes), and in `spread` the tracks that can be selected. Applying
+needs the same request with `selection` and the preview's `plan_token`, and is
+refused with `invalid_params` when the token or endpoints do not match, when a
+split opening would open only partway, when a selected move depends on excluded
+tracks, or when the remaining changes are unsafe together. The result is
+`revision` plus `spread_tracks`. See [Spread tracks](../pcb/spread-tracks.md).
 
 `pcb.widen_necks` takes an optional `board`, `expected_revision`, and at most one of
 `tracks` (unique UUIDs) or `target` (a net class target); without either, a preview
