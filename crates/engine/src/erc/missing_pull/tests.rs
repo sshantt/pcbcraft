@@ -85,7 +85,7 @@ fn open_bank() -> String {
 
 /// A two-pin custom symbol with optional declared simulation model, for testing pull-resistor
 /// recognition independently of bundled definitions.
-fn two_pin_symbol(id: &str, name: &str, second_type: ElectricalType, simulation_model: Option<&str>) -> String {
+pub(in crate::erc) fn two_pin_symbol(id: &str, name: &str, second_type: ElectricalType, simulation_model: Option<&str>) -> String {
     let mut symbol = json!({
         "format": if simulation_model.is_some() { "pcbcraft-symbol/10" } else { "pcbcraft-symbol/1" },
         "id": id,
@@ -479,7 +479,7 @@ fn many_open_nets_keep_exact_totals_and_the_first_rows() {
 
     let report = erc::run(&project, 1);
     assert_eq!(serde_json::to_vec(&report).unwrap(), serde_json::to_vec(&erc::run(&project, 1)).unwrap());
-    let run = report.rules.iter().find(|r| r.rule == RULE_ID).unwrap();
+    let run = report.rules.iter().find(|run| run.rule == RULE_ID).unwrap();
     assert_eq!((run.rule, run.total_findings, run.truncated), (RULE_ID, BANK, true));
     assert_eq!(report.total_errors(), 0);
     let check = report.missing_pull().unwrap();

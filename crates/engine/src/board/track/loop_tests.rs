@@ -1266,7 +1266,8 @@ fn dry_run_and_apply_share_document_size_limit_and_worker_preparation() {
     let before = s.snapshot().unwrap();
     let rev = s.revision();
     let can_undo = s.inspect()["can_undo"].clone();
-    let limit_mib = format!("{} MiB", crate::persistence::MAX_DOCUMENT_BYTES >> 20);
+    let maximum = crate::persistence::MAX_DOCUMENT_BYTES;
+    let overflow = format!("limit document_bytes ({maximum}) exceeded: count {}", maximum + 1);
 
     // Case 1: Narrower route keeps the wide old loop (`kept_narrower`), exceeding the document limit.
     // Both `dry_run: true` and `dry_run: false` must refuse identically during preparation.
@@ -1281,7 +1282,7 @@ fn dry_run_and_apply_share_document_size_limit_and_worker_preparation() {
             "expected_revision": rev,
         });
         let err = s.execute(ADD_TRACKS, &params).unwrap_err();
-        assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg.contains(&limit_mib)), "dry_run={dry_run}: {err:?}");
+        assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg == &overflow), "dry_run={dry_run}: {err:?}");
         assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
         assert_eq!(s.revision(), rev);
         assert_eq!(s.inspect()["can_undo"], can_undo);
@@ -5599,6 +5600,36 @@ fn a_stub_goes_with_its_path_unless_it_is_locked() {
         let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, -4 * MM), false);
         assert_eq!(ids(&report, "removed_tracks"), if locked { Vec::new() } else { sorted(old) });
         assert_eq!(ids(&report, "kept_locked"), if locked { vec![stub] } else { Vec::new() });
+    }
+}
+
+/// Replacing a rounded corner takes the short straight between its arcs along, also when the new
+/// route runs over that piece. A locked piece stays, and a longer straight is an ordinary track.
+#[test]
+fn a_short_straight_between_corner_arcs_goes_under_the_new_route() {
+    let (radius, width) = (284_000, 150_000);
+    let cut = 117_637;
+    for (straight, locked) in [(34_000, false), (149_000, false), (200_000, false), (34_000, true)] {
+        let (mut s, front, _) = blank_two_layer_board();
+        // A diagonal, a short level piece, a diagonal and a level run.
+        let level = 2 * cut + straight;
+        let points = [at(0, 0), at(2 * MM, 2 * MM), at(2 * MM + level, 2 * MM), at(3 * MM + level, 3 * MM), at(6 * MM, 3 * MM)];
+        let (old_tracks, old_arcs) = add_rounded(&mut s, front, width, &points, radius);
+        let short = tests::view(&s).tracks().iter().find(|track| track.start.y_nm == 2 * MM && track.end.y_nm == 2 * MM).unwrap().id;
+        assert!(old_tracks.contains(&short));
+        if locked {
+            let params = json!({"board":board(&s),"tracks":[short],"locked":true,"expected_revision":s.revision()});
+            s.apply(SET_COPPER_LOCKED, &params).unwrap();
+        }
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+
+        // The first diagonal continues to the level run, over the old corner.
+        let report = reroute(&mut s, front, width, &[at(MM, MM), at(3 * MM, 3 * MM), at(5 * MM, 3 * MM)], false);
+        assert_eq!(ids(&report, "removed_arcs"), sorted(old_arcs), "straight {straight}: {report}");
+        assert_eq!(all_tracks(&s).contains(&short), locked, "straight {straight}: {report}");
+        assert_eq!(all_tracks(&s).len(), if locked { 5 } else { 4 }, "two old ends and the new route remain at {straight}");
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
     }
 }
 
