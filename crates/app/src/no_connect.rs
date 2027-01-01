@@ -742,7 +742,12 @@ impl PcbApp {
                 if !hit {
                     let built = Rows::new(self.session.project()).of(ran_report);
                     let net_ties_truncated = ran_report.multiple_net_names().is_some_and(|report| report.net_ties_truncated());
-                    inspection.cached = Some(CachedRows { report: Arc::clone(ran_report), project: snapshot.clone(), rows: built, net_ties_truncated });
+                    inspection.cached = Some(CachedRows {
+                        report: Arc::clone(ran_report),
+                        project: snapshot.clone(),
+                        rows: built,
+                        net_ties_truncated,
+                    });
                     #[cfg(test)]
                     {
                         inspection.row_builds += 1;

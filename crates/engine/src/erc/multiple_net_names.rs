@@ -216,10 +216,8 @@ pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> R
     } else {
         let by_net = anchors(project, graph, &candidates);
         let net_ids = project.persistent_net_ids().unwrap_or_default();
-        let mut findings: Vec<Finding> = by_net
-            .into_iter()
-            .filter_map(|(net, placed)| conflict(graph, net, net_ids.get(net).copied().flatten(), placed))
-            .collect();
+        let mut findings: Vec<Finding> =
+            by_net.into_iter().filter_map(|(net, placed)| conflict(graph, net, net_ids.get(net).copied().flatten(), placed)).collect();
         findings.sort_by(report_order);
         findings.retain(|finding| {
             let circuit = || waivers::counted(&finding.all_names, finding.power_names.clone());
