@@ -1169,7 +1169,7 @@ fn layer_selectors_are_compatible_with_earlier_rule_scopes() {
         let mut old = current.clone();
         let scope = old["params"]["properties"]["definition"]["properties"]["scope"].as_object_mut().unwrap();
         scope.remove("allOf").unwrap();
-        for field in ["layer", "layer_group", "object_kinds", "regions"] {
+        for field in ["layer", "layer_group", "object_kinds", "regions", "part_groups"] {
             scope["properties"].as_object_mut().unwrap().remove(field).unwrap();
         }
         let changes = compare(id, &old, &current);
@@ -1187,8 +1187,8 @@ fn object_kind_and_region_terms_are_compatible_with_earlier_rules() {
         let mut old = current.clone();
         let scope = old["params"]["properties"]["definition"]["properties"]["scope"].as_object_mut().unwrap();
         let conditions = scope["allOf"].as_array_mut().unwrap();
-        conditions.truncate(conditions.len() - 2);
-        for field in ["object_kinds", "regions"] {
+        conditions.truncate(conditions.len() - 3);
+        for field in ["object_kinds", "regions", "part_groups"] {
             scope["properties"].as_object_mut().unwrap().remove(field).unwrap();
         }
         let changes = compare(id, &old, &current);
@@ -1202,6 +1202,27 @@ fn object_kind_and_region_terms_are_compatible_with_earlier_rules() {
     }
     let changes = compare(id, &old, &current);
     assert!(!changes.is_empty() && changes.iter().all(|change| !change.breaking), "{changes:?}");
+}
+
+/// The new exclusion is guarded by `part_groups`, which older scopes could not contain.
+/// Existing callers can also omit the part instance when inspecting rules.
+#[test]
+fn part_group_selectors_are_compatible_with_earlier_rules() {
+    for id in [crate::design_rules::CREATE, crate::design_rules::UPDATE, crate::design_rules::INSPECT] {
+        let current = contract_of(&crate::command(id).unwrap().to_json());
+        let mut old = current.clone();
+        let params = &mut old["params"]["properties"];
+        if id == crate::design_rules::INSPECT {
+            params["resolve"]["properties"].as_object_mut().unwrap().remove("part_instance").unwrap();
+        } else {
+            let scope = &mut params["definition"]["properties"]["scope"];
+            scope["properties"].as_object_mut().unwrap().remove("part_groups").unwrap();
+            let guard = scope["allOf"].as_array_mut().unwrap().pop().unwrap();
+            assert_eq!(guard["if"]["required"], json!(["part_groups"]));
+        }
+        let changes = compare(id, &old, &current);
+        assert!(!changes.is_empty() && changes.iter().all(|change| !change.breaking), "{changes:?}");
+    }
 }
 
 /// Adding an `if`/`then` (without `else`) whose condition matches only values absent from the

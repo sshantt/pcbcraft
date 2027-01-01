@@ -177,7 +177,7 @@ impl ScopedRule {
     ///
     /// # Errors
     ///
-    /// Fails for a rule that borrows its value from a named set, for a layer, layer-group,
+    /// Fails for a rule that borrows its value from a named set, for a part-group, layer, layer-group,
     /// object-kind or region selector and for a class-pair cell, because the portable formats have
     /// no form for any of them.
     fn of(rule: &Rule) -> Result<Self, String> {
@@ -366,7 +366,7 @@ impl BoardView<'_> {
     ///
     /// # Errors
     ///
-    /// Fails when the project has any named set, even one no rule uses, a layer, layer-group,
+    /// Fails when the project has any named set, even one no rule uses, a part-group, layer, layer-group,
     /// object-kind or region selector, or a class-pair cell, because leaving them out would lose
     /// rules. Also fails when a field is invalid.
     pub(super) fn build_rule_set(self, name: &str) -> Result<RuleSet, String> {

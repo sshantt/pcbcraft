@@ -37338,6 +37338,18 @@
                         "boards"
                       ]
                     }
+                  },
+                  {
+                    "if": {
+                      "required": [
+                        "part_groups"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "class_pair": false
+                      }
+                    }
                   }
                 ],
                 "if": {
@@ -37510,11 +37522,6 @@
                       {
                         "required": [
                           "net_classes"
-                        ]
-                      },
-                      {
-                        "required": [
-                          "part_groups"
                         ]
                       }
                     ]
@@ -38397,6 +38404,18 @@
                         "boards"
                       ]
                     }
+                  },
+                  {
+                    "if": {
+                      "required": [
+                        "part_groups"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "class_pair": false
+                      }
+                    }
                   }
                 ],
                 "if": {
@@ -38569,11 +38588,6 @@
                       {
                         "required": [
                           "net_classes"
-                        ]
-                      },
-                      {
-                        "required": [
-                          "part_groups"
                         ]
                       }
                     ]

@@ -674,12 +674,13 @@ pub(crate) fn draft_schema() -> Value {
                 "class_pair":{"type":"array","items":crate::non_nil_uuid_schema(),"uniqueItems":true,"minItems":2,"maxItems":2},
                 "object_kinds":{"type":"array","minItems":1,"maxItems":ObjectKind::ALL.len(),"uniqueItems":true,"items":terms::object_kind_schema()},
                 "regions":{"type":"array","minItems":1,"maxItems":MAX_SCOPE_REGIONS,"uniqueItems":true,"items":terms::region_schema()}
-            },"additionalProperties":false,"if":{"required":["class_pair"]},"then":{"not":{"anyOf":[{"required":["nets"]},{"required":["net_classes"]},{"required":["part_groups"]}]}},
+            },"additionalProperties":false,"if":{"required":["class_pair"]},"then":{"not":{"anyOf":[{"required":["nets"]},{"required":["net_classes"]}]}},
             "allOf":[
                 {"if":{"required":["layer"]},"then":{"properties":{"layer_group":false,"class_pair":false}}},
                 {"if":{"required":["layer_group"]},"then":{"properties":{"class_pair":false}}},
                 {"if":{"required":["object_kinds"]},"then":{"properties":{"class_pair":false}}},
-                {"if":{"required":["regions"]},"then":{"required":["boards"],"properties":{"boards":{"maxItems":1},"class_pair":false}}}
+                {"if":{"required":["regions"]},"then":{"required":["boards"],"properties":{"boards":{"maxItems":1},"class_pair":false}}},
+                {"if":{"required":["part_groups"]},"then":{"properties":{"class_pair":false}}}
             ]},
             "value_nm":dimension,
             "priority":{"type":"integer","minimum":0,"maximum":u32::MAX},
