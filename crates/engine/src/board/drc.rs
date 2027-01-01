@@ -283,6 +283,7 @@ pub use waivers::Measure;
 std::thread_local! {
     static JUMPER_PAD_INDEX_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OUTLINE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CLEARANCE_CHUNKS_MERGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Return and reset this thread's count of [`BoardView::outline_edges`] builds.
@@ -2535,6 +2536,8 @@ fn check_clearance_with_workers(
     });
     for local in partials {
         found.merge(local);
+        #[cfg(test)]
+        CLEARANCE_CHUNKS_MERGED.set(CLEARANCE_CHUNKS_MERGED.get() + 1);
     }
 }
 

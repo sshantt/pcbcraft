@@ -348,7 +348,10 @@ fn core_contact_filters_match_between_checkers() -> Result<(), Box<dyn std::erro
 fn core_contact_matches_across_parallel_workers_and_resumable_checker() -> Result<(), Box<dyn std::error::Error>> {
     use crate::{
         ADD_TRACKS,
-        board::setup::{LayerPurpose, Side},
+        board::{
+            drc::CLEARANCE_CHUNKS_MERGED,
+            setup::{LayerPurpose, Side},
+        },
     };
 
     let mut s = fixture("VOUT", true)?;
@@ -358,31 +361,42 @@ fn core_contact_matches_across_parallel_workers_and_resumable_checker() -> Resul
         .find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(Side::Front))
         .ok_or("missing front copper layer")?
         .id;
-    // 6 columns x 48 segments = 288 front tracks (> 256 clearance worker threshold); columns 0 and
-    // 1 are 300 um apart with 200 um width so parallel workers emit real clearance violations.
-    for column in 0..6_i64 {
-        let x = match column {
-            0 => 40_000_000,
-            1 => 40_300_000,
-            _ => 40_000_000 + column * 2_000_000,
-        };
-        let points: Vec<_> = (0..49_i64).map(|step| Point { x_nm: x, y_nm: step * 1_000_000 }).collect();
-        s.apply(ADD_TRACKS, &json!({"layer":front,"width_nm":200_000,"points":points,"expected_revision":s.revision()}))?;
+    // 16 columns x 64 segments supply four native clearance chunks (256 items per worker).
+    // The first two columns in each group of four leave a 100 um gap between 200 um tracks.
+    for group in 0..4_i64 {
+        for offset in [0, 300_000, 4_000_000, 6_000_000] {
+            let x = 40_000_000 + group * 8_000_000 + offset;
+            let points: Vec<_> = (0..=64_i64).map(|step| Point { x_nm: x, y_nm: step * 1_000_000 }).collect();
+            s.apply(ADD_TRACKS, &json!({"layer":front,"width_nm":200_000,"points":points,"expected_revision":s.revision()}))?;
+        }
     }
-    assert_eq!(view(&s).tracks().len(), 288);
+    assert_eq!(view(&s).tracks().len(), 1024);
 
     for params in [json!({}), json!({"limit":1}), json!({"nets":["VOUT"]})] {
+        CLEARANCE_CHUNKS_MERGED.set(0);
         let serial = s.check_design_with_workers(&params, 1)?;
+        assert_eq!(CLEARANCE_CHUNKS_MERGED.get(), 0, "{params}");
         let parallel = s.check_design_with_workers(&params, 4)?;
+        assert_eq!(CLEARANCE_CHUNKS_MERGED.get(), if cfg!(target_arch = "wasm32") { 0 } else { 4 }, "{params}");
         assert_eq!(parallel, serial, "{params}");
         let mut job = s.design_check_job(&params)?;
         assert!((0..100_000).any(|_| job.step(4096)), "resumable check did not finish");
         assert_eq!(serde_json::to_value(job.take_report().ok_or("missing report")?)?, serial, "{params}");
         let violations = serial["violations"].as_array().ok_or("missing violations")?;
         assert_eq!(violations.first().and_then(|finding| finding["kind"].as_str()), Some("core_short"), "{params}");
-        let counts = if params.get("nets").is_some() { &serial["overall"]["counts"] } else { &serial["counts"] };
+        if params.get("limit").is_some() {
+            assert_eq!(violations.len(), 1);
+            assert!(serial["next"].is_string());
+        }
+        let counts = if params.get("nets").is_some() {
+            assert_eq!(serial["counts"]["core_short"], 1);
+            assert_eq!(serial["counts"]["clearance"].as_u64().unwrap_or(0), 0);
+            &serial["overall"]["counts"]
+        } else {
+            &serial["counts"]
+        };
         assert_eq!(counts["core_short"], 1, "{params}");
-        assert!(counts["clearance"].as_u64().unwrap_or(0) >= 48, "{params}: {counts}");
+        assert!(counts["clearance"].as_u64().unwrap_or(0) >= 4 * 64, "{params}: {counts}");
     }
     Ok(())
 }
