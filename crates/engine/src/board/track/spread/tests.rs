@@ -637,14 +637,19 @@ fn a_standalone_tuned_meander_keeps_its_length() {
     assert_eq!(measure(&mut s), before_length, "standalone tuned route length is unchanged");
     assert_eq!(findings(&mut s), checked);
 
-    // Undo restores `beside` to 0.15 mm; locking it leaves the bump top in place and explains why.
+    // Undo restores `beside` to 0.15 mm; locking it leaves both tracks in place and reports both
+    // skip reasons (`length_tuned` and `locked`) while keeping the tuned route length unchanged.
     s.apply("edit.undo", &json!({})).unwrap();
     lock(&mut s, beside);
     let blocked = preview(&mut s, json!({}));
     assert_eq!(blocked["changed"], false, "{blocked:#}");
     let row = gap(&blocked, top.id, beside);
     assert_eq!((&row["old_gap_nm"], &row["proposed_gap_nm"]), (&json!(MIN_GAP_NM), &json!(MIN_GAP_NM)), "{row}");
-    assert_eq!(row["limit"], json!({"kind":"fixed_track","track":top.id,"reason":"length_tuned"}), "{row}");
+    assert_eq!(row["limit"]["kind"], "fixed_track", "{row}");
+    let blocked_tuned = blocked["skipped"].as_array().unwrap().iter().find(|r| r["reason"] == "length_tuned").unwrap();
+    assert!(blocked_tuned["tracks"].as_array().unwrap().contains(&json!(top.id)), "{blocked:#}");
+    let blocked_locked = blocked["skipped"].as_array().unwrap().iter().find(|r| r["reason"] == "locked").unwrap();
+    assert!(blocked_locked["tracks"].as_array().unwrap().contains(&json!(beside)), "{blocked:#}");
     assert_eq!(measure(&mut s), before_length);
 
     // An unassigned track tuned with add_length_nm is also protected without blocking an unrelated
