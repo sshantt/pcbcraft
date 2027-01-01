@@ -7897,7 +7897,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::length_guide::PLACEMENT_LENGTH_GUIDE,
         title: "Placement Length Guide",
-        summary: "Check placement against maximum net lengths. Returns the feasible region and live status for up to 64 authored or explicit pad pairs under Manhattan or octilinear distance. More authored pairs return too_many_limits without a partial region.",
+        summary: "Check placement against maximum net lengths. Returns the feasible region and live status for up to 64 authored or explicit pad pairs under Manhattan or octilinear distance. Overflow or unresolved authored nets return too_many_limits or unavailable without a partial region.",
         params: &[
             BOARD,
             Param {

@@ -368,7 +368,7 @@ impl Footprint {
     }
     /// Index exact pad tokens once for a full-footprint traversal. Unconnected pads have no
     /// terminal; legacy two-pad markers retain their stored permutation.
-    fn terminals_by_pad(&self) -> BTreeMap<&str, &str> {
+    pub(crate) fn terminals_by_pad(&self) -> BTreeMap<&str, &str> {
         let Some(mapping) = &self.mapping else {
             return if self.pin_1_pad == 1 { BTreeMap::from([("1", "1"), ("2", "2")]) } else { BTreeMap::from([("1", "2"), ("2", "1")]) };
         };

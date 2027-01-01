@@ -17,7 +17,7 @@ use super::{
     power::resolve_net_membership_using,
     setup::Side,
     track::{pad_address, pad_address_schema},
-    view::BoardView,
+    view::{BoardView, NetCounterpart},
 };
 use crate::{
     CommandError, ParamKind, Project, Session,
@@ -29,7 +29,11 @@ use crate::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, f64::consts::SQRT_2};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    ops::{Add, Neg, Sub},
+};
 use uuid::Uuid;
 
 /// Read-only command name for querying the placement length guide of a footprint.
@@ -109,6 +113,10 @@ pub enum GuideStatus {
     Unreachable,
     /// More authored pad pairs than can be evaluated; no partial result is shown.
     TooManyLimits,
+    /// At least one authored maximum affecting this footprint cannot be mapped onto the board
+    /// snapshot (for example, a pending board update or ambiguous net identity); no partial
+    /// result is shown.
+    Unavailable,
 }
 
 /// Evaluation of one `(near_pad, far_pad)` maximum length constraint at the candidate pose.
@@ -154,7 +162,8 @@ pub struct GuideReport {
     pub pass: bool,
     pub min_margin_nm: Option<i64>,
     /// Vertices of the convex feasible placement region for the footprint origin in board
-    /// nanometres (counter-clockwise), or `None` for `no_limits`, `unreachable` or `too_many_limits`.
+    /// nanometres (counter-clockwise), or `None` for `no_limits`, `unreachable`, `too_many_limits`
+    /// or `unavailable`.
     pub region: Option<Vec<Point>>,
     pub reason: Option<String>,
     pub limits: Vec<LimitResult>,
@@ -302,18 +311,68 @@ fn parse_pose(footprint: &Footprint, value: Option<&Value>) -> Result<Pose, Comm
 enum Resolution {
     Complete(Vec<ResolvedLimit>),
     Overflow,
+    Unavailable(String),
+}
+
+/// Reason category when an authored maximum affecting the target cannot be mapped onto the board.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnresolvedKind {
+    PendingUpdate,
+    Ambiguous,
+    NoCounterpart,
+}
+
+/// Format a deterministic, concise reason when one or more authored maxima affecting the target
+/// cannot be evaluated on this board snapshot.
+fn format_unresolved_reason(unresolved: &[(UnresolvedKind, String)]) -> String {
+    let (kind, first) = &unresolved[0];
+    let count = unresolved.len();
+    let uniform = unresolved.iter().all(|(other, _)| other == kind);
+    if !uniform {
+        return if unresolved.iter().any(|(other, _)| *other == UnresolvedKind::PendingUpdate) {
+            format!(
+                "{count} limited nets (including {first}) cannot be mapped onto this board snapshot while a board update or identity resolution is pending."
+            )
+        } else {
+            format!(
+                "{count} limited nets (including {first}) cannot be mapped onto this board snapshot; resolve them before evaluating placement length limits."
+            )
+        };
+    }
+    match (kind, count) {
+        (UnresolvedKind::PendingUpdate, 1) => {
+            format!("Board update is pending for net {first}; update the board before evaluating placement length limits.")
+        }
+        (UnresolvedKind::PendingUpdate, n) => {
+            format!("Board update is pending for {n} limited nets (including {first}); update the board before evaluating placement length limits.")
+        }
+        (UnresolvedKind::Ambiguous, 1) => {
+            format!("Net {first} has an ambiguous identity after a schematic edit; resolve it before evaluating placement length limits.")
+        }
+        (UnresolvedKind::Ambiguous, n) => {
+            format!(
+                "{n} limited nets (including {first}) have unresolved schematic identities; resolve them before evaluating placement length limits."
+            )
+        }
+        (UnresolvedKind::NoCounterpart, 1) => {
+            format!("Net {first} has an active maximum length limit with no board counterpart; placement was not evaluated.")
+        }
+        (UnresolvedKind::NoCounterpart, n) => {
+            format!("{n} limited nets (including {first}) have no board counterpart; placement was not evaluated.")
+        }
+    }
 }
 
 /// Resolve authored `max_length_nm` constraints from `project.net_registry` for `target_id`.
 fn resolve_authored_limits(project: &Project, view: BoardView<'_>, target_placement: &Footprint, target_id: &str) -> (Resolution, Vec<String>) {
     let mut warnings = Vec::new();
-    let authored: Vec<(Uuid, i64)> = project
+    let authored: Vec<(&crate::nets::Record, i64)> = project
         .net_registry
         .records
         .iter()
-        .filter(|record| matches!(record.state, State::Active {}))
+        .filter(|record| matches!(record.state, State::Active {} | State::Ambiguous { .. }))
         .filter_map(|record| {
-            record.authored_intent.length_limits().find_map(|(kind, limit)| (kind == LengthKind::Maximum).then_some((record.id, limit)))
+            record.authored_intent.length_limits().find_map(|(kind, limit)| (kind == LengthKind::Maximum).then_some((record, limit)))
         })
         .collect();
     if authored.is_empty() {
@@ -321,14 +380,64 @@ fn resolve_authored_limits(project: &Project, view: BoardView<'_>, target_placem
     }
 
     let counterparts = view.net_counterparts();
+    let connectivity = project.borrowed_electrical_connectivity();
     let scope = project.net_scope();
+    let target_symbols: BTreeSet<u64> = target_placement
+        .schematic_owner()
+        .into_iter()
+        .flat_map(|owner| project.all_symbols().filter(move |symbol| symbol.component == owner).map(|symbol| symbol.ordinal))
+        .collect();
+    let target_terminals: BTreeSet<&str> = target_placement.terminals_by_pad().into_values().collect();
+    let touches_target = |net_index: usize| -> bool {
+        !target_symbols.is_empty()
+            && !target_terminals.is_empty()
+            && connectivity
+                .nets
+                .get(net_index)
+                .is_some_and(|pins| pins.iter().any(|pin| target_symbols.contains(&pin.symbol) && target_terminals.contains(pin.number())))
+    };
+
     let mut by_membership: BTreeMap<usize, Vec<(Uuid, Option<String>, i64)>> = BTreeMap::new();
-    for (net_id, max_length_nm) in authored {
-        let target = ClassTarget::Persistent { project: project.id(), scope, net: net_id };
-        if let Ok((membership, _)) = resolve_net_membership_using(project, &target, |index| counterparts.schematic_to_board(index)) {
-            let net_name = view.net_membership_name(membership);
-            by_membership.entry(membership).or_default().push((net_id, net_name, max_length_nm));
+    let mut unresolved: Vec<(UnresolvedKind, String)> = Vec::new();
+    for (record, max_length_nm) in authored {
+        match &record.state {
+            State::Active {} => {
+                let target = ClassTarget::Persistent { project: project.id(), scope, net: record.id };
+                if let Ok((membership, _)) = resolve_net_membership_using(project, &target, |index| counterparts.schematic_to_board(index)) {
+                    let net_name = view.net_membership_name(membership);
+                    by_membership.entry(membership).or_default().push((record.id, net_name, max_length_nm));
+                } else if let Some(s_idx) =
+                    project.anchor_endpoint(&record.primary).and_then(|endpoint| connectivity.net_index_for_endpoint(endpoint))
+                    && touches_target(s_idx)
+                {
+                    let label = connectivity.borrowed_net_name(s_idx).map(str::to_owned).unwrap_or_else(|| record.id.to_string());
+                    let kind = match counterparts.schematic_to_board(s_idx) {
+                        NetCounterpart::PendingUpdate => UnresolvedKind::PendingUpdate,
+                        NetCounterpart::Matched(_) | NetCounterpart::Unavailable => UnresolvedKind::NoCounterpart,
+                    };
+                    unresolved.push((kind, label));
+                }
+            }
+            State::Ambiguous { branches, .. } => {
+                let affects = branches.iter().any(|&branch_id| {
+                    project
+                        .net_registry
+                        .record(branch_id)
+                        .filter(|branch| matches!(branch.state, State::Active {}))
+                        .and_then(|branch| project.anchor_endpoint(&branch.primary))
+                        .and_then(|endpoint| connectivity.net_index_for_endpoint(endpoint))
+                        .is_some_and(touches_target)
+                });
+                if affects {
+                    unresolved.push((UnresolvedKind::Ambiguous, record.id.to_string()));
+                }
+            }
+            State::Retired { .. } => {}
         }
+    }
+
+    if !unresolved.is_empty() {
+        return (Resolution::Unavailable(format_unresolved_reason(&unresolved)), warnings);
     }
     if by_membership.is_empty() {
         return (Resolution::Complete(Vec::new()), warnings);
@@ -358,7 +467,7 @@ fn resolve_authored_limits(project: &Project, view: BoardView<'_>, target_placem
     }
 
     let mut limits = Vec::new();
-    let mut connected = std::collections::BTreeSet::new();
+    let mut connected = BTreeSet::new();
     for fp in view.footprints() {
         if fp.id == target_id {
             continue;
@@ -455,7 +564,155 @@ fn resolve_explicit_limits(
     Ok(resolved)
 }
 
+/// Exact element `a + b * sqrt(2)` in `Z[sqrt(2)]`.
+///
+/// Using exact quadratic integers keeps octilinear half-plane intersection, integer-grid
+/// feasibility, and distance evaluation under one shared boundary policy without floating-point
+/// drift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Quad2 {
+    a: i128,
+    b: i128,
+}
+
+impl Quad2 {
+    const ZERO: Self = Self { a: 0, b: 0 };
+    const ONE: Self = Self { a: 1, b: 0 };
+    const NEG_ONE: Self = Self { a: -1, b: 0 };
+    /// `k = sqrt(2) - 1`.
+    const K: Self = Self { a: -1, b: 1 };
+    /// `-k = 1 - sqrt(2)`.
+    const NEG_K: Self = Self { a: 1, b: -1 };
+    /// `1 / k = sqrt(2) + 1 = 2 + k`.
+    const INV_K: Self = Self { a: 1, b: 1 };
+
+    const fn from_int(a: i128) -> Self {
+        Self { a, b: 0 }
+    }
+
+    const fn scale(self, k: i128) -> Self {
+        Self { a: self.a * k, b: self.b * k }
+    }
+
+    const fn mul(self, rhs: Self) -> Self {
+        Self { a: self.a * rhs.a + 2 * self.b * rhs.b, b: self.a * rhs.b + self.b * rhs.a }
+    }
+
+    const fn conj(self) -> Self {
+        Self { a: self.a, b: -self.b }
+    }
+
+    const fn norm(self) -> i128 {
+        self.a * self.a - 2 * self.b * self.b
+    }
+
+    fn sign(self) -> i8 {
+        if self.a == 0 && self.b == 0 {
+            return 0;
+        }
+        if self.a >= 0 && self.b >= 0 {
+            return 1;
+        }
+        if self.a <= 0 && self.b <= 0 {
+            return -1;
+        }
+        let aa = self.a.unsigned_abs() * self.a.unsigned_abs();
+        let bb2 = 2 * self.b.unsigned_abs() * self.b.unsigned_abs();
+        if self.a > 0 {
+            if aa > bb2 { 1 } else { -1 }
+        } else if bb2 > aa {
+            1
+        } else {
+            -1
+        }
+    }
+
+    fn floor_int(self) -> i128 {
+        if self.b == 0 {
+            return self.a;
+        }
+        let mag = self.b.unsigned_abs();
+        let t = (2 * mag * mag).isqrt() as i128;
+        if self.b > 0 { self.a + t } else { self.a - (t + 1) }
+    }
+
+    fn ceil_int(self) -> i128 {
+        if self.b == 0 {
+            return self.a;
+        }
+        let mag = self.b.unsigned_abs();
+        let t = (2 * mag * mag).isqrt() as i128;
+        if self.b > 0 { self.a + (t + 1) } else { self.a - t }
+    }
+
+    fn floor_div(self, d: i128) -> i128 {
+        self.floor_int().div_euclid(d)
+    }
+
+    fn ceil_div(self, d: i128) -> i128 {
+        -((-self).floor_div(d))
+    }
+
+    fn round_div(self, d: i128) -> i128 {
+        if self.sign() >= 0 {
+            (self.scale(2) + Self::from_int(d)).floor_div(2 * d)
+        } else {
+            -(((-self).scale(2) + Self::from_int(d)).floor_div(2 * d))
+        }
+    }
+}
+
+impl Add for Quad2 {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        Self { a: self.a + rhs.a, b: self.b + rhs.b }
+    }
+}
+
+impl Sub for Quad2 {
+    type Output = Self;
+    fn sub(self, rhs: Self) -> Self {
+        Self { a: self.a - rhs.a, b: self.b - rhs.b }
+    }
+}
+
+impl Neg for Quad2 {
+    type Output = Self;
+    fn neg(self) -> Self {
+        Self { a: -self.a, b: -self.b }
+    }
+}
+
+impl PartialOrd for Quad2 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Quad2 {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (*self - *other).sign().cmp(&0)
+    }
+}
+
+/// The 8 outward normals of an octilinear ball in counter-clockwise order:
+/// `nx * x + ny * y <= L`, where opposite faces are `j` and `j + 4`.
+const OCTI_NORMALS: [(Quad2, Quad2); 8] = [
+    (Quad2::ONE, Quad2::K),
+    (Quad2::K, Quad2::ONE),
+    (Quad2::NEG_K, Quad2::ONE),
+    (Quad2::NEG_ONE, Quad2::K),
+    (Quad2::NEG_ONE, Quad2::NEG_K),
+    (Quad2::NEG_K, Quad2::NEG_ONE),
+    (Quad2::K, Quad2::NEG_ONE),
+    (Quad2::ONE, Quad2::NEG_K),
+];
+
 /// Evaluate distance between two board points in nanometres under `metric`.
+///
+/// For Manhattan, the distance is exact. For octilinear, the distance is exact when axis-aligned
+/// (`minor == 0`) and rounded up (`ceil`) otherwise so that `metric_distance_nm(a, b, Octilinear)
+/// <= L` holds if and only if the exact continuous distance `major + (sqrt(2) - 1) * minor <= L`.
 pub(crate) fn metric_distance_nm(a: Point, b: Point, metric: Metric) -> i64 {
     let dx = (i128::from(a.x_nm) - i128::from(b.x_nm)).abs();
     let dy = (i128::from(a.y_nm) - i128::from(b.y_nm)).abs();
@@ -463,105 +720,303 @@ pub(crate) fn metric_distance_nm(a: Point, b: Point, metric: Metric) -> i64 {
         Metric::Manhattan => (dx + dy).min(i128::from(i64::MAX)) as i64,
         Metric::Octilinear => {
             let (major, minor) = if dx >= dy { (dx, dy) } else { (dy, dx) };
-            let exact = major as f64 + (SQRT_2 - 1.0) * (minor as f64);
-            exact.round().min(i64::MAX as f64) as i64
+            if major >= i128::from(i64::MAX) {
+                return i64::MAX;
+            }
+            let dist = if minor == 0 {
+                major
+            } else {
+                let m = minor as u128;
+                (major - minor) + (2 * m * m).isqrt() as i128 + 1
+            };
+            dist.min(i128::from(i64::MAX)) as i64
         }
     }
 }
 
-/// Clip a convex polygon (in relative f64 nanometres) against the half-plane `nx * x + ny * y <= rhs`.
-fn clip_half_plane(polygon: &[[f64; 2]], nx: f64, ny: f64, rhs: f64) -> Vec<[f64; 2]> {
-    // 0.01 nm tolerance avoids dropping exact boundary vertices from floating-point rounding
-    // while cleanly separating infeasible constraints (>= 0.5 nm apart).
-    const EPS: f64 = 1e-2;
-    let Some(&last_pt) = polygon.last() else {
-        return Vec::new();
+/// Round `v / 2` half away from zero.
+const fn round_div2(v: i128) -> i128 {
+    if v >= 0 { (v + 1) / 2 } else { -((-v + 1) / 2) }
+}
+
+/// Counter-clockwise convex hull of distinct integer points (1 point, 2-point segment, or polygon).
+fn convex_hull(mut points: Vec<Point>) -> Vec<Point> {
+    points.sort_by_key(|p| (p.x_nm, p.y_nm));
+    points.dedup();
+    if points.len() <= 2 {
+        return points;
+    }
+    let cross = |o: Point, a: Point, b: Point| -> i128 {
+        (i128::from(a.x_nm) - i128::from(o.x_nm)) * (i128::from(b.y_nm) - i128::from(o.y_nm))
+            - (i128::from(a.y_nm) - i128::from(o.y_nm)) * (i128::from(b.x_nm) - i128::from(o.x_nm))
     };
-    let eval = |p: [f64; 2]| nx * p[0] + ny * p[1] - rhs;
-    if polygon.len() == 1 {
-        return if eval(polygon[0]) <= EPS { vec![polygon[0]] } else { Vec::new() };
-    }
-    let mut out = Vec::with_capacity(polygon.len() + 1);
-    let mut prev = last_pt;
-    let mut prev_d = eval(prev);
-    let mut prev_in = prev_d <= EPS;
-    for &curr in polygon {
-        let curr_d = eval(curr);
-        let curr_in = curr_d <= EPS;
-        if curr_in {
-            if !prev_in {
-                let denom = prev_d - curr_d;
-                if denom.abs() > 1e-12 {
-                    let t = (prev_d / denom).clamp(0.0, 1.0);
-                    out.push([prev[0] + t * (curr[0] - prev[0]), prev[1] + t * (curr[1] - prev[1])]);
-                }
-            }
-            out.push(curr);
-        } else if prev_in {
-            let denom = prev_d - curr_d;
-            if denom.abs() > 1e-12 {
-                let t = (prev_d / denom).clamp(0.0, 1.0);
-                out.push([prev[0] + t * (curr[0] - prev[0]), prev[1] + t * (curr[1] - prev[1])]);
-            }
+    let mut lower = Vec::with_capacity(points.len());
+    for &p in &points {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0 {
+            lower.pop();
         }
-        prev = curr;
-        prev_d = curr_d;
-        prev_in = curr_in;
+        lower.push(p);
     }
-    // Remove near-duplicate vertices produced at exact corner intersections.
-    let mut cleaned: Vec<[f64; 2]> = Vec::with_capacity(out.len());
-    for pt in out {
-        if cleaned.last().is_none_or(|last| (last[0] - pt[0]).abs() > 1e-3 || (last[1] - pt[1]).abs() > 1e-3) {
-            cleaned.push(pt);
+    let mut upper = Vec::with_capacity(points.len());
+    for &p in points.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0 {
+            upper.pop();
         }
+        upper.push(p);
     }
-    while let (Some(&first), Some(&last)) = (cleaned.first(), cleaned.last()) {
-        if cleaned.len() > 1 && (first[0] - last[0]).abs() <= 1e-3 && (first[1] - last[1]).abs() <= 1e-3 {
-            cleaned.pop();
-        } else {
-            break;
-        }
-    }
-    cleaned
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
 }
 
-/// Build the initial convex ball around `(0, 0)` with radius `limit_nm` for `metric`.
-fn initial_ball(limit_nm: f64, metric: Metric) -> Vec<[f64; 2]> {
-    match metric {
-        Metric::Manhattan => vec![[limit_nm, 0.0], [0.0, limit_nm], [-limit_nm, 0.0], [0.0, -limit_nm]],
-        Metric::Octilinear => {
-            let d = limit_nm / SQRT_2;
-            vec![[limit_nm, 0.0], [d, d], [0.0, limit_nm], [-d, d], [-limit_nm, 0.0], [-d, -d], [0.0, -limit_nm], [d, -d]]
-        }
+/// Clamp relative `(x, y)` shifted by `(ref_x, ref_y)` into a board `Point`.
+fn shifted_point(ref_x: i128, ref_y: i128, rel_x: i128, rel_y: i128) -> Point {
+    Point {
+        x_nm: (ref_x + rel_x).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+        y_nm: (ref_y + rel_y).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
     }
 }
 
-/// Clip `polygon` (in coordinates relative to `origin_ref`) against one constraint's metric ball.
-fn clip_metric_ball(mut polygon: Vec<[f64; 2]>, cx: f64, cy: f64, limit_nm: f64, metric: Metric) -> Vec<[f64; 2]> {
-    match metric {
-        Metric::Manhattan => {
-            for (nx, ny) in [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] {
-                polygon = clip_half_plane(&polygon, nx, ny, limit_nm + nx * cx + ny * cy);
-                if polygon.is_empty() {
-                    break;
-                }
+/// Exact integer-feasible Manhattan intersection in rotated coordinates `u = x + y`, `v = x - y`.
+fn intersect_manhattan(ref_x: i128, ref_y: i128, balls: &[(i128, i128, i128)]) -> Option<Vec<Point>> {
+    let mut u_min = i128::MIN;
+    let mut u_max = i128::MAX;
+    let mut v_min = i128::MIN;
+    let mut v_max = i128::MAX;
+    for &(rx, ry, limit) in balls {
+        u_min = u_min.max(rx + ry - limit);
+        u_max = u_max.min(rx + ry + limit);
+        v_min = v_min.max(rx - ry - limit);
+        v_max = v_max.min(rx - ry + limit);
+    }
+    if u_min > u_max || v_min > v_max {
+        return None;
+    }
+    if u_min == u_max {
+        if (u_min + v_min).rem_euclid(2) != 0 {
+            v_min += 1;
+        }
+        if (u_min + v_max).rem_euclid(2) != 0 {
+            v_max -= 1;
+        }
+    } else if v_min == v_max {
+        if (u_min + v_min).rem_euclid(2) != 0 {
+            u_min += 1;
+        }
+        if (u_max + v_min).rem_euclid(2) != 0 {
+            u_max -= 1;
+        }
+    }
+    if u_min > u_max || v_min > v_max {
+        return None;
+    }
+    let corners = vec![
+        shifted_point(ref_x, ref_y, round_div2(u_max + v_max), round_div2(u_max - v_max)),
+        shifted_point(ref_x, ref_y, round_div2(u_max + v_min), round_div2(u_max - v_min)),
+        shifted_point(ref_x, ref_y, round_div2(u_min + v_min), round_div2(u_min - v_min)),
+        shifted_point(ref_x, ref_y, round_div2(u_min + v_max), round_div2(u_min - v_max)),
+    ];
+    Some(convex_hull(corners))
+}
+
+/// Exact integer `x` range `[x_lo, x_hi]` satisfying all 8 octilinear half-planes at integer `y`.
+fn octi_x_interval_at_y(bounds: &[Quad2; 8], y: i128) -> (i128, i128) {
+    let qy = Quad2::from_int(y);
+    let ky = Quad2::K.scale(y);
+    let hi = (bounds[0] - ky)
+        .floor_int()
+        .min((bounds[7] + ky).floor_int())
+        .min((bounds[1] - qy).mul(Quad2::INV_K).floor_int())
+        .min((bounds[6] + qy).mul(Quad2::INV_K).floor_int());
+    let lo = (ky - bounds[3])
+        .ceil_int()
+        .max((-ky - bounds[4]).ceil_int())
+        .max((qy - bounds[2]).mul(Quad2::INV_K).ceil_int())
+        .max((-qy - bounds[5]).mul(Quad2::INV_K).ceil_int());
+    (lo, hi)
+}
+
+/// Decide whether there exist integers `m in 0..=limit_m` and `n` with `lo <= m * k - n <= hi`,
+/// where `k = sqrt(2) - 1`. Each step reduces `limit_m` by a factor of at least `k < 0.42`, so
+/// this finishes in at most 32 iterations for all legal board limits (`<= 2e10` nm).
+fn has_hit_k(mut lo: Quad2, mut hi: Quad2, mut limit_m: i128) -> bool {
+    loop {
+        if lo.ceil_int() <= hi.floor_int() {
+            return true;
+        }
+        if limit_m <= 0 {
+            return false;
+        }
+        let s = lo.floor_int();
+        lo = lo - Quad2::from_int(s);
+        hi = hi - Quad2::from_int(s);
+        let n_hi = (Quad2::K.scale(limit_m) - lo).floor_int();
+        if n_hi < 0 {
+            return false;
+        }
+        let n_safe = (Quad2::K.scale(limit_m) - hi).floor_int();
+        for n in (n_safe + 1).max(0)..=n_hi {
+            let m_lo = (Quad2::from_int(n) + lo).mul(Quad2::INV_K).ceil_int();
+            let m_hi = limit_m.min((Quad2::from_int(n) + hi).mul(Quad2::INV_K).floor_int());
+            if m_lo <= m_hi && m_lo >= 1 {
+                return true;
             }
         }
-        Metric::Octilinear => {
-            let k = SQRT_2 - 1.0;
-            for (nx, ny) in [(1.0, k), (k, 1.0), (-k, 1.0), (-1.0, k), (-1.0, -k), (-k, -1.0), (k, -1.0), (1.0, -k)] {
-                polygon = clip_half_plane(&polygon, nx, ny, limit_nm + nx * cx + ny * cy);
-                if polygon.is_empty() {
-                    break;
+        if n_safe < 0 {
+            return false;
+        }
+        let next_lo = -hi.mul(Quad2::INV_K);
+        let next_hi = -lo.mul(Quad2::INV_K);
+        lo = next_lo;
+        hi = next_hi;
+        limit_m = n_safe;
+    }
+}
+
+/// Exact test for whether the octilinear polygon defined by `bounds` (with vertices `verts_x8`
+/// scaled by 8) contains at least one integer lattice point `(x, y)`.
+fn octi_has_integer_point(bounds: &[Quad2; 8], verts_x8: &[(Quad2, Quad2)]) -> bool {
+    let Some(first) = verts_x8.first() else {
+        return false;
+    };
+    let (mut min_x8, mut max_x8) = (first.0, first.0);
+    let (mut min_y8, mut max_y8) = (first.1, first.1);
+    let mut uniq_y8 = Vec::with_capacity(verts_x8.len());
+    for &(x8, y8) in verts_x8 {
+        if x8 < min_x8 {
+            min_x8 = x8;
+        }
+        if x8 > max_x8 {
+            max_x8 = x8;
+        }
+        if y8 < min_y8 {
+            min_y8 = y8;
+        }
+        if y8 > max_y8 {
+            max_y8 = y8;
+        }
+        if !uniq_y8.contains(&y8) {
+            uniq_y8.push(y8);
+        }
+    }
+    let x_lo = min_x8.ceil_div(8);
+    let x_hi = max_x8.floor_div(8);
+    let y_lo = min_y8.ceil_div(8);
+    let y_hi = max_y8.floor_div(8);
+    if x_lo > x_hi || y_lo > y_hi {
+        return false;
+    }
+    uniq_y8.sort();
+
+    let mut checked = BTreeSet::new();
+    for &y8 in &uniq_y8 {
+        for y in [y8.floor_div(8), y8.ceil_div(8)] {
+            if (y_lo..=y_hi).contains(&y) && checked.insert(y) {
+                let (lo, hi) = octi_x_interval_at_y(bounds, y);
+                if lo <= hi {
+                    return true;
                 }
             }
         }
     }
-    polygon
+
+    for pair in uniq_y8.windows(2) {
+        let y_start = y_lo.max(pair[0].ceil_div(8) + 1);
+        let y_end = y_hi.min(pair[1].floor_div(8) - 1);
+        if y_start > y_end {
+            continue;
+        }
+        for y in [y_start, y_end] {
+            if checked.insert(y) {
+                let (lo, hi) = octi_x_interval_at_y(bounds, y);
+                if lo <= hi {
+                    return true;
+                }
+            }
+        }
+        if y_end - y_start < 2 {
+            continue;
+        }
+        // Any non-parallel active edge pair changes width by at least 2*(sqrt(2)-1) > 0.828 per
+        // unit y, so over a span >= 2 at least one endpoint has width > 1 and already returned.
+        // Only a parallel opposite strip remains possible here.
+        let y_mid = y_start + 1;
+        let qy = Quad2::from_int(y_mid);
+        let ky = Quad2::K.scale(y_mid);
+        let left_edges =
+            [(3_usize, ky - bounds[3]), (4, -ky - bounds[4]), (2, (qy - bounds[2]).mul(Quad2::INV_K)), (5, (-qy - bounds[5]).mul(Quad2::INV_K))];
+        let right_edges =
+            [(0_usize, bounds[0] - ky), (7, bounds[7] + ky), (1, (bounds[1] - qy).mul(Quad2::INV_K)), (6, (bounds[6] + qy).mul(Quad2::INV_K))];
+        let e_l = left_edges.into_iter().max_by_key(|&(_, v)| v).map_or(3, |(idx, _)| idx);
+        let e_r = right_edges.into_iter().min_by_key(|&(_, v)| v).map_or(7, |(idx, _)| idx);
+        let m_lim = y_end - y_start;
+        let hit = match (e_l, e_r) {
+            (3, 7) => has_hit_k(-bounds[7] - Quad2::K.scale(y_start), bounds[3] - Quad2::K.scale(y_start), m_lim),
+            (4, 0) => has_hit_k(-bounds[0] + Quad2::K.scale(y_end), bounds[4] + Quad2::K.scale(y_end), m_lim),
+            (2, 6) => has_hit_k(-bounds[6].mul(Quad2::INV_K) - Quad2::K.scale(y_start), bounds[2].mul(Quad2::INV_K) - Quad2::K.scale(y_start), m_lim),
+            (5, 1) => has_hit_k(-bounds[1].mul(Quad2::INV_K) + Quad2::K.scale(y_end), bounds[5].mul(Quad2::INV_K) + Quad2::K.scale(y_end), m_lim),
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
 }
 
-/// Compute the convex feasible placement region for the footprint origin at `(rotation, bottom)`.
-/// Returns `None` when the intersection is empty.
+/// Exact integer-feasible octilinear intersection using `Quad2` half-planes.
+fn intersect_octilinear(ref_x: i128, ref_y: i128, balls: &[(i128, i128, i128)]) -> Option<Vec<Point>> {
+    let mut bounds = [Quad2::ZERO; 8];
+    for (idx, &(rx, ry, limit)) in balls.iter().enumerate() {
+        for (j, &(nx, ny)) in OCTI_NORMALS.iter().enumerate() {
+            let rhs = Quad2::from_int(limit) + nx.scale(rx) + ny.scale(ry);
+            if idx == 0 || rhs < bounds[j] {
+                bounds[j] = rhs;
+            }
+        }
+    }
+    for j in 0..4 {
+        if (bounds[j] + bounds[j + 4]).sign() < 0 {
+            return None;
+        }
+    }
+    let mut verts_x8: Vec<(Quad2, Quad2)> = Vec::with_capacity(8);
+    for i in 0..8 {
+        let (nx1, ny1) = OCTI_NORMALS[i];
+        for j in (i + 1)..8 {
+            if j - i == 4 {
+                continue;
+            }
+            let (nx2, ny2) = OCTI_NORMALS[j];
+            let det = nx1.mul(ny2) - ny1.mul(nx2);
+            let norm = det.norm();
+            // Every non-parallel pair of octilinear normals has det norm dividing 8, so
+            // multiplying by `det.conj() * (8 / norm)` gives an exact positive denominator of 8.
+            let inv_det8 = det.conj().scale(8 / norm);
+            let x8 = (bounds[i].mul(ny2) - ny1.mul(bounds[j])).mul(inv_det8);
+            let y8 = (nx1.mul(bounds[j]) - bounds[i].mul(nx2)).mul(inv_det8);
+            let feasible = (0..8).all(|m| {
+                if m == i || m == j {
+                    return true;
+                }
+                let (nxm, nym) = OCTI_NORMALS[m];
+                nxm.mul(x8) + nym.mul(y8) <= bounds[m].scale(8)
+            });
+            if feasible && !verts_x8.contains(&(x8, y8)) {
+                verts_x8.push((x8, y8));
+            }
+        }
+    }
+    if !octi_has_integer_point(&bounds, &verts_x8) {
+        return None;
+    }
+    let points: Vec<Point> = verts_x8.into_iter().map(|(x8, y8)| shifted_point(ref_x, ref_y, x8.round_div(8), y8.round_div(8))).collect();
+    Some(convex_hull(points))
+}
+
+/// Compute the convex feasible placement region for the footprint origin at `(rotation, side)`.
+/// Independent of `pose.at`; returns `None` iff no integer board origin satisfies every constraint.
 fn intersect_regions(constraints: &[ResolvedLimit], pose: Pose, metric: Metric) -> Option<Vec<Point>> {
     let first = constraints.first()?;
     let center_of = |limit: &ResolvedLimit| -> (i128, i128) {
@@ -569,29 +1024,17 @@ fn intersect_regions(constraints: &[ResolvedLimit], pose: Pose, metric: Metric) 
         (i128::from(limit.far_position.x_nm) - i128::from(offset.x_nm), i128::from(limit.far_position.y_nm) - i128::from(offset.y_nm))
     };
     let (ref_x, ref_y) = center_of(first);
-    let mut polygon = initial_ball(first.max_length_nm as f64, metric);
-    for limit in &constraints[1..] {
-        let (cx, cy) = center_of(limit);
-        let rel_x = (cx - ref_x) as f64;
-        let rel_y = (cy - ref_y) as f64;
-        polygon = clip_metric_ball(polygon, rel_x, rel_y, limit.max_length_nm as f64, metric);
-        if polygon.is_empty() {
-            return None;
-        }
+    let balls: Vec<(i128, i128, i128)> = constraints
+        .iter()
+        .map(|limit| {
+            let (cx, cy) = center_of(limit);
+            (cx - ref_x, cy - ref_y, i128::from(limit.max_length_nm))
+        })
+        .collect();
+    match metric {
+        Metric::Manhattan => intersect_manhattan(ref_x, ref_y, &balls),
+        Metric::Octilinear => intersect_octilinear(ref_x, ref_y, &balls),
     }
-    let mut points: Vec<Point> = Vec::with_capacity(polygon.len());
-    for pt in polygon {
-        let x_nm = (ref_x + pt[0].round() as i128).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
-        let y_nm = (ref_y + pt[1].round() as i128).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
-        let point = Point { x_nm, y_nm };
-        if points.last().copied() != Some(point) {
-            points.push(point);
-        }
-    }
-    if points.len() > 1 && points.first() == points.last() {
-        points.pop();
-    }
-    if points.is_empty() { None } else { Some(points) }
 }
 
 /// Evaluate `constraints` at `pose` under `metric` and assemble the report.
@@ -604,10 +1047,44 @@ fn evaluate_report(
     constraints: Resolution,
     warnings: Vec<String>,
 ) -> GuideReport {
-    let overflow = matches!(constraints, Resolution::Overflow);
     let constraints = match constraints {
         Resolution::Complete(limits) => limits,
-        Resolution::Overflow => Vec::new(),
+        Resolution::Overflow => {
+            return GuideReport {
+                version: REPORT_VERSION,
+                board,
+                footprint,
+                reference,
+                metric,
+                basis: ESTIMATED_BASIS,
+                pose,
+                status: GuideStatus::TooManyLimits,
+                pass: false,
+                min_margin_nm: None,
+                region: None,
+                reason: Some(format!("More than {MAX_LIMITS} pad-pair limits apply; placement was not evaluated.")),
+                limits: Vec::new(),
+                warnings,
+            };
+        }
+        Resolution::Unavailable(reason) => {
+            return GuideReport {
+                version: REPORT_VERSION,
+                board,
+                footprint,
+                reference,
+                metric,
+                basis: ESTIMATED_BASIS,
+                pose,
+                status: GuideStatus::Unavailable,
+                pass: false,
+                min_margin_nm: None,
+                region: None,
+                reason: Some(reason),
+                limits: Vec::new(),
+                warnings,
+            };
+        }
     };
     if constraints.is_empty() {
         return GuideReport {
@@ -618,21 +1095,17 @@ fn evaluate_report(
             metric,
             basis: ESTIMATED_BASIS,
             pose,
-            status: if overflow { GuideStatus::TooManyLimits } else { GuideStatus::NoLimits },
-            pass: !overflow,
+            status: GuideStatus::NoLimits,
+            pass: true,
             min_margin_nm: None,
             region: None,
-            reason: Some(if overflow {
-                format!("More than {MAX_LIMITS} pad-pair limits apply; placement was not evaluated.")
-            } else {
-                "No active maximum length limits apply to this footprint.".into()
-            }),
+            reason: Some("No active maximum length limits apply to this footprint.".into()),
             limits: Vec::new(),
             warnings,
         };
     }
 
-    let mut region = intersect_regions(&constraints, pose, metric);
+    let region = intersect_regions(&constraints, pose, metric);
     let mut results = Vec::with_capacity(constraints.len());
     let mut min_margin_nm: Option<i64> = None;
     let mut all_pass = true;
@@ -657,12 +1130,6 @@ fn evaluate_report(
             margin_nm,
             pass,
         });
-    }
-
-    if region.is_none() && all_pass {
-        // The evaluated pose satisfies every rounded constraint even though the continuous
-        // intersection collapsed to a sub-nanometre point.
-        region = Some(vec![pose.at]);
     }
 
     let (status, pass, reason) = match &region {

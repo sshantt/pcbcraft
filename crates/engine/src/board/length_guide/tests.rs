@@ -3,7 +3,7 @@
 
 use super::{ESTIMATED_BASIS, GuideStatus, MAX_LIMITS, Metric, PLACEMENT_LENGTH_GUIDE, Pose, REPORT_VERSION, metric_distance_nm};
 use crate::{
-    CONNECT_PINS, CommandError, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, Session,
+    CONNECT_PINS, CommandError, DELETE_WIRE, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, SET_FOOTPRINT_TRANSFORM, Session,
     board::{
         assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
         power::resolve_net_membership,
@@ -165,7 +165,7 @@ fn single_30mm_limit_edges_and_pass_fail_for_manhattan_and_octilinear() {
     let diag_octilinear = board_view.placement_length_guide(&r2, Metric::Octilinear, Some(diag_pose)).unwrap();
     assert_eq!(diag_manhattan.status, GuideStatus::Fail);
     assert_eq!(diag_octilinear.status, GuideStatus::Pass);
-    let expected_octi = (18_000_000.0 * SQRT_2).round() as i64;
+    let expected_octi = (18_000_000.0 * SQRT_2).ceil() as i64;
     assert_eq!(diag_octilinear.limits[0].estimated_length_nm, expected_octi);
 
     // Moving diagonally outside the octilinear boundary (22 mm, 22 mm -> 31.11 mm) fails.
@@ -305,4 +305,293 @@ fn refusals_for_invalid_inputs() {
         (0..=MAX_LIMITS).map(|_| json!({"near_pad": "1", "far": {"footprint": r1, "pad": "1"}, "max_length_nm": 10_000_000})).collect();
     let over_cap: CommandError = session.execute(PLACEMENT_LENGTH_GUIDE, &json!({"footprint": r2, "limits": too_many})).unwrap_err();
     assert_eq!(over_cap.code(), ErrorCode::InvalidParams);
+}
+
+/// Place `count` 0402 resistors in a row, returning `(session, symbol_ids, footprint_ids)`.
+fn n_resistors(count: usize) -> (Session, Vec<String>, Vec<String>) {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    for index in 0..count {
+        let row = (index / 4) as i64;
+        let col = (index % 4) as i64;
+        session.apply(PLACE_RESISTOR, &json!({"x_nm": col * 25_400_000, "y_nm": row * 25_400_000, "expected_revision": session.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|s| (s.id(), s.component)).collect();
+    let definition = crate::board::definition::basic_components("resistor-0402").unwrap();
+    for (index, (_, component)) in symbols.iter().enumerate() {
+        session
+            .apply(
+                ASSIGN_FOOTPRINT,
+                &json!({
+                    "component": format!("component-{component}"),
+                    "library": definition.library,
+                    "definition": definition.id,
+                    "definition_revision": definition.revision,
+                    "mapping": {"1": "1", "2": "2"},
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        session
+            .apply(
+                PLACE_ASSIGNED_FOOTPRINT,
+                &json!({
+                    "component": format!("component-{component}"),
+                    "x_nm": index as i64 * 10_000_000,
+                    "y_nm": 0,
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+    }
+    let symbol_ids = symbols.into_iter().map(|(id, _)| id).collect();
+    let mut fps: Vec<_> = view(&session).footprints().collect();
+    fps.sort_by_key(|f| f.position.x_nm);
+    let fp_ids = fps.into_iter().map(|f| f.id).collect();
+    (session, symbol_ids, fp_ids)
+}
+
+/// F1 regression: splitting a baselined four-terminal net with an active maximum leaves the board
+/// update pending. Both pending-only and pending-plus-passing-maximum must report `unavailable`
+/// with `pass: false`, a reason, and no partial region, while unrelated footprints and explicit
+/// `limits` overrides remain unaffected.
+#[test]
+fn pending_board_update_reports_unavailable_without_hiding_active_maximum() {
+    let (mut session, syms, fps) = n_resistors(6);
+    // Four-terminal chain on pin 1 of R1..R4; R5 and R6 start unconnected.
+    for pair in [[0, 1], [1, 2], [2, 3]] {
+        session
+            .apply(
+                CONNECT_PINS,
+                &json!({
+                    "from": {"symbol": syms[pair[0]], "terminal": "1"},
+                    "to": {"symbol": syms[pair[1]], "terminal": "1"},
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+    }
+    let middle_wire = session.project().unwrap().wires()[1].id();
+    // Second independent two-pad net between R2 pin 2 and R5 pin 1, plus an unrelated pair on R5/R6?
+    // Keep R6 completely unrelated; connect R2 pin 2 to R5 pin 1 for the passing second net.
+    session
+        .apply(
+            CONNECT_PINS,
+            &json!({
+                "from": {"symbol": syms[1], "terminal": "2"},
+                "to": {"symbol": syms[4], "terminal": "1"},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "resolve_existing_footprints": true, "expected_revision": session.revision()}))
+        .unwrap();
+    session.apply(INITIALIZE_BASELINE, &json!({"expected_revision": session.revision()})).unwrap();
+
+    // Promote the four-terminal net via R1 pin 1 so the UUID stays on the {R1, R2} branch after split.
+    session.apply(crate::nets::PROMOTE, &json!({"anchor": {"symbol": syms[0], "terminal": "1"}, "expected_revision": session.revision()})).unwrap();
+    let pending_net = {
+        let project = session.project().unwrap();
+        let board_view = view(&session);
+        let membership = board_view.footprint(&fps[0]).unwrap().pads.iter().find(|p| p.number == "1").unwrap().net_membership.unwrap();
+        let id = project
+            .net_registry
+            .records
+            .iter()
+            .filter(|r| matches!(r.state, State::Active {}))
+            .find(|r| {
+                let target = ClassTarget::Persistent { project: project.id(), scope: project.net_scope(), net: r.id };
+                matches!(resolve_net_membership(project, board_view, &target), Ok((resolved, _)) if resolved == membership)
+            })
+            .expect("four-terminal net is active")
+            .id;
+        NetAddress { project: project.id(), scope: project.net_scope(), net: id }
+    };
+    set_max_length(&mut session, pending_net, 30_000_000);
+
+    // Promote the second net (R2 pin 2 <-> R5 pin 1) and keep it mapped; author its limit after checking pending-only.
+    session.apply(crate::nets::PROMOTE, &json!({"anchor": {"symbol": syms[4], "terminal": "1"}, "expected_revision": session.revision()})).unwrap();
+    let second_net = {
+        let project = session.project().unwrap();
+        let board_view = view(&session);
+        let membership = board_view.footprint(&fps[4]).unwrap().pads.iter().find(|p| p.number == "1").unwrap().net_membership.unwrap();
+        let id = project
+            .net_registry
+            .records
+            .iter()
+            .filter(|r| matches!(r.state, State::Active {}))
+            .find(|r| {
+                let target = ClassTarget::Persistent { project: project.id(), scope: project.net_scope(), net: r.id };
+                matches!(resolve_net_membership(project, board_view, &target), Ok((resolved, _)) if resolved == membership)
+            })
+            .expect("second net is active")
+            .id;
+        NetAddress { project: project.id(), scope: project.net_scope(), net: id }
+    };
+
+    // Split the four-terminal net into {R1, R2} (UUID-retaining, Active) and {R3, R4}, leaving the board update pending.
+    session.apply(DELETE_WIRE, &json!({"wire": middle_wire, "expected_revision": session.revision()})).unwrap();
+    assert!(matches!(session.project().unwrap().net_registry.record(pending_net.net).unwrap().state, State::Active {}));
+
+    // 1. Pending-only on R2: must NOT report no_limits / pass=true.
+    let pending_only = session.execute(PLACEMENT_LENGTH_GUIDE, &json!({"footprint": fps[1]})).unwrap();
+    let g1 = &pending_only["placement_length_guide"];
+    assert_eq!(g1["status"], "unavailable");
+    assert_eq!(g1["pass"], false);
+    assert!(g1["region"].is_null());
+    assert!(g1["min_margin_nm"].is_null());
+    assert!(g1["limits"].as_array().unwrap().is_empty());
+    assert!(g1["reason"].as_str().is_some_and(|r| r.contains("pending")), "expected pending reason, got {g1}");
+
+    // 2. Pending plus another passing mapped maximum on R2: still unavailable, no partial region.
+    set_max_length(&mut session, second_net, 100_000_000);
+    let pending_plus_passing = session.execute(PLACEMENT_LENGTH_GUIDE, &json!({"footprint": fps[1]})).unwrap();
+    let g2 = &pending_plus_passing["placement_length_guide"];
+    assert_eq!(g2["status"], "unavailable");
+    assert_eq!(g2["pass"], false);
+    assert!(g2["region"].is_null());
+    assert!(g2["min_margin_nm"].is_null());
+    assert!(g2["limits"].as_array().unwrap().is_empty());
+    assert!(g2["reason"].as_str().is_some_and(|r| r.contains("pending")), "expected pending reason, got {g2}");
+
+    // 3. Unrelated target R5 (only on second_net) still passes; unrelated R6 still reports no_limits.
+    let r5_report = view(&session).placement_length_guide(&fps[4], Metric::Manhattan, None).unwrap();
+    assert_eq!(r5_report.status, GuideStatus::Pass);
+    assert!(r5_report.pass && r5_report.region.is_some());
+    let r6_report = view(&session).placement_length_guide(&fps[5], Metric::Manhattan, None).unwrap();
+    assert_eq!(r6_report.status, GuideStatus::NoLimits);
+    assert!(r6_report.pass);
+
+    // 4. Explicit what-if limits override on R2 is NOT blocked by the pending authored net.
+    let explicit = session
+        .execute(
+            PLACEMENT_LENGTH_GUIDE,
+            &json!({
+                "footprint": fps[1],
+                "limits": [{"near_pad": "2", "far": {"footprint": fps[4], "pad": "1"}, "max_length_nm": 100_000_000}],
+            }),
+        )
+        .unwrap();
+    assert_eq!(explicit["placement_length_guide"]["status"], "pass");
+    assert_eq!(explicit["placement_length_guide"]["pass"], true);
+}
+
+/// F2 regression: octilinear feasibility and region must be invariant to `pose.at` translation
+/// and share one boundary policy with distance evaluation.
+#[test]
+fn octilinear_feasibility_is_translation_invariant_and_preserves_30mm_equality() {
+    let (mut session, _, fps) = n_resistors(3);
+    // Position R1 and R3 so R1 pad 2 and R3 pad 2 are separated by exactly (60_000_000, 2) nm.
+    // Both footprints share rotation 0 and side front, so pad 2 has identical local offset on both.
+    session
+        .apply(SET_FOOTPRINT_TRANSFORM, &json!({"footprint": fps[0], "x_nm": 0, "y_nm": 0, "rotation": 0, "expected_revision": session.revision()}))
+        .unwrap();
+    session
+        .apply(
+            SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint": fps[2], "x_nm": 60_000_000, "y_nm": 2, "rotation": 0, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+
+    let board_view = view(&session);
+    let far_a = board_view.footprint(&fps[0]).unwrap().pads.iter().find(|p| p.number == "2").unwrap().center;
+    let far_b = board_view.footprint(&fps[2]).unwrap().pads.iter().find(|p| p.number == "2").unwrap().center;
+    assert_eq!((far_b.x_nm - far_a.x_nm, far_b.y_nm - far_a.y_nm), (60_000_000, 2));
+
+    let fp_target = board_view.footprint(&fps[1]).unwrap();
+    let near_pad_cur = fp_target.pads.iter().find(|p| p.number == "1").unwrap().center;
+    let near_offset = Point { x_nm: near_pad_cur.x_nm - fp_target.position.x_nm, y_nm: near_pad_cur.y_nm - fp_target.position.y_nm };
+    let first_center = Point { x_nm: far_a.x_nm - near_offset.x_nm, y_nm: far_a.y_nm - near_offset.y_nm };
+    let midpoint = Point { x_nm: first_center.x_nm + 30_000_000, y_nm: first_center.y_nm + 1 };
+
+    let limits = json!([
+        {"near_pad": "1", "far": {"footprint": fps[0], "pad": "2"}, "max_length_nm": 30_000_000},
+        {"near_pad": "1", "far": {"footprint": fps[2], "pad": "2"}, "max_length_nm": 30_000_000},
+    ]);
+    let at_first = session
+        .execute(
+            PLACEMENT_LENGTH_GUIDE,
+            &json!({"footprint": fps[1], "metric": "octilinear", "pose": {"at": first_center, "rotation": 0, "side": "front"}, "limits": limits}),
+        )
+        .unwrap();
+    let at_mid = session
+        .execute(
+            PLACEMENT_LENGTH_GUIDE,
+            &json!({"footprint": fps[1], "metric": "octilinear", "pose": {"at": midpoint, "rotation": 0, "side": "front"}, "limits": limits}),
+        )
+        .unwrap();
+
+    let g_first = &at_first["placement_length_guide"];
+    let g_mid = &at_mid["placement_length_guide"];
+    assert_eq!(g_first["status"], "unreachable");
+    assert_eq!(g_mid["status"], "unreachable");
+    assert_eq!(g_first["region"], g_mid["region"]);
+    assert!(g_mid["region"].is_null());
+    assert_eq!(g_mid["pass"], false);
+    // At the midpoint, each exact octilinear distance is 30_000_000 + (sqrt(2) - 1) > 30_000_000,
+    // so both limits must fail with estimated_length_nm = 30_000_001 and margin -1.
+    for row in g_mid["limits"].as_array().unwrap() {
+        assert_eq!(row["estimated_length_nm"], 30_000_001);
+        assert_eq!(row["margin_nm"], -1);
+        assert_eq!(row["pass"], false);
+    }
+
+    // Ordinary 30 mm equality remains feasible and passes at the exact midpoint (60_000_000, 0) apart.
+    session
+        .apply(
+            SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint": fps[2], "x_nm": 60_000_000, "y_nm": 0, "rotation": 0, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    let exact_mid = Point { x_nm: first_center.x_nm + 30_000_000, y_nm: first_center.y_nm };
+    let eq_first = session
+        .execute(
+            PLACEMENT_LENGTH_GUIDE,
+            &json!({"footprint": fps[1], "metric": "octilinear", "pose": {"at": first_center, "rotation": 0, "side": "front"}, "limits": limits}),
+        )
+        .unwrap();
+    let eq_mid = session
+        .execute(
+            PLACEMENT_LENGTH_GUIDE,
+            &json!({"footprint": fps[1], "metric": "octilinear", "pose": {"at": exact_mid, "rotation": 0, "side": "front"}, "limits": limits}),
+        )
+        .unwrap();
+    let gf = &eq_first["placement_length_guide"];
+    let gm = &eq_mid["placement_length_guide"];
+    assert_eq!(gf["status"], "fail");
+    assert_eq!(gm["status"], "pass");
+    assert_eq!(gm["min_margin_nm"], 0);
+    assert_eq!(gf["region"], gm["region"]);
+    assert_eq!(gm["region"], json!([exact_mid]));
+}
+
+/// Exact lattice feasibility: when continuous balls intersect only at fractional coordinates
+/// (no integer nanometre pose satisfies all limits), both Manhattan and octilinear report
+/// `unreachable` (`None`), while thin feasible strips with integer solutions stay reachable.
+#[test]
+fn integer_lattice_feasibility_matches_exact_metric_distance() {
+    use super::{intersect_manhattan, intersect_octilinear};
+
+    // Four L=1 balls at the corners of a 1 nm unit square intersect continuously at (0.5, 0.5)
+    // but contain no integer lattice point under either metric.
+    let unit_square = [(0_i128, 0_i128, 1_i128), (1, 0, 1), (0, 1, 1), (1, 1, 1)];
+    assert!(intersect_manhattan(0, 0, &unit_square).is_none());
+    assert!(intersect_octilinear(0, 0, &unit_square).is_none());
+
+    // Exact octilinear F2 separation (60_000_000, 2) with L = 30_000_000 has empty intersection;
+    // (60_000_000, 0) intersects at the single exact midpoint (30_000_000, 0).
+    assert!(intersect_octilinear(0, 0, &[(0, 0, 30_000_000), (60_000_000, 2, 30_000_000)]).is_none());
+    assert_eq!(intersect_octilinear(0, 0, &[(0, 0, 30_000_000), (60_000_000, 0, 30_000_000)]), Some(vec![Point { x_nm: 30_000_000, y_nm: 0 }]));
+
+    // Narrow parallel octilinear strip (width 2*30 - (55 + 12*k) = 5 - 12*(sqrt(2)-1) ~ 0.0294 nm)
+    // trimmed by a small ball: compare solver against exhaustive integer search on its bounding box.
+    let strip_empty = [(0_i128, 0_i128, 30_i128), (55, 12, 30), (27, 6, 4)];
+    let any_feasible = (20..=35_i64).any(|x| {
+        (0..=15_i64).any(|y| {
+            let p = Point { x_nm: x, y_nm: y };
+            strip_empty.iter().all(|&(cx, cy, l)| metric_distance_nm(p, Point { x_nm: cx as i64, y_nm: cy as i64 }, Metric::Octilinear) <= l as i64)
+        })
+    });
+    assert_eq!(intersect_octilinear(0, 0, &strip_empty).is_some(), any_feasible);
 }

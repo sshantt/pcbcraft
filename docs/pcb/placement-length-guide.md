@@ -13,6 +13,8 @@ In **PCB Layout**, selecting a single footprint or moving/dragging a footprint (
 
 If more than 64 authored pad pairs apply, the canvas shows `Length unavailable (too many limits)` with no polygon. The query reports `too_many_limits`, `pass: false`, null margin and region, and no detail rows. This means the placement was not evaluated, not that it is impossible.
 
+If an authored maximum length limit affecting the footprint cannot be mapped onto the current board snapshot (for example, a pending board update or an ambiguous net identity), the canvas shows `Length unavailable (board update pending)` or `Length unavailable (unresolved net)` with no polygon, and the query reports `unavailable`, `pass: false`, null margin and region, a `reason`, and no detail rows. Unrelated footprints and explicit `limits` overrides remain unaffected.
+
 Use **View → Display** to control the overlay per view without modifying project data or undo history:
 
 - **Show length guide** (on by default): toggle the placement guide polygon and indicator badge.
@@ -26,7 +28,7 @@ Use **View → Display** to control the overlay per view without modifying proje
   - `metric` (optional): `"manhattan"` (default) or `"octilinear"`.
   - `pose` (optional): `{at?, rotation?, side?}` candidate pose override; defaults to the footprint's current pose.
   - `limits` (optional): 1 to 64 explicit `{near_pad, far: {footprint, pad}, max_length_nm}` constraints for what-if queries; omit to read authored `max_length_nm` electrical intent from the project's net registry.
-  - Returns `placement_length_guide` with `version`, `board`, `footprint`, `reference`, `metric`, `basis` (`"estimated_straight_path"`), `pose`, `status` (`"pass" | "fail" | "no_limits" | "unreachable" | "too_many_limits"`), `pass`, `min_margin_nm`, `region` (convex polygon vertices in nanometres or `null`), `reason`, `limits`, and `warnings`.
+  - Returns `placement_length_guide` with `version`, `board`, `footprint`, `reference`, `metric`, `basis` (`"estimated_straight_path"`), `pose`, `status` (`"pass" | "fail" | "no_limits" | "unreachable" | "too_many_limits" | "unavailable"`), `pass`, `min_margin_nm`, `region` (convex polygon vertices in nanometres or `null`), `reason`, `limits`, and `warnings`.
 - `view.set_length_guide` (window command):
   - `view` (required): board view ID.
   - `visible` (optional boolean) and/or `metric` (`"manhattan"` or `"octilinear"`).

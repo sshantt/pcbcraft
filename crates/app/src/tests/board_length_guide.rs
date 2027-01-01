@@ -251,3 +251,137 @@ fn length_guide_display_controls_and_window_command() {
     assert!(command(&mut h, "view.set_length_guide", json!({"view": view})).is_err(), "at least one parameter is required");
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
 }
+
+/// F1 regression on canvas and query: splitting a baselined four-terminal net with an active
+/// maximum leaves the board update pending. Both pending-only and pending-plus-passing-maximum
+/// must display the unavailable badge with no polygon on the canvas (never `Length OK` or a
+/// partial region), while unrelated footprints keep showing their own passing guide.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pending_board_update_draws_unavailable_badge_without_partial_region() {
+    let mut h = super::board_ratsnest::connected_board(false, 4);
+
+    // Add R5 on a separate schematic row and connect R2 terminal 2 to R5 terminal 1 on a second
+    // independent net, then initialize the baseline once so both nets are accepted on the board.
+    let syms_before: Vec<String> = h.state().session.project().unwrap().symbols().iter().map(|s| s.id()).collect();
+    let rev = h.state().session.revision();
+    command(&mut h, pcbcraft_engine::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":10_000_000,"y_nm":25_400_000,"expected_revision":rev}))
+        .unwrap();
+    let sym5 = h.state().session.project().unwrap().symbols().last().unwrap().id();
+    let rev = h.state().session.revision();
+    command(
+        &mut h,
+        pcbcraft_engine::PLACE_FOOTPRINT,
+        json!({"symbol":sym5,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":20_000_000,"y_nm":0,"expected_revision":rev}),
+    )
+    .unwrap();
+    let rev = h.state().session.revision();
+    command(
+        &mut h,
+        pcbcraft_engine::CONNECT_PINS,
+        json!({"from":{"symbol":syms_before[1],"terminal":"2"},"to":{"symbol":sym5,"terminal":"1"},"expected_revision":rev}),
+    )
+    .unwrap();
+    let rev = h.state().session.revision();
+    command(&mut h, pcbcraft_engine::board::update::INITIALIZE_BASELINE, json!({"expected_revision":rev})).unwrap();
+    h.run();
+
+    // Ensure both nets are promoted and look up each persistent UUID from its schematic terminal.
+    let rev = h.state().session.revision();
+    command(&mut h, pcbcraft_engine::nets::PROMOTE, json!({"anchor": {"symbol": syms_before[0], "terminal": "1"}, "expected_revision": rev}))
+        .unwrap();
+    let rev = h.state().session.revision();
+    command(&mut h, pcbcraft_engine::nets::PROMOTE, json!({"anchor": {"symbol": sym5, "terminal": "1"}, "expected_revision": rev})).unwrap();
+    let net_id_for = |project: &pcbcraft_engine::Project, symbol: &str, terminal: &str| -> String {
+        let pin = pcbcraft_engine::schematic::Terminal::parse(&json!({"symbol": symbol, "terminal": terminal})).unwrap();
+        let target =
+            project.net_class_target_for_endpoint(project.sheet_target(), pcbcraft_engine::schematic::WireEndpoint::Terminal(pin)).unwrap().unwrap();
+        let anchor = match target {
+            pcbcraft_engine::nets::ClassTarget::Derived { anchor } => json!(anchor),
+            pcbcraft_engine::nets::ClassTarget::Persistent { net, .. } => return net.to_string(),
+        };
+        let registry = project.inspect_net_registry().unwrap();
+        registry["nets"].as_array().unwrap().iter().find(|row| row["anchor"] == anchor).and_then(|row| row["id"].as_str()).unwrap().to_owned()
+    };
+    let (first_net_id, first_addr, second_addr, fp2_id, fp5_id, middle_wire) = {
+        let project = h.state().session.project().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        let mut fps: Vec<_> = board.footprints().collect();
+        fps.sort_by_key(|f| f.position.x_nm);
+        let fp2_id = fps[1].id.clone();
+        let fp5_id = fps.iter().find(|fp| fp.position.x_nm == 20_000_000).unwrap().id.clone();
+        let registry = project.inspect_net_registry().unwrap();
+        let first_net_id = net_id_for(project, &syms_before[0], "1");
+        let second_net_id = net_id_for(project, &sym5, "1");
+        assert_ne!(first_net_id, second_net_id);
+        let first_addr = json!({"project": project.id(), "scope": registry["scope"], "net": first_net_id});
+        let second_addr = json!({"project": project.id(), "scope": registry["scope"], "net": second_net_id});
+        let middle_wire = project.wires()[1].id();
+        (first_net_id, first_addr, second_addr, fp2_id, fp5_id, middle_wire)
+    };
+
+    // Author a 30 mm maximum length limit on the four-terminal net before splitting it.
+    let rev = h.state().session.revision();
+    command(
+        &mut h,
+        intent::SET,
+        json!({
+            "version": intent::CONTRACT_VERSION,
+            "expected_revision": rev,
+            "target": {"kind": "net", "address": first_addr},
+            "intent": {"max_length_nm": 30_000_000},
+        }),
+    )
+    .unwrap();
+
+    // Split the baselined four-terminal net into {R1, R2} (UUID-retaining, Active) and {R3, R4},
+    // leaving the board update pending.
+    let rev = h.state().session.revision();
+    command(&mut h, pcbcraft_engine::DELETE_WIRE, json!({"wire": middle_wire, "expected_revision": rev})).unwrap();
+    let registry_after_split = h.state().session.project().unwrap().inspect_net_registry().unwrap();
+    let first_record = registry_after_split["records"].as_array().unwrap().iter().find(|r| r["id"] == first_net_id).unwrap();
+    assert_eq!(first_record["state"]["kind"], "active");
+    h.state_mut().views.active.camera.set_zoom(0.8);
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 10_000_000, y_nm: 0 });
+    h.state_mut().views.active.board.selection.clear();
+    h.state_mut().views.active.board.selection.insert(fp2_id.clone());
+    h.run();
+
+    // 1. Pending-only maximum on R2: unavailable badge, no polygons, query reports unavailable.
+    assert_eq!(guide_labels(&h), ["Length unavailable (board update pending)"]);
+    assert!(guide_polygons(&h, true).is_empty() && guide_polygons(&h, false).is_empty());
+    let q1 = command(&mut h, pcbcraft_engine::board::length_guide::PLACEMENT_LENGTH_GUIDE, json!({"footprint": fp2_id})).unwrap();
+    assert_eq!(q1["placement_length_guide"]["status"], "unavailable");
+    assert_eq!(q1["placement_length_guide"]["pass"], false);
+    assert!(q1["placement_length_guide"]["region"].is_null());
+
+    // 2. Add a passing mapped maximum on R2's second net: R2 must STILL show unavailable with no polygon.
+    let rev = h.state().session.revision();
+    command(
+        &mut h,
+        intent::SET,
+        json!({
+            "version": intent::CONTRACT_VERSION,
+            "expected_revision": rev,
+            "target": {"kind": "net", "address": second_addr},
+            "intent": {"max_length_nm": 30_000_000},
+        }),
+    )
+    .unwrap();
+    h.run();
+    assert_eq!(guide_labels(&h), ["Length unavailable (board update pending)"]);
+    assert!(guide_polygons(&h, true).is_empty() && guide_polygons(&h, false).is_empty());
+    let q2 = command(&mut h, pcbcraft_engine::board::length_guide::PLACEMENT_LENGTH_GUIDE, json!({"footprint": fp2_id})).unwrap();
+    assert_eq!(q2["placement_length_guide"]["status"], "unavailable");
+    assert_eq!(q2["placement_length_guide"]["pass"], false);
+    assert!(q2["placement_length_guide"]["region"].is_null());
+
+    // 3. Unrelated footprint R5 (carrying only the passing mapped net) still draws Length OK and its polygon.
+    h.state_mut().views.active.board.selection.clear();
+    h.state_mut().views.active.board.selection.insert(fp5_id);
+    h.run();
+    assert_eq!(guide_polygons(&h, true).len(), 1);
+    let r5_labels = guide_labels(&h);
+    assert_eq!(r5_labels.len(), 1);
+    assert!(r5_labels[0].starts_with("Length OK"), "expected R5 Length OK, got {r5_labels:?}");
+}

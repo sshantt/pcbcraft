@@ -45,6 +45,13 @@ pub(super) fn paint(p: &Painter, rect: Rect, camera: &Camera, view: BoardView<'_
         }
         GuideStatus::Unreachable => "Length FAIL (unreachable)".to_owned(),
         GuideStatus::TooManyLimits => "Length unavailable (too many limits)".to_owned(),
+        GuideStatus::Unavailable => {
+            if report.reason.as_deref().is_some_and(|reason| reason.contains("pending")) {
+                "Length unavailable (board update pending)".to_owned()
+            } else {
+                "Length unavailable (unresolved net)".to_owned()
+            }
+        }
         GuideStatus::NoLimits => return,
     };
     pcbcraft_chrome::board::placement_length_guide(p, &region, indicator_at, &label, report.pass);
