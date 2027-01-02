@@ -1531,12 +1531,17 @@ fn coalesce_chain(segs: &[(usize, Point, Point)], closed: bool) -> Vec<Coalesced
         }
     }
     if closed && legs.len() >= 2 {
-        let (first_p0, first_p1, first_len, first_unit) = (legs[0].p0, legs[0].p1, legs[0].anchor_len, legs[0].anchor_unit);
-        let last = legs.last().unwrap();
-        let anchor = if last.anchor_len >= first_len { last.anchor_unit } else { first_unit };
-        if last.p1 == first_p0 && is_collinear_extension(last.p0, last.p1, first_p1, anchor) {
-            let mut tail = legs.pop().unwrap();
-            let first = &mut legs[0];
+        let merge_wrap = match (legs.first(), legs.last()) {
+            (Some(first), Some(last)) => {
+                let anchor = if last.anchor_len >= first.anchor_len { last.anchor_unit } else { first.anchor_unit };
+                last.p1 == first.p0 && is_collinear_extension(last.p0, last.p1, first.p1, anchor)
+            }
+            _ => false,
+        };
+        if merge_wrap
+            && let Some(mut tail) = legs.pop()
+            && let Some(first) = legs.first_mut()
+        {
             tail.tracks.append(&mut first.tracks);
             first.tracks = tail.tracks;
             first.p0 = tail.p0;
