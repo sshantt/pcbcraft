@@ -19,8 +19,9 @@
 //! the rest is planned again.
 //!
 //! Locked, paired and length-constrained tracks (including standalone length-tuned meanders and
-//! their routes, even with a spur at a bump base) stay fixed, and pad, via and branch connections
-//! stay intact while the opposite end of a connected leg may follow a reviewed corner. A preview
+//! their routes, even with a spur at a bump base or a subdivided straight leg) stay fixed, and
+//! pad, via and branch connections stay intact while the opposite end of a connected leg may
+//! follow a reviewed corner. A preview
 //! edits nothing and returns a `plan_token` binding the board, revision, target gap, scope and
 //! proposed endpoints (including reshaped corner legs), plus below-target, newly facing and
 //! changed directly facing gaps (using `null` for `old_gap_nm` or `proposed_gap_nm` when tracks do
@@ -586,20 +587,19 @@ impl<'a> Scene<'a> {
             if segs.len() < 3 {
                 return;
             }
+            let closed = link[start][start_end].is_some();
             let first = &self.tracks[segs[0].0];
             let first_nets = &self.object(segs[0].0).intended_nets;
-            let entry_candidates = if link[start][start_end].is_none() {
-                incident_at(segs[0].1, segs[0].0, first.layer, first.width_nm, first_nets, true)
-            } else {
-                Vec::new()
-            };
+            let entry_candidates =
+                if !closed { incident_at(segs[0].1, segs[0].0, first.layer, first.width_nm, first_nets, true) } else { Vec::new() };
             let last_idx = segs[segs.len() - 1].0;
             let exit_candidates = if link[last_idx][last_exit_end].is_none() {
                 incident_at(segs[segs.len() - 1].2, last_idx, first.layer, first.width_nm, first_nets, false)
             } else {
                 Vec::new()
             };
-            mark_tuned_chain(&segs, &entry_candidates, &exit_candidates, seeded);
+            let legs = coalesce_chain(&segs, closed);
+            mark_tuned_chain(&legs, &entry_candidates, &exit_candidates, seeded);
         };
         let mut visited = vec![false; count];
         let mut seeded = vec![false; count];
@@ -1351,12 +1351,38 @@ impl<'a> Scene<'a> {
         };
         let refuse = |reason: String| CommandError::InvalidParams(format!("The selection can't be applied, so nothing was changed. {reason}"));
         let unknown: Vec<String> = selection.iter().filter(|id| !spread.contains(id)).map(Uuid::to_string).collect();
-        if !unknown.is_empty() {
-            return Err(refuse(format!("These tracks do not move in this preview: {}.", unknown.join(", "))));
-        }
         let kept: Shifts = whole.shifts.iter().filter(|(track, _)| selection.contains(&id(track))).map(|(&track, &steps)| (track, steps)).collect();
-        if kept.len() == whole.shifts.len() {
+        if unknown.is_empty() && kept.len() == whole.shifts.len() {
             return Ok(Plan { layout: whole.clone(), whole, spread, limits });
+        }
+        let (original, target) = (Layout::default(), self.target_gap_nm as f64);
+        let orig_rows = self.rows(&original);
+        let orig_tight = self.tight(&original, &orig_rows)?;
+        let tight_tracks: BTreeSet<usize> = orig_tight.iter().flat_map(|t| t.pair).collect();
+        if !unknown.is_empty() {
+            let uncompleted_unknown: Vec<String> = selection
+                .iter()
+                .copied()
+                .filter(|sel_id| !spread.contains(sel_id))
+                .filter(|sel_id| {
+                    !self
+                        .tracks
+                        .binary_search_by_key(sel_id, |track| track.id)
+                        .is_ok_and(|at| self.addressed[at] && self.fixed[at].is_none() && !tight_tracks.contains(&at))
+                })
+                .map(|sel_id| sel_id.to_string())
+                .collect();
+            if !uncompleted_unknown.is_empty() {
+                return Err(refuse(format!("These tracks do not move in this preview: {}.", uncompleted_unknown.join(", "))));
+            }
+            if kept.is_empty() {
+                // Every selected track is in scope, movable and already has no below-target
+                // opening; repeating it is a no-op even when other pairs in scope remain tight.
+                for tight in orig_tight {
+                    limits.entry(tight.pair).or_insert(Limit::NotSelected);
+                }
+                return Ok(Plan { whole, layout: Layout::default(), spread, limits });
+            }
         }
         let explain = |limit: &Limit| refuse(format!("The remaining changes are not safe together: {}.", limit.value()));
         // Re-arrange with every unselected track frozen so the reduced plan keeps only moves
@@ -1369,10 +1395,6 @@ impl<'a> Scene<'a> {
             }
         }
         let (layout, reduced_limits) = self.arrange(&reduced_frozen)?;
-        let (original, target) = (Layout::default(), self.target_gap_nm as f64);
-        let orig_rows = self.rows(&original);
-        let orig_tight = self.tight(&original, &orig_rows)?;
-        let tight_tracks: BTreeSet<usize> = orig_tight.iter().flat_map(|t| t.pair).collect();
         let selected_in_tight = kept.keys().any(|track| tight_tracks.contains(track));
         if layout.shifts.is_empty() && !selected_in_tight {
             for (pair, limit) in reduced_limits {
@@ -1382,6 +1404,9 @@ impl<'a> Scene<'a> {
                 limits.entry(tight.pair).or_insert(Limit::NotSelected);
             }
             return Ok(Plan { whole, layout, spread, limits });
+        }
+        if !unknown.is_empty() {
+            return Err(refuse(format!("These tracks do not move in this preview: {}.", unknown.join(", "))));
         }
         let active_kept: Shifts = kept
             .iter()
@@ -1447,38 +1472,113 @@ impl<'a> Scene<'a> {
     }
 }
 
-/// Marks segments of one unbranched same-layer, same-width, same-net chain that form a standalone
-/// length-tuning structure: return-to-collinear-baseline meander bumps (including across branched
-/// base joints where a legal spur joins a bump base), standalone 7-segment chamfered bumps, or
-/// consecutive 180-degree serpentine U-turns.
+/// One geometric straight leg obtained by coalescing consecutive co-directional collinear track
+/// segments along a degree-2 chain, retaining every underlying track index for protection.
+struct CoalescedLeg {
+    tracks: Vec<usize>,
+    p0: Point,
+    p1: Point,
+    anchor_len: f64,
+    anchor_unit: (f64, f64),
+}
+
+fn segment_unit(p0: Point, p1: Point) -> Option<((f64, f64), f64)> {
+    let (dx, dy) = ((p1.x_nm - p0.x_nm) as f64, (p1.y_nm - p0.y_nm) as f64);
+    let len = dx.hypot(dy);
+    (len > 0.).then_some(((dx / len, dy / len), len))
+}
+
+/// Whether extending `(a, b)` with `(b, c)` stays co-directional and collinear: exact integer
+/// check for orthogonal, 45-degree and rational subdivisions, with <= 1 nm midpoint tolerance for
+/// integer-rounded subdivisions of arbitrary-angle segments.
+fn is_collinear_extension(a: Point, b: Point, c: Point, anchor_unit: (f64, f64)) -> bool {
+    let (dx1, dy1) = (i128::from(b.x_nm - a.x_nm), i128::from(b.y_nm - a.y_nm));
+    let (dx2, dy2) = (i128::from(c.x_nm - b.x_nm), i128::from(c.y_nm - b.y_nm));
+    if dx1 * dy2 - dy1 * dx2 == 0 && dx1 * dx2 + dy1 * dy2 > 0 {
+        return true;
+    }
+    let (Some((u1, _)), Some((u2, _)), Some((uc, len_c))) = (segment_unit(a, b), segment_unit(b, c), segment_unit(a, c)) else {
+        return false;
+    };
+    let dot = |u: (f64, f64), v: (f64, f64)| u.0 * v.0 + u.1 * v.1;
+    if dot(u1, u2) <= 0.9999 || dot(anchor_unit, u2) <= 0.9999 {
+        return false;
+    }
+    let (bx, by) = ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
+    let along = bx * uc.0 + by * uc.1;
+    let perp = (bx * uc.1 - by * uc.0).abs();
+    along > 0. && along < len_c && perp <= 1.0
+}
+
+/// Coalesce consecutive co-directional collinear segments along one degree-2 chain into geometric
+/// legs while preserving all underlying source track indices.
+fn coalesce_chain(segs: &[(usize, Point, Point)], closed: bool) -> Vec<CoalescedLeg> {
+    let mut legs: Vec<CoalescedLeg> = Vec::with_capacity(segs.len());
+    for &(track, p0, p1) in segs {
+        let Some((u, len)) = segment_unit(p0, p1) else { continue };
+        if let Some(last) = legs.last_mut()
+            && last.p1 == p0
+            && is_collinear_extension(last.p0, last.p1, p1, last.anchor_unit)
+        {
+            last.tracks.push(track);
+            last.p1 = p1;
+            if len > last.anchor_len {
+                last.anchor_len = len;
+                last.anchor_unit = u;
+            }
+        } else {
+            legs.push(CoalescedLeg { tracks: vec![track], p0, p1, anchor_len: len, anchor_unit: u });
+        }
+    }
+    if closed && legs.len() >= 2 {
+        let (first_p0, first_p1, first_len, first_unit) = (legs[0].p0, legs[0].p1, legs[0].anchor_len, legs[0].anchor_unit);
+        let last = legs.last().unwrap();
+        let anchor = if last.anchor_len >= first_len { last.anchor_unit } else { first_unit };
+        if last.p1 == first_p0 && is_collinear_extension(last.p0, last.p1, first_p1, anchor) {
+            let mut tail = legs.pop().unwrap();
+            let first = &mut legs[0];
+            tail.tracks.append(&mut first.tracks);
+            first.tracks = tail.tracks;
+            first.p0 = tail.p0;
+            if tail.anchor_len > first.anchor_len {
+                first.anchor_len = tail.anchor_len;
+                first.anchor_unit = tail.anchor_unit;
+            }
+        }
+    }
+    legs
+}
+
+/// Marks segments of one coalesced unbranched same-layer, same-width, same-net chain that form a
+/// standalone length-tuning structure: return-to-collinear-baseline meander bumps (including
+/// across branched base joints where a legal spur joins a bump base, or with subdivided collinear
+/// straight legs), standalone 7-segment chamfered bumps, or consecutive 180-degree serpentine
+/// U-turns.
 fn mark_tuned_chain(
-    segs: &[(usize, Point, Point)],
+    legs: &[CoalescedLeg],
     entry_candidates: &[(usize, Point, Point)],
     exit_candidates: &[(usize, Point, Point)],
     seeded: &mut [bool],
 ) {
-    let m = segs.len();
+    let m = legs.len();
     if m < 3 {
         return;
     }
-    let unit_of = |p0: Point, p1: Point| {
-        let (dx, dy) = ((p1.x_nm - p0.x_nm) as f64, (p1.y_nm - p0.y_nm) as f64);
-        let len = dx.hypot(dy);
-        (len > 0.).then_some((dx / len, dy / len))
-    };
-    let units: Vec<Option<(f64, f64)>> = segs.iter().map(|&(_, p0, p1)| unit_of(p0, p1)).collect();
+    let unit_of = |p0: Point, p1: Point| segment_unit(p0, p1).map(|(u, _)| u);
+    let units: Vec<Option<(f64, f64)>> = legs.iter().map(|leg| unit_of(leg.p0, leg.p1)).collect();
     let dot = |a: (f64, f64), b: (f64, f64)| a.0 * b.0 + a.1 * b.1;
     let cross = |a: (f64, f64), b: (f64, f64)| a.0 * b.1 - a.1 * b.0;
+    let mut marked = vec![false; m];
 
     let is_bump = |origin: Point,
                    ui: (f64, f64),
                    exit_start: Point,
                    exit_end: Point,
                    uj: (f64, f64),
-                   mid_segs: &[(usize, Point, Point)],
+                   mid_legs: &[CoalescedLeg],
                    mid_units: &[Option<(f64, f64)>]|
      -> bool {
-        if !(3..=7).contains(&mid_segs.len()) || dot(ui, uj) <= 0.99 {
+        if !(3..=7).contains(&mid_legs.len()) || dot(ui, uj) <= 0.99 {
             return false;
         }
         let normal = (ui.1, -ui.0);
@@ -1492,8 +1592,8 @@ fn mark_tuned_chain(
             return false;
         }
         let mut side = 0.0_f64;
-        for seg in &mid_segs[..mid_segs.len() - 1] {
-            let (_, perp) = offset(seg.2);
+        for leg in &mid_legs[..mid_legs.len() - 1] {
+            let (_, perp) = offset(leg.p1);
             if perp.abs() <= 4. {
                 return false;
             }
@@ -1521,16 +1621,14 @@ fn mark_tuned_chain(
         stage == 3
     };
 
-    // Detector A1: Unbranched return-to-baseline bump (3 to 7 intervening segments between
-    // collinear co-directional entry/exit baseline segments).
+    // Detector A1: Unbranched return-to-baseline bump (3 to 7 intervening geometric legs between
+    // collinear co-directional entry/exit baseline legs).
     for i in 0..m {
         let Some(ui) = units[i] else { continue };
         for j in (i + 4)..=(i + 8).min(m - 1) {
             let Some(uj) = units[j] else { continue };
-            if is_bump(segs[i].2, ui, segs[j].1, segs[j].2, uj, &segs[(i + 1)..j], &units[(i + 1)..j]) {
-                for (track, _, _) in &segs[i..=j] {
-                    seeded[*track] = true;
-                }
+            if is_bump(legs[i].p1, ui, legs[j].p0, legs[j].p1, uj, &legs[(i + 1)..j], &units[(i + 1)..j]) {
+                marked[i..=j].fill(true);
             }
         }
     }
@@ -1541,11 +1639,9 @@ fn mark_tuned_chain(
             let Some(uj) = units[j] else { continue };
             for &(e_track, ep0, ep1) in entry_candidates {
                 let Some(ui) = unit_of(ep0, ep1) else { continue };
-                if is_bump(ep1, ui, segs[j].1, segs[j].2, uj, &segs[..j], &units[..j]) {
+                if is_bump(ep1, ui, legs[j].p0, legs[j].p1, uj, &legs[..j], &units[..j]) {
                     seeded[e_track] = true;
-                    for (track, _, _) in &segs[..=j] {
-                        seeded[*track] = true;
-                    }
+                    marked[..=j].fill(true);
                     break;
                 }
             }
@@ -1558,37 +1654,33 @@ fn mark_tuned_chain(
             let Some(ui) = units[i] else { continue };
             for &(x_track, xp0, xp1) in exit_candidates {
                 let Some(uj) = unit_of(xp0, xp1) else { continue };
-                if is_bump(segs[i].2, ui, xp0, xp1, uj, &segs[(i + 1)..], &units[(i + 1)..]) {
+                if is_bump(legs[i].p1, ui, xp0, xp1, uj, &legs[(i + 1)..], &units[(i + 1)..]) {
                     seeded[x_track] = true;
-                    for (track, _, _) in &segs[i..] {
-                        seeded[*track] = true;
-                    }
+                    marked[i..].fill(true);
                     break;
                 }
             }
         }
     }
 
-    // Detector A4: Both base joints branched (`segs` is the 3..=7 segment bump between them).
+    // Detector A4: Both base joints branched (`legs` is the 3..=7 geometric-leg bump between them).
     if (3..=7).contains(&m) && !entry_candidates.is_empty() && !exit_candidates.is_empty() {
         'both: for &(e_track, ep0, ep1) in entry_candidates {
             let Some(ui) = unit_of(ep0, ep1) else { continue };
             for &(x_track, xp0, xp1) in exit_candidates {
                 let Some(uj) = unit_of(xp0, xp1) else { continue };
-                if is_bump(ep1, ui, xp0, xp1, uj, segs, &units) {
+                if is_bump(ep1, ui, xp0, xp1, uj, legs, &units) {
                     seeded[e_track] = true;
                     seeded[x_track] = true;
-                    for (track, _, _) in segs {
-                        seeded[*track] = true;
-                    }
+                    marked.fill(true);
                     break 'both;
                 }
             }
         }
     }
 
-    // Detector C: Standalone 7-segment 45-degree chamfered bump returning to its baseline line
-    // even when one or both baseline segments are missing or have another width.
+    // Detector C: Standalone 7-leg 45-degree chamfered bump returning to its baseline line even
+    // when one or both baseline segments are missing or have another width.
     if m >= 7 {
         for k in 0..=(m - 7) {
             let (Some(u0), Some(u1), Some(u2), Some(u_top), Some(u4), Some(u5), Some(u6)) =
@@ -1597,19 +1689,19 @@ fn mark_tuned_chain(
                 continue;
             };
             let normal = (u_top.1, -u_top.0);
-            let origin = segs[k].1;
+            let origin = legs[k].p0;
             let offset = |pt: Point| {
                 let (dx, dy) = ((pt.x_nm - origin.x_nm) as f64, (pt.y_nm - origin.y_nm) as f64);
                 (dx * u_top.0 + dy * u_top.1, dx * normal.0 + dy * normal.1)
             };
-            let (along_out, perp_out) = offset(segs[k + 6].2);
+            let (along_out, perp_out) = offset(legs[k + 6].p1);
             if along_out <= 0. || perp_out.abs() > 4. {
                 continue;
             }
             let mut side = 0.0_f64;
             let mut one_sided = true;
-            for seg in &segs[k..(k + 6)] {
-                let (_, perp) = offset(seg.2);
+            for leg in &legs[k..(k + 6)] {
+                let (_, perp) = offset(leg.p1);
                 if perp.abs() <= 4. {
                     one_sided = false;
                     break;
@@ -1637,55 +1729,58 @@ fn mark_tuned_chain(
                 && dot(u6, u_top) > 0.5
                 && dot(u6, fall) > 0.5;
             if chamfered {
-                for (track, _, _) in &segs[k..(k + 7)] {
-                    seeded[*track] = true;
-                }
+                marked[k..(k + 7)].fill(true);
             }
         }
     }
 
     // Detector B: Consecutive 180-degree hairpin U-turns forming a multi-bend serpentine/trombone.
-    if m < 5 {
-        return;
-    }
-    let mut u_turns: Vec<(usize, usize)> = Vec::new();
-    for a in 0..m {
-        let Some(ua) = units[a] else { continue };
-        for b in (a + 2)..=(a + 4).min(m - 1) {
-            let Some(ub) = units[b] else { continue };
-            if dot(ua, ub) >= -0.99 {
-                continue;
-            }
-            let mut turn_sign = 0.0_f64;
-            let mut consistent = true;
-            for k in a..b {
-                let (Some(u0), Some(u1)) = (units[k], units[k + 1]) else {
-                    consistent = false;
-                    break;
-                };
-                let c = cross(u0, u1);
-                if c.abs() <= 0.05 {
-                    consistent = false;
+    if m >= 5 {
+        let mut u_turns: Vec<(usize, usize)> = Vec::new();
+        for a in 0..m {
+            let Some(ua) = units[a] else { continue };
+            for b in (a + 2)..=(a + 4).min(m - 1) {
+                let Some(ub) = units[b] else { continue };
+                if dot(ua, ub) >= -0.99 {
+                    continue;
+                }
+                let mut turn_sign = 0.0_f64;
+                let mut consistent = true;
+                for k in a..b {
+                    let (Some(u0), Some(u1)) = (units[k], units[k + 1]) else {
+                        consistent = false;
+                        break;
+                    };
+                    let c = cross(u0, u1);
+                    if c.abs() <= 0.05 {
+                        consistent = false;
+                        break;
+                    }
+                    if turn_sign == 0. {
+                        turn_sign = c.signum();
+                    } else if c * turn_sign <= 0. {
+                        consistent = false;
+                        break;
+                    }
+                }
+                if consistent && turn_sign != 0. {
+                    u_turns.push((a, b));
                     break;
                 }
-                if turn_sign == 0. {
-                    turn_sign = c.signum();
-                } else if c * turn_sign <= 0. {
-                    consistent = false;
-                    break;
-                }
             }
-            if consistent && turn_sign != 0. {
-                u_turns.push((a, b));
-                break;
+        }
+        for pair in u_turns.windows(2) {
+            let ((a1, b1), (a2, b2)) = (pair[0], pair[1]);
+            if a2 >= b1 && a2 - b1 <= 2 {
+                marked[a1..=b2].fill(true);
             }
         }
     }
-    for pair in u_turns.windows(2) {
-        let ((a1, b1), (a2, b2)) = (pair[0], pair[1]);
-        if a2 >= b1 && a2 - b1 <= 2 {
-            for (track, _, _) in &segs[a1..=b2] {
-                seeded[*track] = true;
+
+    for (leg, &hit) in legs.iter().zip(&marked) {
+        if hit {
+            for &track in &leg.tracks {
+                seeded[track] = true;
             }
         }
     }

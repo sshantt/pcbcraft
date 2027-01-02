@@ -806,20 +806,70 @@ fn a_partial_split_selection_is_refused_and_independent_pairs_stay_stable() {
     assert_eq!((s.revision(), saved(&s) == before), (revision, true));
 
     // Add a second independent pair far away: selecting one complete pair succeeds, leaves the
-    // other pair untouched with `not_selected`, and repeating the selected pair changes nothing.
+    // other pair untouched with `not_selected`, and repeating the selected pair (both in the
+    // narrowed scope and in the unchanged four-track scope where `[c, d]` still needs spreading)
+    // returns a no-op without modifying the board, revision or Undo history.
     let c = draw(&mut s, p(40 * MM, TOP_NM + 5 * MM), p(50 * MM, TOP_NM + 5 * MM));
     let d = draw(&mut s, p(40 * MM, TOP_NM + 5 * MM + PITCH_NM), p(50 * MM, TOP_NM + 5 * MM + PITCH_NM));
     let both = json!({"tracks":[a, b, c, d]});
+    let pre_apply = saved(&s);
     let full = preview(&mut s, both.clone());
-    let applied = spread(&mut s, both, &json!([a, b]), &full["plan_token"]).unwrap();
+    let applied = spread(&mut s, both.clone(), &json!([a, b]), &full["plan_token"]).unwrap();
     assert_eq!(gap(&applied, a, b)["proposed_gap_nm"], TARGET_NM);
     assert_eq!(gap(&applied, c, d)["proposed_gap_nm"], MIN_GAP_NM);
     assert_eq!(gap(&applied, c, d)["limit"]["kind"], "not_selected");
     assert_eq!(ends(&s, c), [p(40 * MM, TOP_NM + 5 * MM), p(50 * MM, TOP_NM + 5 * MM)]);
     assert_eq!(ends(&s, d), [p(40 * MM, TOP_NM + 5 * MM + PITCH_NM), p(50 * MM, TOP_NM + 5 * MM + PITCH_NM)]);
 
+    let after_apply = saved(&s);
+    let after_rev = s.revision();
+    let repeat_four_preview =
+        run(&mut s, SPREAD_TRACKS, json!({"tracks":[a, b, c, d],"selection":[a, b],"gap_nm":TARGET_NM,"dry_run":true}))["spread_tracks"].clone();
+    assert_eq!(
+        (&repeat_four_preview["changed"], &repeat_four_preview["changes"], &repeat_four_preview["selected"]),
+        (&json!(false), &json!([]), &json!([])),
+        "{repeat_four_preview:#}"
+    );
+    let pending_row = gap(&repeat_four_preview, c, d);
+    assert_eq!(
+        (&pending_row["old_gap_nm"], &pending_row["proposed_gap_nm"], &pending_row["limit"]["kind"]),
+        (&json!(MIN_GAP_NM), &json!(MIN_GAP_NM), &json!("not_selected")),
+        "{pending_row}"
+    );
+
+    let repeat_four_applied = spread(&mut s, both.clone(), &json!([a, b]), &repeat_four_preview["plan_token"]).unwrap();
+    assert_eq!(
+        (&repeat_four_applied["changed"], &repeat_four_applied["changes"], &repeat_four_applied["selected"]),
+        (&json!(false), &json!([]), &json!([])),
+        "{repeat_four_applied:#}"
+    );
+    assert_eq!((s.revision(), saved(&s) == after_apply), (after_rev, true));
+
+    // Applying `[a, b]` with a fresh full-scope preview token at the new revision is also a no-op.
+    let fresh_full = preview(&mut s, both.clone());
+    let repeat_full_token = spread(&mut s, both.clone(), &json!([a, b]), &fresh_full["plan_token"]).unwrap();
+    assert_eq!(
+        (&repeat_full_token["changed"], &repeat_full_token["changes"], &repeat_full_token["selected"]),
+        (&json!(false), &json!([]), &json!([])),
+        "{repeat_full_token:#}"
+    );
+    assert_eq!((s.revision(), saved(&s) == after_apply), (after_rev, true));
+    assert_eq!(ends(&s, c), [p(40 * MM, TOP_NM + 5 * MM), p(50 * MM, TOP_NM + 5 * MM)]);
+    assert_eq!(ends(&s, d), [p(40 * MM, TOP_NM + 5 * MM + PITCH_NM), p(50 * MM, TOP_NM + 5 * MM + PITCH_NM)]);
+
+    // Partial openings and mixed completed + moving selections are still refused cleanly.
+    let partial_cd = spread(&mut s, both.clone(), &json!([c]), &fresh_full["plan_token"]).unwrap_err();
+    assert!(partial_cd.contains("only open partway"), "{partial_cd}");
+    let mixed_err = spread(&mut s, both, &json!([a, c, d]), &fresh_full["plan_token"]).unwrap_err();
+    assert!(mixed_err.contains("do not move in this preview"), "{mixed_err}");
+    assert_eq!((s.revision(), saved(&s) == after_apply), (after_rev, true));
+
     let repeat = preview(&mut s, json!({"tracks":[a, b]}));
     assert_eq!((&repeat["changed"], &repeat["spread"], &repeat["gaps"]), (&json!(false), &json!([]), &json!([])), "{repeat:#}");
+
+    // Undo still restores the pre-apply board in one step.
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert!(saved(&s) == pre_apply);
 }
 
 /// Initially wider gaps that change when a track is pushed along (such as 0.15 mm / 0.35 mm to a
@@ -1068,6 +1118,84 @@ fn a_standalone_tuned_bump_with_base_spur_keeps_its_length() {
     assert!((total_length(&s) - before_length).abs() < 1e-6, "tuned length unchanged");
 
     // Undo and lock the outside track: both stay fixed and report `length_tuned` and `locked`.
+    s.apply("edit.undo", &json!({})).unwrap();
+    lock(&mut s, beside);
+    let blocked = preview(&mut s, json!({}));
+    assert_eq!(blocked["changed"], false, "{blocked:#}");
+    let row = gap(&blocked, top.id, beside);
+    assert_eq!((&row["old_gap_nm"], &row["proposed_gap_nm"]), (&json!(MIN_GAP_NM), &json!(MIN_GAP_NM)), "{row}");
+    assert_eq!(row["limit"]["kind"], "fixed_track", "{row}");
+    let skipped_tuned = blocked["skipped"].as_array().unwrap().iter().find(|r| r["reason"] == "length_tuned").unwrap();
+    assert!(skipped_tuned["tracks"].as_array().unwrap().contains(&json!(top.id)), "{blocked:#}");
+    let skipped_locked = blocked["skipped"].as_array().unwrap().iter().find(|r| r["reason"] == "locked").unwrap();
+    assert!(skipped_locked["tracks"].as_array().unwrap().contains(&json!(beside)), "{blocked:#}");
+    assert!((total_length(&s) - before_length).abs() < 1e-6);
+}
+
+/// Splitting a straight leg (such as a vertical riser) of a standalone tuned meander bump into
+/// consecutive identical-width collinear segments preserves geometry and length, so the bump must
+/// remain protected as `length_tuned` and only the outside neighbor may move.
+#[test]
+fn a_standalone_tuned_bump_with_subdivided_riser_keeps_its_length() {
+    let mut s = routed_fixture();
+    set_clearance(&mut s);
+    let base = draw(&mut s, p(40 * MM, 40 * MM), p(55 * MM, 40 * MM));
+    run(
+        &mut s,
+        TUNE_TRACK_LENGTH,
+        json!({"track":base,"add_length_nm":2_400_000,"spacing_nm":600_000,"chamfer_nm":400_000,"amplitude_max_nm":3_000_000,"side":"right"}),
+    );
+    let before_split_count = view(&s).tracks().len();
+    let riser = view(&s)
+        .tracks()
+        .iter()
+        .filter(|t| t.start.x_nm == t.end.x_nm && t.start.y_nm != t.end.y_nm)
+        .min_by_key(|t| t.start.x_nm)
+        .expect("tuned bump must have a vertical riser")
+        .clone();
+    let mid = p(riser.start.x_nm, (riser.start.y_nm + riser.end.y_nm) / 2);
+    assert_ne!(mid, riser.start);
+    assert_ne!(mid, riser.end);
+    let replaced = run(&mut s, REPLACE_TRACK_PATH, json!({"tracks":[riser.id],"points":[riser.start, mid, riser.end]}));
+    let split_ids: Vec<Uuid> = serde_json::from_value(replaced["replace_track_path"]["added"].clone()).unwrap();
+    assert_eq!(split_ids.len(), 2);
+    assert_eq!(view(&s).tracks().len(), before_split_count + 1);
+
+    let tuned_tracks: Vec<Track> = view(&s).tracks().to_vec();
+    let total_length = |session: &Session| -> f64 {
+        tuned_tracks
+            .iter()
+            .map(|orig| {
+                let current = view(session).tracks().iter().find(|t| t.id == orig.id).unwrap();
+                ((current.end.x_nm - current.start.x_nm) as f64).hypot((current.end.y_nm - current.start.y_nm) as f64)
+            })
+            .sum()
+    };
+    let before_length = total_length(&s);
+    let top = tuned_tracks
+        .iter()
+        .filter(|t| t.start.y_nm == t.end.y_nm && t.start.y_nm > 40 * MM)
+        .max_by_key(|t| t.start.y_nm)
+        .expect("tuned bump must have a flat horizontal top")
+        .clone();
+    let x0 = top.start.x_nm.min(top.end.x_nm);
+    let x1 = top.start.x_nm.max(top.end.x_nm);
+    let beside = draw(&mut s, p(x0 - MM, top.start.y_nm + PITCH_NM), p(x1 + MM, top.start.y_nm + PITCH_NM));
+
+    let report = preview(&mut s, json!({}));
+    assert_eq!(report["spread"], json!([beside]), "only the outside neighbor may move: {report:#}");
+    let skipped = report["skipped"].as_array().unwrap().iter().find(|r| r["reason"] == "length_tuned").expect("subdivided tuned bump skipped");
+    let skipped_tracks = skipped["tracks"].as_array().unwrap();
+    assert!(skipped_tracks.contains(&json!(top.id)), "{report:#}");
+    for split_id in &split_ids {
+        assert!(skipped_tracks.contains(&json!(split_id)), "subdivided riser piece {split_id} protected: {report:#}");
+    }
+
+    let applied = spread(&mut s, json!({}), &report["spread"], &report["plan_token"]).unwrap();
+    assert_eq!(gap(&applied, top.id, beside)["proposed_gap_nm"], TARGET_NM);
+    assert!(tuned_tracks.iter().all(|track| view(&s).tracks().contains(track)), "tuned route endpoints untouched");
+    assert!((total_length(&s) - before_length).abs() < 1e-6, "tuned route length unchanged");
+
     s.apply("edit.undo", &json!({})).unwrap();
     lock(&mut s, beside);
     let blocked = preview(&mut s, json!({}));
