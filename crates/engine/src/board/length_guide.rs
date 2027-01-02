@@ -585,6 +585,8 @@ impl Quad2 {
     const NEG_K: Self = Self { a: 1, b: -1 };
     /// `1 / k = sqrt(2) + 1 = 2 + k`.
     const INV_K: Self = Self { a: 1, b: 1 };
+    /// `sqrt(2)`.
+    const SQRT2: Self = Self { a: 0, b: 1 };
 
     const fn from_int(a: i128) -> Self {
         Self { a, b: 0 }
@@ -636,29 +638,12 @@ impl Quad2 {
         if self.b > 0 { self.a + t } else { self.a - (t + 1) }
     }
 
-    fn ceil_int(self) -> i128 {
-        if self.b == 0 {
-            return self.a;
-        }
-        let mag = self.b.unsigned_abs();
-        let t = (2 * mag * mag).isqrt() as i128;
-        if self.b > 0 { self.a + (t + 1) } else { self.a - t }
-    }
-
     fn floor_div(self, d: i128) -> i128 {
         self.floor_int().div_euclid(d)
     }
 
     fn ceil_div(self, d: i128) -> i128 {
         -((-self).floor_div(d))
-    }
-
-    fn round_div(self, d: i128) -> i128 {
-        if self.sign() >= 0 {
-            (self.scale(2) + Self::from_int(d)).floor_div(2 * d)
-        } else {
-            -(((-self).scale(2) + Self::from_int(d)).floor_div(2 * d))
-        }
     }
 }
 
@@ -734,9 +719,9 @@ pub(crate) fn metric_distance_nm(a: Point, b: Point, metric: Metric) -> i64 {
     }
 }
 
-/// Round `v / 2` half away from zero.
-const fn round_div2(v: i128) -> i128 {
-    if v >= 0 { (v + 1) / 2 } else { -((-v + 1) / 2) }
+/// Midpoint of an ordered integer interval `[lo, hi]` without overflow.
+const fn midpoint_i128(lo: i128, hi: i128) -> i128 {
+    lo + (hi - lo) / 2
 }
 
 /// Counter-clockwise convex hull of distinct integer points (1 point, 2-point segment, or polygon).
@@ -778,7 +763,8 @@ fn shifted_point(ref_x: i128, ref_y: i128, rel_x: i128, rel_y: i128) -> Point {
     }
 }
 
-/// Exact integer-feasible Manhattan intersection in rotated coordinates `u = x + y`, `v = x - y`.
+/// Exact integer convex hull of the Manhattan intersection in rotated coordinates `u = x + y`,
+/// `v = x - y`. Every returned vertex is a feasible integer board origin.
 fn intersect_manhattan(ref_x: i128, ref_y: i128, balls: &[(i128, i128, i128)]) -> Option<Vec<Point>> {
     let mut u_min = i128::MIN;
     let mut u_max = i128::MAX;
@@ -793,195 +779,103 @@ fn intersect_manhattan(ref_x: i128, ref_y: i128, balls: &[(i128, i128, i128)]) -
     if u_min > u_max || v_min > v_max {
         return None;
     }
-    if u_min == u_max {
-        if (u_min + v_min).rem_euclid(2) != 0 {
-            v_min += 1;
-        }
-        if (u_min + v_max).rem_euclid(2) != 0 {
-            v_max -= 1;
-        }
-    } else if v_min == v_max {
-        if (u_min + v_min).rem_euclid(2) != 0 {
-            u_min += 1;
-        }
-        if (u_max + v_min).rem_euclid(2) != 0 {
-            u_max -= 1;
+    let mut corners = Vec::with_capacity(8);
+    for parity in [0_i128, 1] {
+        // Integer points satisfy u = 2*U + parity and v = 2*V + parity, so x = U + V + parity
+        // and y = U - V.
+        let u_lo = (u_min - parity + 1).div_euclid(2);
+        let u_hi = (u_max - parity).div_euclid(2);
+        let v_lo = (v_min - parity + 1).div_euclid(2);
+        let v_hi = (v_max - parity).div_euclid(2);
+        if u_lo <= u_hi && v_lo <= v_hi {
+            for u in [u_lo, u_hi] {
+                for v in [v_lo, v_hi] {
+                    corners.push(shifted_point(ref_x, ref_y, u + v + parity, u - v));
+                }
+            }
         }
     }
-    if u_min > u_max || v_min > v_max {
+    if corners.is_empty() {
         return None;
     }
-    let corners = vec![
-        shifted_point(ref_x, ref_y, round_div2(u_max + v_max), round_div2(u_max - v_max)),
-        shifted_point(ref_x, ref_y, round_div2(u_max + v_min), round_div2(u_max - v_min)),
-        shifted_point(ref_x, ref_y, round_div2(u_min + v_min), round_div2(u_min - v_min)),
-        shifted_point(ref_x, ref_y, round_div2(u_min + v_max), round_div2(u_min - v_max)),
-    ];
     Some(convex_hull(corners))
 }
 
-/// Exact integer `x` range `[x_lo, x_hi]` satisfying all 8 octilinear half-planes at integer `y`.
-fn octi_x_interval_at_y(bounds: &[Quad2; 8], y: i128) -> (i128, i128) {
-    let qy = Quad2::from_int(y);
-    let ky = Quad2::K.scale(y);
+/// Exact integer `x` range `[x_lo, x_hi]` satisfying `denom * (nx * x + ny * y) <= bounds[j]`
+/// across all 8 octilinear half-planes at integer `y`.
+fn octi_x_interval_at_y(bounds: &[Quad2; 8], y: i128, denom: i128) -> (i128, i128) {
+    let dy = denom * y;
+    let qy = Quad2::from_int(dy);
+    let ky = Quad2::K.scale(dy);
     let hi = (bounds[0] - ky)
-        .floor_int()
-        .min((bounds[7] + ky).floor_int())
-        .min((bounds[1] - qy).mul(Quad2::INV_K).floor_int())
-        .min((bounds[6] + qy).mul(Quad2::INV_K).floor_int());
+        .floor_div(denom)
+        .min((bounds[7] + ky).floor_div(denom))
+        .min((bounds[1] - qy).mul(Quad2::INV_K).floor_div(denom))
+        .min((bounds[6] + qy).mul(Quad2::INV_K).floor_div(denom));
     let lo = (ky - bounds[3])
-        .ceil_int()
-        .max((-ky - bounds[4]).ceil_int())
-        .max((qy - bounds[2]).mul(Quad2::INV_K).ceil_int())
-        .max((-qy - bounds[5]).mul(Quad2::INV_K).ceil_int());
+        .ceil_div(denom)
+        .max((-ky - bounds[4]).ceil_div(denom))
+        .max((qy - bounds[2]).mul(Quad2::INV_K).ceil_div(denom))
+        .max((-qy - bounds[5]).mul(Quad2::INV_K).ceil_div(denom));
     (lo, hi)
 }
 
-/// Decide whether there exist integers `m in 0..=limit_m` and `n` with `lo <= m * k - n <= hi`,
-/// where `k = sqrt(2) - 1`. Each step reduces `limit_m` by a factor of at least `k < 0.42`, so
-/// this finishes in at most 32 iterations for all legal board limits (`<= 2e10` nm).
-fn has_hit_k(mut lo: Quad2, mut hi: Quad2, mut limit_m: i128) -> bool {
-    loop {
-        if lo.ceil_int() <= hi.floor_int() {
-            return true;
-        }
-        if limit_m <= 0 {
-            return false;
-        }
-        let s = lo.floor_int();
-        lo = lo - Quad2::from_int(s);
-        hi = hi - Quad2::from_int(s);
-        let n_hi = (Quad2::K.scale(limit_m) - lo).floor_int();
-        if n_hi < 0 {
-            return false;
-        }
-        let n_safe = (Quad2::K.scale(limit_m) - hi).floor_int();
-        for n in (n_safe + 1).max(0)..=n_hi {
-            let m_lo = (Quad2::from_int(n) + lo).mul(Quad2::INV_K).ceil_int();
-            let m_hi = limit_m.min((Quad2::from_int(n) + hi).mul(Quad2::INV_K).floor_int());
-            if m_lo <= m_hi && m_lo >= 1 {
-                return true;
-            }
-        }
-        if n_safe < 0 {
-            return false;
-        }
-        let next_lo = -hi.mul(Quad2::INV_K);
-        let next_hi = -lo.mul(Quad2::INV_K);
-        lo = next_lo;
-        hi = next_hi;
-        limit_m = n_safe;
+/// Smallest integer `m in 0..=limit_m` such that there exists an integer `n` with
+/// `lo <= denom * (m * k - n) <= hi`, where `k = sqrt(2) - 1`. Each recursive step reduces
+/// `limit_m` by a factor of at least `k < 0.42`, so this finishes in at most 32 steps for all
+/// legal board limits (`<= 2e10` nm).
+fn first_hit_k(mut lo: Quad2, mut hi: Quad2, denom: i128, limit_m: i128) -> Option<i128> {
+    if lo.ceil_div(denom) <= hi.floor_div(denom) {
+        return Some(0);
     }
+    if limit_m <= 0 {
+        return None;
+    }
+    let s = lo.floor_div(denom);
+    lo = lo - Quad2::from_int(s * denom);
+    hi = hi - Quad2::from_int(s * denom);
+    let n_hi = (Quad2::K.scale(limit_m * denom) - lo).floor_div(denom);
+    if n_hi < 0 {
+        return None;
+    }
+    let n_safe = (Quad2::K.scale(limit_m * denom) - hi).floor_div(denom);
+    if n_safe >= 0 && let Some(sub) = first_hit_k(-hi.mul(Quad2::INV_K), -lo.mul(Quad2::INV_K), denom, n_safe) {
+        return Some((Quad2::from_int(sub * denom) + lo).mul(Quad2::INV_K).ceil_div(denom));
+    }
+    for n in (n_safe + 1).max(0)..=n_hi {
+        let m_lo = (Quad2::from_int(n * denom) + lo).mul(Quad2::INV_K).ceil_div(denom);
+        let m_hi = limit_m.min((Quad2::from_int(n * denom) + hi).mul(Quad2::INV_K).floor_div(denom));
+        if m_lo <= m_hi && m_lo >= 1 {
+            return Some(m_lo);
+        }
+    }
+    None
 }
 
-/// Exact test for whether the octilinear polygon defined by `bounds` (with vertices `verts_x8`
-/// scaled by 8) contains at least one integer lattice point `(x, y)`.
-fn octi_has_integer_point(bounds: &[Quad2; 8], verts_x8: &[(Quad2, Quad2)]) -> bool {
-    let Some(first) = verts_x8.first() else {
-        return false;
-    };
-    let (mut min_x8, mut max_x8) = (first.0, first.0);
-    let (mut min_y8, mut max_y8) = (first.1, first.1);
-    let mut uniq_y8 = Vec::with_capacity(verts_x8.len());
-    for &(x8, y8) in verts_x8 {
-        if x8 < min_x8 {
-            min_x8 = x8;
-        }
-        if x8 > max_x8 {
-            max_x8 = x8;
-        }
-        if y8 < min_y8 {
-            min_y8 = y8;
-        }
-        if y8 > max_y8 {
-            max_y8 = y8;
-        }
-        if !uniq_y8.contains(&y8) {
-            uniq_y8.push(y8);
-        }
-    }
-    let x_lo = min_x8.ceil_div(8);
-    let x_hi = max_x8.floor_div(8);
-    let y_lo = min_y8.ceil_div(8);
-    let y_hi = max_y8.floor_div(8);
-    if x_lo > x_hi || y_lo > y_hi {
-        return false;
-    }
-    uniq_y8.sort();
-
-    let mut checked = BTreeSet::new();
-    for &y8 in &uniq_y8 {
-        for y in [y8.floor_div(8), y8.ceil_div(8)] {
-            if (y_lo..=y_hi).contains(&y) && checked.insert(y) {
-                let (lo, hi) = octi_x_interval_at_y(bounds, y);
-                if lo <= hi {
-                    return true;
-                }
-            }
-        }
-    }
-
-    for pair in uniq_y8.windows(2) {
-        let y_start = y_lo.max(pair[0].ceil_div(8) + 1);
-        let y_end = y_hi.min(pair[1].floor_div(8) - 1);
-        if y_start > y_end {
-            continue;
-        }
-        for y in [y_start, y_end] {
-            if checked.insert(y) {
-                let (lo, hi) = octi_x_interval_at_y(bounds, y);
-                if lo <= hi {
-                    return true;
-                }
-            }
-        }
-        if y_end - y_start < 2 {
-            continue;
-        }
-        // Any non-parallel active edge pair changes width by at least 2*(sqrt(2)-1) > 0.828 per
-        // unit y, so over a span >= 2 at least one endpoint has width > 1 and already returned.
-        // Only a parallel opposite strip remains possible here.
-        let y_mid = y_start + 1;
-        let qy = Quad2::from_int(y_mid);
-        let ky = Quad2::K.scale(y_mid);
-        let left_edges =
-            [(3_usize, ky - bounds[3]), (4, -ky - bounds[4]), (2, (qy - bounds[2]).mul(Quad2::INV_K)), (5, (-qy - bounds[5]).mul(Quad2::INV_K))];
-        let right_edges =
-            [(0_usize, bounds[0] - ky), (7, bounds[7] + ky), (1, (bounds[1] - qy).mul(Quad2::INV_K)), (6, (bounds[6] + qy).mul(Quad2::INV_K))];
-        let e_l = left_edges.into_iter().max_by_key(|&(_, v)| v).map_or(3, |(idx, _)| idx);
-        let e_r = right_edges.into_iter().min_by_key(|&(_, v)| v).map_or(7, |(idx, _)| idx);
-        let m_lim = y_end - y_start;
-        let hit = match (e_l, e_r) {
-            (3, 7) => has_hit_k(-bounds[7] - Quad2::K.scale(y_start), bounds[3] - Quad2::K.scale(y_start), m_lim),
-            (4, 0) => has_hit_k(-bounds[0] + Quad2::K.scale(y_end), bounds[4] + Quad2::K.scale(y_end), m_lim),
-            (2, 6) => has_hit_k(-bounds[6].mul(Quad2::INV_K) - Quad2::K.scale(y_start), bounds[2].mul(Quad2::INV_K) - Quad2::K.scale(y_start), m_lim),
-            (5, 1) => has_hit_k(-bounds[1].mul(Quad2::INV_K) + Quad2::K.scale(y_end), bounds[5].mul(Quad2::INV_K) + Quad2::K.scale(y_end), m_lim),
-            _ => false,
-        };
-        if hit {
-            return true;
-        }
-    }
-    false
+/// Largest integer `m in 0..=limit_m` such that there exists an integer `n` with
+/// `lo <= denom * (m * k - n) <= hi`, where `k = sqrt(2) - 1`.
+fn last_hit_k(lo: Quad2, hi: Quad2, denom: i128, limit_m: i128) -> Option<i128> {
+    let shift = Quad2::K.scale(limit_m * denom);
+    first_hit_k(shift - hi, shift - lo, denom, limit_m).map(|rev| limit_m - rev)
 }
 
-/// Exact integer-feasible octilinear intersection using `Quad2` half-planes.
-fn intersect_octilinear(ref_x: i128, ref_y: i128, balls: &[(i128, i128, i128)]) -> Option<Vec<Point>> {
-    let mut bounds = [Quad2::ZERO; 8];
-    for (idx, &(rx, ry, limit)) in balls.iter().enumerate() {
-        for (j, &(nx, ny)) in OCTI_NORMALS.iter().enumerate() {
-            let rhs = Quad2::from_int(limit) + nx.scale(rx) + ny.scale(ry);
-            if idx == 0 || rhs < bounds[j] {
-                bounds[j] = rhs;
-            }
-        }
-    }
+/// Non-empty integer interval `[lo, hi]` along one coordinate slice `coord`.
+#[derive(Clone, Copy)]
+struct LatticeSlice {
+    lo: i128,
+    hi: i128,
+    coord: i128,
+}
+
+/// Exact continuous vertices (scaled by `8 * denom`) of the octilinear half-plane system
+/// `denom * (nx * x + ny * y) <= bounds[j]`.
+fn octi_vertices_scaled(bounds: &[Quad2; 8]) -> Vec<(Quad2, Quad2)> {
     for j in 0..4 {
         if (bounds[j] + bounds[j + 4]).sign() < 0 {
-            return None;
+            return Vec::new();
         }
     }
-    let mut verts_x8: Vec<(Quad2, Quad2)> = Vec::with_capacity(8);
+    let mut verts: Vec<(Quad2, Quad2)> = Vec::with_capacity(8);
     for i in 0..8 {
         let (nx1, ny1) = OCTI_NORMALS[i];
         for j in (i + 1)..8 {
@@ -1003,15 +897,229 @@ fn intersect_octilinear(ref_x: i128, ref_y: i128, balls: &[(i128, i128, i128)]) 
                 let (nxm, nym) = OCTI_NORMALS[m];
                 nxm.mul(x8) + nym.mul(y8) <= bounds[m].scale(8)
             });
-            if feasible && !verts_x8.contains(&(x8, y8)) {
-                verts_x8.push((x8, y8));
+            if feasible && !verts.contains(&(x8, y8)) {
+                verts.push((x8, y8));
             }
         }
     }
-    if !octi_has_integer_point(&bounds, &verts_x8) {
+    verts
+}
+
+/// Exact minimum-`y` and maximum-`y` feasible lattice slices for
+/// `denom * (nx * x + ny * y) <= bounds[j]`, or `None` iff no integer point satisfies all 8 faces.
+fn octi_min_max_y(bounds: &[Quad2; 8], denom: i128) -> Option<(LatticeSlice, LatticeSlice)> {
+    let verts = octi_vertices_scaled(bounds);
+    let first = verts.first()?;
+    let scale = 8 * denom;
+    let (mut min_x, mut max_x) = (first.0, first.0);
+    let (mut min_y, mut max_y) = (first.1, first.1);
+    let mut uniq_y = Vec::with_capacity(verts.len());
+    for &(xv, yv) in &verts {
+        if xv < min_x {
+            min_x = xv;
+        }
+        if xv > max_x {
+            max_x = xv;
+        }
+        if yv < min_y {
+            min_y = yv;
+        }
+        if yv > max_y {
+            max_y = yv;
+        }
+        if !uniq_y.contains(&yv) {
+            uniq_y.push(yv);
+        }
+    }
+    let x_lo = min_x.ceil_div(scale);
+    let x_hi = max_x.floor_div(scale);
+    let y_lo = min_y.ceil_div(scale);
+    let y_hi = max_y.floor_div(scale);
+    if x_lo > x_hi || y_lo > y_hi {
         return None;
     }
-    let points: Vec<Point> = verts_x8.into_iter().map(|(x8, y8)| shifted_point(ref_x, ref_y, x8.round_div(8), y8.round_div(8))).collect();
+    uniq_y.sort();
+
+    let mut best_min: Option<LatticeSlice> = None;
+    let mut best_max: Option<LatticeSlice> = None;
+    let mut consider = |y: i128| {
+        if !(y_lo..=y_hi).contains(&y) {
+            return;
+        }
+        let (lo, hi) = octi_x_interval_at_y(bounds, y, denom);
+        if lo <= hi {
+            if best_min.is_none_or(|cur| y < cur.coord) {
+                best_min = Some(LatticeSlice { lo, hi, coord: y });
+            }
+            if best_max.is_none_or(|cur| y > cur.coord) {
+                best_max = Some(LatticeSlice { lo, hi, coord: y });
+            }
+        }
+    };
+
+    for &yv in &uniq_y {
+        consider(yv.floor_div(scale));
+        consider(yv.ceil_div(scale));
+    }
+
+    for pair in uniq_y.windows(2) {
+        let y_start = y_lo.max(pair[0].ceil_div(scale) + 1);
+        let y_end = y_hi.min(pair[1].floor_div(scale) - 1);
+        if y_start > y_end {
+            continue;
+        }
+        if y_end - y_start <= 2 {
+            for y in y_start..=y_end {
+                consider(y);
+            }
+            continue;
+        }
+        let y_mid = y_start + 1;
+        let dy = denom * y_mid;
+        let qy = Quad2::from_int(dy);
+        let ky = Quad2::K.scale(dy);
+        let left_edges =
+            [(3_usize, ky - bounds[3]), (4, -ky - bounds[4]), (2, (qy - bounds[2]).mul(Quad2::INV_K)), (5, (-qy - bounds[5]).mul(Quad2::INV_K))];
+        let right_edges =
+            [(0_usize, bounds[0] - ky), (7, bounds[7] + ky), (1, (bounds[1] - qy).mul(Quad2::INV_K)), (6, (bounds[6] + qy).mul(Quad2::INV_K))];
+        let e_l = left_edges.into_iter().max_by_key(|&(_, v)| v).map_or(3, |(idx, _)| idx);
+        let e_r = right_edges.into_iter().min_by_key(|&(_, v)| v).map_or(7, |(idx, _)| idx);
+        let m_lim = y_end - y_start;
+        match (e_l, e_r) {
+            (3, 7) => {
+                let lo = -bounds[7] - Quad2::K.scale(denom * y_start);
+                let hi = bounds[3] - Quad2::K.scale(denom * y_start);
+                if let Some(m1) = first_hit_k(lo, hi, denom, m_lim) {
+                    consider(y_start + m1);
+                    if let Some(m2) = last_hit_k(lo, hi, denom, m_lim) {
+                        consider(y_start + m2);
+                    }
+                }
+            }
+            (4, 0) => {
+                let lo = -bounds[0] + Quad2::K.scale(denom * y_end);
+                let hi = bounds[4] + Quad2::K.scale(denom * y_end);
+                if let Some(m1) = first_hit_k(lo, hi, denom, m_lim) {
+                    consider(y_end - m1);
+                    if let Some(m2) = last_hit_k(lo, hi, denom, m_lim) {
+                        consider(y_end - m2);
+                    }
+                }
+            }
+            (2, 6) => {
+                let lo = -bounds[6].mul(Quad2::INV_K) - Quad2::K.scale(denom * y_start);
+                let hi = bounds[2].mul(Quad2::INV_K) - Quad2::K.scale(denom * y_start);
+                if let Some(m1) = first_hit_k(lo, hi, denom, m_lim) {
+                    consider(y_start + m1);
+                    if let Some(m2) = last_hit_k(lo, hi, denom, m_lim) {
+                        consider(y_start + m2);
+                    }
+                }
+            }
+            (5, 1) => {
+                let lo = -bounds[1].mul(Quad2::INV_K) + Quad2::K.scale(denom * y_end);
+                let hi = bounds[5].mul(Quad2::INV_K) + Quad2::K.scale(denom * y_end);
+                if let Some(m1) = first_hit_k(lo, hi, denom, m_lim) {
+                    consider(y_end - m1);
+                    if let Some(m2) = last_hit_k(lo, hi, denom, m_lim) {
+                        consider(y_end - m2);
+                    }
+                }
+            }
+            // Any non-parallel active edge pair changes horizontal width by at least
+            // 2*(sqrt(2)-1) > 0.828 per unit y, so within 2 steps of each span boundary
+            // width exceeds 1 and guarantees an integer point.
+            _ => {
+                for y in [y_start, y_start + 1, y_start + 2, y_end - 2, y_end - 1, y_end] {
+                    consider(y);
+                }
+            }
+        }
+    }
+
+    Some((best_min?, best_max?))
+}
+
+/// Permute octilinear half-plane bounds for swapping `(x, y) -> (y, x)`.
+const fn swap_xy_bounds(bounds: &[Quad2; 8]) -> [Quad2; 8] {
+    [bounds[1], bounds[0], bounds[7], bounds[6], bounds[5], bounds[4], bounds[3], bounds[2]]
+}
+
+/// Transform octilinear bounds into parity-split diagonal coordinates `x = U + V + parity`,
+/// `y = U - V` (`u = x + y = 2*U + parity`, `v = x - y = 2*V + parity`), scaled by `sqrt(2)` so
+/// the resulting system has exact `denom = 2` octilinear half-planes `2 * (nx*U + ny*V) <= out[j]`.
+fn uv_bounds(bounds: &[Quad2; 8], parity: i128) -> [Quad2; 8] {
+    std::array::from_fn(|new_j| {
+        let old_j = (8 - new_j) % 8;
+        let nx = OCTI_NORMALS[old_j].0;
+        (bounds[old_j] - nx.scale(parity)).mul(Quad2::SQRT2)
+    })
+}
+
+/// Exact integer-feasible octilinear intersection using `Quad2` half-planes.
+///
+/// Computes exact feasible integer lattice extrema along all 8 octilinear vertex directions
+/// (`±x`, `±y`, `±(x + y)`, `±(x - y)`), guaranteeing that every returned vertex is a passing
+/// integer board origin and that degenerate (singleton or collinear) intersections preserve their
+/// exact integer witnesses instead of rounding continuous vertices outside the feasible region.
+fn intersect_octilinear(ref_x: i128, ref_y: i128, balls: &[(i128, i128, i128)]) -> Option<Vec<Point>> {
+    let mut bounds = [Quad2::ZERO; 8];
+    for (idx, &(rx, ry, limit)) in balls.iter().enumerate() {
+        for (j, &(nx, ny)) in OCTI_NORMALS.iter().enumerate() {
+            let rhs = Quad2::from_int(limit) + nx.scale(rx) + ny.scale(ry);
+            if idx == 0 || rhs < bounds[j] {
+                bounds[j] = rhs;
+            }
+        }
+    }
+    let (y_min, y_max) = octi_min_max_y(&bounds, 1)?;
+    if y_min.coord == y_max.coord && y_min.lo == y_min.hi {
+        return Some(vec![shifted_point(ref_x, ref_y, y_min.lo, y_min.coord)]);
+    }
+
+    let mut points = Vec::with_capacity(8);
+    points.push(shifted_point(ref_x, ref_y, midpoint_i128(y_min.lo, y_min.hi), y_min.coord));
+    points.push(shifted_point(ref_x, ref_y, midpoint_i128(y_max.lo, y_max.hi), y_max.coord));
+
+    if let Some((x_min, x_max)) = octi_min_max_y(&swap_xy_bounds(&bounds), 1) {
+        points.push(shifted_point(ref_x, ref_y, x_min.coord, midpoint_i128(x_min.lo, x_min.hi)));
+        points.push(shifted_point(ref_x, ref_y, x_max.coord, midpoint_i128(x_max.lo, x_max.hi)));
+    }
+
+    let mut best_v_min: Option<(i128, Point)> = None;
+    let mut best_v_max: Option<(i128, Point)> = None;
+    let mut best_u_min: Option<(i128, Point)> = None;
+    let mut best_u_max: Option<(i128, Point)> = None;
+    for parity in [0_i128, 1] {
+        let ub = uv_bounds(&bounds, parity);
+        if let Some((v_lo, v_hi)) = octi_min_max_y(&ub, 2) {
+            let v_min = 2 * v_lo.coord + parity;
+            let v_max = 2 * v_hi.coord + parity;
+            let u_mid_min = midpoint_i128(v_lo.lo, v_lo.hi);
+            let u_mid_max = midpoint_i128(v_hi.lo, v_hi.hi);
+            if best_v_min.is_none_or(|cur| v_min < cur.0) {
+                best_v_min = Some((v_min, shifted_point(ref_x, ref_y, u_mid_min + v_lo.coord + parity, u_mid_min - v_lo.coord)));
+            }
+            if best_v_max.is_none_or(|cur| v_max > cur.0) {
+                best_v_max = Some((v_max, shifted_point(ref_x, ref_y, u_mid_max + v_hi.coord + parity, u_mid_max - v_hi.coord)));
+            }
+            if let Some((u_lo, u_hi)) = octi_min_max_y(&swap_xy_bounds(&ub), 2) {
+                let u_min = 2 * u_lo.coord + parity;
+                let u_max = 2 * u_hi.coord + parity;
+                let v_mid_min = midpoint_i128(u_lo.lo, u_lo.hi);
+                let v_mid_max = midpoint_i128(u_hi.lo, u_hi.hi);
+                if best_u_min.is_none_or(|cur| u_min < cur.0) {
+                    best_u_min = Some((u_min, shifted_point(ref_x, ref_y, u_lo.coord + v_mid_min + parity, u_lo.coord - v_mid_min)));
+                }
+                if best_u_max.is_none_or(|cur| u_max > cur.0) {
+                    best_u_max = Some((u_max, shifted_point(ref_x, ref_y, u_hi.coord + v_mid_max + parity, u_hi.coord - v_mid_max)));
+                }
+            }
+        }
+    }
+    for (_, point) in [best_v_min, best_v_max, best_u_min, best_u_max].into_iter().flatten() {
+        points.push(point);
+    }
     Some(convex_hull(points))
 }
 

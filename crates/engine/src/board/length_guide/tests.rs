@@ -594,4 +594,103 @@ fn integer_lattice_feasibility_matches_exact_metric_distance() {
         })
     });
     assert_eq!(intersect_octilinear(0, 0, &strip_empty).is_some(), any_feasible);
+
+    // F1 four-limit 30 mm octilinear singleton: continuous vertices round to (-2, 4) and (-3, 8)
+    // relative to (30_000_000, 0), neither of which passes; the solver must return the exact
+    // integer witness (29_999_997, 7).
+    let l = 30_000_000_i128;
+    let f1_balls = [(0, 0, l), (2 * l - 8, 19, l), (l - 3, 8 - l, l), (l - 3, 4 + l, l)];
+    assert_eq!(intersect_octilinear(0, 0, &f1_balls), Some(vec![Point { x_nm: 29_999_997, y_nm: 7 }]));
+
+    // Degenerate Manhattan intersection with odd-sum continuous corners: only (-3, 0) and (-2, 0)
+    // satisfy u in [-3, -2], v in [-3, -2]; every returned vertex must be feasible.
+    let manh_odd = [(-5_i128, 0_i128, 3_i128), (0, 0, 3)];
+    let manh_region = intersect_manhattan(0, 0, &manh_odd).expect("two integer Manhattan points");
+    assert_eq!(manh_region, vec![Point { x_nm: -3, y_nm: 0 }, Point { x_nm: -2, y_nm: 0 }]);
+    for p in &manh_region {
+        for &(cx, cy, lim) in &manh_odd {
+            assert!(metric_distance_nm(*p, Point { x_nm: cx as i64, y_nm: cy as i64 }, Metric::Manhattan) <= lim as i64);
+        }
+    }
+}
+
+/// F1 regression: when four 30 mm octilinear limits admit a single passing integer origin whose
+/// continuous polygon vertices round to two failing endpoints, `pcb.placement_length_guide` must
+/// return the exact singleton witness independent of `pose.at`, pass at the witness, and fail at
+/// both rounded endpoints.
+#[test]
+fn octilinear_singleton_region_retains_exact_witness_and_rejects_rounded_endpoints() {
+    let (mut session, _, fps) = n_resistors(5);
+    let l = 30_000_000_i64;
+    let shifts = [(0_i64, 0_i64), (2 * l - 8, 19), (l - 3, 8 - l), (l - 3, 4 + l)];
+    for (idx, &(sx, sy)) in shifts.iter().enumerate() {
+        session
+            .apply(
+                SET_FOOTPRINT_TRANSFORM,
+                &json!({"footprint": fps[idx], "x_nm": sx, "y_nm": sy, "rotation": 0, "expected_revision": session.revision()}),
+            )
+            .unwrap();
+    }
+
+    let board_view = view(&session);
+    let far_0 = board_view.footprint(&fps[0]).unwrap().pads.iter().find(|p| p.number == "2").unwrap().center;
+    for (idx, &(sx, sy)) in shifts.iter().enumerate() {
+        let far_i = board_view.footprint(&fps[idx]).unwrap().pads.iter().find(|p| p.number == "2").unwrap().center;
+        assert_eq!((far_i.x_nm - far_0.x_nm, far_i.y_nm - far_0.y_nm), (sx, sy));
+    }
+
+    let fp_target = board_view.footprint(&fps[4]).unwrap();
+    let near_pad_cur = fp_target.pads.iter().find(|p| p.number == "1").unwrap().center;
+    let near_offset = Point { x_nm: near_pad_cur.x_nm - fp_target.position.x_nm, y_nm: near_pad_cur.y_nm - fp_target.position.y_nm };
+    let first_center = Point { x_nm: far_0.x_nm - near_offset.x_nm, y_nm: far_0.y_nm - near_offset.y_nm };
+    let witness = Point { x_nm: first_center.x_nm + l - 3, y_nm: first_center.y_nm + 7 };
+    let rounded_lo = Point { x_nm: first_center.x_nm + l - 2, y_nm: first_center.y_nm + 4 };
+    let rounded_hi = Point { x_nm: first_center.x_nm + l - 3, y_nm: first_center.y_nm + 8 };
+
+    let limits = json!([
+        {"near_pad": "1", "far": {"footprint": fps[0], "pad": "2"}, "max_length_nm": l},
+        {"near_pad": "1", "far": {"footprint": fps[1], "pad": "2"}, "max_length_nm": l},
+        {"near_pad": "1", "far": {"footprint": fps[2], "pad": "2"}, "max_length_nm": l},
+        {"near_pad": "1", "far": {"footprint": fps[3], "pad": "2"}, "max_length_nm": l},
+    ]);
+
+    let at_witness = session
+        .execute(
+            PLACEMENT_LENGTH_GUIDE,
+            &json!({"footprint": fps[4], "metric": "octilinear", "pose": {"at": witness, "rotation": 0, "side": "front"}, "limits": limits}),
+        )
+        .unwrap();
+    let at_lo = session
+        .execute(
+            PLACEMENT_LENGTH_GUIDE,
+            &json!({"footprint": fps[4], "metric": "octilinear", "pose": {"at": rounded_lo, "rotation": 0, "side": "front"}, "limits": limits}),
+        )
+        .unwrap();
+    let at_hi = session
+        .execute(
+            PLACEMENT_LENGTH_GUIDE,
+            &json!({"footprint": fps[4], "metric": "octilinear", "pose": {"at": rounded_hi, "rotation": 0, "side": "front"}, "limits": limits}),
+        )
+        .unwrap();
+    let at_origin = session
+        .execute(
+            PLACEMENT_LENGTH_GUIDE,
+            &json!({"footprint": fps[4], "metric": "octilinear", "pose": {"at": first_center, "rotation": 0, "side": "front"}, "limits": limits}),
+        )
+        .unwrap();
+
+    let gw = &at_witness["placement_length_guide"];
+    assert_eq!(gw["status"], "pass");
+    assert_eq!(gw["pass"], true);
+    assert_eq!(gw["min_margin_nm"], 0);
+    assert_eq!(gw["region"], json!([witness]));
+
+    for (label, report) in [("rounded_lo", &at_lo), ("rounded_hi", &at_hi), ("origin", &at_origin)] {
+        let g = &report["placement_length_guide"];
+        assert_eq!(g["status"], "fail", "{label} must fail");
+        assert_eq!(g["pass"], false, "{label} must fail");
+        assert_eq!(g["region"], json!([witness]), "{label} must still report exact singleton witness");
+    }
+    assert_eq!(at_lo["placement_length_guide"]["min_margin_nm"], -1);
+    assert_eq!(at_hi["placement_length_guide"]["min_margin_nm"], -1);
 }
