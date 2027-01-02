@@ -480,8 +480,13 @@ async fn prepare_project(
                     return Err(invalid(&format!("The new part revision has no package to map added terminal {terminal}.")));
                 }
                 if selection.package.is_none() && project.board.footprint_for_part_instance(id).is_some() {
+                    let action = if project.board.baseline.is_none() {
+                        "Open Update PCB and choose Use current state, then choose a package."
+                    } else {
+                        "Choose a package first."
+                    };
                     return Err(invalid(&format!(
-                        "The update adds terminal {terminal}, but the placed footprint has no selected package. Choose a package first."
+                        "The update adds terminal {terminal}, but the placed footprint has no selected package. {action}"
                     )));
                 }
             }
