@@ -839,7 +839,9 @@ fn first_hit_k(mut lo: Quad2, mut hi: Quad2, denom: i128, limit_m: i128) -> Opti
         return None;
     }
     let n_safe = (Quad2::K.scale(limit_m * denom) - hi).floor_div(denom);
-    if n_safe >= 0 && let Some(sub) = first_hit_k(-hi.mul(Quad2::INV_K), -lo.mul(Quad2::INV_K), denom, n_safe) {
+    if n_safe >= 0
+        && let Some(sub) = first_hit_k(-hi.mul(Quad2::INV_K), -lo.mul(Quad2::INV_K), denom, n_safe)
+    {
         return Some((Quad2::from_int(sub * denom) + lo).mul(Quad2::INV_K).ceil_div(denom));
     }
     for n in (n_safe + 1).max(0)..=n_hi {
